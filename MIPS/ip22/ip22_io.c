@@ -529,6 +529,11 @@ t_bool ioasic_scc1_rx_dma_put(uint8 ch)
 #define ARCS_SCRATCH_VA     0x88000400u
 #define ARCS_ARGV_VA        0x88000800u
 #define ARCS_CFG_VA         0x88000F80u /* host cfg block passed to ip22_arcs.S */
+/* ARCS env lives in the top 8 KB of RAM (ram_size - 0x2000), above the initial
+   stack (ram_size - 0x4000) and excluded from FreeMemory in ip22_arcs.S. This
+   avoids 0x88002000, where NetBSD/sgimips ip2xboot links and loads. */
+#define ARCS_ENV_TOP_OFF    0x2000u
+#define ARCS_ENV_CNT_OFF    0x1400u
 
 #define ARCS_ESUCCESS       0u
 #define ARCS_EBADF          4u
@@ -541,9 +546,6 @@ typedef struct {
     char val[128];
 } ARCS_ENV;
 
-static ARCS_ENV arcs_env[32];
-static uint32 arcs_env_count = 0;
-
 typedef struct {
     t_bool open;
     uint32 unit;
@@ -553,33 +555,58 @@ typedef struct {
     uint8 *mem_buf;
 } ARCS_FD;
 
+static uint32 arcs_env_ram_off(void)
+{
+    return (uint32)ip22_ram_size - ARCS_ENV_TOP_OFF;
+}
+
+static uint32 arcs_env_get_count(void)
+{
+    uint32 n = (uint32)be_load(ip22_ram, arcs_env_ram_off() + ARCS_ENV_CNT_OFF, 4);
+    return (n <= 32u) ? n : 32u;
+}
+
+static void arcs_env_set_count(uint32 n)
+{
+    ram_be_store32(arcs_env_ram_off() + ARCS_ENV_CNT_OFF, (n <= 32u) ? n : 32u);
+}
+
+static ARCS_ENV *arcs_env_slot(uint32 idx)
+{
+    return (ARCS_ENV *)(ip22_ram + arcs_env_ram_off() + idx * sizeof(ARCS_ENV));
+}
+
 static ARCS_FD arcs_fds[16];
 static uint32 arcs_boot_entry = 0;
 static uint32 arcs_retry_flag = 0;
 
 static void arcs_setenv_c(const char *k, const char *v)
 {
-    uint32 i;
-    for (i = 0; i < arcs_env_count; i++) {
-        if (strcmp(arcs_env[i].name, k) == 0) {
-            strncpy(arcs_env[i].val, v, sizeof(arcs_env[i].val) - 1);
-            arcs_env[i].val[sizeof(arcs_env[i].val) - 1] = '\0';
+    uint32 i, cnt = arcs_env_get_count();
+    for (i = 0; i < cnt; i++) {
+        ARCS_ENV *e = arcs_env_slot(i);
+        if (strcmp(e->name, k) == 0) {
+            strncpy(e->val, v, sizeof(e->val) - 1);
+            e->val[sizeof(e->val) - 1] = '\0';
             return;
         }
     }
-    if (arcs_env_count < 32) {
-        strncpy(arcs_env[arcs_env_count].name, k, 31);
-        strncpy(arcs_env[arcs_env_count].val, v, 127);
-        arcs_env_count++;
+    if (cnt < 32u) {
+        ARCS_ENV *e = arcs_env_slot(cnt);
+        memset(e, 0, sizeof(*e));
+        strncpy(e->name, k, sizeof(e->name) - 1);
+        strncpy(e->val, v, sizeof(e->val) - 1);
+        arcs_env_set_count(cnt + 1u);
     }
 }
 
 static const char *arcs_getenv_c(const char *k)
 {
-    uint32 i;
-    for (i = 0; i < arcs_env_count; i++) {
-        if (strcmp(arcs_env[i].name, k) == 0)
-            return arcs_env[i].val;
+    uint32 i, cnt = arcs_env_get_count();
+    for (i = 0; i < cnt; i++) {
+        ARCS_ENV *e = arcs_env_slot(i);
+        if (strcmp(e->name, k) == 0)
+            return e->val;
     }
     return NULL;
 }
@@ -599,25 +626,9 @@ static void arcs_init_state(void)
     arcs_fds[0].open = TRUE; /* stdin */
     arcs_fds[1].open = TRUE; /* stdout */
 
-    arcs_env_count = 0;
-    arcs_setenv_c("SystemPartition", "scsi(0)disk(1)rdisk(0)partition(0)");
-    arcs_setenv_c("OSLoadPartition", "scsi(0)disk(1)rdisk(0)partition(0)");
-    arcs_setenv_c("OSLoader", "netbsd");
-    arcs_setenv_c("OSLoadFilename", "/netbsd");
-    arcs_setenv_c("ConsoleIn", "serial(0)");
-    arcs_setenv_c("ConsoleOut", "serial(0)");
-    arcs_setenv_c("console", "d");
-    arcs_setenv_c("dbaud", "9600");
-    arcs_setenv_c("rbaud", "19200");
-    arcs_setenv_c("AutoLoad", "No");
-    arcs_setenv_c("netaddr", "10.0.2.15");
-    arcs_setenv_c("nogfxkbd", "1");
-    arcs_setenv_c("eaddr", "08:00:69:12:34:56");
-    arcs_setenv_c("cpufreq", "200");
-
-    /* Pass host-configured RAM size, NG1 enable state, and model sysid string
-       to ip22_arcs.S, which builds SPB, RB, FVT, PVT, SystemId, Component Tree,
-       and MemoryDescriptors in MIPS assembly (arcs_init_tables). */
+    /* Pass host-configured RAM size, NG1 enable state, model arcs_sysid, and
+       model description to ip22_arcs.S, which builds SPB, RB, FVT, PVT, SystemId,
+       Component Tree, MemoryDescriptors, and default ARCS env in MIPS assembly. */
     memset(ip22_ram + cfg, 0, 0x80u);
     ram_be_store32(cfg + 0x00u, (uint32)ip22_ram_size);
     ram_be_store32(cfg + 0x04u, (ng1_dev.flags & DEV_DIS) ? 0u : 1u);
@@ -626,6 +637,12 @@ static void arcs_init_state(void)
         if (slen > 47u) slen = 47u;
         memcpy(ip22_ram + cfg + 0x08u, m->arcs_sysid, slen);
         ip22_ram[cfg + 0x08u + slen] = '\0';
+    }
+    {
+        size_t dlen = strlen(m->desc);
+        if (dlen > 63u) dlen = 63u;
+        memcpy(ip22_ram + cfg + 0x38u, m->desc, dlen);
+        ip22_ram[cfg + 0x38u + dlen] = '\0';
     }
 }
 
@@ -1545,34 +1562,8 @@ static void arcs_handle_fv_call(uint32 vec_idx)
             ret = ARCS_EBADF;
         }
         break;
-    case 30: /* GetEnvironmentVariable */
-    {
-        char key[64];
-        uint32 i;
-        arcs_read_guest_str(a0, key, sizeof(key));
-        ret = 0;
-        for (i = 0; i < arcs_env_count; i++) {
-            if (strcmp(arcs_env[i].name, key) == 0) {
-                uint32 s_va = ARCS_SCRATCH_VA + (i & 15u) * 64u;
-                size_t len = strlen(arcs_env[i].val) + 1u;
-                if (len > 63u) len = 63u;
-                memcpy(ip22_ram + (s_va - 0x88000000u), arcs_env[i].val, len);
-                ip22_ram[(s_va - 0x88000000u) + len] = '\0';
-                ret = s_va;
-                break;
-            }
-        }
-        break;
-    }
-    case 31: /* SetEnvironmentVariable */
-    {
-        char key[64], val[128];
-        arcs_read_guest_str(a0, key, sizeof(key));
-        arcs_read_guest_str(a1, val, sizeof(val));
-        arcs_setenv_c(key, val);
-        ret = 0;
-        break;
-    }
+    /* FV 30 (GetEnvironmentVariable) and FV 31 (SetEnvironmentVariable) are
+       handled directly in ip22_arcs.S against shared guest RAM ARCS_ENV_VA. */
     case 32: /* GetFileInformation(fd, &info) */
         if (a0 >= 2 && a0 < 16 && arcs_fds[a0].open) {
             uint32 pa = 0;
@@ -1832,10 +1823,12 @@ static t_bool arcs_boot_buf(uint32 unit_id, uint32 part_num, const char *fname,
 
         {
             uint32 out_envc = 0;
-            for (ei = 0; ei < arcs_env_count && out_envc < 30u; ei++) {
+            uint32 env_cnt = arcs_env_get_count();
+            for (ei = 0; ei < env_cnt && out_envc < 30u; ei++) {
+                ARCS_ENV *e = arcs_env_slot(ei);
                 char kv[164];
                 size_t len;
-                snprintf(kv, sizeof(kv), "%.31s=%.127s", arcs_env[ei].name, arcs_env[ei].val);
+                snprintf(kv, sizeof(kv), "%.31s=%.127s", e->name, e->val);
                 len = strlen(kv) + 1u;
                 if (str_va + len >= str_end)
                     break;
@@ -1895,29 +1888,9 @@ static void arcs_exec_cmd(uint32 line_va)
     if (line[0] == '\0')
         return;
 
-    if (strcmp(line, "hinv") == 0) {
-        const IP22_MODEL *m = &ip22_models[ip22_model_idx];
-        char msg[256];
-        snprintf(msg, sizeof(msg),
-                 "System: %s\nMemory size: %u Mbytes\n",
-                 m->desc, (uint32)(ip22_ram_size >> 20));
-        arcs_puts(msg);
-    } else if (strcmp(line, "printenv") == 0) {
-        uint32 i;
-        for (i = 0; i < arcs_env_count; i++) {
-            char msg[192];
-            snprintf(msg, sizeof(msg), "%.31s=%.127s\n", arcs_env[i].name, arcs_env[i].val);
-            arcs_puts(msg);
-        }
-    } else if (strncmp(line, "setenv ", 7) == 0) {
-        char *sp = strchr(line + 7, ' ');
-        if (sp != NULL) {
-            *sp = '\0';
-            arcs_setenv_c(line + 7, sp + 1);
-        }
-    } else if (strcmp(line, "halt") == 0) {
-        mips_cpu[0].halted = TRUE;
-    } else if (strncmp(line, "boot", 4) == 0) {
+    /* hinv, printenv, setenv, halt, and help are handled directly in
+       ip22_arcs.S; only boot commands trap here via ARCS_DOORBELL_CMD. */
+    if (strncmp(line, "boot", 4) == 0) {
         const char *arg = line + 4;
         while (*arg == ' ') arg++;
         if (*arg == '\0') {
