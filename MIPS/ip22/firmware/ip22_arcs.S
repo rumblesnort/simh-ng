@@ -458,6 +458,7 @@ ait_memdesc:
 #   FV 11 GetParent
 #   FV 17 GetSystemId
 #   FV 18 GetMemoryDescriptor
+#   FV 21 GetRelativeTime
 #   FV 25 Read (fd 0 serial console fast-path)
 #   FV 26 GetReadStatus
 #   FV 27 Write (fd 1/2 serial console)
@@ -479,6 +480,9 @@ arcs_fv_dispatch:
     nop
     li      $t9, 18
     beq     $t8, $t9, fv_get_memdesc
+    nop
+    li      $t9, 21
+    beq     $t8, $t9, fv_get_rel_time
     nop
     li      $t9, 25
     beq     $t8, $t9, fv_read_fast
@@ -1553,14 +1557,53 @@ aec_halt:
 aec_boot:
     # Fast-path: for bare "boot", try loading ELF32 "ip2xboot" from SCSI0
     # target 4 (CD-ROM) or target 1 (disk) Volume Header directly in MIPS
-    # assembly via polled WD33C93B + HPC3 DMA. Fall through to host doorbell
-    # for EFS/XFS (/unix), ECOFF (sashARCS), or explicit boot arguments.
+    # assembly via polled WD33C93B + HPC3 DMA. For explicit vh_arg0_cd4 /
+    # vh_arg0_dk1 commands, dispatch straight to arcs_vh_boot_asm. Fall
+    # through to host doorbell for EFS/XFS (/unix), ECOFF (sashARCS), or
+    # other explicit boot arguments.
     lbu     $t0, 4($s0)
-    bnez    $t0, aec_boot_host
+    bnez    $t0, aec_boot_explicit
     nop
     li      $a0, 4
     la      $a1, vh_name_ip2xboot
     jal     arcs_vh_boot_asm
+    nop
+    li      $a0, 1
+    la      $a1, vh_name_ip2xboot
+    jal     arcs_vh_boot_asm
+    nop
+    b       aec_boot_host
+    nop
+
+aec_boot_explicit:
+    addiu   $s1, $s0, 4
+abe_skip_sp:
+    lbu     $t0, 0($s1)
+    li      $t1, 32                 # ' '
+    bne     $t0, $t1, abe_chk
+    nop
+    addiu   $s1, $s1, 1
+    b       abe_skip_sp
+    nop
+abe_chk:
+    move    $a0, $s1
+    la      $a1, vh_arg0_cd4
+    jal     arcs_strcmp
+    nop
+    bnez    $v0, abe_chk_dk1
+    nop
+    li      $a0, 4
+    la      $a1, vh_name_ip2xboot
+    jal     arcs_vh_boot_asm
+    nop
+    b       aec_boot_host
+    nop
+abe_chk_dk1:
+    move    $a0, $s1
+    la      $a1, vh_arg0_dk1
+    jal     arcs_strcmp
+    nop
+    bnez    $v0, aec_boot_host
     nop
     li      $a0, 1
     la      $a1, vh_name_ip2xboot
@@ -2265,5 +2308,59 @@ fw_ebadf:
 fv_flush_all_caches:
     .word   0xBC010000
     move    $v0, $zero              # ARCS_ESUCCESS
+    jr      $ra
+    nop
+
+# FV 21: GetRelativeTime() -> $v0 = seconds
+# Reads BCD sec/min/hour/day from DS1286 RTC (0xBFBE0000, reg stride 4):
+#   +0x04 sec, +0x08 min, +0x10 hour, +0x20 day-of-month
+# Returns ((day - 1) * 86400) + (hour * 3600) + (min * 60) + sec.
+fv_get_rel_time:
+    li      $t0, 0xBFBE0000
+    # day (1..31) -> $t2
+    lbu     $t1, 0x20($t0)
+    srl     $t2, $t1, 4
+    andi    $t1, $t1, 0x0F
+    sll     $t3, $t2, 3
+    sll     $t2, $t2, 1
+    addu    $t2, $t2, $t3
+    addu    $t2, $t2, $t1
+    addiu   $t2, $t2, -1
+    li      $t3, 86400
+    multu   $t2, $t3
+    mflo    $v0
+    # hour (0..23) -> $t2
+    lbu     $t1, 0x10($t0)
+    srl     $t2, $t1, 4
+    andi    $t1, $t1, 0x0F
+    sll     $t3, $t2, 3
+    sll     $t2, $t2, 1
+    addu    $t2, $t2, $t3
+    addu    $t2, $t2, $t1
+    li      $t3, 3600
+    multu   $t2, $t3
+    mflo    $t3
+    addu    $v0, $v0, $t3
+    # min (0..59) -> $t2
+    lbu     $t1, 0x08($t0)
+    srl     $t2, $t1, 4
+    andi    $t1, $t1, 0x0F
+    sll     $t3, $t2, 3
+    sll     $t2, $t2, 1
+    addu    $t2, $t2, $t3
+    addu    $t2, $t2, $t1
+    li      $t3, 60
+    multu   $t2, $t3
+    mflo    $t3
+    addu    $v0, $v0, $t3
+    # sec (0..59) -> $t2
+    lbu     $t1, 0x04($t0)
+    srl     $t2, $t1, 4
+    andi    $t1, $t1, 0x0F
+    sll     $t3, $t2, 3
+    sll     $t2, $t2, 1
+    addu    $t2, $t2, $t3
+    addu    $t2, $t2, $t1
+    addu    $v0, $v0, $t2
     jr      $ra
     nop

@@ -1360,11 +1360,9 @@ static void arcs_handle_fv_call(uint32 vec_idx)
     case 8: /* ReturnFromMain */
         c->halted = TRUE;
         break;
-    /* FV 9 (GetPeer), 10 (GetChild), 11 (GetParent), 17 (GetSystemId), and
-       18 (GetMemoryDescriptor) are handled directly in ip22_arcs.S. */
-    case 21: /* GetRelativeTime */
-        ret = (sim_os_msec() - imc_rpss_t0) / 1000u;
-        break;
+    /* FV 9 (GetPeer), 10 (GetChild), 11 (GetParent), 17 (GetSystemId),
+       18 (GetMemoryDescriptor), and 21 (GetRelativeTime) are handled directly
+       in ip22_arcs.S. */
     case 23: /* Open(path, mode, &fd) */
     {
         char path[128];
