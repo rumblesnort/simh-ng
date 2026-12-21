@@ -1635,7 +1635,7 @@ static t_bool iso_lookup_rec(const ISO_FS *fs, const char *path,
         if (!found)
             return FALSE;
         if (found_sl) {
-            char next_path[512];
+            char next_path[1536];
             if (sl_target[0] == '/') {
                 if (*rest)
                     snprintf(next_path, sizeof(next_path), "%s/%s", sl_target, rest);
