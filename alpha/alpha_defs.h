@@ -116,6 +116,13 @@ typedef struct {
 #define MOD_DEC3000_800     4
 #define MOD_DEC3000_900     5
 #define ALPHA_MOD_MAX       6
+#elif defined(ALPHA_ALCOR)
+#define MOD_ALCOR_600_5_333 0
+#define MOD_ALCOR_600_5_266 1
+#define MOD_ALCOR_500_5_333 2
+#define MOD_ALCOR_500_5_400 3
+#define MOD_ALCOR_500_5_500 4
+#define ALPHA_MOD_MAX       5
 #else
 #define MOD_MIATA_433AU     0
 #define MOD_MIATA_433A      1

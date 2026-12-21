@@ -70,45 +70,6 @@ static uint32 gru_int_lvl = 0;
 t_uint64 pyxis_int_mask = 0;
 
 static uint8 alcor_rom[ROMSIZE];
-static uint32 alcor_cpu_model = 0;                      /* 0=AS600_333 */
-
-static struct {
-    const char *name;
-    uint32 amask;
-    uint32 mhz;
-} alcor_models[] = {
-    { "AS600_333", 0u,        333u },
-    { "AS600_266", 0u,        266u },
-    { "AS500_266", 0u,        266u },
-    { "AS500_333", 0u,        333u },
-    { "AS500_400", AMASK_BWX, 400u },
-    { "AS500_500", AMASK_BWX, 500u },
-    { NULL, 0, 0 }
-};
-
-t_stat alcor_set_cpu_model (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
-{
-uint32 i;
-(void) uptr; (void) val; (void) desc;
-if (!cptr || !*cptr) return SCPE_ARG;
-for (i = 0; alcor_models[i].name != NULL; i++) {
-    if (strcmp (cptr, alcor_models[i].name) == 0) {
-        alcor_cpu_model = i;
-        arch_mask = alcor_models[i].amask;
-        return SCPE_OK;
-        }
-    }
-return SCPE_ARG;
-}
-
-t_stat alcor_show_cpu_model (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
-{
-(void) uptr; (void) val; (void) desc;
-fprintf (st, "%s (%u MHz, %s)", alcor_models[alcor_cpu_model].name,
-         alcor_models[alcor_cpu_model].mhz,
-         (alcor_models[alcor_cpu_model].amask & AMASK_BWX) ? "EV56" : "EV5");
-return SCPE_OK;
-}
 
 static void gru_eval_irq (void)
 {
@@ -1646,12 +1607,8 @@ return SCPE_OK;
 }
 
 static UNIT cia_unit = { UDATA (NULL, 0, 0) };
-static MTAB cia_mod[] = {
-    { MTAB_XTD | MTAB_VDV, 0, "MODEL", "MODEL", &alcor_set_cpu_model, &alcor_show_cpu_model, NULL, "Set/show Alcor model (AS600_333/AS500_400/etc.)" },
-    { 0 }
-    };
 DEVICE cia_dev = {
-    "CIA", &cia_unit, NULL, cia_mod, 1, 16, 8, 1, 16, 8,
+    "CIA", &cia_unit, NULL, NULL, 1, 16, 8, 1, 16, 8,
     NULL, NULL, &cia_reset, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
 

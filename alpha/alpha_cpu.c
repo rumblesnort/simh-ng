@@ -178,6 +178,9 @@ uint32 impl_ver = IMPLV_EV6;                            /* impl version */
 #elif defined(ALPHA_DEC3000)
 uint32 arch_mask = 0u;                                  /* EV4: no BWX/FIX/CIX/MVI */
 uint32 impl_ver = IMPLV_EV4;                            /* impl version */
+#elif defined(ALPHA_ALCOR)
+uint32 arch_mask = 0u;                                  /* EV5 (21164): no BWX on default 600 5/333 */
+uint32 impl_ver = IMPLV_EV5;                            /* impl version */
 #else
 uint32 arch_mask = AMASK_BWX | AMASK_PRC;               /* arch mask */
 uint32 impl_ver = IMPLV_EV5;                            /* impl version */
@@ -414,6 +417,20 @@ const ALPHA_CPUTAB alpha_cpu_tab[ALPHA_MOD_MAX] = {
     { "3000_900", "DEC 3000 Model 900 (Flamingo45) / DEC Alpha 21064A (EV45) 275 MHz",
       4u, 0x0400u, 6u, 900u, 275u, 3636u, 0u, IMPLV_EV4, FALSE }
     };
+#elif defined(ALPHA_ALCOR)
+uint32 cpu_model = MOD_ALCOR_600_5_333;
+const ALPHA_CPUTAB alpha_cpu_tab[ALPHA_MOD_MAX] = {
+    { "600_5_333", "AlphaStation 600 5/333 (Alcor) / DEC Alpha 21164 (EV5) 333 MHz",
+      15u, 0x05u, 5u, 333u, 333u, 3000u, 0u,        IMPLV_EV5, FALSE },
+    { "600_5_266", "AlphaStation 600 5/266 (Alcor) / DEC Alpha 21164 (EV5) 266 MHz",
+      15u, 0x05u, 5u, 266u, 266u, 3750u, 0u,        IMPLV_EV5, FALSE },
+    { "500_5_333", "AlphaStation 500 5/333 (Alcor) / DEC Alpha 21164 (EV5) 333 MHz",
+      15u, 0x05u, 5u, 333u, 333u, 3000u, 0u,        IMPLV_EV5, FALSE },
+    { "500_5_400", "AlphaStation 500 5/400 (Bret) / DEC Alpha 21164A (EV56) 400 MHz",
+      15u, 0x05u, 7u, 400u, 400u, 2500u, AMASK_BWX, IMPLV_EV5, FALSE },
+    { "500_5_500", "AlphaStation 500 5/500 (Bret) / DEC Alpha 21164A (EV56) 500 MHz",
+      15u, 0x05u, 7u, 500u, 500u, 2000u, AMASK_BWX, IMPLV_EV5, FALSE }
+    };
 #else
 uint32 cpu_model = MOD_MIATA_433AU;
 const ALPHA_CPUTAB alpha_cpu_tab[ALPHA_MOD_MAX] = {
@@ -449,6 +466,12 @@ MTAB cpu_mod[] = {
     { MTAB_XTD|MTAB_VDV, MOD_DEC3000_700, NULL, "3000_700", &cpu_set_model, NULL, NULL, "DEC 3000/700 (EV45 225 MHz)" },
     { MTAB_XTD|MTAB_VDV, MOD_DEC3000_800, NULL, "3000_800", &cpu_set_model, NULL, NULL, "DEC 3000/800 (EV4 200 MHz)" },
     { MTAB_XTD|MTAB_VDV, MOD_DEC3000_900, NULL, "3000_900", &cpu_set_model, NULL, NULL, "DEC 3000/900 (EV45 275 MHz)" },
+#elif defined(ALPHA_ALCOR)
+    { MTAB_XTD|MTAB_VDV, MOD_ALCOR_600_5_333, NULL, "600_5_333", &cpu_set_model, NULL, NULL, "AlphaStation 600 5/333 (EV5 333 MHz)" },
+    { MTAB_XTD|MTAB_VDV, MOD_ALCOR_600_5_266, NULL, "600_5_266", &cpu_set_model, NULL, NULL, "AlphaStation 600 5/266 (EV5 266 MHz)" },
+    { MTAB_XTD|MTAB_VDV, MOD_ALCOR_500_5_333, NULL, "500_5_333", &cpu_set_model, NULL, NULL, "AlphaStation 500 5/333 (EV5 333 MHz)" },
+    { MTAB_XTD|MTAB_VDV, MOD_ALCOR_500_5_400, NULL, "500_5_400", &cpu_set_model, NULL, NULL, "AlphaStation 500 5/400 (EV56 400 MHz)" },
+    { MTAB_XTD|MTAB_VDV, MOD_ALCOR_500_5_500, NULL, "500_5_500", &cpu_set_model, NULL, NULL, "AlphaStation 500 5/500 (EV56 500 MHz)" },
 #else
     { MTAB_XTD|MTAB_VDV, MOD_MIATA_433A,  NULL, "433A",  &cpu_set_model, NULL, NULL, "Digital PWS 433a (EV56 433 MHz)" },
     { MTAB_XTD|MTAB_VDV, MOD_MIATA_433AU, NULL, "433AU", &cpu_set_model, NULL, NULL, "Digital PWS 433au (EV56 433 MHz)" },
@@ -2336,8 +2359,22 @@ for (mptr = dptr->modifiers; mptr && (mptr->mask != 0); mptr++) {
     if ((mptr->match >> 20) > max_mem)
         max_mem = (mptr->match >> 20);
     }
+#ifdef ALPHA_EV6
+snprintf (buf, sizeof (buf),
+    "DEC Alpha 21264 (EV6) CPU on AlphaServer ES40/Clipper, %uMB-%uMB memory",
+    min_mem, max_mem);
+#elif defined(ALPHA_DEC3000)
+snprintf (buf, sizeof (buf),
+    "DEC Alpha 21064 (EV4) CPU on DEC 3000 (KN15AA), %uMB-%uMB memory",
+    min_mem, max_mem);
+#elif defined(ALPHA_ALCOR)
+snprintf (buf, sizeof (buf),
+    "DEC Alpha 21164/21164A (EV5/EV56) CPU on AlphaStation 500/600 (Alcor), %uMB-%uMB memory",
+    min_mem, max_mem);
+#else
 snprintf (buf, sizeof (buf),
     "DEC Alpha 21164A (EV56) CPU on Digital PWS Miata, %uMB-%uMB memory",
     min_mem, max_mem);
+#endif
 return buf;
 }

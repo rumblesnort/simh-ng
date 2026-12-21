@@ -17,7 +17,8 @@ alcor_srm_main:
 _srm_halt_to_prompt:
 1:  bsr     $26, alcor_print_prompt
     bsr     $26, alcor_readline
-    ldbu    $1, 0($16)
+    ldq_u   $1, 0($16)
+    extbl   $1, $16, $1
     cmpeq   $1, 0x42, $2
     bne     $2, alcor_boot_dka0
     cmpeq   $1, 0x62, $2
@@ -62,12 +63,18 @@ alcor_readline:
     bne     $1, 3f
     cmpeq   $0, 10, $1
     bne     $1, 3f
-    stb     $0, 0($10)
+    ldq_u   $1, 0($10)
+    insbl   $0, $10, $2
+    mskbl   $1, $10, $1
+    bis     $1, $2, $1
+    stq_u   $1, 0($10)
     addq    $10, 1, $10
     lda     $16, 0($0)
     bsr     $26, alcor_putc
     br      $31, 2b
-3:  stb     $31, 0($10)
+3:  ldq_u   $1, 0($10)
+    mskbl   $1, $10, $1
+    stq_u   $1, 0($10)
     lda     $16, 13($31)
     bsr     $26, alcor_putc
     lda     $16, 10($31)
@@ -83,7 +90,8 @@ alcor_print_prompt:
     stq     $26, 0($30)
     bsr     $9, 5f
 5:  lda     $9, (prompt_str - 5b)($9)
-6:  ldbu    $16, 0($9)
+6:  ldq_u   $16, 0($9)
+    extbl   $16, $9, $16
     beq     $16, 7f
     bsr     $26, alcor_putc
     addq    $9, 1, $9
@@ -95,7 +103,8 @@ alcor_print_prompt:
 alcor_boot_dka0:
     lda     $14, 0($31)
     lda     $1, 0($16)
-1:  ldbu    $2, 0($1)
+1:  ldq_u   $2, 0($1)
+    extbl   $2, $1, $2
     beq     $2, 2f
     cmpult  $2, 0x30, $3
     bne     $3, 3f
@@ -160,38 +169,50 @@ alcor_isp_read_sectors:
     stq     $31, 40($10)
     stq     $31, 48($10)
     stq     $31, 56($10)
-    lda     $1, 1($31)
-    stb     $1, 0($10)                  ; type = 0x01 COMMAND
-    stb     $1, 1($10)                  ; entry_count = 1
-    stb     $14, 9($10)                 ; target ID
-    stb     $1, 18($10)                 ; seg_cnt = 1
-    lda     $1, 0x28($31)
-    stb     $1, 20($10)                 ; READ(10)
+    LI      $1, 0x00000101
+    stl     $1, 0($10)                  ; type = 0x01 COMMAND, entry_count = 1
+    and     $14, 0xFF, $1
+    sll     $1, 8, $1
+    stl     $1, 8($10)                  ; target ID at byte 9
+    LI      $1, 0x00010000
+    stl     $1, 16($10)                 ; seg_cnt = 1 at byte 18
     srl     $16, 24, $1
-    stb     $1, 22($10)
-    srl     $16, 16, $1
-    stb     $1, 23($10)
+    and     $1, 0xFF, $1
+    sll     $1, 16, $1
+    srl     $16, 16, $2
+    and     $2, 0xFF, $2
+    sll     $2, 24, $2
+    bis     $1, $2, $1
+    bis     $1, 0x28, $1                ; READ(10) at byte 20
+    stl     $1, 20($10)
     srl     $16, 8, $1
-    stb     $1, 24($10)
-    stb     $16, 25($10)
-    srl     $17, 8, $1
-    stb     $1, 27($10)
-    stb     $17, 28($10)
+    and     $1, 0xFF, $1
+    and     $16, 0xFF, $2
+    sll     $2, 8, $2
+    bis     $1, $2, $1
+    srl     $17, 8, $2
+    and     $2, 0xFF, $2
+    sll     $2, 24, $2
+    bis     $1, $2, $1
+    stl     $1, 24($10)
+    and     $17, 0xFF, $1
+    stl     $1, 28($10)
     LI      $1, 0x40000000
     bis     $18, $1, $1
     stl     $1, 32($10)                 ; DSD0 addr (PCI)
     sll     $17, $19, $1
     stl     $1, 36($10)                 ; DSD0 len
 
-    LI      $8, 0xFFFFFC0000000000 | CIA_DENSE_MEM_BASE + ISP_MEM_BASE
+    ; Pure EV5 16-bit writes via CIA Sparse Memory (size_code=1 -> +0x08, lane = (reg & 2) * 8)
+    LI      $8, 0xFFFFFC0000000000 | CIA_SPARSE_MEM_BASE + (ISP_MEM_BASE << 5)
     lda     $1, 0x12($31)
-    stw     $1, ISP_MBOX0($8)
+    stl     $1, (ISP_MBOX0 << 5) + 0x08($8)
     LI      $1, 0x4007
-    stw     $1, ISP_MBOX2($8)
-    LI      $1, 0x2000
-    stw     $1, ISP_MBOX3($8)
+    stl     $1, (ISP_MBOX2 << 5) + 0x08($8)
+    LI      $1, (0x2000 << 16)
+    stl     $1, (ISP_MBOX3 << 5) + 0x08($8)
     LI      $1, 0x5000
-    stw     $1, ISP_HCCR($8)
+    stl     $1, (ISP_HCCR << 5) + 0x08($8)
     ret     $31, ($26), 1
 
 alcor_isp_read_capacity:
@@ -204,30 +225,33 @@ alcor_isp_read_capacity:
     stq     $31, 40($10)
     stq     $31, 48($10)
     stq     $31, 56($10)
-    lda     $1, 1($31)
-    stb     $1, 0($10)
-    stb     $1, 1($10)
-    stb     $14, 9($10)
-    stb     $1, 14($10)
-    lda     $1, 0x25($31)               ; READ CAPACITY(10)
-    stb     $1, 20($10)
+    LI      $1, 0x00000101
+    stl     $1, 0($10)
+    and     $14, 0xFF, $1
+    sll     $1, 8, $1
+    stl     $1, 8($10)
+    LI      $1, 0x00010000
+    stl     $1, 12($10)                 ; byte 14 = 1
+    lda     $1, 0x25($31)               ; READ CAPACITY(10) at byte 20
+    stl     $1, 20($10)
     LI      $1, 0x40071F00
     stl     $1, 32($10)
     lda     $1, 8($31)
     stl     $1, 36($10)
 
-    LI      $8, 0xFFFFFC0000000000 | CIA_DENSE_MEM_BASE + ISP_MEM_BASE
+    LI      $8, 0xFFFFFC0000000000 | CIA_SPARSE_MEM_BASE + (ISP_MEM_BASE << 5)
     lda     $1, 0x12($31)
-    stw     $1, ISP_MBOX0($8)
+    stl     $1, (ISP_MBOX0 << 5) + 0x08($8)
     LI      $1, 0x4007
-    stw     $1, ISP_MBOX2($8)
-    LI      $1, 0x2000
-    stw     $1, ISP_MBOX3($8)
+    stl     $1, (ISP_MBOX2 << 5) + 0x08($8)
+    LI      $1, (0x2000 << 16)
+    stl     $1, (ISP_MBOX3 << 5) + 0x08($8)
     LI      $1, 0x5000
-    stw     $1, ISP_HCCR($8)
+    stl     $1, (ISP_HCCR << 5) + 0x08($8)
 
     LI      $18, 0xFFFFFC0000071F00
-    ldbu    $1, 6($18)
+    ldq     $1, 0($18)
+    extbl   $1, 6, $1
     cmpeq   $1, 8, $2
     lda     $19, 9($31)
     beq     $2, 1f

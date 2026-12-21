@@ -7,6 +7,11 @@
     .globl  _resident_srom_entry
 _srm_entry:
 _resident_srom_entry:
+    ; Capture SROM a5 (r21) = cpu_model (0..4) into r15 (clamped to 0 if >= 5)
+    CMPULT  r21, 5, r9
+    CMOVEQ  r9, r31, r21
+    MOV     r21, r15
+
     ; Capture SROM a1 (r17) = MEMSIZE, default 256MB if < 16MB
     LI      r8, 0x1000000
     CMPULT  r17, r8, r9
@@ -146,7 +151,11 @@ _resident_srom_entry:
     HW_ST/VQ r2, HWRPB_SYSREV(r10)      ; sys_revision
     LI      r2, 1024 * 4096
     HW_ST/VQ r2, HWRPB_INTR_FREQ(r10)   ; intr_freq
-    LI      r2, 333333333
+    ; Look up alcor_model_tab[cpu_model] (64 bytes/entry) -> r12
+    SLL     r15, 6, r12
+    LI      r1, alcor_model_tab
+    ADDQ    r12, r1, r12
+    HW_LD/VQ r2, 0x00(r12)              ; cycle_freq
     HW_ST/VQ r2, HWRPB_CYCLE_FREQ(r10)  ; cycle_freq
     LI      r2, 0x0000000200000000
     HW_ST/VQ r2, HWRPB_VPTB(r10)        ; vptb
@@ -185,8 +194,9 @@ _resident_srom_entry:
     HW_ST/VQ r2, 0x0A0(r11)             ; pal_scratch_pa
     LI      r2, 0x0001000200020702
     HW_ST/VQ r2, 0x0A8(r11)             ; pal_revision
+    HW_LD/VQ r2, 0x08(r12)              ; cpu_type (5=EV5, 7=EV56)
+    HW_ST/VQ r2, 0x0B0(r11)             ; cpu_type
     LI      r2, 5
-    HW_ST/VQ r2, 0x0B0(r11)             ; cpu_type = EV5
     HW_ST/VQ r2, 0x1D0(r11)             ; palcode_avail[0]
     HW_ST/VQ r2, 0x1D8(r11)             ; palcode_avail[1]
     HW_ST/VQ r2, 0x1E0(r11)             ; palcode_avail[2]
@@ -299,7 +309,7 @@ _resident_srom_entry:
     HW_ST/VQ r1, 0x010(r11)             ; sysname_off
     LI      r1, 22
     HW_ST/VQ r1, 0x028(r11)             ; sysname_len = 22
-    LI      r1, alcor_sysname_str
+    ADDQ    r12, 0x10, r1               ; &alcor_model_tab[cpu_model].sysname
     ADDQ    r11, 0x030, r2
     LI      r3, 3
 52: HW_LD/VQ r4, 0(r1)
@@ -433,8 +443,32 @@ _resident_srom_entry:
     HW_REI
 
     .align  3
-alcor_sysname_str:
-    .asciz  "AlphaStation 600 5/333"
+alcor_model_tab:
+    ; Entry 0: 600_5_333 (64 bytes: cycle_freq, cpu_type, 24-byte sysname, 24-byte pad)
+    .quad   333333333, 5
+    .ascii  "AlphaStation 600 5/333"
+    .byte   0, 0
+    .quad   0, 0, 0
+    ; Entry 1: 600_5_266
+    .quad   266666667, 5
+    .ascii  "AlphaStation 600 5/266"
+    .byte   0, 0
+    .quad   0, 0, 0
+    ; Entry 2: 500_5_333
+    .quad   333333333, 5
+    .ascii  "AlphaStation 500 5/333"
+    .byte   0, 0
+    .quad   0, 0, 0
+    ; Entry 3: 500_5_400
+    .quad   400000000, 7
+    .ascii  "AlphaStation 500 5/400"
+    .byte   0, 0
+    .quad   0, 0, 0
+    ; Entry 4: 500_5_500
+    .quad   500000000, 7
+    .ascii  "AlphaStation 500 5/500"
+    .byte   0, 0
+    .quad   0, 0, 0
     .align  3
 
 alcor_ecu_slot0_data:

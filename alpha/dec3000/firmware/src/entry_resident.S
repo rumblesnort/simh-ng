@@ -14,6 +14,14 @@ _srm_entry:
     LI      r1, PAL_CONS_BASE
     HW_MTPR r1, EV5_PAL_BASE
 
+    ; Enable the process cycle counter. The ELF/SROM handoff enters at
+    ; _srm_entry and bypasses pal_console.S con_reset_cont (which normally
+    ; does this). Digital UNIX 4.0E DELAY() on KN15AA spins on RPCC deltas
+    ; (cycles/usec from HWRPB cycle_freq); with the counter stopped the kernel
+    ; hangs forever right after "No B-cache detected". [AARM3] Sec. 4.11.8 RPCC.
+    LI      r1, (1 << CC_CTL_ENB_BIT)
+    HW_MTPR r1, EV5_CC_CTL
+
     ; Save memory size from SROM handoff (r17) or default 256 MB
     LI      r1, 0x10000000
     BEQ     r17, 1f
