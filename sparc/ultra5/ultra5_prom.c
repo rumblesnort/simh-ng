@@ -1358,6 +1358,18 @@ static t_bool ufs_inode_mode(const UFS_FS *fs, uint32 ino, uint16 *mode_out)
     return TRUE;
 }
 
+static void append_path_seg(char *dir, size_t dir_sz, const char *seg)
+{
+    size_t cl = strlen(dir);
+    size_t sl = strlen(seg);
+    size_t slash = (cl == 1u && dir[0] == '/') ? 0u : 1u;
+    if (cl + slash + sl >= dir_sz)
+        return;
+    if (slash)
+        dir[cl++] = '/';
+    memcpy(dir + cl, seg, sl + 1u);
+}
+
 static t_bool ufs_lookup_rec(const UFS_FS *fs, const char *path, uint32 *ino_out, int depth)
 {
     uint32 ino = 2;
@@ -1403,7 +1415,7 @@ static t_bool ufs_lookup_rec(const UFS_FS *fs, const char *path, uint32 *ino_out
             uint8 *link_buf = NULL;
             uint32 link_sz = 0;
             if (ufs_read_inode_data(fs, ino, &link_buf, &link_sz)) {
-                char target[256], next_path[512];
+                char target[256], next_path[1536];
                 uint32 cpy = (link_sz < sizeof(target) - 1u) ? link_sz : (uint32)(sizeof(target) - 1u);
                 memcpy(target, link_buf, cpy);
                 target[cpy] = '\0';
@@ -1419,13 +1431,7 @@ static t_bool ufs_lookup_rec(const UFS_FS *fs, const char *path, uint32 *ino_out
             }
             return FALSE;
         }
-        {
-            size_t cl = strlen(cur_dir);
-            if (cl == 1u && cur_dir[0] == '/')
-                snprintf(cur_dir + cl, sizeof(cur_dir) - cl, "%s", tok);
-            else
-                snprintf(cur_dir + cl, sizeof(cur_dir) - cl, "/%s", tok);
-        }
+        append_path_seg(cur_dir, sizeof(cur_dir), tok);
     }
     *ino_out = ino;
     return TRUE;
@@ -1649,13 +1655,7 @@ static t_bool iso_lookup_rec(const ISO_FS *fs, const char *path,
             }
             return iso_lookup_rec(fs, next_path, off_out, len_out, is_dir_out, depth + 1);
         }
-        {
-            size_t cl = strlen(cur_dir);
-            if (cl == 1u && cur_dir[0] == '/')
-                snprintf(cur_dir + cl, sizeof(cur_dir) - cl, "%s", tok);
-            else
-                snprintf(cur_dir + cl, sizeof(cur_dir) - cl, "/%s", tok);
-        }
+        append_path_seg(cur_dir, sizeof(cur_dir), tok);
     }
 
     if (off_out) *off_out = (t_uint64)cur_lba * fs->blk_size;
