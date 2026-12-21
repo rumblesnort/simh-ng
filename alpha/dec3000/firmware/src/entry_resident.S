@@ -92,14 +92,15 @@ _srm_entry:
     HW_ST/VQ r2, 0x098(r11)
     LI      r2, 0x11000
     HW_ST/VQ r2, 0x0A0(r11)
-    LI      r2, 0x0001000200020702
+    LI      r2, 0x0001000100010702      ; Active Console pal_revision (variant 1, not OSF/1)
     HW_ST/VQ r2, 0x0A8(r11)
     LI      r2, 2                       ; cpu_type = EV4
     HW_ST/VQ r2, 0x0B0(r11)
-    LI      r2, 7                       ; palcode_avail: Console(0) | VMS(1) | OSF/1(2)
-    HW_ST/VQ r2, 0x1D0(r11)
-    HW_ST/VQ r2, 0x1D8(r11)
-    HW_ST/VQ r2, 0x1E0(r11)
+    LI      r2, 0x0001000100010702
+    HW_ST/VQ r2, 0x1D0(r11)             ; palcode_avail[0] (Console)
+    HW_ST/VQ r2, 0x1D8(r11)             ; palcode_avail[1] (OpenVMS)
+    LI      r2, 0x0001000200020702
+    HW_ST/VQ r2, 0x1E0(r11)             ; palcode_avail[2] (OSF/1)
 
     ; CTB at +0x480: format 4 serial
     LDA     r11, 0x480(r10)

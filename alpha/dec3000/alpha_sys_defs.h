@@ -37,6 +37,7 @@
 #define KN15AA_SGMAP_BASE       0x00000001C2800000ULL
 #define KN15AA_IMR_WR           0x00000001C281FFFCULL
 #define KN15AA_IR               0x00000001D4800000ULL
+#define KN15AA_ERR              0x00000001D4C00000ULL   /* KN15AA TC/DMA error status (0 = no errors) */
 
 /* Slot 0: PMAG-BA (CX) 1024x864x8 Color Frame Buffer */
 #define CFB_SPARSE_BASE         0x0000000110000000ULL

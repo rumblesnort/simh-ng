@@ -1295,6 +1295,120 @@ for (i = 0; i < lnt && (off + i) < ROMSIZE; i++)
 return TRUE;
 }
 
+static void tcds_reg_rd (uint32 off, t_uint64 *val)
+{
+if (off == 0x08u) { *val = 0x0000007Fu; return; }         /* host_ids */
+if (off == 0x40000u) { *val = tcds_cir; return; }
+if (off == 0x40004u) { *val = tcds_imer; return; }
+if (off >= 0x41000u && off < 0x41200u) {
+    uint32 ch = (off >> 8) & 1u, r = off & 0xFFu;
+    if (r == 0x00u) *val = asc[ch].dma_addr;
+    else if (r == 0x04u) *val = asc[ch].dma_sdic;
+    else if (r == 0x08u) *val = asc[ch].dma_unaln0;
+    else if (r == 0x0Cu) *val = asc[ch].dma_unaln1;
+    return;
+    }
+if (off >= 0x80000u && off < 0x80200u) {
+    uint32 ch = (off >= 0x80100u) ? 1u : 0u;
+    *val = asc_reg_rd (ch, (off >> 2) & 15u);
+    return;
+    }
+*val = tcds_rom_rd (off);
+}
+
+static void tcds_reg_wr (uint32 off, t_uint64 dat)
+{
+if (off == 0x40000u) {
+    tcds_cir = (tcds_cir & ~((uint32) dat & 0xFFFF0000u)) | ((uint32) dat & 0x0000FFFFu);
+    tcds_eval_irq ();
+    return;
+    }
+if (off == 0x40004u) { tcds_imer = (uint32) dat; tcds_eval_irq (); return; }
+if (off >= 0x41000u && off < 0x41200u) {
+    uint32 ch = (off >> 8) & 1u, r = off & 0xFFu;
+    if (r == 0x00u) asc[ch].dma_addr = (uint32) dat;
+    else if (r == 0x04u) asc[ch].dma_sdic = (uint32) dat;
+    else if (r == 0x08u) asc[ch].dma_unaln0 = (uint32) dat;
+    else if (r == 0x0Cu) asc[ch].dma_unaln1 = (uint32) dat;
+    return;
+    }
+if (off >= 0x80000u && off < 0x80200u) {
+    uint32 ch = (off >= 0x80100u) ? 1u : 0u;
+    asc_reg_wr (ch, (off >> 2) & 15u, (uint8) dat);
+    return;
+    }
+}
+
+static void ioasic_reg_rd (uint32 off, t_uint64 *val)
+{
+if (off == 0x40020u) { *val = lance_dmaptr; return; }
+if (off == 0x40030u) { *val = comm1_xdma_ptr; return; }
+if (off == 0x40040u) { *val = comm1_rdma_ptr; return; }
+if (off == 0x40050u) { *val = comm2_xdma_ptr; return; }
+if (off == 0x40060u) { *val = comm2_rdma_ptr; return; }
+if (off == 0x40100u) { *val = ioasic_ssr; return; }
+if (off == 0x40110u) { *val = ioasic_sir; return; }
+if (off == 0x40120u) { *val = ioasic_simr; return; }
+if (off >= 0x80000u && off < 0x80020u) {                /* ESAR (read by DU 4.0E and NetBSD) */
+    uint32 idx = (off >> 2) & 7u;
+    *val = (idx < 6u) ? ((t_uint64) ln_esar_mac[idx]) : 0u;
+    return;
+    }
+if (off == 0xC0000u) { *val = lance_rd (0u); return; }
+if (off == 0xC0004u) { *val = lance_rd (1u); return; }
+if (off >= 0x100000u && off < 0x100020u) {              /* SCC0 */
+    uint32 ch = (off & 0x08u) ? 0u : 1u;                /* +0x00=Ch B(COMM1), +0x10=Ch A */
+    *val = ((t_uint64) scc_rd (ch, (off & 0x04u) != 0u)) << 8;
+    return;
+    }
+if (off >= 0x180000u && off < 0x180020u) {              /* SCC1 */
+    uint32 ch = (off & 0x08u) ? 2u : 3u;
+    *val = ((t_uint64) scc_rd (ch, (off & 0x04u) != 0u)) << 8;
+    return;
+    }
+if (off >= 0x200000u && off < 0x200400u) {              /* TOY/RTC */
+    uint32 idx = (off >> 2) & 0x7Fu;
+    if (idx <= 0x09u && !(rtc_ram[0x0B] & 0x80u)) rtc_sync_to_ram ();
+    *val = rtc_ram[idx];
+    if (idx == 0x0Cu) { rtc_ram[0x0C] = 0; int_req[2] = 0u; alpha_irq_dirty = 1u; }
+    return;
+    }
+}
+
+static void ioasic_reg_wr (uint32 off, t_uint64 dat)
+{
+if (off == 0x40020u) { lance_dmaptr = (uint32) dat; return; }
+if (off == 0x40030u) { comm1_xdma_ptr = (uint32) dat; return; }
+if (off == 0x40040u) { comm1_rdma_ptr = (uint32) dat; return; }
+if (off == 0x40050u) { comm2_xdma_ptr = (uint32) dat; return; }
+if (off == 0x40060u) { comm2_rdma_ptr = (uint32) dat; return; }
+if (off == 0x40100u) {
+    ioasic_ssr = (uint32) dat;
+    ioasic_drain_comm_tx (&comm1_xdma_ptr, 0x80000000u, 0x80000000u, TRUE);
+    ioasic_drain_comm_tx (&comm2_xdma_ptr, 0x20000000u, 0x08000000u, TRUE);
+    return;
+    }
+if (off == 0x40110u) { ioasic_sir &= (uint32) dat; kn15aa_eval_irq (); return; }
+if (off == 0x40120u) { ioasic_simr = (uint32) dat; kn15aa_eval_irq (); return; }
+if (off == 0xC0000u) { lance_wr (0u, (uint16) dat); return; }
+if (off == 0xC0004u) { lance_wr (1u, (uint16) dat); return; }
+if (off >= 0x100000u && off < 0x100020u) {
+    uint32 ch = (off & 0x08u) ? 0u : 1u;
+    scc_wr (ch, (off & 0x04u) != 0u, (uint8) ((dat >> 8) & 0xFFu));
+    return;
+    }
+if (off >= 0x180000u && off < 0x180020u) {
+    uint32 ch = (off & 0x08u) ? 2u : 3u;
+    scc_wr (ch, (off & 0x04u) != 0u, (uint8) ((dat >> 8) & 0xFFu));
+    return;
+    }
+if (off >= 0x200000u && off < 0x200400u) {
+    uint32 idx = (off >> 2) & 0x7Fu;
+    if (idx != 0x0Cu && idx != 0x0Du) rtc_ram[idx] = (uint8) dat;
+    return;
+    }
+}
+
 t_bool ReadIO (t_uint64 pa, t_uint64 *val, uint32 lnt)
 {
 *val = 0;
@@ -1310,6 +1424,7 @@ if (pa == KN15AA_IOSLOT)      { *val = kn15aa_ioslot; return TRUE; }
 if (pa == KN15AA_IOSLOT_MASK) { *val = kn15aa_ioslot_mask; return TRUE; }
 if (pa == KN15AA_IMR_RD)      { *val = kn15aa_imr; return TRUE; }
 if (pa == KN15AA_IR)          { *val = kn15aa_read_ir_val (); return TRUE; }
+if (pa == KN15AA_ERR)         { *val = 0u; return TRUE; }
 if (pa >= KN15AA_SGMAP_BASE && pa < KN15AA_IMR_WR) {
     uint32 idx = (uint32) ((pa - KN15AA_SGMAP_BASE) >> 2) & 0x7FFFu;
     *val = kn15aa_sgmap[idx];
@@ -1348,76 +1463,19 @@ if (cfb_enabled && pa >= CFB_SPARSE_BASE && pa < CFB_SPARSE_END) {
     return TRUE;
     }
 if (pa >= TCDS_SPARSE_BASE && pa < TCDS_SPARSE_END) {
-    uint32 off = (uint32) ((pa - TCDS_SPARSE_BASE) >> 1);
-    if (off == 0x08u) { *val = 0x0000007Fu; return TRUE; } /* host_ids */
-    if (off == 0x40000u) { *val = tcds_cir; return TRUE; }
-    if (off == 0x40004u) { *val = tcds_imer; return TRUE; }
-    if (off >= 0x41000u && off < 0x41200u) {
-        uint32 ch = (off >> 8) & 1u, r = off & 0xFFu;
-        if (r == 0x00u) *val = asc[ch].dma_addr;
-        else if (r == 0x04u) *val = asc[ch].dma_sdic;
-        else if (r == 0x08u) *val = asc[ch].dma_unaln0;
-        else if (r == 0x0Cu) *val = asc[ch].dma_unaln1;
-        return TRUE;
-        }
-    if (off >= 0x80000u && off < 0x80200u) {
-        uint32 ch = (off >= 0x80100u) ? 1u : 0u;
-        *val = asc_reg_rd (ch, (off >> 2) & 15u);
-        return TRUE;
-        }
-    *val = tcds_rom_rd (off);
+    tcds_reg_rd ((uint32) ((pa - TCDS_SPARSE_BASE) >> 1), val);
     return TRUE;
     }
 if (pa >= TCDS_DENSE_BASE && pa < TCDS_DENSE_END) {
-    *val = tcds_rom_rd ((uint32) (pa - TCDS_DENSE_BASE));
+    tcds_reg_rd ((uint32) (pa - TCDS_DENSE_BASE), val);
     return TRUE;
     }
 if (pa >= IOASIC_DENSE_BASE && pa < IOASIC_DENSE_END) {
-    uint32 off = (uint32) (pa - IOASIC_DENSE_BASE);
-    if (off == 0x40100u) { *val = ioasic_ssr; return TRUE; }
-    if (off == 0x40110u) { *val = ioasic_sir; return TRUE; }
-    if (off == 0x40120u) { *val = ioasic_simr; return TRUE; }
-    if (off >= 0x80000u && off < 0x80020u) {            /* ESAR (dense read by DU 4.0E) */
-        uint32 idx = (off >> 2) & 7u;
-        *val = (idx < 6u) ? ((t_uint64) ln_esar_mac[idx]) : 0u;
-        return TRUE;
-        }
+    ioasic_reg_rd ((uint32) (pa - IOASIC_DENSE_BASE), val);
     return TRUE;
     }
 if (pa >= IOASIC_SPARSE_BASE && pa < IOASIC_SPARSE_END) {
-    uint32 off = (uint32) ((pa - IOASIC_SPARSE_BASE) >> 1);
-    if (off == 0x40020u) { *val = lance_dmaptr; return TRUE; }
-    if (off == 0x40030u) { *val = comm1_xdma_ptr; return TRUE; }
-    if (off == 0x40040u) { *val = comm1_rdma_ptr; return TRUE; }
-    if (off == 0x40050u) { *val = comm2_xdma_ptr; return TRUE; }
-    if (off == 0x40060u) { *val = comm2_rdma_ptr; return TRUE; }
-    if (off == 0x40100u) { *val = ioasic_ssr; return TRUE; }
-    if (off == 0x40110u) { *val = ioasic_sir; return TRUE; }
-    if (off == 0x40120u) { *val = ioasic_simr; return TRUE; }
-    if (off >= 0x80000u && off < 0x80020u) {            /* ESAR */
-        uint32 idx = (off >> 2) & 7u;
-        *val = (idx < 6u) ? ((t_uint64) ln_esar_mac[idx]) : 0u;
-        return TRUE;
-        }
-    if (off == 0xC0000u) { *val = lance_rd (0u); return TRUE; }
-    if (off == 0xC0004u) { *val = lance_rd (1u); return TRUE; }
-    if (off >= 0x100000u && off < 0x100020u) {          /* SCC0 */
-        uint32 ch = (off & 0x08u) ? 0u : 1u;            /* +0x00=Ch B(COMM1), +0x10=Ch A */
-        *val = ((t_uint64) scc_rd (ch, (off & 0x04u) != 0u)) << 8;
-        return TRUE;
-        }
-    if (off >= 0x180000u && off < 0x180020u) {          /* SCC1 */
-        uint32 ch = (off & 0x08u) ? 2u : 3u;
-        *val = ((t_uint64) scc_rd (ch, (off & 0x04u) != 0u)) << 8;
-        return TRUE;
-        }
-    if (off >= 0x200000u && off < 0x200400u) {          /* TOY/RTC */
-        uint32 idx = (off >> 2) & 0x7Fu;
-        if (idx <= 0x09u && !(rtc_ram[0x0B] & 0x80u)) rtc_sync_to_ram ();
-        *val = rtc_ram[idx];
-        if (idx == 0x0Cu) { rtc_ram[0x0C] = 0; int_req[2] = 0u; alpha_irq_dirty = 1u; }
-        return TRUE;
-        }
+    ioasic_reg_rd ((uint32) ((pa - IOASIC_SPARSE_BASE) >> 1), val);
     return TRUE;
     }
 *val = (lnt == L_BYTE) ? 0xFFULL : ((lnt == L_WORD) ? 0xFFFFULL : 0xFFFFFFFFULL);
@@ -1430,6 +1488,7 @@ t_bool WriteIO (t_uint64 pa, t_uint64 dat, uint32 lnt)
 if (pa == KN15AA_IOSLOT)      { kn15aa_ioslot = (uint32) dat; return TRUE; }
 if (pa == KN15AA_IOSLOT_MASK) { kn15aa_ioslot_mask = (uint32) dat; return TRUE; }
 if (pa == KN15AA_IMR_WR)      { kn15aa_imr = (uint32) dat & 0xFFu; kn15aa_eval_irq (); return TRUE; }
+if (pa == KN15AA_ERR)         { return TRUE; }
 if (pa >= KN15AA_SGMAP_BASE && pa < KN15AA_IMR_WR) {
     uint32 idx = (uint32) ((pa - KN15AA_SGMAP_BASE) >> 2) & 0x7FFFu;
     kn15aa_sgmap[idx] = (uint32) dat;
@@ -1464,72 +1523,19 @@ if (cfb_enabled && pa >= CFB_SPARSE_BASE && pa < CFB_SPARSE_END) {
     return TRUE;
     }
 if (pa >= TCDS_SPARSE_BASE && pa < TCDS_SPARSE_END) {
-    uint32 off = (uint32) ((pa - TCDS_SPARSE_BASE) >> 1);
-    if (off == 0x40000u) {
-        tcds_cir = (tcds_cir & ~((uint32) dat & 0xFFFF0000u)) | ((uint32) dat & 0x0000FFFFu);
-        tcds_eval_irq ();
-        return TRUE;
-        }
-    if (off == 0x40004u) { tcds_imer = (uint32) dat; tcds_eval_irq (); return TRUE; }
-    if (off >= 0x41000u && off < 0x41200u) {
-        uint32 ch = (off >> 8) & 1u, r = off & 0xFFu;
-        if (r == 0x00u) asc[ch].dma_addr = (uint32) dat;
-        else if (r == 0x04u) asc[ch].dma_sdic = (uint32) dat;
-        else if (r == 0x08u) asc[ch].dma_unaln0 = (uint32) dat;
-        else if (r == 0x0Cu) asc[ch].dma_unaln1 = (uint32) dat;
-        return TRUE;
-        }
-    if (off >= 0x80000u && off < 0x80200u) {
-        uint32 ch = (off >= 0x80100u) ? 1u : 0u;
-        asc_reg_wr (ch, (off >> 2) & 15u, (uint8) dat);
-        return TRUE;
-        }
+    tcds_reg_wr ((uint32) ((pa - TCDS_SPARSE_BASE) >> 1), dat);
+    return TRUE;
+    }
+if (pa >= TCDS_DENSE_BASE && pa < TCDS_DENSE_END) {
+    tcds_reg_wr ((uint32) (pa - TCDS_DENSE_BASE), dat);
     return TRUE;
     }
 if (pa >= IOASIC_DENSE_BASE && pa < IOASIC_DENSE_END) {
-    uint32 off = (uint32) (pa - IOASIC_DENSE_BASE);
-    if (off == 0x40100u) {
-        ioasic_ssr = (uint32) dat;
-        ioasic_drain_comm_tx (&comm1_xdma_ptr, 0x80000000u, 0x80000000u, TRUE);
-        ioasic_drain_comm_tx (&comm2_xdma_ptr, 0x20000000u, 0x08000000u, TRUE);
-        return TRUE;
-        }
-    if (off == 0x40110u) { ioasic_sir &= (uint32) dat; kn15aa_eval_irq (); return TRUE; }
-    if (off == 0x40120u) { ioasic_simr = (uint32) dat; kn15aa_eval_irq (); return TRUE; }
+    ioasic_reg_wr ((uint32) (pa - IOASIC_DENSE_BASE), dat);
     return TRUE;
     }
 if (pa >= IOASIC_SPARSE_BASE && pa < IOASIC_SPARSE_END) {
-    uint32 off = (uint32) ((pa - IOASIC_SPARSE_BASE) >> 1);
-    if (off == 0x40020u) { lance_dmaptr = (uint32) dat; return TRUE; }
-    if (off == 0x40030u) { comm1_xdma_ptr = (uint32) dat; return TRUE; }
-    if (off == 0x40040u) { comm1_rdma_ptr = (uint32) dat; return TRUE; }
-    if (off == 0x40050u) { comm2_xdma_ptr = (uint32) dat; return TRUE; }
-    if (off == 0x40060u) { comm2_rdma_ptr = (uint32) dat; return TRUE; }
-    if (off == 0x40100u) {
-        ioasic_ssr = (uint32) dat;
-        ioasic_drain_comm_tx (&comm1_xdma_ptr, 0x80000000u, 0x80000000u, TRUE);
-        ioasic_drain_comm_tx (&comm2_xdma_ptr, 0x20000000u, 0x08000000u, TRUE);
-        return TRUE;
-        }
-    if (off == 0x40110u) { ioasic_sir &= (uint32) dat; kn15aa_eval_irq (); return TRUE; }
-    if (off == 0x40120u) { ioasic_simr = (uint32) dat; kn15aa_eval_irq (); return TRUE; }
-    if (off == 0xC0000u) { lance_wr (0u, (uint16) dat); return TRUE; }
-    if (off == 0xC0004u) { lance_wr (1u, (uint16) dat); return TRUE; }
-    if (off >= 0x100000u && off < 0x100020u) {
-        uint32 ch = (off & 0x08u) ? 0u : 1u;
-        scc_wr (ch, (off & 0x04u) != 0u, (uint8) ((dat >> 8) & 0xFFu));
-        return TRUE;
-        }
-    if (off >= 0x180000u && off < 0x180020u) {
-        uint32 ch = (off & 0x08u) ? 2u : 3u;
-        scc_wr (ch, (off & 0x04u) != 0u, (uint8) ((dat >> 8) & 0xFFu));
-        return TRUE;
-        }
-    if (off >= 0x200000u && off < 0x200400u) {
-        uint32 idx = (off >> 2) & 0x7Fu;
-        if (idx != 0x0Cu && idx != 0x0Du) rtc_ram[idx] = (uint8) dat;
-        return TRUE;
-        }
+    ioasic_reg_wr ((uint32) ((pa - IOASIC_SPARSE_BASE) >> 1), dat);
     return TRUE;
     }
 return TRUE;
