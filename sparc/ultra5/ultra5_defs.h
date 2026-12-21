@@ -103,6 +103,7 @@ t_bool ultra5_ide_write_sectors(int unit, t_uint64 lba, uint32 count, const uint
 t_bool ultra5_ide_is_attached(int unit);
 t_bool ultra5_ide_is_cdrom(int unit);
 void ultra5_prom_init_ram(void);
+void ultra5_prom_patch_u32(uint32 off, uint32 val);
 t_stat ultra5_prom_boot_device(int ide_unit);
 
 #endif /* _ULTRA5_DEFS_H_ */

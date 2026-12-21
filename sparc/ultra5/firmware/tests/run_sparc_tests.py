@@ -345,6 +345,373 @@ str_root:
 
     run_asm_test(args.simh, "cif_finddevice", cif_src, check_cif)
 
+    # 7b. Native SPARC v9 assembler OFW device tree & CIF C-vs-ASM parity test
+    ofw_parity_src = """
+    .org 0x400000
+start:
+    set     0x500000, %sp
+    sethi   %hi(0x1FFF0000), %l0
+    sllx    %l0, 12, %l0
+    set     0x2000, %o1
+    or      %l0, %o1, %l0             ! %l0 = 0x1FFF0002000 (cif_entry)
+    set     0x510000, %l1             ! %l1 = cif args buffer
+    set     0x520000, %l2             ! %l2 = path / prop name buffer
+    set     0x520400, %l3             ! %l3 = prop value buffer
+    set     0x11223344, %g4           ! Sentinels verifying leaf preservation
+    set     0x55667788, %g5
+    set     0x99AABBCC, %g6
+    set     0xDDEEFF01, %g7
+    set     0x811C9DC5, %l4           ! FNV-1a running hash
+    clr     %l5                       ! node count
+    clr     %l6                       ! prop count
+    set     0x530000, %l7             ! DFS phandle stack
+    set     s_peer, %o1
+    stx     %o1, [%l1 + 0]
+    mov     1, %o1
+    stx     %o1, [%l1 + 8]
+    stx     %o1, [%l1 + 16]
+    stx     %g0, [%l1 + 24]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 32], %i0
+    stx     %i0, [%l7 + 0]
+    add     %l7, 8, %l7
+dfs_loop:
+    set     0x530000, %o1
+    cmp     %l7, %o1
+    be      after_dfs
+    nop
+    sub     %l7, 8, %l7
+    ldx     [%l7 + 0], %i0
+    add     %l5, 1, %l5
+    xor     %l4, %i0, %l4
+    set     0x01000193, %o1
+    mulx    %l4, %o1, %l4
+    set     s_parent, %o1
+    stx     %o1, [%l1 + 0]
+    mov     1, %o1
+    stx     %o1, [%l1 + 8]
+    stx     %o1, [%l1 + 16]
+    stx     %i0, [%l1 + 24]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 32], %o2
+    xor     %l4, %o2, %l4
+    set     0x01000193, %o1
+    mulx    %l4, %o1, %l4
+    set     s_pkg2path, %o1
+    stx     %o1, [%l1 + 0]
+    mov     3, %o1
+    stx     %o1, [%l1 + 8]
+    mov     1, %o1
+    stx     %o1, [%l1 + 16]
+    stx     %i0, [%l1 + 24]
+    stx     %l2, [%l1 + 32]
+    mov     256, %o1
+    stx     %o1, [%l1 + 40]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 48], %i1
+    xor     %l4, %i1, %l4
+    set     0x01000193, %o1
+    mulx    %l4, %o1, %l4
+    set     s_finddev, %o1
+    stx     %o1, [%l1 + 0]
+    mov     1, %o1
+    stx     %o1, [%l1 + 8]
+    stx     %o1, [%l1 + 16]
+    stx     %l2, [%l1 + 24]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 32], %o2
+    xor     %l4, %o2, %l4
+    set     0x01000193, %o1
+    mulx    %l4, %o1, %l4
+    set     s_peer, %o1
+    stx     %o1, [%l1 + 0]
+    mov     1, %o1
+    stx     %o1, [%l1 + 8]
+    stx     %o1, [%l1 + 16]
+    stx     %i0, [%l1 + 24]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 32], %o2
+    cmp     %o2, 0
+    be      no_peer
+    nop
+    stx     %o2, [%l7 + 0]
+    add     %l7, 8, %l7
+no_peer:
+    set     s_child, %o1
+    stx     %o1, [%l1 + 0]
+    mov     1, %o1
+    stx     %o1, [%l1 + 8]
+    stx     %o1, [%l1 + 16]
+    stx     %i0, [%l1 + 24]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 32], %o2
+    cmp     %o2, 0
+    be      no_child
+    nop
+    stx     %o2, [%l7 + 0]
+    add     %l7, 8, %l7
+no_child:
+    stb     %g0, [%l2 + 0]
+prop_loop:
+    set     s_nextprop, %o1
+    stx     %o1, [%l1 + 0]
+    mov     3, %o1
+    stx     %o1, [%l1 + 8]
+    mov     1, %o1
+    stx     %o1, [%l1 + 16]
+    stx     %i0, [%l1 + 24]
+    stx     %l2, [%l1 + 32]
+    set     0x520200, %i2
+    stx     %i2, [%l1 + 40]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 48], %o2
+    cmp     %o2, 1
+    bne     dfs_loop
+    nop
+    add     %l6, 1, %l6
+    clr     %o3
+copy_pn:
+    ldub    [%i2 + %o3], %o5
+    stb     %o5, [%l2 + %o3]
+    xor     %l4, %o5, %l4
+    set     0x01000193, %o1
+    mulx    %l4, %o1, %l4
+    cmp     %o5, 0
+    bne     copy_pn
+    add     %o3, 1, %o3
+    set     s_getproplen, %o1
+    stx     %o1, [%l1 + 0]
+    mov     2, %o1
+    stx     %o1, [%l1 + 8]
+    mov     1, %o1
+    stx     %o1, [%l1 + 16]
+    stx     %i0, [%l1 + 24]
+    stx     %l2, [%l1 + 32]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 40], %i3
+    xor     %l4, %i3, %l4
+    set     0x01000193, %o1
+    mulx    %l4, %o1, %l4
+    set     s_getprop, %o1
+    stx     %o1, [%l1 + 0]
+    mov     4, %o1
+    stx     %o1, [%l1 + 8]
+    mov     1, %o1
+    stx     %o1, [%l1 + 16]
+    stx     %i0, [%l1 + 24]
+    stx     %l2, [%l1 + 32]
+    stx     %l3, [%l1 + 40]
+    mov     512, %o1
+    stx     %o1, [%l1 + 48]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 56], %i4
+    xor     %l4, %i4, %l4
+    set     0x01000193, %o1
+    mulx    %l4, %o1, %l4
+    cmp     %i4, 0
+    ble     prop_loop
+    nop
+    clr     %o3
+hash_val:
+    ldub    [%l3 + %o3], %o5
+    xor     %l4, %o5, %l4
+    set     0x01000193, %o1
+    mulx    %l4, %o1, %l4
+    add     %o3, 1, %o3
+    cmp     %o3, %i4
+    blu     hash_val
+    nop
+    ba      prop_loop
+    nop
+after_dfs:
+    ! test, test-method, set-symbol-lookup, missing prop, truncated getprop, canon, SUNW,set-trap-table
+    set     s_test, %o1
+    stx     %o1, [%l1 + 0]
+    mov     1, %o1
+    stx     %o1, [%l1 + 8]
+    stx     %o1, [%l1 + 16]
+    set     s_peer, %o1
+    stx     %o1, [%l1 + 24]
+    mov     -1, %o1
+    stx     %o1, [%l1 + 32]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 32], %o2
+    xor     %l4, %o2, %l4
+    set     s_testm, %o1
+    stx     %o1, [%l1 + 0]
+    mov     2, %o1
+    stx     %o1, [%l1 + 8]
+    mov     1, %o1
+    stx     %o1, [%l1 + 16]
+    set     0xF0000000, %o1
+    stx     %o1, [%l1 + 24]
+    set     s_peer, %o1
+    stx     %o1, [%l1 + 32]
+    mov     -1, %o1
+    stx     %o1, [%l1 + 40]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 40], %o2
+    xor     %l4, %o2, %l4
+    set     s_symlook, %o1
+    stx     %o1, [%l1 + 0]
+    mov     2, %o1
+    stx     %o1, [%l1 + 8]
+    stx     %g0, [%l1 + 16]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    xor     %l4, %o0, %l4
+    set     s_getproplen, %o1
+    stx     %o1, [%l1 + 0]
+    mov     2, %o1
+    stx     %o1, [%l1 + 8]
+    mov     1, %o1
+    stx     %o1, [%l1 + 16]
+    set     0xF0000000, %o1
+    stx     %o1, [%l1 + 24]
+    set     s_nosuch, %o1
+    stx     %o1, [%l1 + 32]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 40], %o2
+    xor     %l4, %o2, %l4
+    set     0xAAAAAAAA, %o1
+    stw     %o1, [%l3 + 0]
+    stw     %o1, [%l3 + 4]
+    set     s_getprop, %o1
+    stx     %o1, [%l1 + 0]
+    mov     4, %o1
+    stx     %o1, [%l1 + 8]
+    mov     1, %o1
+    stx     %o1, [%l1 + 16]
+    set     0xF0000000, %o1
+    stx     %o1, [%l1 + 24]
+    set     s_model, %o1
+    stx     %o1, [%l1 + 32]
+    stx     %l3, [%l1 + 40]
+    mov     4, %o1
+    stx     %o1, [%l1 + 48]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 56], %o2
+    xor     %l4, %o2, %l4
+    lduw    [%l3 + 0], %o2
+    xor     %l4, %o2, %l4
+    lduw    [%l3 + 4], %o2
+    xor     %l4, %o2, %l4
+    set     s_canon, %o1
+    stx     %o1, [%l1 + 0]
+    mov     3, %o1
+    stx     %o1, [%l1 + 8]
+    mov     1, %o1
+    stx     %o1, [%l1 + 16]
+    set     s_pci, %o1
+    stx     %o1, [%l1 + 24]
+    stx     %l3, [%l1 + 32]
+    mov     64, %o1
+    stx     %o1, [%l1 + 40]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 48], %o2
+    xor     %l4, %o2, %l4
+    ! SUNW,set-trap-table + verify %tba
+    set     s_settt, %o1
+    stx     %o1, [%l1 + 0]
+    mov     1, %o1
+    stx     %o1, [%l1 + 8]
+    stx     %g0, [%l1 + 16]
+    set     0x00800000, %o1
+    stx     %o1, [%l1 + 24]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    rdpr    %tba, %o2
+    xor     %l4, %o2, %l4
+    mov     %l4, %g1
+    mov     %l5, %g2
+    mov     %l6, %g3
+    hcall   2
+s_peer:       .asciz "peer"
+s_child:      .asciz "child"
+s_parent:     .asciz "parent"
+s_finddev:    .asciz "finddevice"
+s_pkg2path:   .asciz "package-to-path"
+s_getproplen: .asciz "getproplen"
+s_getprop:    .asciz "getprop"
+s_nextprop:   .asciz "nextprop"
+s_test:       .asciz "test"
+s_testm:      .asciz "test-method"
+s_symlook:    .asciz "set-symbol-lookup"
+s_canon:      .asciz "canon"
+s_settt:      .asciz "SUNW,set-trap-table"
+s_nosuch:     .asciz "no-such-prop"
+s_model:      .asciz "model"
+s_pci:        .asciz "/pci@1f,0"
+"""
+    with tempfile.TemporaryDirectory() as td:
+        pbin = os.path.join(td, "ofw_parity.bin")
+        with open(pbin, "wb") as f:
+            f.write(sparc_asm.assemble(ofw_parity_src.splitlines(), 0x400000))
+        def run_ofw_parity(no_asm):
+            env = os.environ.copy()
+            if no_asm:
+                env["SPARC_NO_ASM_OFW"] = "1"
+            else:
+                env.pop("SPARC_NO_ASM_OFW", None)
+                env.pop("SPARC_OFW_TRACE", None)
+            proc = subprocess.run(
+                [args.simh],
+                input="\n".join([
+                    f"attach rom {args.prom_bin}",
+                    "reset all",
+                    "run",
+                    f"load {pbin} 400000",
+                    "dep pc 400000",
+                    "dep npc 400004",
+                    "cont",
+                    "ex g1", "ex g2", "ex g3", "ex g4", "ex g5", "ex g6", "ex g7",
+                    "quit",
+                ]) + "\n",
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=30,
+            )
+            assert proc.returncode == 0, f"ofw_parity rc={proc.returncode} err={proc.stderr}"
+            return {r: parse_reg(proc.stdout, r) for r in ("G1", "G2", "G3", "G4", "G5", "G6", "G7")}
+        r_asm = run_ofw_parity(False)
+        r_c = run_ofw_parity(True)
+        assert r_asm == r_c, f"C-vs-ASM OFW parity mismatch: ASM={r_asm} C={r_c}"
+        assert r_asm["G2"] == 19, f"Expected 19 nodes, got {r_asm['G2']}"
+        assert r_asm["G4"] == 0x11223344 and r_asm["G5"] == 0x55667788
+        assert r_asm["G6"] == 0x99AABBCC and r_asm["G7"] == 0xDDEEFF01
+        print(f"[PASS] cif_asm_ofw_parity ({r_asm['G2']} nodes, {r_asm['G3']} props, hash={r_asm['G1']:#x})")
+
     # 8. Multi-machine profile checks (ultra1, ultra1e, ultra2, ultra5, blade100, blade150)
     bin_dir = os.path.dirname(args.simh)
     machines = [

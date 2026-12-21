@@ -323,14 +323,24 @@ t_bool sparc_dmmu_translate(SPARC_CPU *cpu, t_uint64 va, uint32 asi, t_bool writ
             sparc_trap(cpu, TT_DAEX);
             return FALSE;
         }
-        if ((tte & TTE_NFO) && !*nofault) {
-            record_mmu_fault(&cpu->dmmu, va, ctx, ct, asi, 0x10u, write, eff_priv);
-            sparc_trap(cpu, TT_DAEX);
-            return FALSE;
-        }
+        /*
+         * Check write protection (TT_FAST_DMMU_PROT, 0x6C, PSTATE_MG) before
+         * TTE_NFO (TT_DAEX, 0x30, PSTATE_AG) [US2I Ch. 6]. OpenBSD 8.0
+         * data_miss inserts a synthetic V=1|NFO=1|W=0 TTE (0x9000000000000000)
+         * for unmapped pages so retried stores (including window spills) enter
+         * dmmu_prot -> winfix -> winfault in PSTATE_MG, preserving AG %g6
+         * (the kernel stack pointer) across winfault's curpcbpa load before
+         * wrpr %g0, 5, %pstate; mov %g6, %sp; done. Taking TT_DAEX here
+         * clobbers AG %g6 with curpcbpa and panics OpenBSD on user stack growth.
+         */
         if (write && !(tte & TTE_WRITE)) {
             record_mmu_fault(&cpu->dmmu, va, ctx, ct, asi, 0x00u, TRUE, eff_priv);
             sparc_trap(cpu, TT_FAST_DMMU_PROT);
+            return FALSE;
+        }
+        if ((tte & TTE_NFO) && !*nofault) {
+            record_mmu_fault(&cpu->dmmu, va, ctx, ct, asi, 0x10u, write, eff_priv);
+            sparc_trap(cpu, TT_DAEX);
             return FALSE;
         }
         if (tte & TTE_IE)

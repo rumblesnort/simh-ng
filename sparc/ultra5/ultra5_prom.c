@@ -102,6 +102,7 @@ static t_bool  of_initialized = FALSE;
 static t_uint64 of_claim_next = 0x02000000ULL;
 static t_uint64 of_phys_next  = 0x02000000ULL;
 static t_uint64 of_phys_limit = 0ULL;
+static t_bool   of_align_phys_4m = FALSE; /* TRUE only for FreeBSD /boot/loader */
 static t_uint64 of_virt_next  = 0x02000000ULL;
 static uint32  of_chosen_id = 0;
 static uint32  of_stdout_ph = 0;
@@ -518,6 +519,8 @@ static void of_set_u32_arr(uint32 node_id, const char *name, const uint32 *vals,
     of_set_prop(node_id, name, b, count * 4u);
 }
 
+static uint32  of_dirty_mask = 0;
+
 static void of_build_tree(void)
 {
     uint32 root, cpu_n, mem_n, vmem_n, chosen_n, aliases_n, opts_n, oprom_n;
@@ -526,6 +529,9 @@ static void of_build_tree(void)
     of_rd_ph = 0;
     of_rd_pa = 0;
     of_rd_size = 0;
+    of_dirty_mask = 0;
+    ultra5_prom_patch_u32(0x2024u, 0u);
+    ultra5_prom_patch_u32(0x2028u, 0u);
     of_kmem64_base = 0;
     of_kmem64_end = 0;
     of_kmem64_pagemask = 0;
@@ -771,7 +777,13 @@ static void of_build_tree(void)
         of_set_prop(pci_n, "no-streaming-cache", NULL, 0);
         {
             static const uint32 bus_r[2] = { 0u, 2u };
-            static const uint32 vdma[2] = { 0xC0000000u, 0x40000000u };
+            /*
+             * Sabre DVMA window: 0xC0000000..0xDFFFFFFF (512 MB), leaving
+             * 0xE0000000..0xFFFFFFFF free for onboard Mach64, EBus2, and HME BARs.
+             * With size 0x40000000, Linux 7.0 sparc64 reports IOMMU address conflict
+             * against Simba B bridge window and refuses to claim sab/su/hme/atyfb.
+             */
+            static const uint32 vdma[2] = { 0xC0000000u, 0x20000000u };
             static const uint32 sabre_reg[12] = {
                 0x000001FEu, 0x00000000u, 0u, 0x00010000u,
                 0x000001FEu, 0x01000000u, 0u, 0x01000000u,
@@ -810,9 +822,14 @@ static void of_build_tree(void)
         {
             static const uint32 simba_reg[5] = { 0x00000900u, 0u, 0u, 0u, 0u };
             static const uint32 simba_bus[2] = { 1u, 1u };
+            /*
+             * Keep Simba B memory window at 0xE0000000..0xFFFFFFFF (512 MB),
+             * disjoint from Sabre DVMA IOMMU (0xC0000000..0xDFFFFFFF). Covers
+             * Mach64 (0xE0000000), EBus2 (0xF0000000/0xF1000000), HME (0xF2000000).
+             */
             static const uint32 simba_ranges[16] = {
-                0x01000000u, 0u, 0u,  0x01000000u, 0u, 0u,  0u, 0x01000000u,
-                0x02000000u, 0u, 0u,  0x02000000u, 0u, 0u,  0u, 0xFFF00000u
+                0x01000000u, 0u, 0u,          0x01000000u, 0u, 0u,          0u, 0x01000000u,
+                0x02000000u, 0u, 0xE0000000u, 0x02000000u, 0u, 0xE0000000u, 0u, 0x20000000u
             };
             static const uint32 simba_imap_mask[4] = { 0x0000FF00u, 0u, 0u, 0x00000007u };
             uint32 simba_imap[18];
@@ -849,7 +866,14 @@ static void of_build_tree(void)
                 0x82010810u, 0u, U5_EBUS_BAR0_BASE, 0u, 0x01000000u,
                 0x82010814u, 0u, U5_EBUS_BAR1_BASE, 0u, 0x01000000u
             };
-            static const uint32 ebus_ranges[6] = {
+            /*
+             * Expose both EBus2 BAR0 (0x10 -> 0xF0000000) and BAR1 (0x14 -> 0xF1000000)
+             * in 'ranges'. FreeBSD 12 sparc64 ebus(4) checks range 0 against BAR0 and
+             * fails attach with "mismatch in start of range 0 (0xf0000000/0xf1000000)"
+             * if only BAR1 is listed.
+             */
+            static const uint32 ebus_ranges[12] = {
+                0x10u, 0x00000000u, 0x82010810u, 0u, U5_EBUS_BAR0_BASE, 0x01000000u,
                 0x14u, 0x00000000u, 0x82010814u, 0u, U5_EBUS_BAR1_BASE, 0x01000000u
             };
             static const uint32 ebus_imap_mask[3] = { 0x1Fu, 0x00FFFFFFu, 0x00000007u };
@@ -860,7 +884,7 @@ static void of_build_tree(void)
             ebus_imap[8] = pci_ph; ebus_imap[9] = U5_INO_SU_KBD;
             of_set_u32_arr(ebus_n, "reg", ebus_reg, 15);
             of_set_u32_arr(ebus_n, "assigned-addresses", ebus_aa, 10);
-            of_set_u32_arr(ebus_n, "ranges", ebus_ranges, 6);
+            of_set_u32_arr(ebus_n, "ranges", ebus_ranges, 12);
             of_set_u32_arr(ebus_n, "interrupt-map-mask", ebus_imap_mask, 3);
             of_set_u32_arr(ebus_n, "interrupt-map", ebus_imap, 10);
         }
@@ -1915,6 +1939,7 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
                     (uint32)(rd_sz >> 32), (uint32)(rd_sz & 0xFFFFFFFFULL)
                 };
                 of_rd_ph = of_nodes[rd_n].phandle;
+                ultra5_prom_patch_u32(0x2024u, of_rd_ph);
                 of_rd_pa = rd_pa;
                 of_rd_size = rd_sz;
                 of_set_str(rd_n, "name", "ramdisk-root");
@@ -1925,6 +1950,7 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
                 of_ihandles[5].phandle = of_rd_ph;
             } else {
                 of_rd_ph = 0;
+                ultra5_prom_patch_u32(0x2024u, 0u);
                 of_rd_pa = 0;
                 of_rd_size = 0;
                 of_ihandles[5].phandle = of_disk_ph;
@@ -2044,6 +2070,7 @@ t_stat ultra5_prom_boot_device(int ide_unit)
         cpu_dev.reset(&cpu_dev);
     of_bootfs_reset();
     of_build_tree();
+    of_align_phys_4m = FALSE;
 
     {
         char bp[128];
@@ -2108,6 +2135,7 @@ t_stat ultra5_prom_boot_device(int ide_unit)
             ufs_read_inode_data(&fs, ino, &elf, &elf_sz)) {
             if (sparc_mem && sparc_mem_size > 0)
                 memset(sparc_mem, 0, (size_t)sparc_mem_size);
+            of_align_phys_4m = TRUE;
             st = prom_finish_elf_boot(elf, elf_sz, FALSE, FALSE, NULL, 0ULL, 0ULL,
                                       "Booting /boot/loader...\n");
             free(elf);
@@ -2168,14 +2196,95 @@ t_stat ultra5_prom_boot_device(int ide_unit)
                 return SCPE_IOERR;
             return prom_boot_newboot_archive(sparc_mem + rd_pa, TRUE, "hsfs", rd_pa, arch_sz, NULL, &iso);
         }
-        if (iso_read_file(&iso, "/boot/loader", &elf, &elf_sz) ||
-            iso_read_file(&iso, "/ofwboot", &elf, &elf_sz)) {
+        if (iso_read_file(&iso, "/boot/loader", &elf, &elf_sz)) {
             if (sparc_mem && sparc_mem_size > 0)
                 memset(sparc_mem, 0, (size_t)sparc_mem_size);
+            of_align_phys_4m = TRUE;
             st = prom_finish_elf_boot(elf, elf_sz, FALSE, FALSE, NULL, 0ULL, 0ULL,
                                       "Booting BSD ISO loader...\n");
             free(elf);
             return st;
+        }
+        if (iso_read_file(&iso, "/ofwboot", &elf, &elf_sz)) {
+            if (sparc_mem && sparc_mem_size > 0)
+                memset(sparc_mem, 0, (size_t)sparc_mem_size);
+            of_align_phys_4m = FALSE;
+            st = prom_finish_elf_boot(elf, elf_sz, FALSE, FALSE, NULL, 0ULL, 0ULL,
+                                      "Booting BSD ISO loader...\n");
+            free(elf);
+            return st;
+        }
+        /* Path 3: Direct Linux sparc64 ISO boot (e.g. Debian /install/vmlinux + /install/initrd.gz) */
+        if (iso_read_file(&iso, "/install/vmlinux", &elf, &elf_sz)) {
+            /* Place initrd at 256 MB (inside 512 MB RAM, well clear of early kernel allocations) */
+            t_uint64 rd_off = 0, rd_pa = 0x10000000ULL, rd_sz_aligned = 0;
+            uint32 rd_sz = 0;
+            t_bool is_dir = FALSE;
+            t_bool has_rd = iso_lookup_rec(&iso, "/install/initrd.gz", &rd_off, &rd_sz, &is_dir, 0) &&
+                            !is_dir && rd_sz > 0u;
+            if (sparc_mem && sparc_mem_size > 0)
+                memset(sparc_mem, 0, (size_t)sparc_mem_size);
+            st = prom_finish_elf_boot(elf, elf_sz, FALSE, FALSE, NULL, 0ULL, 0ULL,
+                                      "Booting Linux /install/vmlinux...\n");
+            free(elf);
+            if (st != SCPE_OK)
+                return st;
+            /* Extend identity map past 8 MB to cover the full ~18-24 MB Linux kernel */
+            if (sparc_mem_size > 0x00800000ULL) {
+                t_uint64 kmap_end = (sparc_mem_size < 0x02800000ULL) ? sparc_mem_size : 0x02800000ULL;
+                of_map_add(0x00800000ULL, 0x00800000ULL, kmap_end - 0x00800000ULL, 0x36ULL);
+                of_phys_next = kmap_end;
+                of_virt_next = kmap_end;
+                of_claim_next = kmap_end;
+            }
+            if (has_rd) {
+                t_bool rd_ok = FALSE;
+                rd_sz_aligned = ((t_uint64)rd_sz + 0x1FFFULL) & ~0x1FFFULL;
+                if (rd_pa + rd_sz_aligned <= sparc_mem_size &&
+                    boot_dev_read(&iso.dev, rd_off, rd_sz, sparc_mem + rd_pa)) {
+                    rd_ok = TRUE;
+                    of_map_add(rd_pa, rd_pa, rd_sz_aligned, 0x36ULL);
+                    /*
+                     * Linux sparc64 boot protocol (HdrS v0x0301 at entry + 8, i.e. 0x404008):
+                     *   +0x00 magic "HdrS", +0x04 version, +0x08 hdrs_ver, +0x0a root_flags,
+                     *   +0x0c root_dev (u16), +0x0e ram_flags (u16),
+                     *   +0x10 sparc_ramdisk_image (u32), +0x14 sparc_ramdisk_size (u32),
+                     *   +0x28 sparc_ramdisk_image64 (u64, checked by modern sparc64 kernels).
+                     * Keep initrd inside /memory 'available' so Linux memblock reserves it
+                     * via pfn_valid() rather than ignoring it as a memory hole.
+                     */
+                    if (0x404038ULL <= sparc_mem_size &&
+                        memcmp(sparc_mem + 0x404008ULL, "HdrS", 4) == 0) {
+                        uint8 *hdr = sparc_mem + 0x404008ULL;
+                        uint32 img32 = (uint32)rd_pa;
+                        uint32 sz32 = rd_sz;
+                        t_uint64 img64 = rd_pa;
+                        int k;
+                        hdr[0x10] = (uint8)(img32 >> 24); hdr[0x11] = (uint8)(img32 >> 16);
+                        hdr[0x12] = (uint8)(img32 >> 8);  hdr[0x13] = (uint8)img32;
+                        hdr[0x14] = (uint8)(sz32 >> 24);  hdr[0x15] = (uint8)(sz32 >> 16);
+                        hdr[0x16] = (uint8)(sz32 >> 8);   hdr[0x17] = (uint8)sz32;
+                        for (k = 0; k < 8; k++)
+                            hdr[0x28 + k] = (uint8)(img64 >> ((7 - k) * 8));
+                    }
+                    {
+                        uint32 rd_start_be[2] = { 0u, (uint32)rd_pa };
+                        uint32 rd_end_be[2] = { 0u, (uint32)(rd_pa + rd_sz) };
+                        of_set_u32_arr(of_chosen_id, "linux,initrd-start", rd_start_be, 2);
+                        of_set_u32_arr(of_chosen_id, "linux,initrd-end", rd_end_be, 2);
+                    }
+                    sparc_jit_invalidate_phys(rd_pa, rd_sz);
+                }
+                if (of_trace_enabled())
+                    fprintf(stderr, "[OFW] Linux initrd: ok=%d pa=0x%llx sz=%u hdr='%.4s'\n",
+                            rd_ok, (unsigned long long)rd_pa, rd_sz,
+                            (0x40400CULL <= sparc_mem_size) ? (const char *)(sparc_mem + 0x404008ULL) : "?");
+            }
+            {
+                const char *ba = getenv("SPARC_BOOTARGS");
+                of_set_str(of_chosen_id, "bootargs", ba ? ba : "console=ttyS0,9600 ---");
+            }
+            return SCPE_OK;
         }
     }
 
@@ -2293,8 +2402,16 @@ static uint32 of_build_mem_available(void)
 {
     OF_RANGE r[128];
     uint32 nr = 1, i;
-    /* Align low-memory reserved end up to 4 MB so FreeBSD pmap_bootstrap TSB allocation starts 4 MB-aligned */
-    t_uint64 phys_lo_end = (of_phys_next + 0x3FFFFFULL) & ~0x3FFFFFULL;
+    /*
+     * Only round of_phys_next up to 4 MB for FreeBSD /boot/loader so
+     * pmap_bootstrap TSB allocation starts 4 MB-aligned. Solaris 8/9 ufsboot
+     * allocates pages immediately above of_phys_next, and hiding the rounded-up
+     * gap from /memory 'available' causes boot_alloc() to panic with
+     * "boot_alloc: pp is NULL or free".
+     */
+    t_uint64 phys_lo_end = of_align_phys_4m
+        ? ((of_phys_next + 0x3FFFFFULL) & ~0x3FFFFFULL)
+        : of_phys_next;
     r[0].start = 0ULL;
     r[0].end = sparc_mem_size;
     nr = of_subtract_range(r, nr, 128, 0ULL, phys_lo_end);
@@ -2366,6 +2483,31 @@ static uint32 of_build_translations(void)
         }
     }
     return off;
+}
+
+static void of_demap_tlb_overlap(SPARC_TLB_ENTRY *tlb, uint32 skip_idx, t_uint64 va, t_uint64 tte)
+{
+    uint32 sz_bits = (uint32)((tte >> 61) & 3u);
+    t_uint64 mask = (sz_bits == 3u) ? 0x3FFFFFULL :
+                    (sz_bits == 2u) ? 0x7FFFFULL :
+                    (sz_bits == 1u) ? 0xFFFFULL : 0x1FFFULL;
+    t_uint64 base = va & ~mask;
+    t_uint64 end = base + mask;
+    uint32 i;
+    for (i = 0; i < SPARC_TLB_ENTRIES; i++) {
+        t_uint64 emask, ebase, eend;
+        uint32 esz;
+        if (i == skip_idx || !tlb[i].valid || !(tlb[i].data & (1ULL << 63)))
+            continue;
+        esz = (uint32)((tlb[i].data >> 61) & 3u);
+        emask = (esz == 3u) ? 0x3FFFFFULL :
+                (esz == 2u) ? 0x7FFFFULL :
+                (esz == 1u) ? 0xFFFFULL : 0x1FFFULL;
+        ebase = tlb[i].tag & ~emask;
+        eend = ebase + emask;
+        if (!(eend < base || ebase > end))
+            tlb[i].valid = FALSE;
+    }
 }
 
 static void handle_cif(SPARC_CPU *cpu)
@@ -2734,6 +2876,10 @@ static void handle_cif(SPARC_CPU *cpu)
                 tmp[j] = (uint8)b;
             }
             of_set_prop((uint32)(n - of_nodes), pname, tmp, plen);
+            if ((uint32)(n - of_nodes) < 32u) {
+                of_dirty_mask |= (1u << (uint32)(n - of_nodes));
+                ultra5_prom_patch_u32(0x2028u, of_dirty_mask);
+            }
             res = (t_int64)plen;
         }
         sparc_asi_store(cpu, ret_va, ASI_P, 8, (t_uint64)res);
@@ -2791,7 +2937,8 @@ static void handle_cif(SPARC_CPU *cpu)
         sparc_asi_store(cpu, ret_va, ASI_P, 8, 0);
     } else if (strcmp(svc, "SUNW,set-trap-table") == 0) {
         if (of_trace_enabled())
-            fprintf(stderr, "[OFW] SUNW,set-trap-table(0x%llx)\n", (unsigned long long)a[0]);
+            fprintf(stderr, "[OFW] SUNW,set-trap-table(0x%llx) tl=%u tt1=0x%x tpc1=0x%llx\n",
+                    (unsigned long long)a[0], cpu->tl, cpu->tt[1], (unsigned long long)cpu->tpc[1]);
         cpu->tba = a[0] & ~0x7FFFULL;
     } else if (strcmp(svc, "call-method") == 0) {
         char mname[64];
@@ -2872,11 +3019,15 @@ static void handle_cif(SPARC_CPU *cpu)
                     sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, va);
                 }
             } else if (strcmp(mname, "SUNW,itlb-load") == 0) {
+                uint32 slot = (uint32)(a[4] & 0x3FULL);
+                of_demap_tlb_overlap(cpu->itlb, slot, a[2], a[3]);
                 cpu->immu.tag_access = a[2] & ~0x1FFFULL;
-                sparc_asi_store(cpu, (a[4] & 0x3FULL) << 3, ASI_ITLB_DATA_ACCESS, 8, a[3]);
+                sparc_asi_store(cpu, (t_uint64)slot << 3, ASI_ITLB_DATA_ACCESS, 8, a[3]);
             } else if (strcmp(mname, "SUNW,dtlb-load") == 0) {
+                uint32 slot = (uint32)(a[4] & 0x3FULL);
+                of_demap_tlb_overlap(cpu->dtlb, slot, a[2], a[3]);
                 cpu->dmmu.tag_access = a[2] & ~0x1FFFULL;
-                sparc_asi_store(cpu, (a[4] & 0x3FULL) << 3, ASI_DTLB_DATA_ACCESS, 8, a[3]);
+                sparc_asi_store(cpu, (t_uint64)slot << 3, ASI_DTLB_DATA_ACCESS, 8, a[3]);
             } else if (strcmp(mname, "SUNW,retain") == 0) {
                 t_uint64 align = a[2], sz = a[3];
                 t_uint64 pa = of_phys_alloc(sz, align);

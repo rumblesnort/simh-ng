@@ -1127,6 +1127,13 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
 
 uint32 sparc_jit_exec(SPARC_CPU *cpu)
 {
+    static int no_jit = -1;
+    if (no_jit < 0) {
+        const char *env = getenv("SPARC_NO_JIT");
+        no_jit = (env && env[0] && env[0] != '0') ? 1 : 0;
+    }
+    if (no_jit)
+        return 0u;
     t_uint64 pc = cpu->pc;
     t_uint64 vpage = pc & ~SPARC_PAGE_MASK;
     uint16 ctx_key = sparc_immu_ctx_key(cpu);

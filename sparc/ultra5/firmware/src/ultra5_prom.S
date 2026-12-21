@@ -100,9 +100,16 @@ clean_win_vec:
 cif_entry:
     ba,a    cif_dispatch
 
-    ! Machine flag at fixed offset 0x2020 (set to 1 by rom_reset on Ultra 5 Sabre)
+    ! Machine runtime flags at fixed offsets 0x2020..0x202B
+    !   0x2020 cif_sabre_flag : set to 1 by rom_reset on Ultra 5 Sabre
+    !   0x2024 cif_ramdisk_ph : dynamic /ramdisk-root phandle (peer of /pci@1f,0)
+    !   0x2028 cif_dirty_mask : bitmask of node IDs mutated by setprop
     .org 0x1FFF0002020
 cif_sabre_flag:
+    .word   0
+cif_ramdisk_ph:
+    .word   0
+cif_dirty_mask:
     .word   0
 
     ! TL>1 Vector 0x64: fast_instruction_access_MMU_miss (0x4000 + 0xC80 = 0x4C80)

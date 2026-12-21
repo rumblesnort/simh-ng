@@ -225,6 +225,16 @@ static t_stat cpu_reset(DEVICE *dptr)
     return SCPE_OK;
 }
 
+static int sparc_trap_trace_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *ttr = getenv("SPARC_TRAP_TRACE");
+        on = (ttr && ttr[0] && ttr[0] != '0') ? 1 : 0;
+    }
+    return on;
+}
+
 void sparc_trap(SPARC_CPU *cpu, uint32 tt)
 {
     t_uint64 tstate;
@@ -276,12 +286,12 @@ void sparc_trap(SPARC_CPU *cpu, uint32 tt)
     }
 
     {
-        const char *ttr = getenv("SPARC_TRAP_TRACE");
         static uint32 trap_trace_cnt = 0;
-        if (ttr && ttr[0] && ttr[0] != '0' && cpu->tba != 0xF0000000ULL && trap_trace_cnt < 25u) {
+        if (sparc_trap_trace_on() && (cpu->tba != 0xF0000000ULL || (cpu->pc >= 0xC0000000ULL && cpu->pc < 0xF0000000ULL)) && trap_trace_cnt < 25u) {
             trap_trace_cnt++;
-            fprintf(stderr, "[TRAP] tl=%u tt=0x%x pc=0x%llx npc=0x%llx sp=0x%llx o7=0x%llx sfar=0x%llx\n",
+            fprintf(stderr, "[TRAP] tl=%u tt=0x%x pc=0x%llx npc=0x%llx tba=0x%llx sp=0x%llx o7=0x%llx sfar=0x%llx\n",
                     cpu->tl, tt, (unsigned long long)cpu->pc, (unsigned long long)cpu->npc,
+                    (unsigned long long)cpu->tba,
                     (unsigned long long)sparc_get_reg(cpu, 14),
                     (unsigned long long)sparc_get_reg(cpu, 15),
                     (unsigned long long)cpu->dmmu.sfar);
@@ -596,7 +606,10 @@ static void write_pr(SPARC_CPU *cpu, uint32 pr, t_uint64 val)
     case 4:  cpu->tick = val; break;
     case 5:  cpu->tba = val & ~0x7FFFULL; break;
     case 6:  cpu->pstate = (uint32)(val & PSTATE_MASK); sparc_ifetch_invalidate(cpu); sparc_irq_dirty = 1u; break;
-    case 7:  cpu->tl = (uint32)(val & 7u); if (cpu->tl > SPARC_MAXTL) cpu->tl = SPARC_MAXTL; sparc_ifetch_invalidate(cpu); sparc_irq_dirty = 1u; break;
+    case 7:
+        if (sparc_trap_trace_on() && cpu->pc >= 0xC0000000ULL && cpu->pc < 0xF0000000ULL)
+            (void)val;
+        cpu->tl = (uint32)(val & 7u); if (cpu->tl > SPARC_MAXTL) cpu->tl = SPARC_MAXTL; sparc_ifetch_invalidate(cpu); sparc_irq_dirty = 1u; break;
     case 8:  cpu->pil = (uint32)(val & 0xFu); sparc_irq_dirty = 1u; break;
     case 9:  cpu->cwp = (uint32)(val & SPARC_MAXWIN); break;
     case 10: cpu->cansave = (uint32)(val & SPARC_MAXWIN); break;
@@ -1213,8 +1226,14 @@ t_stat sim_instr(void)
             break;
         }
 
-        /* Check pending interrupts when IE=1 and TL==0 (dirty-flag gated) */
-        if (sparc_irq_dirty && (sparc_cpu.pstate & PSTATE_IE) && sparc_cpu.tl == 0) {
+        /*
+         * Check pending interrupts when PSTATE.IE=1 and TL < MAXTL (dirty-flag gated).
+         * SPARC V9 traps clear PSTATE.IE=0 automatically, so normal TL>0 handlers stay
+         * masked unless software explicitly sets IE=1; FreeBSD 12 sparc64 locore.S
+         * sets TL=1 at boot (0xc00c0084) and runs thread0/mi_startup with IE=1,
+         * handling TL=1 interrupts at TBA+0x4000 (tl1_lvl14 / tl1_ivec).
+         */
+        if (sparc_irq_dirty && (sparc_cpu.pstate & PSTATE_IE) && sparc_cpu.tl < SPARC_MAXTL) {
             sparc_check_irqs(&sparc_cpu);
             if (sparc_cpu.intr_rx_reg & (1ULL << 5)) {
                 sparc_trap(&sparc_cpu, TT_INT_VEC);

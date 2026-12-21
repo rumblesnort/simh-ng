@@ -57,6 +57,14 @@ All source files, definitions, Open Firmware PROM, assembler tooling, and tests 
 14. **`[ECMA119]` & `[RRIP]` — _ECMA-119 / ISO-9660_ & _IEEE P1282 Rock Ridge Interchange Protocol (Rev. 1.12)_**
     - Volume descriptors, directory records, and SUSP `NM` / `SL` / `CE` extensions for clean-room HSFS `boot_archive` loading in SPARC Newboot (`ultra5_prom.c`).
 
+15. **`[ATYM64]` — _ATI 3D RAGE II+ / Mach64 Register Reference_**
+    - ATI Technologies (`1002:4754` Mach64 PCI framebuffer BAR0/MMIO registers at `0xE0000000`, `SUNW,m64B` OFW display properties).
+
+## Clean-Room SPARC v9 Assembler Firmware (`sparc/ultra5/firmware/`)
+
+- **`src/ultra5_prom.S`**, **`src/ofw_cif.S`**, **`src/ofw_tree.S`**, assembled by **`tools/sparc_asm.py`** into **`build/ultra5_prom.bin`**:
+  - Implements the SPARC v9 reset/trap table (`POR`, `clean_window`, `spill_*`/`fill_*`, `fast_immu_miss`/`fast_dmmu_miss`), the complete static Ultra 5 Sabre IEEE 1275 device tree (15 static nodes, 156 properties), and a position-independent leaf SPARC v9 CIF dispatcher (`peer`, `child`, `parent`, `finddevice`, `package-to-path`, `getproplen`, `getprop`, `nextprop`, `test`, `test-method`, `set-symbol-lookup`, `canon`, `milliseconds`, `SUNW,set-trap-table`, `SUNW,itlb-load`, `SUNW,dtlb-load`), with clean fallback to host `hcall 1` for dynamic nodes (`/memory`, `/virtual-memory`, `/chosen`, `/options`, `/ramdisk-root`) and stateful device/MMU/storage services.
+
 ## Open-Source OS & Emulator Hardware Cross-References (Factual Register/Bitmask/Device-Tree Verification Only — No Code Copied)
 
 1. **`[NETBSD-SPARC64]` — NetBSD `sparc64` (BSD-2-Clause / BSD-3-Clause)**
@@ -65,12 +73,17 @@ All source files, definitions, Open Firmware PROM, assembler tooling, and tests 
 2. **`[OPENBSD-SPARC64]` — OpenBSD `sparc64` (ISC / BSD)**
    - Factual hardware and Open Firmware property verification only; no code copied.
 
-3. **`[LINUX-SPARC64]` — Linux `arch/sparc/` (`asi.h`, `pstate.h`, `spitfire.h`, `pci_sabre.c`; GPL-2.0)**
+3. **`[FREEBSD-SPARC64]` — FreeBSD `sparc64` (BSD-2-Clause)**
+   - Factual Sabre/Simba/EBus2/CMD646/HME/Mach64 OFW property verification only; no code copied.
+
+4. **`[LINUX-SPARC64]` — Linux `arch/sparc/` (`asi.h`, `pstate.h`, `spitfire.h`, `pci_sabre.c`; GPL-2.0)**
    - Factual register offset and bitmask verification only; **no GPL source code copied or translated**.
 
-4. **`[QEMU-SPARC64]` — QEMU (`target/sparc/`, `hw/sparc64/sun4u.c`; GPL-2.0)**
+5. **`[QEMU-SPARC64]` — QEMU (`target/sparc/`, `hw/sparc64/sun4u.c`; GPL-2.0)**
    - Factual Ultra 5 (`sun4u`) physical address map and PCI slot/bus topology cross-reference only; **no GPL source code copied or translated**.
 
 ## Guest Operating System Regression Targets (Black-Box Testing Only)
 
-- **Solaris 8 SPARC (HW 4/01 / `sol-8-hw4-sparc-v1.iso`)** (`../simh-images/Solaris/sol-8-hw4-sparc-v1.iso`, mounted read-only; VTOC `s0` HSFS, `s1` 90 MB UFS miniroot, `s5` `sun4u` boot slice).
+- **Solaris 8 SPARC (HW 4/01)**, **Solaris 9 U2**, **Solaris 10 U8**, **Solaris 11 11/11**
+- **FreeBSD 12.4-RELEASE (`sparc64`)**, **NetBSD 11.1 (`sparc64`)**, **OpenBSD 8.0 (`sparc64`)**
+- **Debian Linux (`debian-13.0.0-sparc64-NETINST.iso`, Linux 7.0.12)**
