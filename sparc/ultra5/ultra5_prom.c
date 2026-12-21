@@ -1313,6 +1313,18 @@ static t_bool ufs_read_inode_data(const UFS_FS *fs, uint32 ino, uint8 **buf_out,
     return TRUE;
 }
 
+static void append_path_seg(char *dir, size_t dir_sz, const char *seg)
+{
+    size_t cl = strlen(dir);
+    size_t sl = strlen(seg);
+    size_t slash = (cl == 1u && dir[0] == '/') ? 0u : 1u;
+    if (cl + slash + sl >= dir_sz)
+        return;
+    if (slash)
+        dir[cl++] = '/';
+    memcpy(dir + cl, seg, sl + 1u);
+}
+
 static void boot_normalize_path(const char *in, char *out, size_t out_sz)
 {
     char parts[32][64];
@@ -1332,17 +1344,21 @@ static void boot_normalize_path(const char *in, char *out, size_t out_sz)
         } else if (strcmp(tok, "..") == 0) {
             if (nparts > 0) nparts--;
         } else if (nparts < 32) {
-            snprintf(parts[nparts], sizeof(parts[nparts]), "%s", tok);
+            size_t tlen = strlen(tok);
+            if (tlen >= sizeof(parts[nparts]))
+                tlen = sizeof(parts[nparts]) - 1u;
+            memcpy(parts[nparts], tok, tlen);
+            parts[nparts][tlen] = '\0';
             nparts++;
         }
     }
-    out[0] = '\0';
-    for (i = 0; i < nparts; i++) {
-        size_t cur = strlen(out);
-        snprintf(out + cur, (out_sz > cur) ? (out_sz - cur) : 0u, "/%s", parts[i]);
-    }
-    if (out[0] == '\0')
-        snprintf(out, out_sz, "/");
+    if (out_sz == 0)
+        return;
+    out[0] = (out_sz > 1) ? '/' : '\0';
+    if (out_sz > 1)
+        out[1] = '\0';
+    for (i = 0; i < nparts; i++)
+        append_path_seg(out, out_sz, parts[i]);
 }
 
 static t_bool ufs_inode_mode(const UFS_FS *fs, uint32 ino, uint16 *mode_out)
@@ -1356,18 +1372,6 @@ static t_bool ufs_inode_mode(const UFS_FS *fs, uint32 ino, uint16 *mode_out)
         return FALSE;
     *mode_out = be16(raw);
     return TRUE;
-}
-
-static void append_path_seg(char *dir, size_t dir_sz, const char *seg)
-{
-    size_t cl = strlen(dir);
-    size_t sl = strlen(seg);
-    size_t slash = (cl == 1u && dir[0] == '/') ? 0u : 1u;
-    if (cl + slash + sl >= dir_sz)
-        return;
-    if (slash)
-        dir[cl++] = '/';
-    memcpy(dir + cl, seg, sl + 1u);
 }
 
 static t_bool ufs_lookup_rec(const UFS_FS *fs, const char *path, uint32 *ino_out, int depth)
