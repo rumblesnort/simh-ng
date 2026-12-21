@@ -87,3 +87,5 @@ All source files, definitions, Open Firmware PROM, assembler tooling, and tests 
 - **Solaris 8 SPARC (HW 4/01)**, **Solaris 9 U2**, **Solaris 10 U8**, **Solaris 11 11/11**
 - **FreeBSD 12.4-RELEASE (`sparc64`)**, **NetBSD 11.1 (`sparc64`)**, **OpenBSD 8.0 (`sparc64`)**
 - **Debian Linux (`debian-13.0.0-sparc64-NETINST.iso`, Linux 7.0.12)**
+
+Verified via `sparc/ultra5/firmware/tests/run_regress.py` across `mac-arm64`, `linux-arm64`, and `linux-x86_64`.
