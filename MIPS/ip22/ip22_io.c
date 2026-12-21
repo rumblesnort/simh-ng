@@ -526,21 +526,11 @@ t_bool ioasic_scc1_rx_dma_put(uint8 ch)
    4. Clean-Room ARCS Firmware Engine (SPB, FVT, Components, Env, VH)
    ====================================================================== */
 
-#define ARCS_SPB_VA         0x88001000u
-#define ARCS_RB_VA          0x88001700u
-#define ARCS_DB_VA          0x88001780u
-#define ARCS_FVT_VA         0x88001800u
-#define ARCS_PVT_VA         0x88001900u
-#define ARCS_SYSID_VA       0x88001980u
-#define ARCS_MEMDESC_VA     0x880019A0u
-#define ARCS_COMP_VA        0x88001A00u
-#define ARCS_STRINGS_VA     0x88001D00u
 #define ARCS_SCRATCH_VA     0x88000400u
 #define ARCS_ARGV_VA        0x88000800u
-#define ARCS_TRAMP_BASE     0xBFC01000u
+#define ARCS_CFG_VA         0x88000F80u /* host cfg block passed to ip22_arcs.S */
 
 #define ARCS_ESUCCESS       0u
-#define ARCS_EAGAIN         3u
 #define ARCS_EBADF          4u
 #define ARCS_EINVAL         7u
 #define ARCS_EIO            8u
@@ -598,7 +588,7 @@ static void arcs_init_state(void)
 {
     const IP22_MODEL *m = &ip22_models[ip22_model_idx];
     uint32 i;
-    uint32 str_off = ARCS_STRINGS_VA - 0x88000000u;
+    uint32 cfg = ARCS_CFG_VA - 0x88000000u;
 
     ensure_ram();
     for (i = 0; i < 16u; i++) {
@@ -625,111 +615,17 @@ static void arcs_init_state(void)
     arcs_setenv_c("eaddr", "08:00:69:12:34:56");
     arcs_setenv_c("cpufreq", "200");
 
-    /* Populate ARCS SPB at 0x88001000 ([SGI-ARCS], [NETBSD-SGI] arcbios.h) */
+    /* Pass host-configured RAM size, NG1 enable state, and model sysid string
+       to ip22_arcs.S, which builds SPB, RB, FVT, PVT, SystemId, Component Tree,
+       and MemoryDescriptors in MIPS assembly (arcs_init_tables). */
+    memset(ip22_ram + cfg, 0, 0x80u);
+    ram_be_store32(cfg + 0x00u, (uint32)ip22_ram_size);
+    ram_be_store32(cfg + 0x04u, (ng1_dev.flags & DEV_DIS) ? 0u : 1u);
     {
-        uint32 spb = ARCS_SPB_VA - 0x88000000u;
-        memset(ip22_ram + spb, 0, 0x800u);
-        ram_be_store32(spb + 0x00u, 0x53435241u); /* Signature "ARCS" */
-        ram_be_store32(spb + 0x04u, 0x00000038u); /* Length */
-        be_store(ip22_ram, spb + 0x08u, 2, 1u);   /* Version */
-        be_store(ip22_ram, spb + 0x0Au, 2, 10u);  /* Revision */
-        ram_be_store32(spb + 0x0Cu, ARCS_RB_VA);  /* RestartBlock */
-        ram_be_store32(spb + 0x10u, ARCS_DB_VA);  /* DebugBlock */
-        ram_be_store32(spb + 0x1Cu, 37u * 4u);    /* FirmwareVectorLength */
-        ram_be_store32(spb + 0x20u, ARCS_FVT_VA); /* FirmwareVector */
-        ram_be_store32(spb + 0x24u, 32u * 4u);    /* PrivateVectorLength */
-        ram_be_store32(spb + 0x28u, ARCS_PVT_VA); /* PrivateVector */
-
-        {
-            uint32 rb = ARCS_RB_VA - 0x88000000u;
-            memset(ip22_ram + rb, 0, 0x100u);
-            ram_be_store32(rb + 0x00u, 0x42545352u); /* Signature "RSTB" */
-            ram_be_store32(rb + 0x04u, 0x00000034u); /* Length */
-            be_store(ip22_ram, rb + 0x08u, 2, 1u);   /* Version */
-            be_store(ip22_ram, rb + 0x0Au, 2, 10u);  /* Revision */
-        }
-    }
-
-    /* Populate 37-entry FirmwareVector table */
-    for (i = 0; i < 40u; i++)
-        ram_be_store32((ARCS_FVT_VA - 0x88000000u) + i * 4u, ARCS_TRAMP_BASE + i * 16u);
-
-    /* Populate 32-entry PrivateVector table */
-    for (i = 0; i < 32u; i++)
-        ram_be_store32((ARCS_PVT_VA - 0x88000000u) + i * 4u, ARCS_TRAMP_BASE + (40u + i) * 16u);
-
-    /* Populate SystemId at ARCS_SYSID_VA */
-    {
-        uint32 sid = ARCS_SYSID_VA - 0x88000000u;
-        memcpy(ip22_ram + sid, "SGI     IP22    ", 16);
-    }
-
-    /* Populate Component Tree: System -> CPU -> ICache -> DCache -> SCache */
-    {
-        uint32 sys = ARCS_COMP_VA - 0x88000000u;
-        uint32 cpu = sys + 0x40u;
-        uint32 ic  = sys + 0x80u;
-        uint32 dc  = sys + 0xC0u;
-        uint32 sc  = sys + 0x100u;
-        size_t slen = strlen(m->arcs_sysid) + 1u;
-        memcpy(ip22_ram + str_off, m->arcs_sysid, slen);
-        /* SystemClass = 0 */
-        ram_be_store32(sys + 0x00u, 0u);
-        ram_be_store32(sys + 0x04u, 0u);
-        ram_be_store32(sys + 0x1Cu, (uint32)slen);
-        ram_be_store32(sys + 0x20u, ARCS_STRINGS_VA);
-        /* CPU: ProcessorClass = 1, CentralProcessor = 1 */
-        ram_be_store32(cpu + 0x00u, 1u);
-        ram_be_store32(cpu + 0x04u, 1u);
-        {
-            const char *cpu_id = "MIPS-R4400";
-            size_t clen = strlen(cpu_id) + 1u;
-            uint32 coff = str_off + (uint32)slen;
-            memcpy(ip22_ram + coff, cpu_id, clen);
-            ram_be_store32(cpu + 0x1Cu, (uint32)clen);
-            ram_be_store32(cpu + 0x20u, ARCS_STRINGS_VA + (uint32)slen);
-            slen += clen;
-        }
-        /* ICache: CacheClass = 2, PrimaryICache = 3, Key = 0x00010502 (16KB, 32B line) */
-        ram_be_store32(ic + 0x00u, 2u);
-        ram_be_store32(ic + 0x04u, 3u);
-        ram_be_store32(ic + 0x10u, 0x00010502u);
-        /* DCache: CacheClass = 2, PrimaryDCache = 4, Key = 0x00010502 (16KB, 32B line) */
-        ram_be_store32(dc + 0x00u, 2u);
-        ram_be_store32(dc + 0x04u, 4u);
-        ram_be_store32(dc + 0x10u, 0x00010502u);
-        /* SCache: CacheClass = 2, SecondaryCache = 7, Key = 0x00010508 (1MB, 32B line) */
-        ram_be_store32(sc + 0x00u, 2u);
-        ram_be_store32(sc + 0x04u, 7u);
-        ram_be_store32(sc + 0x10u, 0x00010508u);
-        if (!(ng1_dev.flags & DEV_DIS)) {
-            uint32 ng1c = sys + 0x140u;
-            uint32 monc = sys + 0x180u;
-            const char *ng1_id = "SGI-NG1";
-            size_t nlen = strlen(ng1_id) + 1u;
-            memcpy(ip22_ram + str_off + (uint32)slen, ng1_id, nlen);
-            ram_be_store32(ng1c + 0x00u, 4u);  /* ControllerClass */
-            ram_be_store32(ng1c + 0x04u, 19u); /* DisplayController */
-            ram_be_store32(ng1c + 0x08u, 0x06u); /* Output | ConsoleOut */
-            ram_be_store32(ng1c + 0x0Cu, 1u);
-            ram_be_store32(ng1c + 0x1Cu, (uint32)nlen);
-            ram_be_store32(ng1c + 0x20u, ARCS_STRINGS_VA + (uint32)slen);
-            ram_be_store32(monc + 0x00u, 5u);  /* PeripheralClass */
-            ram_be_store32(monc + 0x04u, 29u); /* MonitorPeripheral */
-            ram_be_store32(monc + 0x08u, 0x06u);
-        }
-    }
-
-    /* Populate SGI ARCS MemoryDescriptors (7=FirmwarePermanent, 3=FreeMemory) */
-    {
-        uint32 md = ARCS_MEMDESC_VA - 0x88000000u;
-        ram_be_store32(md + 0x00u, 7u); /* FirmwarePermanent */
-        ram_be_store32(md + 0x04u, 0x08000u);
-        ram_be_store32(md + 0x08u, 0x00004u); /* 16 KB */
-
-        ram_be_store32(md + 0x10u, 3u); /* FreeMemory */
-        ram_be_store32(md + 0x14u, 0x08004u);
-        ram_be_store32(md + 0x18u, (uint32)((ip22_ram_size >> 12) - 4u));
+        size_t slen = strlen(m->arcs_sysid);
+        if (slen > 47u) slen = 47u;
+        memcpy(ip22_ram + cfg + 0x08u, m->arcs_sysid, slen);
+        ip22_ram[cfg + 0x08u + slen] = '\0';
     }
 }
 
@@ -1447,36 +1343,8 @@ static void arcs_handle_fv_call(uint32 vec_idx)
     case 8: /* ReturnFromMain */
         c->halted = TRUE;
         break;
-    case 9: /* GetPeer */
-        if (a0 == ARCS_COMP_VA + 0x40u && !(ng1_dev.flags & DEV_DIS)) ret = ARCS_COMP_VA + 0x140u; /* CPU -> NG1 */
-        else if (a0 == ARCS_COMP_VA + 0x80u) ret = ARCS_COMP_VA + 0xC0u;      /* ICache -> DCache */
-        else if (a0 == ARCS_COMP_VA + 0xC0u) ret = ARCS_COMP_VA + 0x100u; /* DCache -> SCache */
-        else ret = 0;
-        break;
-    case 10: /* GetChild */
-        if (a0 == 0) ret = ARCS_COMP_VA;
-        else if (a0 == ARCS_COMP_VA) ret = ARCS_COMP_VA + 0x40u;        /* System -> CPU */
-        else if (a0 == ARCS_COMP_VA + 0x40u) ret = ARCS_COMP_VA + 0x80u;/* CPU -> ICache */
-        else if (a0 == ARCS_COMP_VA + 0x140u && !(ng1_dev.flags & DEV_DIS)) ret = ARCS_COMP_VA + 0x180u; /* NG1 -> Monitor */
-        else ret = 0;
-        break;
-    case 11: /* GetParent */
-        if (a0 == ARCS_COMP_VA + 0x40u || a0 == ARCS_COMP_VA + 0x140u) ret = ARCS_COMP_VA;
-        else if (a0 == ARCS_COMP_VA + 0x180u) ret = ARCS_COMP_VA + 0x140u;
-        else if (a0 >= ARCS_COMP_VA + 0x80u && a0 <= ARCS_COMP_VA + 0x100u) ret = ARCS_COMP_VA + 0x40u;
-        else ret = 0;
-        break;
-    case 17: /* GetSystemId */
-        ret = ARCS_SYSID_VA;
-        break;
-    case 18: /* GetMemoryDescriptor */
-        if (a0 == 0)
-            ret = ARCS_MEMDESC_VA;
-        else if (a0 == ARCS_MEMDESC_VA)
-            ret = ARCS_MEMDESC_VA + 0x10u;
-        else
-            ret = 0;
-        break;
+    /* FV 9 (GetPeer), 10 (GetChild), 11 (GetParent), 17 (GetSystemId), and
+       18 (GetMemoryDescriptor) are handled directly in ip22_arcs.S. */
     case 21: /* GetRelativeTime */
         ret = (sim_os_msec() - imc_rpss_t0) / 1000u;
         break;
@@ -1635,9 +1503,7 @@ static void arcs_handle_fv_call(uint32 vec_idx)
         }
         break;
     }
-    case 26: /* GetReadStatus */
-        ret = (a0 == 0) ? ((mips_scc_read(0, 9u) & 0x01u) ? ARCS_ESUCCESS : ARCS_EAGAIN) : ARCS_ESUCCESS;
-        break;
+    /* FV 26 (GetReadStatus) is handled directly in ip22_arcs.S. */
     case 27: /* Write */
     {
         uint32 i;

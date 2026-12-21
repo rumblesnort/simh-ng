@@ -151,72 +151,14 @@ static void ram_be_store32(uint32 ram_off, uint32 val)
 
 static void news5000_build_tables(void)
 {
-    /* APbus ROM Device Table at PA 0x1FC20000 (KSEG1 0xBFC20000) */
-    memset(news5000_rom + 0x20000u, 0, 0x1000u);
-
-    /* _sip at 0xBFC20000 */
-    rom_be_store32(0x20004u, 0xBFC20500u); /* apcall vector */
-    rom_be_store32(0x20014u, 0xBFC20100u); /* apdev_head */
+    /* Static APbus ROM Device Table (_sip, apdev[0..4], apctl[0..4], strings,
+       and apcall_stub) now lives in MIPS/news/firmware/news5000_rom.S at
+       0xBFC20000. Only patch the dynamic host RAM size field in _sip+0x28. */
     rom_be_store32(0x20028u, (uint32)news5000_ram_size);
 
-    /* Minimal apcall return stub at 0xBFC20500 */
-    rom_be_store32(0x20500u, 0x03E00008u); /* jr $ra */
-    rom_be_store32(0x20504u, 0x00001021u); /* addu $v0, $zero, $zero */
-
-    /* Strings */
-    memcpy(news5000_rom + 0x20400u, "esccf", 6);
-    memcpy(news5000_rom + 0x20410u, "clock", 6);
-    memcpy(news5000_rom + 0x20420u, "scsi(0,0,0)", 12);
-    memcpy(news5000_rom + 0x20430u, "dmac3", 6);
-    memcpy(news5000_rom + 0x20440u, "spifi", 6);
-    memcpy(news5000_rom + 0x20450u, "sonic", 6);
-
-    /* apdev[0]: esccf -> apctl[0] (0xBE900000) */
-    rom_be_store32(0x20100u, 0xBFC20400u);
-    rom_be_store32(0x20154u, 0xBFC20180u);
-    rom_be_store32(0x20158u, 0xBFC20200u);
-    rom_be_store32(0x20180u + 0x00u, 0u);
-    rom_be_store32(0x20180u + 0x14u, 0xBE900000u);
-    rom_be_store32(0x20180u + 0x24u, 0u);
-    rom_be_store32(0x20180u + 0x68u, 0u);
-
-    /* apdev[1]: clock -> apctl[1] (0xBF201FE0) */
-    rom_be_store32(0x20200u, 0xBFC20410u);
-    rom_be_store32(0x20254u, 0xBFC20280u);
-    rom_be_store32(0x20258u, 0xBFC20300u);
-    rom_be_store32(0x20280u + 0x00u, 0u);
-    rom_be_store32(0x20280u + 0x14u, 0xBF201FE0u);
-    rom_be_store32(0x20280u + 0x24u, 0u);
-    rom_be_store32(0x20280u + 0x68u, 0u);
-
-    /* apdev[2]: dmac3 -> apctl[2] (0xBE400000) */
-    rom_be_store32(0x20300u, 0xBFC20430u);
-    rom_be_store32(0x20354u, 0xBFC20380u);
-    rom_be_store32(0x20358u, 0xBFC20600u);
-    rom_be_store32(0x20380u + 0x00u, 0u);
-    rom_be_store32(0x20380u + 0x14u, 0xBE400000u);
-    rom_be_store32(0x20380u + 0x24u, 0u);
-    rom_be_store32(0x20380u + 0x68u, 0u);
-
-    /* apdev[3]: spifi -> apctl[3] (0xBE800000) */
-    rom_be_store32(0x20600u, 0xBFC20440u);
-    rom_be_store32(0x20654u, 0xBFC20680u);
-    rom_be_store32(0x20658u, 0xBFC20700u);
-    rom_be_store32(0x20680u + 0x00u, 0u);
-    rom_be_store32(0x20680u + 0x14u, 0xBE800000u);
-    rom_be_store32(0x20680u + 0x24u, 0u);
-    rom_be_store32(0x20680u + 0x68u, 0u);
-
-    /* apdev[4]: sonic -> apctl[4] (0xBE000000) */
-    rom_be_store32(0x20700u, 0xBFC20450u);
-    rom_be_store32(0x20754u, 0xBFC20780u);
-    rom_be_store32(0x20758u, 0u);
-    rom_be_store32(0x20780u + 0x00u, 0u);
-    rom_be_store32(0x20780u + 0x14u, 0xBE000000u);
-    rom_be_store32(0x20780u + 0x24u, 0u);
-    rom_be_store32(0x20780u + 0x68u, 0u);
-
-    /* NetBSD/newsmips bootinfo at PA 0x00000200 */
+    /* NetBSD/newsmips bootinfo at PA 0x00000200.
+       Kept in C because direct kernel boots ("LOAD <elf>; GO") jump straight
+       to the ELF entry point and bypass reset_entry in news5000_rom.S. */
     ram_be_store32(0x200u, 12u);         /* BTINFO_MAGIC len */
     ram_be_store32(0x204u, 1u);          /* BTINFO_MAGIC */
     ram_be_store32(0x208u, 0xB007BABEu);

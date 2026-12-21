@@ -303,3 +303,99 @@ str_prompt:  .asciiz "NEWS> "
 str_unknown: .asciiz "?Unknown command\n"
 cmd_halt:    .asciiz "halt"
 cmd_go:      .asciiz "go "
+
+# ======================================================================
+# APbus ROM Device Table (PA 0x1FC20000 / KSEG1 0xBFC20000)
+# Moved from C news5000_build_tables() in MIPS/news/news5000_io.c.
+# Reference: NetBSD/newsmips apbus.h / apdev layout.
+# ======================================================================
+
+.org 0xBFC20000
+_sip:
+    .word   0x00000000          # +0x00
+    .word   0xBFC20500          # +0x04: apcall vector
+    .word   0x00000000          # +0x08
+    .word   0x00000000          # +0x0C
+    .word   0x00000000          # +0x10
+    .word   0xBFC20100          # +0x14: apdev_head
+    .word   0x00000000          # +0x18
+    .word   0x00000000          # +0x1C
+    .word   0x00000000          # +0x20
+    .word   0x00000000          # +0x24
+    .word   0x04000000          # +0x28: default memsize (64MB, patched by C for host SET CPU)
+
+# apdev[0]: esccf -> apctl[0] (0xBE900000)
+.org 0xBFC20100
+    .word   0xBFC20400          # +0x00: name -> "esccf"
+.org 0xBFC20154
+    .word   0xBFC20180          # +0x54: ctl
+    .word   0xBFC20200          # +0x58: next
+.org 0xBFC20180
+    .word   0x00000000          # +0x00
+.org 0xBFC20194
+    .word   0xBE900000          # +0x14: base address
+
+# apdev[1]: clock -> apctl[1] (0xBF201FE0)
+.org 0xBFC20200
+    .word   0xBFC20410          # +0x00: name -> "clock"
+.org 0xBFC20254
+    .word   0xBFC20280          # +0x54: ctl
+    .word   0xBFC20300          # +0x58: next
+.org 0xBFC20280
+    .word   0x00000000          # +0x00
+.org 0xBFC20294
+    .word   0xBF201FE0          # +0x14: base address
+
+# apdev[2]: dmac3 -> apctl[2] (0xBE400000)
+.org 0xBFC20300
+    .word   0xBFC20430          # +0x00: name -> "dmac3"
+.org 0xBFC20354
+    .word   0xBFC20380          # +0x54: ctl
+    .word   0xBFC20600          # +0x58: next
+.org 0xBFC20380
+    .word   0x00000000          # +0x00
+.org 0xBFC20394
+    .word   0xBE400000          # +0x14: base address
+
+# APbus device name strings
+.org 0xBFC20400
+    .asciiz "esccf"
+.org 0xBFC20410
+    .asciiz "clock"
+.org 0xBFC20420
+    .asciiz "scsi(0,0,0)"
+.org 0xBFC20430
+    .asciiz "dmac3"
+.org 0xBFC20440
+    .asciiz "spifi"
+.org 0xBFC20450
+    .asciiz "sonic"
+
+# Minimal apcall return stub at 0xBFC20500
+.org 0xBFC20500
+apcall_stub:
+    jr      $ra
+    addu    $v0, $zero, $zero
+
+# apdev[3]: spifi -> apctl[3] (0xBE800000)
+.org 0xBFC20600
+    .word   0xBFC20440          # +0x00: name -> "spifi"
+.org 0xBFC20654
+    .word   0xBFC20680          # +0x54: ctl
+    .word   0xBFC20700          # +0x58: next
+.org 0xBFC20680
+    .word   0x00000000          # +0x00
+.org 0xBFC20694
+    .word   0xBE800000          # +0x14: base address
+
+# apdev[4]: sonic -> apctl[4] (0xBE000000)
+.org 0xBFC20700
+    .word   0xBFC20450          # +0x00: name -> "sonic"
+.org 0xBFC20754
+    .word   0xBFC20780          # +0x54: ctl
+    .word   0x00000000          # +0x58: next (end of list)
+.org 0xBFC20780
+    .word   0x00000000          # +0x00
+.org 0xBFC20794
+    .word   0xBE000000          # +0x14: base address
+
