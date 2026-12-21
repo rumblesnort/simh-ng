@@ -92,14 +92,24 @@ static t_stat rom_attach(UNIT *uptr, CONST char *cptr)
 
 static t_stat rom_reset(DEVICE *dptr)
 {
+    t_stat st = SCPE_OK;
     (void)dptr;
     if (rom_unit.flags & UNIT_ATT)
-        return rom_load_file(rom_unit.filename);
-    if (rom_load_file("sparc/ultra5/firmware/build/ultra5_prom.bin") == SCPE_OK)
-        return SCPE_OK;
-    if (rom_load_file("firmware/build/ultra5_prom.bin") == SCPE_OK)
-        return SCPE_OK;
-    return SCPE_OK;
+        st = rom_load_file(rom_unit.filename);
+    else if (rom_load_file("sparc/ultra5/firmware/build/ultra5_prom.bin") == SCPE_OK)
+        st = SCPE_OK;
+    else if (rom_load_file("firmware/build/ultra5_prom.bin") == SCPE_OK)
+        st = SCPE_OK;
+#if SPARC_MACH_BUS == SPARC_BUS_SABRE
+    /* Enable native SPARC v9 assembler Sabre device tree (offset 0x2020) */
+    if (st == SCPE_OK) {
+        prom_buf[0x2020] = 0;
+        prom_buf[0x2021] = 0;
+        prom_buf[0x2022] = 0;
+        prom_buf[0x2023] = 1;
+    }
+#endif
+    return st;
 }
 
 /* ==================== Sabre PBM, IOMMU & Interrupts ==================== */
@@ -109,6 +119,7 @@ static struct {
     t_uint64 pbm_afsr;
     t_uint64 pbm_afar;
     t_uint64 pbm_diag;
+    t_uint64 pbm_tas;   /* PCI Target Address Space (UltraSPARC-IIi PBM +0x2028) */
     t_uint64 stc_ctrl[2];
     t_uint64 iommu_ctrl;
     t_uint64 tsb_base;
@@ -142,6 +153,14 @@ static void init_pci_cfg(void)
         c[0x00] = 0x8E; c[0x01] = 0x10; c[0x02] = 0x00; c[0x03] = 0x50;
         c[0x04] = 0x07; c[0x0A] = 0x04; c[0x0B] = 0x06; c[0x0E] = 0x01;
         c[0x18] = 0; c[0x19] = 1; c[0x1A] = 1;
+        /*
+         * Sun APB (Simba) non-standard PCI window map registers (0xDE I/O map,
+         * 2 MB/bit; 0xDF Mem map, 512 MB/bit). Enable bit 0 (0x000000..0x1FFFFF)
+         * for IDE/BusMaster I/O and bit 7 (0xE0000000..0xFFFFFFFF) for m64/ebus/hme.
+         * Without these, FreeBSD 12 sparc64 apb(4) rejects every bus 1 BAR/range.
+         */
+        c[0xDE] = 0x01;
+        c[0xDF] = 0x80;
     }
     /* 1:1.0 EBus2 / PCIO (108e:1000) */
     {
@@ -238,9 +257,22 @@ static void init_pci_cfg(void)
 
 static t_stat sabre_reset(DEVICE *dptr)
 {
+    uint32 i;
     (void)dptr;
     memset(&sabre, 0, sizeof(sabre));
     sabre.ign = 0x1Fu;
+    /*
+     * PCI Target Address Space: one bit per 512 MB PCI window claimed as DVMA
+     * target. Preset to match our OFW /pci "virtual-dma" (0xC0000000, 1 GB ->
+     * bit 6), as OBP does on real Ultra 5/10.
+     * OS QUIRK (FreeBSD 12 sparc64 psycho_attach): Sabre mode panics
+     * "Hummingbird/Sabre TAS not initialized" if this reads back as 0, and
+     * derives its DVMA base from the lowest set bit.
+     */
+    sabre.pbm_tas = 1ULL << (0xC0000000ULL >> 29);
+    /* Pre-populate Sabre IMAP IGN|INO fields as OBP does so NetBSD psycho_intr_map finds every vector */
+    for (i = 0; i < 64u; i++)
+        sabre.imr[i] = ((t_uint64)sabre.ign << 6) | (t_uint64)i;
     init_pci_cfg();
     return SCPE_OK;
 }
@@ -581,7 +613,7 @@ static uint8 se_read(uint32 off)
         }
     }
     if (se_trace_cnt < 400u) {
-        const char *env = getenv("SPARC_IO_TRACE");
+        const char *env = getenv("SPARC_SE_TRACE");
         if (env && env[0] && env[0] != '0') {
             se_trace_cnt++;
             fprintf(stderr, "[IO] SE R off=0x%02x -> 0x%02x\n", off, res);
@@ -594,8 +626,8 @@ static void se_write(uint32 off, uint8 val)
 {
     int ch = (off >= 0x40u) ? 1 : 0;
     uint32 reg = off & 0x3Fu;
-    if (se_trace_cnt < 400u && reg >= 0x20u) {
-        const char *env = getenv("SPARC_IO_TRACE");
+    if (se_trace_cnt < 400u) {
+        const char *env = getenv("SPARC_SE_TRACE");
         if (env && env[0] && env[0] != '0') {
             se_trace_cnt++;
             fprintf(stderr, "[IO] SE W off=0x%02x val=0x%02x\n", off, val);
@@ -624,6 +656,12 @@ static void se_write(uint32 off, uint8 val)
             se_isr1[ch] |= 0x21u; /* ALLS | XPR */
         if (val & 0x01u) /* XRES */
             se_isr1[ch] |= 0x01u; /* XPR */
+        se_update_irq();
+        break;
+    case 0x35: /* TIC: Transmit Immediate Character (used by NetBSD sabtty_cnputc) */
+        if (ch == 0)
+            sim_putchar(val);
+        se_isr1[ch] |= 0x20u; /* ALLS */
         se_update_irq();
         break;
     case 0x3A: se_imr0[ch] = val; se_update_irq(); break; /* IMR0 */
@@ -775,7 +813,15 @@ static t_stat ide_reset(DEVICE *dptr)
     u5_atapi_trace_cnt = 0;
     memset(&ide_ch, 0, sizeof(ide_ch));
     ide_ch.status[0] = 0x50;
-    ide_ch.status[1] = 0x00;
+    /*
+     * Idle ATAPI devices report DRDY|DSC (0x50) when probed long after power-on;
+     * only the post-SRST/DEVICE RESET status is 0x00 (ATA/ATAPI-4 9.1, kept below
+     * in the SRST paths). OS QUIRK (NetBSD 11 sparc64 pciide): wdcprobe1() treats
+     * a status of exactly 0x00 as "no drive" (WDC_CAPABILITY_ZERO_ABSENT), so
+     * reporting 0x00 at kernel probe time hides cd0 and leaves NetBSD with no
+     * root device.
+     */
+    ide_ch.status[1] = 0x50;
     ide_ch.nsect[1] = 0x01;
     ide_ch.lba0[1] = 0x01;
     ide_ch.lba1[1] = 0x14;
@@ -1348,23 +1394,35 @@ static uint32 ide_io_read(int ch, uint32 reg, uint32 size)
     }
     {
         int unit = ch * 2 + ((ide_ch.dev[ch] >> 4) & 1);
-        if (reg >= 1u && reg <= 6u && !ultra5_ide_is_attached(unit))
-            return 0x00u;
-        switch (reg) {
-        case 1: return ide_ch.error[ch];
-        case 2: return ide_ch.nsect[ch];
-        case 3: return ide_ch.lba0[ch];
-        case 4: return ide_ch.lba1[ch];
-        case 5: return ide_ch.lba2[ch];
-        case 6: return ide_ch.dev[ch];
-        case 7: {
-            if (!ultra5_ide_is_attached(unit))
-                return 0x7Fu;
-            ultra5_set_irq(U5_INO_IDE, FALSE);
-            return ide_ch.status[ch];
+        const char *it = getenv("SPARC_IDE_TRACE");
+        uint32 res = 0;
+        if (reg >= 1u && reg <= 6u && !ultra5_ide_is_attached(unit)) {
+            res = 0x00u;
+        } else {
+            switch (reg) {
+            case 1: res = ide_ch.error[ch]; break;
+            case 2: res = ide_ch.nsect[ch]; break;
+            case 3: res = ide_ch.lba0[ch]; break;
+            case 4: res = ide_ch.lba1[ch]; break;
+            case 5: res = ide_ch.lba2[ch]; break;
+            case 6: res = ide_ch.dev[ch]; break;
+            case 7:
+                if (!ultra5_ide_is_attached(unit))
+                    res = 0xFFu;
+                else {
+                    ultra5_set_irq(U5_INO_IDE, FALSE);
+                    res = ide_ch.status[ch];
+                }
+                break;
+            default: res = 0; break;
+            }
         }
-        default: return 0;
+        if (it && it[0] && it[0] != '0' && ch == 1 && u5_atapi_trace_cnt < 120u) {
+            u5_atapi_trace_cnt++;
+            fprintf(stderr, "[IDE1] R reg=%u -> 0x%02x (att=%d dev=0x%02x)\n",
+                    reg, res, ultra5_ide_is_attached(unit), ide_ch.dev[ch]);
         }
+        return res;
     }
 }
 
@@ -1398,6 +1456,13 @@ static void ide_io_write(int ch, uint32 reg, uint32 size, uint32 val)
         }
         return;
     }
+    if (ch == 1 && u5_atapi_trace_cnt < 120u) {
+        const char *it = getenv("SPARC_IDE_TRACE");
+        if (it && it[0] && it[0] != '0') {
+            u5_atapi_trace_cnt++;
+            fprintf(stderr, "[IDE1] W reg=%u val=0x%02x\n", reg, (uint8)val);
+        }
+    }
     switch (reg) {
     case 1: ide_ch.feat[ch] = (uint8)val; break;
     case 2: ide_ch.nsect[ch] = (uint8)val; break;
@@ -1405,7 +1470,9 @@ static void ide_io_write(int ch, uint32 reg, uint32 size, uint32 val)
     case 4: ide_ch.lba1[ch] = (uint8)val; break;
     case 5: ide_ch.lba2[ch] = (uint8)val; break;
     case 6: ide_ch.dev[ch] = (uint8)val; break;
-    case 7: ide_exec_cmd(ch, (uint8)val); break;
+    case 7:
+        ide_exec_cmd(ch, (uint8)val);
+        break;
     default: break;
     }
 }
@@ -1451,6 +1518,7 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
         else if (off == 0x2010) *val = sabre.pbm_afsr;
         else if (off == 0x2018) *val = sabre.pbm_afar;
         else if (off == 0x2020) *val = sabre.pbm_diag;
+        else if (off == 0x2028) *val = sabre.pbm_tas;
         else if (off == 0x2800) *val = sabre.stc_ctrl[0];
         else if (off == 0x4800) *val = sabre.stc_ctrl[1];
         else *val = 0;
@@ -1494,12 +1562,12 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
         if (port >= 0x1F0 && port <= 0x1F7) { res = ide_io_read(0, port - 0x1F0, size); }
         else if (port == 0x3F6) {
             int unit = (ide_ch.dev[0] >> 4) & 1;
-            res = ultra5_ide_is_attached(unit) ? ide_ch.status[0] : 0x7Fu;
+            res = ultra5_ide_is_attached(unit) ? ide_ch.status[0] : 0xFFu;
         }
         else if (port >= 0x170 && port <= 0x177) { res = ide_io_read(1, port - 0x170, size); }
         else if (port == 0x376) {
             int unit = 2 + ((ide_ch.dev[1] >> 4) & 1);
-            res = ultra5_ide_is_attached(unit) ? ide_ch.status[1] : 0x7Fu;
+            res = ultra5_ide_is_attached(unit) ? ide_ch.status[1] : 0xFFu;
         }
         else if (port >= 0xC000 && port <= 0xC00F) {
             int ch = (port >= 0xC008) ? 1 : 0;
@@ -1634,6 +1702,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
         else if (off == 0x2010) sabre.pbm_afsr &= ~val;
         else if (off == 0x2018) sabre.pbm_afar = val;
         else if (off == 0x2020) sabre.pbm_diag = val;
+        else if (off == 0x2028) sabre.pbm_tas = val;
         else if (off == 0x2800) sabre.stc_ctrl[0] = val;
         else if (off == 0x4800) sabre.stc_ctrl[1] = val;
         else if (off == 0x2808 || off == 0x4808) { /* STC page flush */ }

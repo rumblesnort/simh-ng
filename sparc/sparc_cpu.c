@@ -95,6 +95,7 @@ MTAB cpu_mod[] = {
     { MTAB_XTD | MTAB_VDV, 128u * 1024u * 1024u, NULL, "128M", &cpu_set_size },
     { MTAB_XTD | MTAB_VDV, 256u * 1024u * 1024u, NULL, "256M", &cpu_set_size },
     { MTAB_XTD | MTAB_VDV, 512u * 1024u * 1024u, NULL, "512M", &cpu_set_size },
+    { MTAB_XTD | MTAB_VDV, 1024u * 1024u * 1024u, NULL, "1024M", &cpu_set_size },
     { 0 }
 };
 
@@ -274,14 +275,30 @@ void sparc_trap(SPARC_CPU *cpu, uint32 tt)
         }
     }
 
+    {
+        const char *ttr = getenv("SPARC_TRAP_TRACE");
+        static uint32 trap_trace_cnt = 0;
+        if (ttr && ttr[0] && ttr[0] != '0' && cpu->tba != 0xF0000000ULL && trap_trace_cnt < 25u) {
+            trap_trace_cnt++;
+            fprintf(stderr, "[TRAP] tl=%u tt=0x%x pc=0x%llx npc=0x%llx sp=0x%llx o7=0x%llx sfar=0x%llx\n",
+                    cpu->tl, tt, (unsigned long long)cpu->pc, (unsigned long long)cpu->npc,
+                    (unsigned long long)sparc_get_reg(cpu, 14),
+                    (unsigned long long)sparc_get_reg(cpu, 15),
+                    (unsigned long long)cpu->dmmu.sfar);
+        }
+    }
+
     if (cpu->tl >= SPARC_MAXTL) {
         /* RED_state */
         {
             uint32 bad_insn = 0;
             sparc_ifetch_fast(cpu, cpu->tpc[1], &bad_insn);
-            fprintf(stderr, "[SPARC] RED_state: PC=0x%016llx NPC=0x%016llx new_tt=0x%x (tpc1=0x%llx insn=0x%08x tt1=0x%x sfar=0x%llx)\n",
+            fprintf(stderr, "[SPARC] RED_state: PC=0x%016llx NPC=0x%016llx new_tt=0x%x (tpc1=0x%llx insn=0x%08x tt1=0x%x sfar=0x%llx o7=0x%llx i7=0x%llx sp=0x%llx)\n",
                     (unsigned long long)cpu->pc, (unsigned long long)cpu->npc, tt,
-                    (unsigned long long)cpu->tpc[1], bad_insn, cpu->tt[1], (unsigned long long)cpu->dmmu.sfar);
+                    (unsigned long long)cpu->tpc[1], bad_insn, cpu->tt[1], (unsigned long long)cpu->dmmu.sfar,
+                    (unsigned long long)sparc_get_reg(cpu, 15),
+                    (unsigned long long)sparc_get_reg(cpu, 31),
+                    (unsigned long long)sparc_get_reg(cpu, 14));
         }
         cpu->pstate |= PSTATE_RED | PSTATE_PRIV;
         cpu->pstate &= ~(PSTATE_IE | PSTATE_AM);
@@ -974,6 +991,32 @@ static void exec_format3_mem(SPARC_CPU *cpu, uint32 insn)
         if (sparc_asi_load(cpu, addr, asi, 2, &val)) sparc_set_reg(cpu, rd, (uint16)val);
         break;
     case 0x03: case 0x13: /* LDD / LDDA */
+        if (op3 == 0x13 && (asi == ASI_NUCLEUS_QUAD_LDD || asi == ASI_NUCLEUS_QUAD_LDD_L ||
+                            asi == ASI_QUAD_LDD_PHYS || asi == ASI_QUAD_LDD_PHYS_L)) {
+            /* UltraSPARC 128-bit atomic quad load (used by Solaris 10+ sun4u TSB miss handlers) [US2I] */
+            uint32 eff_asi = (asi == ASI_NUCLEUS_QUAD_LDD) ? ASI_N :
+                             (asi == ASI_NUCLEUS_QUAD_LDD_L) ? ASI_NL :
+                             (asi == ASI_QUAD_LDD_PHYS) ? ASI_PHYS_USE_EC : ASI_PHYS_USE_EC_L;
+            t_uint64 v0 = 0, v1 = 0;
+            if (!(cpu->pstate & PSTATE_PRIV)) {
+                sparc_trap(cpu, TT_PRIV_ACT);
+                break;
+            }
+            if ((rd & 1u) != 0u) {
+                sparc_trap(cpu, TT_ILL_INSN);
+                break;
+            }
+            if ((addr & 0xFULL) != 0ULL) {
+                sparc_trap(cpu, TT_MEM_ALIGN);
+                break;
+            }
+            if (sparc_asi_load(cpu, addr, eff_asi, 8, &v0) &&
+                sparc_asi_load(cpu, addr + 8ULL, eff_asi, 8, &v1)) {
+                sparc_set_reg(cpu, rd, v0);
+                sparc_set_reg(cpu, rd + 1u, v1);
+            }
+            break;
+        }
         if (sparc_asi_load(cpu, addr, asi, 8, &val)) {
             sparc_set_reg(cpu, rd & ~1u, val >> 32);
             sparc_set_reg(cpu, rd | 1u, (uint32)val);

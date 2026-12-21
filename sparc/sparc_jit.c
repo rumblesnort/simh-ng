@@ -84,7 +84,7 @@ typedef char sparc_utlb_sz_check[(sizeof(SPARC_UTLB_ENTRY) == 32) ? 1 : -1];
 #define A64_COND_GT 12u
 #define A64_COND_LE 13u
 
-#define JIT_BITMAP_PAGES (512u * 1024u / 8u) /* 512 MB / 8 KB = 65536 pages */
+#define JIT_BITMAP_PAGES (SPARC_MAXMEMSIZE / SPARC_PAGE_SIZE) /* 1024 MB / 8 KB = 131072 pages */
 #define JIT_BITMAP_WORDS (JIT_BITMAP_PAGES / 64u)
 
 typedef uint32 (*sparc_jit_fn)(SPARC_CPU *cpu);

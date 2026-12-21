@@ -51,7 +51,7 @@
 /* Configuration */
 #define SPARC_INITMEMSIZE   (256u * 1024u * 1024u)
 #define SPARC_MINMEMSIZE    (64u * 1024u * 1024u)
-#define SPARC_MAXMEMSIZE    (512u * 1024u * 1024u)
+#define SPARC_MAXMEMSIZE    (1024u * 1024u * 1024u)
 #define SPARC_NWINDOWS      8
 #define SPARC_MAXWIN        (SPARC_NWINDOWS - 1)
 #define SPARC_MAXTL         5
@@ -197,6 +197,10 @@
 #define ASI_AIUSL           0x19
 #define ASI_PHYS_USE_EC_L   0x1C
 #define ASI_PHYS_BYPASS_EC_E_L 0x1D
+#define ASI_NUCLEUS_QUAD_LDD   0x24
+#define ASI_NUCLEUS_QUAD_LDD_L 0x2C
+#define ASI_QUAD_LDD_PHYS      0x34
+#define ASI_QUAD_LDD_PHYS_L    0x3C
 #define ASI_LSU_CONTROL_REG 0x45
 #define ASI_DCACHE_DATA     0x46
 #define ASI_DCACHE_TAG      0x47

@@ -729,6 +729,11 @@ t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_u
     if (le && size > 1)
         val = bswap_val(val, size);
     if (!sparc_phys_write(pa, size, val)) {
+        const char *ttr = getenv("SPARC_TRAP_TRACE");
+        if (ttr && ttr[0] && ttr[0] != '0')
+            fprintf(stderr, "[DAEX-W] pc=0x%llx va=0x%llx asi=0x%x pa=0x%llx sz=%u val=0x%llx\n",
+                    (unsigned long long)cpu->pc, (unsigned long long)va, asi,
+                    (unsigned long long)pa, size, (unsigned long long)val);
         sparc_trap(cpu, TT_DAEX);
         return FALSE;
     }

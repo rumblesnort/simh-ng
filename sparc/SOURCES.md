@@ -54,6 +54,9 @@ All source files, definitions, Open Firmware PROM, assembler tooling, and tests 
 13. **`[Z8530]`, `[ALI1535]`, `[FAS366]` — Peripheral Data Sheets**
     - Zilog Z8530 ESCC (`zs` serial on Ultra 1/1E/2), ALi M1533/M5229 Southbridge & IDE (Blade 100/150), QLogic FAS366 / NCR 53C9X SCSI (Ultra 1/1E/2).
 
+14. **`[ECMA119]` & `[RRIP]` — _ECMA-119 / ISO-9660_ & _IEEE P1282 Rock Ridge Interchange Protocol (Rev. 1.12)_**
+    - Volume descriptors, directory records, and SUSP `NM` / `SL` / `CE` extensions for clean-room HSFS `boot_archive` loading in SPARC Newboot (`ultra5_prom.c`).
+
 ## Open-Source OS & Emulator Hardware Cross-References (Factual Register/Bitmask/Device-Tree Verification Only — No Code Copied)
 
 1. **`[NETBSD-SPARC64]` — NetBSD `sparc64` (BSD-2-Clause / BSD-3-Clause)**

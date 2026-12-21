@@ -9,7 +9,7 @@ PROM_BIN  := $(BUILD_DIR)/ultra5_prom.bin
 
 all: $(PROM_BIN)
 
-$(PROM_BIN): src/ultra5_prom.S tools/sparc_asm.py Makefile
+$(PROM_BIN): src/ultra5_prom.S src/ofw_cif.S src/ofw_tree.S tools/sparc_asm.py Makefile
 	@mkdir -p $(BUILD_DIR)
 	$(ASM) src/ultra5_prom.S -o $@ --base 0x1FFF0000000
 

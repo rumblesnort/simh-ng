@@ -33,8 +33,30 @@
 */
 
 #include "sparc_defs.h"
+#include <fenv.h>
 #include <math.h>
 #include <string.h>
+
+static SIM_INLINE int sparc_fpu_begin_round(const SPARC_CPU *cpu)
+{
+    uint32 rm = (uint32)((cpu->fsr >> FSR_RD_SHIFT) & 3u);
+    if (rm == 0u)
+        return 0;
+    /* SPARC v9 FSR.RD: 0=nearest, 1=toward-zero, 2=+inf, 3=-inf [SPARCV9 Table 9] */
+    switch (rm) {
+    case 1u: fesetround(FE_TOWARDZERO); break;
+    case 2u: fesetround(FE_UPWARD);     break;
+    case 3u: fesetround(FE_DOWNWARD);   break;
+    default: break;
+    }
+    return 1;
+}
+
+static SIM_INLINE void sparc_fpu_end_round(int changed)
+{
+    if (changed)
+        fesetround(FE_TONEAREST);
+}
 
 static SIM_INLINE float get_f32(const SPARC_CPU *cpu, uint32 r)
 {
@@ -115,25 +137,130 @@ void sparc_exec_fpop1(SPARC_CPU *cpu, uint32 insn)
     case 0x006: set_f64_bits(cpu, rd, get_f64_bits(cpu, rs2) ^ (1ULL << 63)); break; /* FNEGd */
     case 0x009: cpu->f[rd & 0x1Fu] = cpu->f[rs2 & 0x1Fu] & 0x7FFFFFFFu; cpu->fprs |= FPRS_DL; break; /* FABSs */
     case 0x00A: set_f64_bits(cpu, rd, get_f64_bits(cpu, rs2) & ~(1ULL << 63)); break; /* FABSd */
-    case 0x029: set_f32(cpu, rd, sqrtf(get_f32(cpu, rs2))); break; /* FSQRTs */
-    case 0x02A: set_f64(cpu, rd, sqrt(get_f64(cpu, rs2))); break; /* FSQRTd */
-    case 0x041: set_f32(cpu, rd, get_f32(cpu, rs1) + get_f32(cpu, rs2)); break; /* FADDs */
-    case 0x042: set_f64(cpu, rd, get_f64(cpu, rs1) + get_f64(cpu, rs2)); break; /* FADDd */
-    case 0x045: set_f32(cpu, rd, get_f32(cpu, rs1) - get_f32(cpu, rs2)); break; /* FSUBs */
-    case 0x046: set_f64(cpu, rd, get_f64(cpu, rs1) - get_f64(cpu, rs2)); break; /* FSUBd */
-    case 0x049: set_f32(cpu, rd, get_f32(cpu, rs1) * get_f32(cpu, rs2)); break; /* FMULs */
-    case 0x04A: set_f64(cpu, rd, get_f64(cpu, rs1) * get_f64(cpu, rs2)); break; /* FMULd */
-    case 0x04D: set_f32(cpu, rd, get_f32(cpu, rs1) / get_f32(cpu, rs2)); break; /* FDIVs */
-    case 0x04E: set_f64(cpu, rd, get_f64(cpu, rs1) / get_f64(cpu, rs2)); break; /* FDIVd */
-    case 0x069: set_f64(cpu, rd, (double)get_f32(cpu, rs1) * (double)get_f32(cpu, rs2)); break; /* FsMULd */
-    case 0x081: set_f64_bits(cpu, rd, (t_uint64)(t_int64)get_f32(cpu, rs2)); break; /* FsTOx */
-    case 0x082: set_f64_bits(cpu, rd, (t_uint64)(t_int64)get_f64(cpu, rs2)); break; /* FdTOx */
-    case 0x084: set_f32(cpu, rd, (float)(t_int64)get_f64_bits(cpu, rs2)); break; /* FxTOs */
-    case 0x088: set_f64(cpu, rd, (double)(t_int64)get_f64_bits(cpu, rs2)); break; /* FxTOd */
-    case 0x0C4: set_f32(cpu, rd, (float)(int32)cpu->f[rs2 & 0x1Fu]); break; /* FiTOs */
-    case 0x0C6: set_f32(cpu, rd, (float)get_f64(cpu, rs2)); break; /* FdTOs */
-    case 0x0C8: set_f64(cpu, rd, (double)(int32)cpu->f[rs2 & 0x1Fu]); break; /* FiTOd */
-    case 0x0C9: set_f64(cpu, rd, (double)get_f32(cpu, rs2)); break; /* FsTOd */
+    case 0x029: { /* FSQRTs */
+        int chg = sparc_fpu_begin_round(cpu);
+        volatile float b = get_f32(cpu, rs2);
+        volatile float r = sqrtf(b);
+        sparc_fpu_end_round(chg);
+        set_f32(cpu, rd, r);
+        break;
+    }
+    case 0x02A: { /* FSQRTd */
+        int chg = sparc_fpu_begin_round(cpu);
+        volatile double b = get_f64(cpu, rs2);
+        volatile double r = sqrt(b);
+        sparc_fpu_end_round(chg);
+        set_f64(cpu, rd, r);
+        break;
+    }
+    case 0x041: { /* FADDs */
+        int chg = sparc_fpu_begin_round(cpu);
+        volatile float a = get_f32(cpu, rs1), b = get_f32(cpu, rs2);
+        volatile float r = a + b;
+        sparc_fpu_end_round(chg);
+        set_f32(cpu, rd, r);
+        break;
+    }
+    case 0x042: { /* FADDd */
+        int chg = sparc_fpu_begin_round(cpu);
+        volatile double a = get_f64(cpu, rs1), b = get_f64(cpu, rs2);
+        volatile double r = a + b;
+        sparc_fpu_end_round(chg);
+        set_f64(cpu, rd, r);
+        break;
+    }
+    case 0x045: { /* FSUBs */
+        int chg = sparc_fpu_begin_round(cpu);
+        volatile float a = get_f32(cpu, rs1), b = get_f32(cpu, rs2);
+        volatile float r = a - b;
+        sparc_fpu_end_round(chg);
+        set_f32(cpu, rd, r);
+        break;
+    }
+    case 0x046: { /* FSUBd */
+        int chg = sparc_fpu_begin_round(cpu);
+        volatile double a = get_f64(cpu, rs1), b = get_f64(cpu, rs2);
+        volatile double r = a - b;
+        sparc_fpu_end_round(chg);
+        set_f64(cpu, rd, r);
+        break;
+    }
+    case 0x049: { /* FMULs */
+        int chg = sparc_fpu_begin_round(cpu);
+        volatile float a = get_f32(cpu, rs1), b = get_f32(cpu, rs2);
+        volatile float r = a * b;
+        sparc_fpu_end_round(chg);
+        set_f32(cpu, rd, r);
+        break;
+    }
+    case 0x04A: { /* FMULd */
+        int chg = sparc_fpu_begin_round(cpu);
+        volatile double a = get_f64(cpu, rs1), b = get_f64(cpu, rs2);
+        volatile double r = a * b;
+        sparc_fpu_end_round(chg);
+        set_f64(cpu, rd, r);
+        break;
+    }
+    case 0x04D: { /* FDIVs */
+        int chg = sparc_fpu_begin_round(cpu);
+        volatile float a = get_f32(cpu, rs1), b = get_f32(cpu, rs2);
+        volatile float r = a / b;
+        sparc_fpu_end_round(chg);
+        set_f32(cpu, rd, r);
+        break;
+    }
+    case 0x04E: { /* FDIVd */
+        int chg = sparc_fpu_begin_round(cpu);
+        volatile double a = get_f64(cpu, rs1), b = get_f64(cpu, rs2);
+        volatile double r = a / b;
+        sparc_fpu_end_round(chg);
+        set_f64(cpu, rd, r);
+        break;
+    }
+    case 0x069: { /* FsMULd */
+        int chg = sparc_fpu_begin_round(cpu);
+        volatile double a = (double)get_f32(cpu, rs1), b = (double)get_f32(cpu, rs2);
+        volatile double r = a * b;
+        sparc_fpu_end_round(chg);
+        set_f64(cpu, rd, r);
+        break;
+    }
+    case 0x081: set_f64_bits(cpu, rd, (t_uint64)(t_int64)get_f32(cpu, rs2)); break; /* FsTOx (always RZ) */
+    case 0x082: set_f64_bits(cpu, rd, (t_uint64)(t_int64)get_f64(cpu, rs2)); break; /* FdTOx (always RZ) */
+    case 0x084: { /* FxTOs */
+        int chg = sparc_fpu_begin_round(cpu);
+        volatile t_int64 iv = (t_int64)get_f64_bits(cpu, rs2);
+        volatile float r = (float)iv;
+        sparc_fpu_end_round(chg);
+        set_f32(cpu, rd, r);
+        break;
+    }
+    case 0x088: { /* FxTOd */
+        int chg = sparc_fpu_begin_round(cpu);
+        volatile t_int64 iv = (t_int64)get_f64_bits(cpu, rs2);
+        volatile double r = (double)iv;
+        sparc_fpu_end_round(chg);
+        set_f64(cpu, rd, r);
+        break;
+    }
+    case 0x0C4: { /* FiTOs */
+        int chg = sparc_fpu_begin_round(cpu);
+        volatile int32 iv = (int32)cpu->f[rs2 & 0x1Fu];
+        volatile float r = (float)iv;
+        sparc_fpu_end_round(chg);
+        set_f32(cpu, rd, r);
+        break;
+    }
+    case 0x0C6: { /* FdTOs */
+        int chg = sparc_fpu_begin_round(cpu);
+        volatile double dv = get_f64(cpu, rs2);
+        volatile float r = (float)dv;
+        sparc_fpu_end_round(chg);
+        set_f32(cpu, rd, r);
+        break;
+    }
+    case 0x0C8: set_f64(cpu, rd, (double)(int32)cpu->f[rs2 & 0x1Fu]); break; /* FiTOd (exact) */
+    case 0x0C9: set_f64(cpu, rd, (double)get_f32(cpu, rs2)); break; /* FsTOd (exact) */
     case 0x0D1: { int32 iv = (int32)get_f32(cpu, rs2); memcpy(&cpu->f[rd & 0x1Fu], &iv, 4); cpu->fprs |= FPRS_DL; break; } /* FsTOi */
     case 0x0D2: { int32 iv = (int32)get_f64(cpu, rs2); memcpy(&cpu->f[rd & 0x1Fu], &iv, 4); cpu->fprs |= FPRS_DL; break; } /* FdTOi */
     case 0x003: case 0x007: case 0x00B: case 0x02B:
@@ -320,12 +447,183 @@ void sparc_exec_vis(SPARC_CPU *cpu, uint32 insn)
         sparc_set_reg(cpu, rd, mask);
         break;
     }
+    case 0x031: case 0x033: case 0x035: { /* FMUL8x16, FMUL8x16AU, FMUL8x16AL [US2I Ch.13] */
+        uint32 a32 = cpu->f[rs1 & 0x1Fu];
+        t_uint64 b64 = (opf == 0x031) ? get_f64_bits(cpu, rs2) : 0ULL;
+        uint32 b32 = (opf != 0x031) ? cpu->f[rs2 & 0x1Fu] : 0u;
+        t_uint64 res = 0ULL;
+        int i;
+        for (i = 0; i < 4; i++) {
+            int32 u = (int32)((a32 >> (i * 8)) & 0xFFu);
+            int32 v = (opf == 0x031) ? (int32)(int16)(uint16)(b64 >> (i * 16)) :
+                      (opf == 0x033) ? (int32)(int16)(uint16)(b32 >> 16) :
+                                       (int32)(int16)(uint16)(b32 & 0xFFFFu);
+            int32 p = u * v + 0x80;
+            int32 q = (p >= 0) ? (p >> 8) : -(((-p) + 0xFF) >> 8);
+            res |= ((t_uint64)(uint16)(int16)q) << (i * 16);
+        }
+        set_f64_bits(cpu, rd, res);
+        break;
+    }
+    case 0x036: case 0x037: { /* FMUL8SUx16, FMUL8ULx16 [US2I Ch.13] */
+        t_uint64 a64 = get_f64_bits(cpu, rs1);
+        t_uint64 b64 = get_f64_bits(cpu, rs2);
+        t_uint64 res = 0ULL;
+        int i;
+        for (i = 0; i < 4; i++) {
+            uint16 aw = (uint16)(a64 >> (i * 16));
+            int32 v = (int32)(int16)(uint16)(b64 >> (i * 16));
+            int32 q;
+            if (opf == 0x036) {
+                int32 u = (int32)(int8)(uint8)(aw >> 8);
+                int32 p = u * v + 0x80;
+                q = (p >= 0) ? (p >> 8) : -(((-p) + 0xFF) >> 8);
+            } else {
+                int32 u = (int32)(aw & 0xFFu);
+                int32 p = u * v + 0x8000;
+                q = (p >= 0) ? (p >> 16) : -(((-p) + 0xFFFF) >> 16);
+            }
+            res |= ((t_uint64)(uint16)(int16)q) << (i * 16);
+        }
+        set_f64_bits(cpu, rd, res);
+        break;
+    }
+    case 0x038: case 0x039: { /* FMULD8SUx16, FMULD8ULx16 [US2I Ch.13] */
+        uint32 a32 = cpu->f[rs1 & 0x1Fu];
+        uint32 b32 = cpu->f[rs2 & 0x1Fu];
+        t_uint64 res = 0ULL;
+        int i;
+        for (i = 0; i < 2; i++) {
+            uint16 aw = (uint16)(a32 >> (i * 16));
+            int32 v = (int32)(int16)(uint16)(b32 >> (i * 16));
+            uint32 out32;
+            if (opf == 0x038) {
+                int32 u = (int32)(int8)(uint8)(aw >> 8);
+                out32 = (uint32)(u * v) << 8;
+            } else {
+                int32 u = (int32)(aw & 0xFFu);
+                out32 = (uint32)(u * v);
+            }
+            res |= ((t_uint64)out32) << (i * 32);
+        }
+        set_f64_bits(cpu, rd, res);
+        break;
+    }
+    case 0x03A: { /* FPACK32 [US2I Ch.13] */
+        t_uint64 a64 = get_f64_bits(cpu, rs1);
+        t_uint64 b64 = get_f64_bits(cpu, rs2);
+        uint32 sf = (uint32)((cpu->gsr >> 3) & 0x1Fu);
+        t_uint64 res = 0ULL;
+        int i;
+        for (i = 0; i < 2; i++) {
+            int32 v = (int32)(uint32)(a64 >> (i * 32));
+            t_int64 sv = ((t_int64)v << sf) >> 23;
+            uint32 byte_v = (sv < 0) ? 0u : (sv > 255) ? 255u : (uint32)sv;
+            uint32 lane_b = (uint32)(b64 >> (i * 32));
+            uint32 out32 = (lane_b << 8) | byte_v;
+            res |= ((t_uint64)out32) << (i * 32);
+        }
+        set_f64_bits(cpu, rd, res);
+        break;
+    }
+    case 0x03B: { /* FPACK16 [US2I Ch.13] */
+        t_uint64 b64 = get_f64_bits(cpu, rs2);
+        uint32 sf = (uint32)((cpu->gsr >> 3) & 0x1Fu);
+        uint32 res = 0u;
+        int i;
+        for (i = 0; i < 4; i++) {
+            int32 v = (int32)(int16)(uint16)(b64 >> (i * 16));
+            t_int64 sv = ((t_int64)v << sf) >> 7;
+            uint32 byte_v = (sv < 0) ? 0u : (sv > 255) ? 255u : (uint32)sv;
+            res |= byte_v << (i * 8);
+        }
+        cpu->f[rd & 0x1Fu] = res;
+        cpu->fprs |= FPRS_DL;
+        break;
+    }
+    case 0x03D: { /* FPACKFIX [US2I Ch.13] */
+        t_uint64 b64 = get_f64_bits(cpu, rs2);
+        uint32 sf = (uint32)((cpu->gsr >> 3) & 0x1Fu);
+        uint32 res = 0u;
+        int i;
+        for (i = 0; i < 2; i++) {
+            int32 v = (int32)(uint32)(b64 >> (i * 32));
+            t_int64 sv = ((t_int64)v << sf) >> 16;
+            int16 hw = (sv < -32768) ? -32768 : (sv > 32767) ? 32767 : (int16)sv;
+            res |= ((uint32)(uint16)hw) << (i * 16);
+        }
+        cpu->f[rd & 0x1Fu] = res;
+        cpu->fprs |= FPRS_DL;
+        break;
+    }
     case 0x048: { /* FALIGNDATA */
         uint32 off = (uint32)(cpu->gsr & 7u);
         t_uint64 hi = get_f64_bits(cpu, rs1);
         t_uint64 lo = get_f64_bits(cpu, rs2);
         t_uint64 res = (off == 0) ? hi : ((hi << (off * 8u)) | (lo >> ((8u - off) * 8u)));
         set_f64_bits(cpu, rd, res);
+        break;
+    }
+    case 0x04B: { /* FPMERGE [US2I Ch.13] */
+        uint32 a32 = cpu->f[rs1 & 0x1Fu];
+        uint32 b32 = cpu->f[rs2 & 0x1Fu];
+        t_uint64 res = 0ULL;
+        int i;
+        for (i = 0; i < 4; i++) {
+            t_uint64 ba = (a32 >> (i * 8)) & 0xFFu;
+            t_uint64 bb = (b32 >> (i * 8)) & 0xFFu;
+            res |= (bb << (i * 16)) | (ba << (i * 16 + 8));
+        }
+        set_f64_bits(cpu, rd, res);
+        break;
+    }
+    case 0x04D: { /* FEXPAND [US2I Ch.13] */
+        uint32 b32 = cpu->f[rs2 & 0x1Fu];
+        t_uint64 res = 0ULL;
+        int i;
+        for (i = 0; i < 4; i++) {
+            t_uint64 bv = (b32 >> (i * 8)) & 0xFFu;
+            res |= (bv << 4) << (i * 16);
+        }
+        set_f64_bits(cpu, rd, res);
+        break;
+    }
+    case 0x050: case 0x054: { /* FPADD16, FPSUB16 [US2I Ch.13] */
+        t_uint64 a = get_f64_bits(cpu, rs1);
+        t_uint64 b = get_f64_bits(cpu, rs2);
+        t_uint64 res = 0ULL;
+        int i;
+        for (i = 0; i < 4; i++) {
+            uint16 la = (uint16)(a >> (i * 16));
+            uint16 lb = (uint16)(b >> (i * 16));
+            uint16 lr = (opf == 0x050) ? (uint16)(la + lb) : (uint16)(la - lb);
+            res |= ((t_uint64)lr) << (i * 16);
+        }
+        set_f64_bits(cpu, rd, res);
+        break;
+    }
+    case 0x051: case 0x055: { /* FPADD16s, FPSUB16s [US2I Ch.13] */
+        uint32 a = cpu->f[rs1 & 0x1Fu];
+        uint32 b = cpu->f[rs2 & 0x1Fu];
+        uint16 hi = (opf == 0x051) ? (uint16)((a >> 16) + (b >> 16)) : (uint16)((a >> 16) - (b >> 16));
+        uint16 lo = (opf == 0x051) ? (uint16)((a & 0xFFFFu) + (b & 0xFFFFu)) : (uint16)((a & 0xFFFFu) - (b & 0xFFFFu));
+        cpu->f[rd & 0x1Fu] = ((uint32)hi << 16) | (uint32)lo;
+        cpu->fprs |= FPRS_DL;
+        break;
+    }
+    case 0x052: case 0x056: { /* FPADD32, FPSUB32 [US2I Ch.13] */
+        t_uint64 a = get_f64_bits(cpu, rs1);
+        t_uint64 b = get_f64_bits(cpu, rs2);
+        uint32 hi = (opf == 0x052) ? (uint32)((a >> 32) + (b >> 32)) : (uint32)((a >> 32) - (b >> 32));
+        uint32 lo = (opf == 0x052) ? (uint32)(a + b) : (uint32)(a - b);
+        set_f64_bits(cpu, rd, ((t_uint64)hi << 32) | (t_uint64)lo);
+        break;
+    }
+    case 0x053: case 0x057: { /* FPADD32s, FPSUB32s [US2I Ch.13] */
+        uint32 a = cpu->f[rs1 & 0x1Fu];
+        uint32 b = cpu->f[rs2 & 0x1Fu];
+        cpu->f[rd & 0x1Fu] = (opf == 0x053) ? (a + b) : (a - b);
+        cpu->fprs |= FPRS_DL;
         break;
     }
     case 0x060: set_f64_bits(cpu, rd, 0ULL); break; /* FZERO */

@@ -98,9 +98,12 @@ clean_win_vec:
     ! CIF entry trampoline at fixed offset 0x2000 (PA 0x1FFF0002000 / VA 0xF0002000)
     .org 0x1FFF0002000
 cif_entry:
-    hcall   1
-    retl
-    nop
+    ba,a    cif_dispatch
+
+    ! Machine flag at fixed offset 0x2020 (set to 1 by rom_reset on Ultra 5 Sabre)
+    .org 0x1FFF0002020
+cif_sabre_flag:
+    .word   0
 
     ! TL>1 Vector 0x64: fast_instruction_access_MMU_miss (0x4000 + 0xC80 = 0x4C80)
     .org 0x1FFF0004C80
@@ -197,3 +200,8 @@ fill_32:
     lduw    [%sp + 60], %i7
     restored
     retry
+
+    ! Clean-room IEEE 1275 Open Firmware code & static device tree (past trap table)
+    .org 0x1FFF0005000
+    .include "ofw_cif.S"
+    .include "ofw_tree.S"

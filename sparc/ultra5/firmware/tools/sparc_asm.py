@@ -29,6 +29,7 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 import argparse
+import os
 import re
 import struct
 import sys
@@ -121,8 +122,20 @@ def parse_imm(tok, syms):
     m = re.match(r"^%lo\((.+)\)$", tok)
     if m:
         return parse_imm(m.group(1), syms) & 0x3FF
+    m = re.match(r"^%hh\((.+)\)$", tok)
+    if m:
+        return (parse_imm(m.group(1), syms) >> 42) & 0x3FFFFF
+    m = re.match(r"^%hm\((.+)\)$", tok)
+    if m:
+        return (parse_imm(m.group(1), syms) >> 32) & 0x3FF
     if tok in syms:
         return syms[tok]
+    if "+" in tok and not tok.startswith("+"):
+        p1, p2 = tok.rsplit("+", 1)
+        return parse_imm(p1, syms) + parse_imm(p2, syms)
+    if "-" in tok and not tok.startswith("-"):
+        p1, p2 = tok.rsplit("-", 1)
+        return parse_imm(p1, syms) - parse_imm(p2, syms)
     return int(tok, 0)
 
 def enc_fmt3_i(op, rd, op3, rs1, rs2):
@@ -148,13 +161,56 @@ def parse_mem_arg(arg, syms):
         return REGS[inner], True, 0
     raise ValueError(f"Bad memory operand: {arg}")
 
-def assemble(lines, base_addr):
+def strip_comment(raw):
+    in_str = False
+    esc = False
+    out = []
+    for ch in raw:
+        if esc:
+            out.append(ch)
+            esc = False
+            continue
+        if in_str:
+            out.append(ch)
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+        elif ch in ("!", "#"):
+            break
+        else:
+            out.append(ch)
+    return "".join(out).strip()
+
+def expand_includes(lines, inc_dir=None, depth=0):
+    if depth > 16:
+        raise ValueError("Include nesting too deep")
+    result = []
+    for raw in lines:
+        line = strip_comment(raw)
+        if line.lower().startswith(".include"):
+            rest = line[8:].strip()
+            path = rest.strip('"')
+            full = os.path.join(inc_dir, path) if (inc_dir and not os.path.isabs(path)) else path
+            with open(full, "r") as f:
+                sub = f.readlines()
+            result.extend(expand_includes(sub, os.path.dirname(full), depth + 1))
+        else:
+            result.append(raw)
+    return result
+
+def assemble(lines, base_addr, inc_dir=None):
+    lines = expand_includes(lines, inc_dir=inc_dir)
     syms = {}
     items = []
     pc = base_addr
 
     for raw in lines:
-        line = raw.split("!")[0].split("#")[0].strip()
+        line = strip_comment(raw)
         if not line:
             continue
         while ":" in line and not line.startswith("."):
@@ -171,16 +227,27 @@ def assemble(lines, base_addr):
         rest = parts[1].strip() if len(parts) > 1 else ""
 
         if op == ".org":
-            pc = int(rest, 0)
+            pc = parse_imm(rest, syms)
             items.append(("org", pc))
         elif op == ".align":
-            al = int(rest, 0)
+            al = parse_imm(rest, syms)
             pc = (pc + al - 1) & ~(al - 1)
             items.append(("org", pc))
+        elif op == ".equ":
+            name, val = [x.strip() for x in rest.split(",", 1)]
+            syms[name] = parse_imm(val, syms)
+        elif op == ".space":
+            n = parse_imm(rest, syms)
+            items.append(("bytes", pc, b"\x00" * n))
+            pc += n
         elif op == ".word":
             vals = [x.strip() for x in rest.split(",")]
             items.append(("word", pc, vals))
             pc += 4 * len(vals)
+        elif op == ".half":
+            vals = [x.strip() for x in rest.split(",")]
+            items.append(("half", pc, vals))
+            pc += 2 * len(vals)
         elif op == ".xword":
             vals = [x.strip() for x in rest.split(",")]
             items.append(("xword", pc, vals))
@@ -189,8 +256,13 @@ def assemble(lines, base_addr):
             vals = [x.strip() for x in rest.split(",")]
             items.append(("byte", pc, vals))
             pc += len(vals)
-        elif op == ".asciz":
-            s = bytes(rest.strip('"'), "utf-8").decode("unicode_escape").encode("latin1") + b"\x00"
+        elif op in (".asciz", ".ascii"):
+            raw_s = rest.strip()
+            if raw_s.startswith('"') and raw_s.endswith('"'):
+                raw_s = raw_s[1:-1]
+            s = bytes(raw_s, "utf-8").decode("unicode_escape").encode("latin1")
+            if op == ".asciz":
+                s += b"\x00"
             items.append(("bytes", pc, s))
             pc += len(s)
         elif op == "set":
@@ -219,6 +291,10 @@ def assemble(lines, base_addr):
             for v in it[2]:
                 out.extend(struct.pack(">I", parse_imm(v, syms) & 0xFFFFFFFF))
                 cur_pc += 4
+        elif kind == "half":
+            for v in it[2]:
+                out.extend(struct.pack(">H", parse_imm(v, syms) & 0xFFFF))
+                cur_pc += 2
         elif kind == "xword":
             for v in it[2]:
                 out.extend(struct.pack(">Q", parse_imm(v, syms) & 0xFFFFFFFFFFFFFFFF))
@@ -388,7 +464,7 @@ def main():
     ap.add_argument("--base", default="0x1FFF0000000")
     args = ap.parse_args()
     with open(args.input, "r") as f:
-        data = assemble(f.readlines(), int(args.base, 0))
+        data = assemble(f.readlines(), int(args.base, 0), inc_dir=os.path.dirname(os.path.abspath(args.input)))
     with open(args.output, "wb") as f:
         f.write(data)
 

@@ -73,6 +73,12 @@ SIMH-install
 !alpha/*/firmware/build/*.elf
 !alpha/*/firmware/build/*.map
 !alpha/*/firmware/build/*.lst
+# Clean-room compiled SPARC Open Firmware outputs are tracked
+!sparc/*/firmware/build/
+!sparc/*/firmware/build/*.bin
+!sparc/*/firmware/build/*.elf
+!sparc/*/firmware/build/*.map
+!sparc/*/firmware/build/*.lst
 *.img
 *.iso
 *.dsk

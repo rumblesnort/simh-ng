@@ -262,12 +262,19 @@ void ultra5_m64_write(uint32 off, uint32 size, t_uint64 val)
             m64_dac_write_byte(reg & 3u, (uint8)val);
             return;
         }
-        if (size == 4u)
+        if (size == 4u) {
             m64_reg_write(reg & ~3u, m64_bswap32((uint32)val));
-        else if (size == 2u)
-            m64_reg_write(reg & ~3u, (uint32)m64_bswap16((uint16)val));
-        else
-            m64_reg_write(reg & ~3u, (uint32)(val & 0xFFu));
+        } else if (size == 2u) {
+            uint32 rbase = reg & ~3u;
+            uint32 sh = (reg & 2u) * 8u;
+            uint32 cur = m64.regs[rbase >> 2] & ~(0xFFFFu << sh);
+            m64_reg_write(rbase, cur | ((uint32)m64_bswap16((uint16)val) << sh));
+        } else {
+            uint32 rbase = reg & ~3u;
+            uint32 sh = (reg & 3u) * 8u;
+            uint32 cur = m64.regs[rbase >> 2] & ~(0xFFu << sh);
+            m64_reg_write(rbase, cur | ((uint32)(val & 0xFFu) << sh));
+        }
         return;
     }
     if ((off >= 0x7FF800u && off <= 0x7FFBFFu) || (off >= 0xFFF800u && off <= 0xFFFBFFu)) {
@@ -309,6 +316,15 @@ static t_stat m64_reset(DEVICE *dptr)
     memset(m64.regs, 0, sizeof(m64.regs));
     memset(m64.aux, 0, sizeof(m64.aux));
     memset(m64.pll, 0, sizeof(m64.pll));
+    /* Default ATI 3D Rage II+ PLL registers (non-zero PLL_REF_DIV for NetBSD machfb) */
+    m64.pll[0] = 0x10u; /* PLL_MACRO_CNTL */
+    m64.pll[2] = 0x2Eu; /* PLL_REF_DIV */
+    m64.pll[4] = 0x35u; /* MCLK_FB_DIV */
+    m64.pll[6] = 0x03u; /* PLL_VCLK_CNTL */
+    m64.pll[7] = 0x55u; /* VCLK0_FB_DIV */
+    m64.pll[8] = 0x55u; /* VCLK1_FB_DIV */
+    m64.pll[9] = 0x55u; /* VCLK2_FB_DIV */
+    m64.pll[10] = 0x55u; /* VCLK3_FB_DIV */
     for (i = 0; i < 256u; i++) {
         m64.palette[i][0] = (uint8)i;
         m64.palette[i][1] = (uint8)i;
