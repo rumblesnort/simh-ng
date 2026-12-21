@@ -53,6 +53,15 @@
 .equ ARCS_ENV_TOP_OFF,   0x2000     # env lives at 0x88000000 + ram_size - 0x2000
 .equ ARCS_ENV_CNT_OFF,   0x1400     # big-endian uint32 env entry count offset
 .equ ARCS_TRAMP_BASE,    0xBFC01000
+.equ SCSI0_ASR,          0xBFBC0003
+.equ SCSI0_REG_PTR,      0xBFBC0003
+.equ SCSI0_DATA,         0xBFBC0007
+.equ SCSI0_DMA_NBDP,     0xBFB90004
+.equ SCSI0_DMA_CTRL,     0xBFB91004
+.equ WDSC_DESC_VA,       0xA8000F40
+.equ ARCS_VH_BUF_VA,     0xA8000000
+.equ ARCS_STAGE_VA,      0x89000000
+.equ ARCS_ARGV_VA,       0x88000800
 
 .org 0xBFC00000
 _reset:
@@ -1528,6 +1537,23 @@ aec_halt:
     nop
 
 aec_boot:
+    # Fast-path: for bare "boot", try loading ELF32 "ip2xboot" from SCSI0
+    # target 4 (CD-ROM) or target 1 (disk) Volume Header directly in MIPS
+    # assembly via polled WD33C93B + HPC3 DMA. Fall through to host doorbell
+    # for EFS/XFS (/unix), ECOFF (sashARCS), or explicit boot arguments.
+    lbu     $t0, 4($s0)
+    bnez    $t0, aec_boot_host
+    nop
+    li      $a0, 4
+    la      $a1, vh_name_ip2xboot
+    jal     arcs_vh_boot_asm
+    nop
+    li      $a0, 1
+    la      $a1, vh_name_ip2xboot
+    jal     arcs_vh_boot_asm
+    nop
+
+aec_boot_host:
     li      $t0, ARCS_DOORBELL_CMD
     sw      $s0, 0($t0)
     lw      $v0, 0($t0)
@@ -1587,3 +1613,559 @@ ev_netaddr:     .asciiz "10.0.2.15"
 ev_1:           .asciiz "1"
 ev_eaddr:       .asciiz "08:00:69:12:34:56"
 ev_200:         .asciiz "200"
+
+# ======================================================================
+# Phase 2b Routines (placed at 0xBFC02200)
+#   wdsc_read_sectors($a0=target, $a1=lba, $a2=nsects, $a3=dst_va) -> $v0=0/-1
+#   arcs_vh_find($a0=target, $a1=fname_va, $a2=lbn_out, $a3=sz_out) -> $v0=1/0
+#   arcs_elf32_load($a0=buf_va, $a1=buf_sz) -> $v0=entry_va/0
+#
+# Clean-Room Sources Cited:
+#   [WD33C93B]   Western Digital WD33C93B Data Sheet (ASR/DATA/READ(10))
+#   [SGI-HPC3]   SGI HPC3 Specification (SCSI0 DMA descriptor chain)
+#   [SGI-ARCS]   SGI ARCS / Volume Header (0x0BE5A941) specification
+# ======================================================================
+.org 0xBFC02200
+
+# wdsc_reg_write($a0=reg_idx, $a1=val)
+wdsc_reg_write:
+    li      $t0, SCSI0_REG_PTR
+    sb      $a0, 0($t0)
+    li      $t0, SCSI0_DATA
+    sb      $a1, 0($t0)
+    jr      $ra
+    nop
+
+# wdsc_reg_read($a0=reg_idx) -> $v0=val
+wdsc_reg_read:
+    li      $t0, SCSI0_REG_PTR
+    sb      $a0, 0($t0)
+    li      $t0, SCSI0_DATA
+    lbu     $v0, 0($t0)
+    jr      $ra
+    nop
+
+# wdsc_read_sectors($a0=target, $a1=lba, $a2=nsects, $a3=dst_va) -> $v0=0/-1
+# Reads 512-byte sectors using WD33C93B Select-and-Transfer (0x09) + HPC3 DMA.
+# Automatically chunks transfers into <= 16 sectors (8 KB) per descriptor.
+wdsc_read_sectors:
+    addiu   $sp, $sp, -40
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    sw      $s1, 8($sp)
+    sw      $s2, 12($sp)
+    sw      $s3, 16($sp)
+    sw      $s4, 20($sp)
+    sw      $s5, 24($sp)
+    move    $s0, $a0                # target ID (0..6)
+    move    $s1, $a1                # current LBA
+    move    $s2, $a2                # remaining sectors
+    move    $s3, $a3                # destination VA
+
+wrs_loop:
+    beqz    $s2, wrs_ok
+    nop
+    # chunk = min(nsects, 16)
+    li      $s4, 16
+    sltu    $t0, $s2, $s4
+    beqz    $t0, wrs_chunk_ok
+    nop
+    move    $s4, $s2
+wrs_chunk_ok:
+    sll     $s5, $s4, 9             # nbytes = chunk * 512
+
+    # Build 12-byte HPC3 DMA descriptor at WDSC_DESC_VA
+    li      $t0, WDSC_DESC_VA
+    li      $t1, 0x1FFFFFFF
+    and     $t2, $s3, $t1           # cbp = physical dst_va
+    sw      $t2, 0x00($t0)
+    lui     $t3, 0x8000             # EOX
+    or      $t3, $t3, $s5           # EOX | nbytes
+    sw      $t3, 0x04($t0)
+    sw      $zero, 0x08($t0)        # nbdp = 0
+
+    # Program HPC3 SCSI0 DMA NBDP and CTRL (ACTIVE | ENABLE | DIR_TO_MEM)
+    and     $t2, $t0, $t1
+    li      $t3, SCSI0_DMA_NBDP
+    sw      $t2, 0($t3)
+    li      $t3, SCSI0_DMA_CTRL
+    li      $t2, 0x94
+    sw      $t2, 0($t3)
+
+    # Clear any stale pending WD33C93B IRQ
+    li      $a0, 0x17               # WD_SCSI_STATUS
+    jal     wdsc_reg_read
+    nop
+
+    # Program WD33C93B CONTROL (DMA=0x80) & TIMEOUT (0x80)
+    li      $a0, 0x01
+    li      $a1, 0x80
+    jal     wdsc_reg_write
+    nop
+    li      $a0, 0x02
+    li      $a1, 0x80
+    jal     wdsc_reg_write
+    nop
+
+    # Build READ(10) CDB in regs 0x03..0x0C
+    li      $a0, 0x03
+    li      $a1, 0x28               # READ(10)
+    jal     wdsc_reg_write
+    nop
+    li      $a0, 0x04
+    li      $a1, 0
+    jal     wdsc_reg_write
+    nop
+    li      $a0, 0x05
+    srl     $a1, $s1, 24
+    andi    $a1, $a1, 0xFF
+    jal     wdsc_reg_write
+    nop
+    li      $a0, 0x06
+    srl     $a1, $s1, 16
+    andi    $a1, $a1, 0xFF
+    jal     wdsc_reg_write
+    nop
+    li      $a0, 0x07
+    srl     $a1, $s1, 8
+    andi    $a1, $a1, 0xFF
+    jal     wdsc_reg_write
+    nop
+    li      $a0, 0x08
+    andi    $a1, $s1, 0xFF
+    jal     wdsc_reg_write
+    nop
+    li      $a0, 0x09
+    li      $a1, 0
+    jal     wdsc_reg_write
+    nop
+    li      $a0, 0x0A
+    srl     $a1, $s4, 8
+    andi    $a1, $a1, 0xFF
+    jal     wdsc_reg_write
+    nop
+    li      $a0, 0x0B
+    andi    $a1, $s4, 0xFF
+    jal     wdsc_reg_write
+    nop
+    li      $a0, 0x0C
+    li      $a1, 0
+    jal     wdsc_reg_write
+    nop
+
+    # TARGET_LUN=0, COMMAND_PHASE=0
+    li      $a0, 0x0F
+    li      $a1, 0
+    jal     wdsc_reg_write
+    nop
+    li      $a0, 0x10
+    li      $a1, 0
+    jal     wdsc_reg_write
+    nop
+
+    # Transfer count (regs 0x12..0x14)
+    li      $a0, 0x12
+    srl     $a1, $s5, 16
+    andi    $a1, $a1, 0xFF
+    jal     wdsc_reg_write
+    nop
+    li      $a0, 0x13
+    srl     $a1, $s5, 8
+    andi    $a1, $a1, 0xFF
+    jal     wdsc_reg_write
+    nop
+    li      $a0, 0x14
+    andi    $a1, $s5, 0xFF
+    jal     wdsc_reg_write
+    nop
+
+    # DEST_ID = target, COMMAND = WD_CMD_SEL_NO_ATN (0x09)
+    li      $a0, 0x15
+    move    $a1, $s0
+    jal     wdsc_reg_write
+    nop
+    li      $a0, 0x18
+    li      $a1, 0x09
+    jal     wdsc_reg_write
+    nop
+
+    # Poll ASR until INT (0x80)
+    li      $t0, SCSI0_ASR
+    li      $t1, 0x00100000
+wrs_poll:
+    lbu     $t2, 0($t0)
+    andi    $t2, $t2, 0x80
+    bnez    $t2, wrs_got_int
+    nop
+    addiu   $t1, $t1, -1
+    bnez    $t1, wrs_poll
+    nop
+    b       wrs_err
+    nop
+
+wrs_got_int:
+    li      $a0, 0x17               # WD_SCSI_STATUS (clears IRQ)
+    jal     wdsc_reg_read
+    nop
+    li      $t0, 0x16               # Select-and-transfer complete
+    bne     $v0, $t0, wrs_err
+    nop
+    # Check SCSI status byte in TARGET_LUN (0x0F): 0 = GOOD
+    li      $a0, 0x0F
+    jal     wdsc_reg_read
+    nop
+    bnez    $v0, wrs_err
+    nop
+
+    addu    $s1, $s1, $s4           # lba += chunk
+    subu    $s2, $s2, $s4           # nsects -= chunk
+    addu    $s3, $s3, $s5           # dst += nbytes
+    b       wrs_loop
+    nop
+
+wrs_ok:
+    move    $v0, $zero
+    b       wrs_done
+    nop
+wrs_err:
+    li      $v0, -1
+wrs_done:
+    lw      $ra, 0($sp)
+    lw      $s0, 4($sp)
+    lw      $s1, 8($sp)
+    lw      $s2, 12($sp)
+    lw      $s3, 16($sp)
+    lw      $s4, 20($sp)
+    lw      $s5, 24($sp)
+    addiu   $sp, $sp, 40
+    jr      $ra
+    nop
+
+# arcs_vh_find($a0=target, $a1=fname_va, $a2=lbn_out, $a3=sz_out) -> $v0=1/0
+arcs_vh_find:
+    addiu   $sp, $sp, -32
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    sw      $s1, 8($sp)
+    sw      $s2, 12($sp)
+    sw      $s3, 16($sp)
+    sw      $s4, 20($sp)
+    move    $s0, $a1                # fname_va
+    move    $s1, $a2                # lbn_out
+    move    $s2, $a3                # sz_out
+
+    # Read sector 0 into ARCS_VH_BUF_VA
+    li      $a1, 0
+    li      $a2, 1
+    li      $a3, ARCS_VH_BUF_VA
+    jal     wdsc_read_sectors
+    nop
+    bnez    $v0, avf_miss
+    nop
+
+    # Verify SGI Volume Header magic 0x0BE5A941
+    li      $s3, ARCS_VH_BUF_VA
+    lw      $t0, 0($s3)
+    li      $t1, 0x0BE5A941
+    bne     $t0, $t1, avf_miss
+    nop
+
+    # Scan 15 directory entries at offset 72 + i * 16
+    li      $s4, 0                  # i = 0
+avf_loop:
+    li      $t0, 15
+    beq     $s4, $t0, avf_miss
+    nop
+    sll     $t0, $s4, 4             # i * 16
+    addiu   $t0, $t0, 72
+    addu    $t0, $s3, $t0           # entry ptr
+    lw      $t1, 12($t0)            # nbytes
+    beqz    $t1, avf_next
+    nop
+    # Compare up to 8 bytes of entry name with fname_va
+    move    $t2, $t0                # entry name
+    move    $t3, $s0                # fname
+    li      $t4, 0
+avf_cmp:
+    lbu     $t5, 0($t3)
+    li      $t6, 8
+    beq     $t4, $t6, avf_cmp_end
+    nop
+    lbu     $t6, 0($t2)
+    bne     $t5, $t6, avf_next
+    nop
+    beqz    $t5, avf_match
+    nop
+    addiu   $t2, $t2, 1
+    addiu   $t3, $t3, 1
+    addiu   $t4, $t4, 1
+    b       avf_cmp
+    nop
+avf_cmp_end:
+    bnez    $t5, avf_next
+    nop
+avf_match:
+    lw      $t2, 8($t0)             # lbn
+    sw      $t2, 0($s1)
+    sw      $t1, 0($s2)             # nbytes
+    li      $v0, 1
+    b       avf_done
+    nop
+avf_next:
+    addiu   $s4, $s4, 1
+    b       avf_loop
+    nop
+avf_miss:
+    move    $v0, $zero
+avf_done:
+    lw      $ra, 0($sp)
+    lw      $s0, 4($sp)
+    lw      $s1, 8($sp)
+    lw      $s2, 12($sp)
+    lw      $s3, 16($sp)
+    lw      $s4, 20($sp)
+    addiu   $sp, $sp, 32
+    jr      $ra
+    nop
+
+# arcs_elf32_load($a0=buf_va, $a1=buf_sz) -> $v0=entry_va or 0
+# Big-endian ELF32 loader: loads PT_LOAD segments into KSEG0 and zeroes BSS.
+arcs_elf32_load:
+    addiu   $sp, $sp, -40
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    sw      $s1, 8($sp)
+    sw      $s2, 12($sp)
+    sw      $s3, 16($sp)
+    sw      $s4, 20($sp)
+    sw      $s5, 24($sp)
+    move    $s0, $a0                # buf_va
+    move    $s1, $a1                # buf_sz
+
+    # Check sz >= 52 and magic 0x7F 'E' 'L' 'F' class=1 data=2 (BE)
+    li      $t0, 52
+    sltu    $t1, $s1, $t0
+    bnez    $t1, ael_fail
+    nop
+    lbu     $t0, 0($s0)
+    li      $t1, 0x7F
+    bne     $t0, $t1, ael_fail
+    nop
+    lbu     $t0, 1($s0)
+    li      $t1, 69                 # 'E'
+    bne     $t0, $t1, ael_fail
+    nop
+    lbu     $t0, 2($s0)
+    li      $t1, 76                 # 'L'
+    bne     $t0, $t1, ael_fail
+    nop
+    lbu     $t0, 3($s0)
+    li      $t1, 70                 # 'F'
+    bne     $t0, $t1, ael_fail
+    nop
+    lbu     $t0, 4($s0)
+    li      $t1, 1                  # ELFCLASS32
+    bne     $t0, $t1, ael_fail
+    nop
+    lbu     $t0, 5($s0)
+    li      $t1, 2                  # ELFDATA2MSB
+    bne     $t0, $t1, ael_fail
+    nop
+
+    lw      $s2, 24($s0)            # e_entry
+    lw      $s3, 28($s0)            # e_phoff
+    lhu     $s4, 42($s0)            # e_phentsize
+    lhu     $s5, 44($s0)            # e_phnum
+
+    addu    $s3, $s0, $s3           # phdr cursor
+ael_ph_lp:
+    beqz    $s5, ael_ok
+    nop
+    lw      $t0, 0($s3)             # p_type
+    li      $t1, 1                  # PT_LOAD
+    bne     $t0, $t1, ael_ph_next
+    nop
+    lw      $t2, 4($s3)             # p_offset
+    lw      $t3, 8($s3)             # p_vaddr
+    lw      $t4, 16($s3)            # p_filesz
+    lw      $t5, 20($s3)            # p_memsz
+    beqz    $t5, ael_ph_next
+    nop
+
+    # dst = KSEG0 (p_vaddr & 0x1FFFFFFF) | 0x80000000
+    li      $t6, 0x1FFFFFFF
+    and     $t3, $t3, $t6
+    lui     $t6, 0x8000
+    or      $t3, $t3, $t6
+    addu    $t6, $s0, $t2           # src = buf + p_offset
+    move    $t7, $zero              # j = 0
+ael_cp:
+    beq     $t7, $t4, ael_bss
+    nop
+    addu    $t8, $t2, $t7
+    sltu    $t9, $t8, $s1
+    beqz    $t9, ael_bss
+    nop
+    lbu     $t8, 0($t6)
+    sb      $t8, 0($t3)
+    addiu   $t6, $t6, 1
+    addiu   $t3, $t3, 1
+    addiu   $t7, $t7, 1
+    b       ael_cp
+    nop
+ael_bss:
+    sltu    $t8, $t7, $t5
+    beqz    $t8, ael_ph_next
+    nop
+    sb      $zero, 0($t3)
+    addiu   $t3, $t3, 1
+    addiu   $t7, $t7, 1
+    b       ael_bss
+    nop
+
+ael_ph_next:
+    addu    $s3, $s3, $s4
+    addiu   $s5, $s5, -1
+    b       ael_ph_lp
+    nop
+
+ael_ok:
+    # Invalidate host JIT/icache via ARCS FV 34 (FlushAllCaches)
+    li      $t8, 34
+    li      $t9, ARCS_DOORBELL_CALL
+    sw      $t8, 0($t9)
+    move    $v0, $s2
+    b       ael_done
+    nop
+ael_fail:
+    move    $v0, $zero
+ael_done:
+    lw      $ra, 0($sp)
+    lw      $s0, 4($sp)
+    lw      $s1, 8($sp)
+    lw      $s2, 12($sp)
+    lw      $s3, 16($sp)
+    lw      $s4, 20($sp)
+    lw      $s5, 24($sp)
+    addiu   $sp, $sp, 40
+    jr      $ra
+    nop
+
+# arcs_vh_boot_asm($a0=target, $a1=fname_va) -> $v0=entry_va or 0
+# Reads a volume header file via polled WD33C93B SCSI into ARCS_STAGE_VA,
+# loads it if it is a big-endian ELF32, sets up minimal argc/argv/envp,
+# switches $sp to top_of_ram - 0x4000, and jumps straight to entry_va.
+arcs_vh_boot_asm:
+    addiu   $sp, $sp, -40
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    sw      $s1, 8($sp)
+    sw      $s2, 12($sp)
+    sw      $s3, 16($sp)
+    sw      $s4, 20($sp)
+    move    $s0, $a0                # target
+    move    $s1, $a1                # fname_va
+
+    # Use stack frame +24 (lbn_out) and +28 (sz_out)
+    addiu   $a2, $sp, 24
+    addiu   $a3, $sp, 28
+    jal     arcs_vh_find
+    nop
+    beqz    $v0, avb_fail
+    nop
+
+    lw      $s2, 24($sp)            # lbn
+    lw      $s3, 28($sp)            # nbytes
+    beqz    $s3, avb_fail
+    nop
+
+    # nsects = (nbytes + 511) >> 9
+    addiu   $a2, $s3, 511
+    srl     $a2, $a2, 9
+    move    $a0, $s0
+    move    $a1, $s2
+    li      $a3, ARCS_STAGE_VA
+    jal     wdsc_read_sectors
+    nop
+    bnez    $v0, avb_fail
+    nop
+
+    li      $a0, ARCS_STAGE_VA
+    move    $a1, $s3
+    jal     arcs_elf32_load
+    nop
+    beqz    $v0, avb_fail
+    nop
+    move    $s4, $v0                # entry_va
+
+    # Update OSLoadPartition / OSLoadFilename for ip2xboot
+    li      $t0, 4
+    beq     $s0, $t0, avb_cdrom
+    nop
+    la      $a1, vh_part_dk1
+    b       avb_set_part
+    nop
+avb_cdrom:
+    la      $a1, vh_part_cd4
+avb_set_part:
+    la      $a0, ek_osloadpart
+    jal     arcs_setenv
+    nop
+    la      $a0, ek_osloadfile
+    move    $a1, $s1
+    jal     arcs_setenv
+    nop
+
+    # Build minimal argv[0] = "scsi(0)cdrom(4)rdisk(0)partition(8)ip2xboot"
+    # and envp[0] = NULL at ARCS_ARGV_VA (0x88000800)
+    li      $t0, ARCS_ARGV_VA
+    addiu   $t1, $t0, 0x180         # str_va
+    sw      $t1, 0($t0)             # argv[0]
+    sw      $zero, 4($t0)           # argv[1] = NULL
+    sw      $zero, 0x80($t0)        # envp[0] = NULL
+
+    li      $t2, 4
+    beq     $s0, $t2, avb_arg_cd4
+    nop
+    la      $a1, vh_arg0_dk1
+    b       avb_cp_arg0
+    nop
+avb_arg_cd4:
+    la      $a1, vh_arg0_cd4
+avb_cp_arg0:
+    move    $a0, $t1
+    li      $a2, 63
+    jal     arcs_strncpy_z
+    nop
+
+    # Set ARCS boot registers: $a0=1, $a1=argv, $a2=envp, $sp=ram_top-0x4000
+    li      $a0, 1
+    li      $a1, ARCS_ARGV_VA
+    addiu   $a2, $a1, 0x80
+    li      $t0, ARCS_CFG_VA
+    lw      $t1, 0x00($t0)
+    li      $sp, 0x88000000
+    addu    $sp, $sp, $t1
+    addiu   $sp, $sp, -0x4000
+    move    $ra, $zero
+    move    $v0, $s4
+    jr      $s4
+    nop
+
+avb_fail:
+    move    $v0, $zero
+    lw      $ra, 0($sp)
+    lw      $s0, 4($sp)
+    lw      $s1, 8($sp)
+    lw      $s2, 12($sp)
+    lw      $s3, 16($sp)
+    lw      $s4, 20($sp)
+    addiu   $sp, $sp, 40
+    jr      $ra
+    nop
+
+vh_name_ip2xboot: .asciiz "ip2xboot"
+vh_part_cd4:      .asciiz "scsi(0)cdrom(4)rdisk(0)partition(8)"
+vh_part_dk1:      .asciiz "scsi(0)disk(1)rdisk(0)partition(8)"
+vh_arg0_cd4:      .asciiz "scsi(0)cdrom(4)rdisk(0)partition(8)ip2xboot"
+vh_arg0_dk1:      .asciiz "scsi(0)disk(1)rdisk(0)partition(8)ip2xboot"
