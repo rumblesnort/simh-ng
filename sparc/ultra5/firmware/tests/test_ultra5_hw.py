@@ -58,8 +58,11 @@ def run_asm(simh_bin, asm_src, extra_cmds=None):
 
 def parse_reg(out, reg):
     for line in out.splitlines():
-        if line.strip().startswith(reg + ":"):
-            return int(line.split(":", 1)[1].strip(), 16)
+        s = line.strip()
+        while s.startswith("sim> "):
+            s = s[5:].lstrip()
+        if s.startswith(reg + ":"):
+            return int(s.split(":", 1)[1].strip(), 16)
     raise AssertionError(f"Register {reg} not found in:\n{out}")
 
 

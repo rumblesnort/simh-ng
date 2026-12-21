@@ -948,7 +948,7 @@ static struct {
     uint8  lba2[2];
     uint8  dev[2];
     uint8  cmd[2];
-    uint8  buf[2][IDE_DATA_MAX];
+    uint8 *buf[2];
     uint32 buf_pos[2];
     uint32 buf_len[2];
     uint32 atapi_drq_end[2];
@@ -969,6 +969,7 @@ static struct {
     uint32 bm_prdt[2];
 } ide_ch;
 
+static uint8 *ide_buf_mem[2] = { NULL, NULL };
 static uint8 ide_dma_buf[65536];
 
 static t_stat ide_reset(DEVICE *dptr);
@@ -1022,6 +1023,16 @@ static t_stat ide_reset(DEVICE *dptr)
     (void)dptr;
     u5_atapi_trace_cnt = 0;
     memset(&ide_ch, 0, sizeof(ide_ch));
+    {
+        int ch;
+        for (ch = 0; ch < 2; ch++) {
+            if (!ide_buf_mem[ch])
+                ide_buf_mem[ch] = (uint8 *)calloc(1u, IDE_DATA_MAX);
+            else
+                memset(ide_buf_mem[ch], 0, IDE_DATA_MAX);
+            ide_ch.buf[ch] = ide_buf_mem[ch];
+        }
+    }
     ide_ch.status[0] = 0x50;
     /*
      * Idle ATAPI devices report DRDY|DSC (0x50) when probed long after power-on;
