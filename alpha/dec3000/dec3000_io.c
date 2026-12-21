@@ -7,6 +7,9 @@
 #include "alpha_defs.h"
 #include "alpha_sys_defs.h"
 #include "sim_disk.h"
+#include "sim_ether.h"
+#include "sim_timer.h"
+#include "sim_video.h"
 #include <ctype.h>
 #include <time.h>
 
@@ -33,6 +36,8 @@ static uint32 ioasic_sir = 0;
 static uint32 ioasic_simr = 0;
 static uint32 comm1_xdma_ptr = 0, comm1_rdma_ptr = 0;
 static uint32 comm2_xdma_ptr = 0, comm2_rdma_ptr = 0;
+static uint32 lance_dmaptr = 0;
+static t_bool cfb_irq = FALSE;
 
 static uint32 tcds_cir = 0;
 static uint32 tcds_imer = 0;
@@ -42,6 +47,7 @@ static uint8 dec3000_rom[ROMSIZE];
 static uint32 kn15aa_read_ir_val (void)
 {
 uint32 ir = 0;
+if (cfb_irq) ir |= 0x001u;                              /* CFB (slot 0) */
 if (ioasic_sir & ioasic_simr) ir |= 0x080u;             /* IOASIC (slot 7) */
 if (((tcds_cir >> 16) & (tcds_imer & 0xFFFFu)) != 0u)
     ir |= 0x040u;                                       /* TCDS (slot 6) */
@@ -212,6 +218,23 @@ int32 ch = sim_poll_kbd ();
 sim_clock_coschedule (uptr, 1000);
 if (ch < SCPE_KFLAG) return (ch == SCPE_OK) ? SCPE_OK : ch;
 ch &= 0x7F;
+/*
+ * Route interactive console input to COMM2 when both COMM1_REN (0x40000000)
+ * and COMM2_REN (0x10000000) are enabled in IOASIC SSR and COMM2 TX DMA is
+ * active (DU 4.0E runs its serial console on COMM2 while keeping COMM1 REN set).
+ */
+if ((ioasic_ssr & 0x10000000u) && (comm2_xdma_ptr != 0u || comm1_xdma_ptr == 0u)) {
+    t_uint64 pa = ((t_uint64) (comm2_rdma_ptr >> 3)) & PA_MASK;
+    if (ADDR_IS_MEM (pa)) {
+        uint32 shift = (uint32) ((pa & 4u) * 8u);
+        t_uint64 word = ((t_uint64) ((uint32) ch << 8)) << shift;
+        M[pa >> 3] = (M[pa >> 3] & ~(0xFFFFFFFFULL << shift)) | word;
+        comm2_rdma_ptr += 4u << 3;
+        ioasic_sir |= 0x02000000u;                      /* SIR_COMM2_RINT */
+        kn15aa_eval_irq ();
+        return SCPE_OK;
+        }
+    }
 if (ioasic_ssr & 0x40000000u) {                         /* SSR_COMM1_REN */
     t_uint64 pa = ((t_uint64) (comm1_rdma_ptr >> 3)) & PA_MASK;
     if (ADDR_IS_MEM (pa)) {
@@ -220,18 +243,6 @@ if (ioasic_ssr & 0x40000000u) {                         /* SSR_COMM1_REN */
         M[pa >> 3] = (M[pa >> 3] & ~(0xFFFFFFFFULL << shift)) | word;
         comm1_rdma_ptr += 4u << 3;
         ioasic_sir |= 0x20000000u;                      /* SIR_COMM1_RINT */
-        kn15aa_eval_irq ();
-        return SCPE_OK;
-        }
-    }
-if (ioasic_ssr & 0x10000000u) {                         /* SSR_COMM2_REN */
-    t_uint64 pa = ((t_uint64) (comm2_rdma_ptr >> 3)) & PA_MASK;
-    if (ADDR_IS_MEM (pa)) {
-        uint32 shift = (uint32) ((pa & 4u) * 8u);
-        t_uint64 word = ((t_uint64) ((uint32) ch << 8)) << shift;
-        M[pa >> 3] = (M[pa >> 3] & ~(0xFFFFFFFFULL << shift)) | word;
-        comm2_rdma_ptr += 4u << 3;
-        ioasic_sir |= 0x02000000u;                      /* SIR_COMM2_RINT */
         kn15aa_eval_irq ();
         return SCPE_OK;
         }
@@ -266,6 +277,489 @@ DEVICE tti_dev = {
     "TTI", &tti_unit, NULL, NULL, 1, 10, 31, 1, 8, 8,
     NULL, NULL, &tti_reset, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
+
+/* ======================================================================
+   3b. IOASIC Am7990 LANCE (ln0, PMAD-BA) Ethernet Controller
+   ====================================================================== */
+
+#define LANCE_CSR0_ERR      0x8000u
+#define LANCE_CSR0_BABL     0x4000u
+#define LANCE_CSR0_CERR     0x2000u
+#define LANCE_CSR0_MISS     0x1000u
+#define LANCE_CSR0_MERR     0x0800u
+#define LANCE_CSR0_RINT     0x0400u
+#define LANCE_CSR0_TINT     0x0200u
+#define LANCE_CSR0_IDON     0x0100u
+#define LANCE_CSR0_INTR     0x0080u
+#define LANCE_CSR0_INEA     0x0040u
+#define LANCE_CSR0_RXON     0x0020u
+#define LANCE_CSR0_TXON     0x0010u
+#define LANCE_CSR0_TDMD     0x0008u
+#define LANCE_CSR0_STOP     0x0004u
+#define LANCE_CSR0_STRT     0x0002u
+#define LANCE_CSR0_INIT     0x0001u
+#define LANCE_CSR0_W1C      (LANCE_CSR0_BABL | LANCE_CSR0_CERR | LANCE_CSR0_MISS | \
+                             LANCE_CSR0_MERR | LANCE_CSR0_RINT | LANCE_CSR0_TINT | \
+                             LANCE_CSR0_IDON)
+
+#define IOASIC_SIR_LANCE    0x00000100u
+#define LN_POLL_INTERVAL    5000
+
+static uint16 lance_csr[4];
+static uint16 lance_rap = 0;
+static uint16 lance_mode = 0;
+static uint8  ln_esar_mac[6] = { 0x08, 0x00, 0x2B, 0x30, 0x00, 0x01 };
+static uint8  ln_mac[6] = { 0x08, 0x00, 0x2B, 0x30, 0x00, 0x01 };
+static uint8  lance_ladrf[8];
+static uint32 lance_rdra = 0, lance_rlen = 0, lance_rx_idx = 0;
+static uint32 lance_tdra = 0, lance_tlen = 0, lance_tx_idx = 0;
+static ETH_DEV ln_eth;
+static ETH_PACK ln_rx_pkt;
+static t_bool ln_attached = FALSE;
+
+static t_uint64 lance_host_pa (uint32 laddr)
+{
+/* IOASIC maps 16-bit LANCE register/descriptor words into the low 16 bits of 32-bit host words. */
+t_uint64 base = ((t_uint64) (lance_dmaptr >> 3)) & PA_MASK;
+return base + (((t_uint64) (laddr & ~1u)) << 1);
+}
+
+static uint16 lance_rd16 (uint32 laddr)
+{
+t_uint64 pa = lance_host_pa (laddr);
+if (!ADDR_IS_MEM (pa)) return 0u;
+return (uint16) ((M[pa >> 3] >> ((pa & 4u) * 8u)) & 0xFFFFu);
+}
+
+static void lance_wr16 (uint32 laddr, uint16 val)
+{
+t_uint64 pa = lance_host_pa (laddr);
+uint32 shift;
+if (!ADDR_IS_MEM (pa)) return;
+shift = (uint32) ((pa & 4u) * 8u);
+M[pa >> 3] = (M[pa >> 3] & ~(0xFFFFFFFFULL << shift)) | ((t_uint64) val << shift);
+}
+
+static uint8 lance_data_rdb (uint32 baddr, uint32 i)
+{
+/*
+ * DEC 3000 (KN15AA) IOASIC LANCE DMA uses GAP16 layout: 16 bytes of packet
+ * data followed by a 16-byte gap in host physical memory (starting at
+ * base + (baddr << 1)). Matches NetBSD dev/tc/if_le_ioasic.c gap16 helpers.
+ */
+uint32 host_off = ((i & ~15u) << 1) | (i & 15u);
+t_uint64 pa = lance_host_pa (baddr) + (t_uint64) host_off;
+if (!ADDR_IS_MEM (pa)) return 0u;
+return (uint8) ((M[pa >> 3] >> ((pa & 7u) * 8u)) & 0xFFu);
+}
+
+static void lance_data_wrb (uint32 baddr, uint32 i, uint8 val)
+{
+uint32 host_off = ((i & ~15u) << 1) | (i & 15u);
+t_uint64 pa = lance_host_pa (baddr) + (t_uint64) host_off;
+if (!ADDR_IS_MEM (pa)) return;
+WritePB (pa, val);
+}
+
+static uint8 lance_rdb (uint32 laddr)
+{
+uint16 w = lance_rd16 (laddr & ~1u);
+return (laddr & 1u) ? (uint8) (w >> 8) : (uint8) (w & 0xFFu);
+}
+
+static void lance_eval_irq (void)
+{
+uint16 c0 = lance_csr[0];
+uint16 errs = c0 & (LANCE_CSR0_BABL | LANCE_CSR0_CERR | LANCE_CSR0_MISS | LANCE_CSR0_MERR);
+uint16 ints = c0 & (errs | LANCE_CSR0_RINT | LANCE_CSR0_TINT | LANCE_CSR0_IDON);
+if (errs) c0 |= LANCE_CSR0_ERR;
+else      c0 &= ~LANCE_CSR0_ERR;
+if (ints) c0 |= LANCE_CSR0_INTR;
+else      c0 &= ~LANCE_CSR0_INTR;
+lance_csr[0] = c0;
+if ((c0 & LANCE_CSR0_INTR) && (c0 & LANCE_CSR0_INEA)) ioasic_sir |= IOASIC_SIR_LANCE;
+else                                                  ioasic_sir &= ~IOASIC_SIR_LANCE;
+kn15aa_eval_irq ();
+}
+
+static void lance_do_init (void)
+{
+uint32 iadr = (uint32) lance_csr[1] | (((uint32) lance_csr[2] & 0xFFu) << 16);
+uint16 w18, w22;
+uint32 i;
+lance_mode = lance_rd16 (iadr);
+for (i = 0; i < 6u; i++) ln_mac[i] = lance_rdb (iadr + 2u + i);
+for (i = 0; i < 8u; i++) lance_ladrf[i] = lance_rdb (iadr + 8u + i);
+w18 = lance_rd16 (iadr + 18u);
+lance_rdra = (uint32) lance_rd16 (iadr + 16u) | (((uint32) (w18 & 0xFFu)) << 16);
+lance_rlen = 1u << ((w18 >> 13) & 7u);
+w22 = lance_rd16 (iadr + 22u);
+lance_tdra = (uint32) lance_rd16 (iadr + 20u) | (((uint32) (w22 & 0xFFu)) << 16);
+lance_tlen = 1u << ((w22 >> 13) & 7u);
+lance_rx_idx = 0;
+lance_tx_idx = 0;
+if (ln_attached) {
+    ETH_MAC mac_filter[2];
+    uint32 n = 0;
+    memcpy (mac_filter[n++], ln_mac, sizeof (ETH_MAC));
+    eth_filter (&ln_eth, n, mac_filter, (lance_mode & 0x8000u) != 0u, TRUE);
+    }
+lance_csr[0] &= ~LANCE_CSR0_INIT;
+lance_csr[0] |= LANCE_CSR0_IDON;
+lance_eval_irq ();
+}
+
+static void lance_process_tx (void)
+{
+uint32 guard;
+if (!(lance_csr[0] & LANCE_CSR0_TXON) || lance_tlen == 0u) return;
+for (guard = 0; guard < lance_tlen; guard++) {
+    uint32 da = lance_tdra + (lance_tx_idx * 8u);
+    uint16 tmd0 = lance_rd16 (da);
+    uint16 tmd1 = lance_rd16 (da + 2u);
+    uint16 tmd2 = lance_rd16 (da + 4u);
+    uint32 baddr, blen, i;
+    ETH_PACK pkt;
+    if (!(tmd1 & 0x8000u)) break;                       /* not owned by LANCE */
+    baddr = (uint32) tmd0 | (((uint32) (tmd1 & 0xFFu)) << 16);
+    blen = (uint32) ((-(int32) (tmd2 | 0xF000u)) & 0x0FFFu);
+    if (blen > ETH_MAX_PACKET) blen = ETH_MAX_PACKET;
+    memset (&pkt, 0, sizeof (pkt));
+    for (i = 0; i < blen; i++) pkt.msg[i] = lance_data_rdb (baddr, i);
+    pkt.len = (blen < ETH_MIN_PACKET) ? ETH_MIN_PACKET : blen;
+    if (ln_attached && (tmd1 & 0x0100u))                /* ENP */
+        eth_write (&ln_eth, &pkt, NULL);
+    lance_wr16 (da + 6u, 0u);
+    lance_wr16 (da + 2u, (uint16) (tmd1 & ~0x8000u));
+    lance_tx_idx = (lance_tx_idx + 1u) % lance_tlen;
+    lance_csr[0] |= LANCE_CSR0_TINT;
+    }
+lance_eval_irq ();
+}
+
+static void lance_deliver_rx (const ETH_PACK *pkt)
+{
+uint32 da, rmd0, rmd1, rmd2, baddr, bsize, i;
+if (!(lance_csr[0] & LANCE_CSR0_RXON) || lance_rlen == 0u) return;
+da = lance_rdra + (lance_rx_idx * 8u);
+rmd0 = lance_rd16 (da);
+rmd1 = lance_rd16 (da + 2u);
+rmd2 = lance_rd16 (da + 4u);
+if (!(rmd1 & 0x8000u)) {
+    lance_csr[0] |= LANCE_CSR0_MISS;
+    lance_eval_irq ();
+    return;
+    }
+baddr = rmd0 | ((rmd1 & 0xFFu) << 16);
+bsize = (uint32) ((-(int32) (rmd2 | 0xF000u)) & 0x0FFFu);
+if (bsize < pkt->len) {
+    lance_wr16 (da + 2u, (uint16) ((rmd1 & ~0x8000u) | 0x4000u));
+    lance_rx_idx = (lance_rx_idx + 1u) % lance_rlen;
+    lance_csr[0] |= LANCE_CSR0_RINT;
+    lance_eval_irq ();
+    return;
+    }
+for (i = 0; i < pkt->len; i++) lance_data_wrb (baddr, i, pkt->msg[i]);
+lance_wr16 (da + 6u, (uint16) (pkt->len + 4u));         /* mcnt includes CRC */
+lance_wr16 (da + 2u, (uint16) ((rmd1 & ~0x8000u) | 0x0300u)); /* STP | ENP */
+lance_rx_idx = (lance_rx_idx + 1u) % lance_rlen;
+lance_csr[0] |= LANCE_CSR0_RINT;
+lance_eval_irq ();
+}
+
+static uint32 lance_rd (uint32 reg)
+{
+if (reg != 0u) return lance_rap;
+lance_eval_irq ();
+return lance_csr[lance_rap & 3u];
+}
+
+static void lance_wr (uint32 reg, uint16 val)
+{
+if (reg != 0u) {
+    lance_rap = val & 3u;
+    return;
+    }
+if ((lance_rap & 3u) == 0u) {
+    uint16 c0 = lance_csr[0];
+    c0 &= (uint16) ~(val & LANCE_CSR0_W1C);
+    if (val & LANCE_CSR0_INEA) c0 |= LANCE_CSR0_INEA;
+    else                       c0 &= ~LANCE_CSR0_INEA;
+    lance_csr[0] = c0;
+    if (val & LANCE_CSR0_STOP) {
+        lance_csr[0] = LANCE_CSR0_STOP;
+        lance_eval_irq ();
+        return;
+        }
+    if (val & LANCE_CSR0_INIT) lance_do_init ();
+    if (val & LANCE_CSR0_STRT) {
+        lance_csr[0] &= ~LANCE_CSR0_STOP;
+        lance_csr[0] |= (LANCE_CSR0_RXON | LANCE_CSR0_TXON);
+        lance_process_tx ();
+        }
+    if (val & LANCE_CSR0_TDMD) lance_process_tx ();
+    lance_eval_irq ();
+    }
+else {
+    lance_csr[lance_rap & 3u] = val;
+    }
+}
+
+static t_stat ln_svc (UNIT *uptr)
+{
+sim_activate (uptr, LN_POLL_INTERVAL);
+if (!ln_attached || !(lance_csr[0] & LANCE_CSR0_RXON)) return SCPE_OK;
+while (eth_read (&ln_eth, &ln_rx_pkt, NULL) > 0)
+    lance_deliver_rx (&ln_rx_pkt);
+return SCPE_OK;
+}
+
+static t_stat ln_attach (UNIT *uptr, CONST char *cptr)
+{
+t_stat r;
+(void) uptr;
+r = eth_open (&ln_eth, cptr, find_dev_from_unit (uptr), 0);
+if (r != SCPE_OK) return r;
+ln_attached = TRUE;
+return SCPE_OK;
+}
+
+static t_stat ln_detach (UNIT *uptr)
+{
+(void) uptr;
+if (ln_attached) {
+    eth_close (&ln_eth);
+    ln_attached = FALSE;
+    }
+return SCPE_OK;
+}
+
+static t_stat ln_reset (DEVICE *dptr)
+{
+memset (lance_csr, 0, sizeof (lance_csr));
+lance_csr[0] = LANCE_CSR0_STOP;
+lance_rap = 0;
+lance_mode = 0;
+lance_rdra = lance_rlen = lance_rx_idx = 0;
+lance_tdra = lance_tlen = lance_tx_idx = 0;
+ioasic_sir &= ~IOASIC_SIR_LANCE;
+sim_activate (&dptr->units[0], LN_POLL_INTERVAL);
+return SCPE_OK;
+}
+
+static t_stat ln_show_mac (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+(void) uptr; (void) val; (void) desc;
+fprintf (st, "MAC=%02X:%02X:%02X:%02X:%02X:%02X",
+         ln_mac[0], ln_mac[1], ln_mac[2], ln_mac[3], ln_mac[4], ln_mac[5]);
+return SCPE_OK;
+}
+
+static UNIT ln_unit = { UDATA (&ln_svc, UNIT_IDLE | UNIT_ATTABLE, 0) };
+static MTAB ln_mod[] = {
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, "MAC", NULL, NULL, &ln_show_mac, NULL, "Display MAC address" },
+    { 0 }
+    };
+DEVICE ln_dev = {
+    "LN", &ln_unit, NULL, ln_mod, 1, 16, 8, 1, 16, 8,
+    NULL, NULL, &ln_reset, NULL, &ln_attach, &ln_detach, NULL, DEV_NET, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+    };
+
+/* ======================================================================
+   3c. Slot 0 PMAGB-BA (HX / SFB, 1280x1024x8 + Bt459 RAMDAC)
+   ====================================================================== */
+
+#define CFB_WIDTH           1280u
+#define CFB_HEIGHT          1024u
+#define CFB_VRAM_SIZE       (2u * 1024u * 1024u)
+#define CFB_REFRESH_TICKS   33000
+
+static uint8  cfb_vram[CFB_VRAM_SIZE];
+static uint32 cfb_argb[CFB_WIDTH * CFB_HEIGHT];
+static uint32 sfb_regs[64];
+static uint8  bt459_addr_lo = 0, bt459_addr_hi = 0, bt459_rgb_idx = 0;
+static uint8  bt459_cmap[256][3];
+static uint8  bt459_regs[512];
+static t_bool cfb_enabled = TRUE;
+static t_bool cfb_window_en = FALSE;
+static t_bool cfb_vid_open = FALSE;
+static t_bool cfb_dirty = FALSE;
+
+static uint32 cfb_rom_rd (uint32 off)
+{
+static const uint8 hdr[36] = {
+    0x01, 0x04, 0x01, 0x08, 0x55, 0x00, 0xAA, 0xFF,     /* width=1,stride=4,size=1,slot=8,pat */
+    'V','5','.','3',' ',' ',' ',' ',                    /* rev */
+    'D','E','C',' ',' ',' ',' ',' ',                    /* vendor */
+    'P','M','A','G','B','-','B','A',                    /* module */
+    0x00, 0x00, 0x00, 0x00                              /* host bus = TC */
+    };
+if (off >= 0x3C03E0u && off < 0x3C0470u) {
+    uint32 idx = (off - 0x3C03E0u) >> 2;
+    return (idx < sizeof (hdr)) ? hdr[idx] : 0u;
+    }
+if (off >= 0x3803E0u && off < 0x380470u) {
+    uint32 idx = (off - 0x3803E0u) >> 2;
+    return (idx < sizeof (hdr)) ? hdr[idx] : 0u;
+    }
+if (off >= 0x0003E0u && off < 0x000470u) {
+    uint32 idx = (off - 0x0003E0u) >> 2;
+    return (idx < sizeof (hdr)) ? hdr[idx] : 0u;
+    }
+return 0u;
+}
+
+static uint32 bt459_rd (uint32 reg)
+{
+uint32 addr = ((uint32) bt459_addr_hi << 8) | bt459_addr_lo;
+switch (reg & 3u) {
+    case 0u: return bt459_addr_lo;
+    case 1u: return bt459_addr_hi;
+    case 2u: {
+        uint8 v = (addr < sizeof (bt459_regs)) ? bt459_regs[addr] : 0u;
+        addr = (addr + 1u) & 0xFFFFu;
+        bt459_addr_lo = (uint8) (addr & 0xFFu);
+        bt459_addr_hi = (uint8) (addr >> 8);
+        return v;
+        }
+    case 3u: {
+        uint8 v = bt459_cmap[addr & 0xFFu][bt459_rgb_idx];
+        if (++bt459_rgb_idx >= 3u) {
+            bt459_rgb_idx = 0;
+            addr = (addr + 1u) & 0xFFFFu;
+            bt459_addr_lo = (uint8) (addr & 0xFFu);
+            bt459_addr_hi = (uint8) (addr >> 8);
+            }
+        return v;
+        }
+    default: return 0u;
+    }
+}
+
+static void bt459_wr (uint32 reg, uint8 val)
+{
+uint32 addr = ((uint32) bt459_addr_hi << 8) | bt459_addr_lo;
+switch (reg & 3u) {
+    case 0u: bt459_addr_lo = val; bt459_rgb_idx = 0; break;
+    case 1u: bt459_addr_hi = val; bt459_rgb_idx = 0; break;
+    case 2u:
+        if (addr < sizeof (bt459_regs)) bt459_regs[addr] = val;
+        addr = (addr + 1u) & 0xFFFFu;
+        bt459_addr_lo = (uint8) (addr & 0xFFu);
+        bt459_addr_hi = (uint8) (addr >> 8);
+        break;
+    case 3u:
+        bt459_cmap[addr & 0xFFu][bt459_rgb_idx] = val;
+        cfb_dirty = TRUE;
+        if (++bt459_rgb_idx >= 3u) {
+            bt459_rgb_idx = 0;
+            addr = (addr + 1u) & 0xFFFFu;
+            bt459_addr_lo = (uint8) (addr & 0xFFu);
+            bt459_addr_hi = (uint8) (addr >> 8);
+            }
+        break;
+    default:
+        break;
+    }
+}
+
+static t_stat cfb_svc (UNIT *uptr);
+static t_stat cfb_reset (DEVICE *dptr);
+static t_stat cfb_set_en (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat cfb_show_en (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+static t_stat cfb_set_win (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat cfb_show_win (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+
+static UNIT cfb_unit = { UDATA (&cfb_svc, UNIT_IDLE, 0) };
+static MTAB cfb_mod[] = {
+    { MTAB_XTD | MTAB_VDV, 1, NULL, "ENABLE",   &cfb_set_en,  NULL,         NULL, "Enable PMAG-BA CFB in slot 0" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "DISABLE",  &cfb_set_en,  NULL,         NULL, "Disable PMAG-BA CFB in slot 0" },
+    { MTAB_XTD | MTAB_VDV, 0, "CFB", NULL,      NULL,         &cfb_show_en, NULL, "Display CFB status" },
+    { MTAB_XTD | MTAB_VDV, 1, NULL, "WINDOW",   &cfb_set_win, NULL,         NULL, "Open SDL framebuffer window" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NOWINDOW", &cfb_set_win, NULL,         NULL, "Close SDL framebuffer window" },
+    { MTAB_XTD | MTAB_VDV, 0, "WINDOW", NULL,   NULL,         &cfb_show_win, NULL, "Display SDL window status" },
+    { 0 }
+    };
+DEVICE cfb_dev = {
+    "CFB", &cfb_unit, NULL, cfb_mod, 1, 16, 20, 1, 16, 8,
+    NULL, NULL, &cfb_reset, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+    };
+
+static t_stat cfb_set_en (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+(void) uptr; (void) cptr; (void) desc;
+cfb_enabled = (val != 0);
+return SCPE_OK;
+}
+
+static t_stat cfb_show_en (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+(void) uptr; (void) val; (void) desc;
+fprintf (st, "%s", cfb_enabled ? "PMAGB-BA (1280x1024x8 SFB) enabled" : "disabled");
+return SCPE_OK;
+}
+
+static t_stat cfb_set_win (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+(void) uptr; (void) cptr; (void) desc;
+cfb_window_en = (val != 0);
+if (!cfb_window_en && cfb_vid_open) {
+    vid_close ();
+    cfb_vid_open = FALSE;
+    }
+return SCPE_OK;
+}
+
+static t_stat cfb_show_win (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+(void) uptr; (void) val; (void) desc;
+fprintf (st, "%s", cfb_window_en ? "enabled" : "disabled");
+return SCPE_OK;
+}
+
+static t_stat cfb_svc (UNIT *uptr)
+{
+uint32 i;
+sim_activate (uptr, CFB_REFRESH_TICKS);
+if (!cfb_enabled) return SCPE_OK;
+if (cfb_window_en && !cfb_vid_open) {
+    if (vid_open (&cfb_dev, "DEC 3000 PMAGB-BA (1280x1024x8)", CFB_WIDTH, CFB_HEIGHT, 0) == SCPE_OK) {
+        cfb_vid_open = TRUE;
+        cfb_dirty = TRUE;
+        }
+    }
+if (cfb_vid_open && cfb_dirty) {
+    for (i = 0; i < (CFB_WIDTH * CFB_HEIGHT); i++) {
+        uint8 idx = cfb_vram[i];
+        uint32 r = bt459_cmap[idx][0];
+        uint32 g = bt459_cmap[idx][1];
+        uint32 b = bt459_cmap[idx][2];
+        cfb_argb[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+    vid_draw (0, 0, (int32) CFB_WIDTH, (int32) CFB_HEIGHT, cfb_argb);
+    vid_refresh ();
+    cfb_dirty = FALSE;
+    }
+return SCPE_OK;
+}
+
+static t_stat cfb_reset (DEVICE *dptr)
+{
+uint32 i;
+memset (cfb_vram, 0, sizeof (cfb_vram));
+memset (sfb_regs, 0, sizeof (sfb_regs));
+memset (bt459_regs, 0, sizeof (bt459_regs));
+for (i = 0; i < 256u; i++) {
+    bt459_cmap[i][0] = (uint8) i;
+    bt459_cmap[i][1] = (uint8) i;
+    bt459_cmap[i][2] = (uint8) i;
+    }
+bt459_addr_lo = bt459_addr_hi = bt459_rgb_idx = 0;
+cfb_dirty = TRUE;
+cfb_irq = FALSE;
+sim_activate (&dptr->units[0], CFB_REFRESH_TICKS);
+return SCPE_OK;
+}
 
 /* ======================================================================
    4. Slot 6 TCDS (PMAZ-DS) + Dual NCR 53C94 + DKA0..DKA7
@@ -453,10 +947,51 @@ switch (op) {
         break;
     case 0x1Au: {                                       /* MODE SENSE(6) */
         uint32 al = a->cmd[4];
-        memset (a->data_buf, 0, 4u);
-        a->data_buf[0] = 3u;
+        uint32 page = a->cmd[2] & 0x3Fu;
+        t_bool dbd = (a->cmd[1] & 0x08u) != 0u;
+        uint32 off = 4u;
+        memset (a->data_buf, 0, 128u);
         a->data_buf[2] = (tgt == 4u) ? 0x80u : 0x00u;
-        a->data_len = (al < 4u) ? al : 4u;
+        if (!dbd) {
+            t_offset tot = alpha_disk_size (uptr);
+            uint32 blocks = (tot >= sec_sz) ? (uint32) (tot / sec_sz) : 0u;
+            if (blocks > 0x00FFFFFFu) blocks = 0x00FFFFFFu;
+            a->data_buf[3] = 8u;
+            a->data_buf[5] = (uint8) (blocks >> 16);
+            a->data_buf[6] = (uint8) (blocks >> 8);
+            a->data_buf[7] = (uint8) blocks;
+            a->data_buf[9]  = (uint8) (sec_sz >> 16);
+            a->data_buf[10] = (uint8) (sec_sz >> 8);
+            a->data_buf[11] = (uint8) sec_sz;
+            off = 12u;
+            }
+        if (tgt != 4u) {
+            t_offset tot = alpha_disk_size (uptr);
+            uint32 sectors = (tot >= 512u) ? (uint32) (tot / 512u) : 1u;
+            uint32 spt = 64u, heads = 16u;
+            uint32 cyls = sectors / (spt * heads);
+            if (cyls == 0u) cyls = 1u;
+            if (page == 0x03u || page == 0x3Fu) {       /* Format Device */
+                uint8 *p = a->data_buf + off;
+                p[0] = 0x03u; p[1] = 0x16u;
+                p[10] = (uint8) (spt >> 8); p[11] = (uint8) spt;
+                p[12] = 0x02u; p[13] = 0x00u;           /* 512 bytes/sector */
+                p[14] = 0x00u; p[15] = 0x01u;           /* interleave = 1 */
+                off += 24u;
+                }
+            if (page == 0x04u || page == 0x3Fu) {       /* Rigid Disk Geometry */
+                uint8 *p = a->data_buf + off;
+                p[0] = 0x04u; p[1] = 0x16u;
+                p[2] = (uint8) (cyls >> 16);
+                p[3] = (uint8) (cyls >> 8);
+                p[4] = (uint8) cyls;
+                p[5] = (uint8) heads;
+                p[20] = 0x15u; p[21] = 0x18u;           /* 5400 RPM */
+                off += 24u;
+                }
+            }
+        a->data_buf[0] = (uint8) (off - 1u);
+        a->data_len = (al < off) ? al : off;
         break;
         }
     case 0x1Bu:                                         /* START STOP UNIT */
@@ -780,6 +1315,38 @@ if (pa >= KN15AA_SGMAP_BASE && pa < KN15AA_IMR_WR) {
     *val = kn15aa_sgmap[idx];
     return TRUE;
     }
+if (cfb_enabled && pa >= CFB_DENSE_BASE && pa < CFB_DENSE_END) {
+    uint32 off = (uint32) (pa - CFB_DENSE_BASE);
+    if (off >= 0x200000u && off < (0x200000u + CFB_VRAM_SIZE)) {
+        uint32 vo = off - 0x200000u, i;
+        t_uint64 v = 0;
+        for (i = 0; i < lnt && (vo + i) < CFB_VRAM_SIZE; i++)
+            v |= ((t_uint64) cfb_vram[vo + i]) << (i * 8u);
+        *val = v;
+        return TRUE;
+        }
+    if (off >= 0x1C0000u && off < 0x1C0010u) { *val = bt459_rd ((off >> 2) & 3u); return TRUE; }
+    if (off >= 0x100000u && off < 0x100100u) { *val = sfb_regs[(off >> 2) & 63u]; return TRUE; }
+    if (off == 0x080000u) { cfb_irq = FALSE; kn15aa_eval_irq (); return TRUE; }
+    *val = cfb_rom_rd (off);
+    return TRUE;
+    }
+if (cfb_enabled && pa >= CFB_SPARSE_BASE && pa < CFB_SPARSE_END) {
+    uint32 off = (uint32) ((pa - CFB_SPARSE_BASE) >> 1);
+    if (off >= 0x200000u && off < (0x200000u + CFB_VRAM_SIZE)) {
+        uint32 vo = off - 0x200000u, i;
+        t_uint64 v = 0;
+        for (i = 0; i < lnt && (vo + i) < CFB_VRAM_SIZE; i++)
+            v |= ((t_uint64) cfb_vram[vo + i]) << (i * 8u);
+        *val = v;
+        return TRUE;
+        }
+    if (off >= 0x1C0000u && off < 0x1C0010u) { *val = bt459_rd ((off >> 2) & 3u); return TRUE; }
+    if (off >= 0x100000u && off < 0x100100u) { *val = sfb_regs[(off >> 2) & 63u]; return TRUE; }
+    if (off == 0x080000u) { cfb_irq = FALSE; kn15aa_eval_irq (); return TRUE; }
+    *val = cfb_rom_rd (off);
+    return TRUE;
+    }
 if (pa >= TCDS_SPARSE_BASE && pa < TCDS_SPARSE_END) {
     uint32 off = (uint32) ((pa - TCDS_SPARSE_BASE) >> 1);
     if (off == 0x08u) { *val = 0x0000007Fu; return TRUE; } /* host_ids */
@@ -810,10 +1377,16 @@ if (pa >= IOASIC_DENSE_BASE && pa < IOASIC_DENSE_END) {
     if (off == 0x40100u) { *val = ioasic_ssr; return TRUE; }
     if (off == 0x40110u) { *val = ioasic_sir; return TRUE; }
     if (off == 0x40120u) { *val = ioasic_simr; return TRUE; }
+    if (off >= 0x80000u && off < 0x80020u) {            /* ESAR (dense read by DU 4.0E) */
+        uint32 idx = (off >> 2) & 7u;
+        *val = (idx < 6u) ? ((t_uint64) ln_esar_mac[idx]) : 0u;
+        return TRUE;
+        }
     return TRUE;
     }
 if (pa >= IOASIC_SPARSE_BASE && pa < IOASIC_SPARSE_END) {
     uint32 off = (uint32) ((pa - IOASIC_SPARSE_BASE) >> 1);
+    if (off == 0x40020u) { *val = lance_dmaptr; return TRUE; }
     if (off == 0x40030u) { *val = comm1_xdma_ptr; return TRUE; }
     if (off == 0x40040u) { *val = comm1_rdma_ptr; return TRUE; }
     if (off == 0x40050u) { *val = comm2_xdma_ptr; return TRUE; }
@@ -822,10 +1395,12 @@ if (pa >= IOASIC_SPARSE_BASE && pa < IOASIC_SPARSE_END) {
     if (off == 0x40110u) { *val = ioasic_sir; return TRUE; }
     if (off == 0x40120u) { *val = ioasic_simr; return TRUE; }
     if (off >= 0x80000u && off < 0x80020u) {            /* ESAR */
-        static const uint8 mac[6] = { 0x08, 0x00, 0x2B, 0x30, 0x00, 0x01 };
-        *val = mac[(off >> 2) % 6u];
+        uint32 idx = (off >> 2) & 7u;
+        *val = (idx < 6u) ? ((t_uint64) ln_esar_mac[idx]) : 0u;
         return TRUE;
         }
+    if (off == 0xC0000u) { *val = lance_rd (0u); return TRUE; }
+    if (off == 0xC0004u) { *val = lance_rd (1u); return TRUE; }
     if (off >= 0x100000u && off < 0x100020u) {          /* SCC0 */
         uint32 ch = (off & 0x08u) ? 0u : 1u;            /* +0x00=Ch B(COMM1), +0x10=Ch A */
         *val = ((t_uint64) scc_rd (ch, (off & 0x04u) != 0u)) << 8;
@@ -858,6 +1433,34 @@ if (pa == KN15AA_IMR_WR)      { kn15aa_imr = (uint32) dat & 0xFFu; kn15aa_eval_i
 if (pa >= KN15AA_SGMAP_BASE && pa < KN15AA_IMR_WR) {
     uint32 idx = (uint32) ((pa - KN15AA_SGMAP_BASE) >> 2) & 0x7FFFu;
     kn15aa_sgmap[idx] = (uint32) dat;
+    return TRUE;
+    }
+if (cfb_enabled && pa >= CFB_DENSE_BASE && pa < CFB_DENSE_END) {
+    uint32 off = (uint32) (pa - CFB_DENSE_BASE);
+    if (off >= 0x200000u && off < (0x200000u + CFB_VRAM_SIZE)) {
+        uint32 vo = off - 0x200000u, i;
+        for (i = 0; i < lnt && (vo + i) < CFB_VRAM_SIZE; i++)
+            cfb_vram[vo + i] = (uint8) ((dat >> (i * 8u)) & 0xFFu);
+        cfb_dirty = TRUE;
+        return TRUE;
+        }
+    if (off >= 0x1C0000u && off < 0x1C0010u) { bt459_wr ((off >> 2) & 3u, (uint8) dat); return TRUE; }
+    if (off >= 0x100000u && off < 0x100100u) { sfb_regs[(off >> 2) & 63u] = (uint32) dat; return TRUE; }
+    if (off == 0x080000u) { cfb_irq = FALSE; kn15aa_eval_irq (); return TRUE; }
+    return TRUE;
+    }
+if (cfb_enabled && pa >= CFB_SPARSE_BASE && pa < CFB_SPARSE_END) {
+    uint32 off = (uint32) ((pa - CFB_SPARSE_BASE) >> 1);
+    if (off >= 0x200000u && off < (0x200000u + CFB_VRAM_SIZE)) {
+        uint32 vo = off - 0x200000u, i;
+        for (i = 0; i < lnt && (vo + i) < CFB_VRAM_SIZE; i++)
+            cfb_vram[vo + i] = (uint8) ((dat >> (i * 8u)) & 0xFFu);
+        cfb_dirty = TRUE;
+        return TRUE;
+        }
+    if (off >= 0x1C0000u && off < 0x1C0010u) { bt459_wr ((off >> 2) & 3u, (uint8) dat); return TRUE; }
+    if (off >= 0x100000u && off < 0x100100u) { sfb_regs[(off >> 2) & 63u] = (uint32) dat; return TRUE; }
+    if (off == 0x080000u) { cfb_irq = FALSE; kn15aa_eval_irq (); return TRUE; }
     return TRUE;
     }
 if (pa >= TCDS_SPARSE_BASE && pa < TCDS_SPARSE_END) {
@@ -897,6 +1500,7 @@ if (pa >= IOASIC_DENSE_BASE && pa < IOASIC_DENSE_END) {
     }
 if (pa >= IOASIC_SPARSE_BASE && pa < IOASIC_SPARSE_END) {
     uint32 off = (uint32) ((pa - IOASIC_SPARSE_BASE) >> 1);
+    if (off == 0x40020u) { lance_dmaptr = (uint32) dat; return TRUE; }
     if (off == 0x40030u) { comm1_xdma_ptr = (uint32) dat; return TRUE; }
     if (off == 0x40040u) { comm1_rdma_ptr = (uint32) dat; return TRUE; }
     if (off == 0x40050u) { comm2_xdma_ptr = (uint32) dat; return TRUE; }
@@ -909,6 +1513,8 @@ if (pa >= IOASIC_SPARSE_BASE && pa < IOASIC_SPARSE_END) {
         }
     if (off == 0x40110u) { ioasic_sir &= (uint32) dat; kn15aa_eval_irq (); return TRUE; }
     if (off == 0x40120u) { ioasic_simr = (uint32) dat; kn15aa_eval_irq (); return TRUE; }
+    if (off == 0xC0000u) { lance_wr (0u, (uint16) dat); return TRUE; }
+    if (off == 0xC0004u) { lance_wr (1u, (uint16) dat); return TRUE; }
     if (off >= 0x100000u && off < 0x100020u) {
         uint32 ch = (off & 0x08u) ? 0u : 1u;
         scc_wr (ch, (off & 0x04u) != 0u, (uint8) ((dat >> 8) & 0xFFu));
@@ -1052,9 +1658,19 @@ switch (func) {
         if (var == 0x01u) val = "B";
         else if (var == 0x02u || var == 0x03u) val = (ccb_boot_unit == 4u) ? "DKA400" : "DKA0";
         else if (var == 0x04u) val = (ccb_boot_unit == 4u) ? "SCSI 0 6 0 4 400 0 0" : "SCSI 0 6 0 0 0 0 0";
+        else if (var == 0x07u || var == 0x08u) val = (ccb_boot_unit == 4u) ? "" : "A";
         else if (var == 0x09u) val = "ON";
         else if (var == 0x0Fu) val = "0";
         else if (var == 0x12u) val = "serial";
+        /*
+         * Workaround/SRM contract for DEC 3000 (KN15AA) Dual TCDS SCSI:
+         * Digital UNIX 4.0E queries system-specific SRM env var 0x42 to obtain
+         * both onboard NCR 53C94 host IDs as a space-separated pair ("<id0> <id1>").
+         * Without it, DU 4.0E programs scsi0 CFG1=0x10 (host ID 0), skipping target 0
+         * (DKA0/rz0) during bus probe and failing the installer when only DKA0+DKA4
+         * are attached. Returning "7 7" sets both scsi0 and scsi1 host IDs to 7.
+         */
+        else if (var == 0x42u) val = "7 7";
         for (i = 0; val[i] && i < maxl; i++) {
             t_uint64 pa = ccb_va_to_pa (va + i);
             if (ADDR_IS_MEM (pa)) WritePB (pa, (uint8) val[i]);
@@ -1082,6 +1698,7 @@ kn15aa_imr = 0x3Fu;
 memset (kn15aa_sgmap, 0, sizeof (kn15aa_sgmap));
 ioasic_ssr = ioasic_sir = ioasic_simr = 0;
 comm1_xdma_ptr = comm1_rdma_ptr = comm2_xdma_ptr = comm2_rdma_ptr = 0;
+lance_dmaptr = 0;
 tcds_cir = tcds_imer = 0;
 memset (asc, 0, sizeof (asc));
 asc[0].regs[8] = 0x07u; asc[1].regs[8] = 0x07u;

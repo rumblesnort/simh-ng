@@ -13,6 +13,8 @@ extern DEVICE dec3000_dev;
 extern DEVICE rtc_dev;
 extern DEVICE tti_dev;
 extern DEVICE dka_dev;
+extern DEVICE ln_dev;
+extern DEVICE cfb_dev;
 
 DEVICE *sim_devices[] = {
     &cpu_dev,
@@ -20,5 +22,7 @@ DEVICE *sim_devices[] = {
     &rtc_dev,
     &tti_dev,
     &dka_dev,
+    &ln_dev,
+    &cfb_dev,
     NULL
     };
