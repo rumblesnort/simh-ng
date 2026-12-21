@@ -1457,26 +1457,12 @@ static void arcs_handle_fv_call(uint32 vec_idx)
         }
         ret = ARCS_ESUCCESS;
         break;
+    /* FV 25 (Read) fd 0 is handled directly in ip22_arcs.S; only disk/file
+       FDs 2..15 trap here via ARCS_DOORBELL_CALL. */
     case 25: /* Read */
     {
         uint32 i;
-        if (a0 == 0) {
-            uint32 pa1 = 0, pa3 = 0;
-            if ((mips_scc_read(0, 9u) & 0x01u) == 0u) {
-                arcs_retry_flag = 1u;
-                return;
-            }
-            arcs_va_to_pa(a1, &pa1);
-            arcs_va_to_pa(a3, &pa3);
-            if (a2 > 0) {
-                uint8 ch = (uint8)mips_scc_read(0, 13u);
-                mips_phys_write_debug(pa1, 1, ch);
-                mips_phys_write_debug(pa3, 4, 1u);
-            } else {
-                mips_phys_write_debug(pa3, 4, 0u);
-            }
-            ret = 0;
-        } else if (a0 < 16 && arcs_fds[a0].open) {
+        if (a0 < 16 && arcs_fds[a0].open) {
             ARCS_FD *f = &arcs_fds[a0];
             UNIT *u = rz_dev.units + f->unit;
             t_uint64 rem = (f->pos < f->size) ? (f->size - f->pos) : 0;
@@ -1520,27 +1506,8 @@ static void arcs_handle_fv_call(uint32 vec_idx)
         }
         break;
     }
-    /* FV 26 (GetReadStatus) is handled directly in ip22_arcs.S. */
-    case 27: /* Write */
-    {
-        uint32 i;
-        if (a0 == 1 || a0 == 2) {
-            uint32 pa3 = 0;
-            for (i = 0; i < a2; i++) {
-                t_uint64 v = 0;
-                uint32 pa1 = 0;
-                arcs_va_to_pa(a1 + i, &pa1);
-                mips_phys_read_debug(pa1, 1, &v);
-                sim_putchar((int)(v & 0xFFu));
-            }
-            arcs_va_to_pa(a3, &pa3);
-            mips_phys_write_debug(pa3, 4, a2);
-            ret = 0;
-        } else {
-            ret = ARCS_EBADF;
-        }
-        break;
-    }
+    /* FV 26 (GetReadStatus) and FV 27 (Write) are handled directly in
+       ip22_arcs.S. */
     case 28: /* Seek(fd, &large_int_offset, mode) */
         if (a0 >= 2 && a0 < 16 && arcs_fds[a0].open) {
             t_uint64 hi = 0, lo = 0, off64;
@@ -1579,10 +1546,8 @@ static void arcs_handle_fv_call(uint32 vec_idx)
             ret = ARCS_EBADF;
         }
         break;
-    case 34: /* FlushAllCaches */
-        mips_ifetch_invalidate_all();
-        ret = 0;
-        break;
+    /* FV 34 (FlushAllCaches) is handled directly in ip22_arcs.S via the
+       R4400 CACHE instruction. */
     default:
         ret = 0;
         break;

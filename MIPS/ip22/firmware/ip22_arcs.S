@@ -458,7 +458,12 @@ ait_memdesc:
 #   FV 11 GetParent
 #   FV 17 GetSystemId
 #   FV 18 GetMemoryDescriptor
+#   FV 25 Read (fd 0 serial console fast-path)
 #   FV 26 GetReadStatus
+#   FV 27 Write (fd 1/2 serial console)
+#   FV 30 GetEnvironmentVariable
+#   FV 31 SetEnvironmentVariable
+#   FV 34 FlushAllCaches
 arcs_fv_dispatch:
     li      $t9, 9
     beq     $t8, $t9, fv_get_peer
@@ -475,14 +480,23 @@ arcs_fv_dispatch:
     li      $t9, 18
     beq     $t8, $t9, fv_get_memdesc
     nop
+    li      $t9, 25
+    beq     $t8, $t9, fv_read_fast
+    nop
     li      $t9, 26
     beq     $t8, $t9, fv_get_read_status
+    nop
+    li      $t9, 27
+    beq     $t8, $t9, fv_write
     nop
     li      $t9, 30
     beq     $t8, $t9, fv_get_env
     nop
     li      $t9, 31
     beq     $t8, $t9, fv_set_env
+    nop
+    li      $t9, 34
+    beq     $t8, $t9, fv_flush_all_caches
     nop
 
 fv_retry:
@@ -2169,3 +2183,87 @@ vh_part_cd4:      .asciiz "scsi(0)cdrom(4)rdisk(0)partition(8)"
 vh_part_dk1:      .asciiz "scsi(0)disk(1)rdisk(0)partition(8)"
 vh_arg0_cd4:      .asciiz "scsi(0)cdrom(4)rdisk(0)partition(8)ip2xboot"
 vh_arg0_dk1:      .asciiz "scsi(0)disk(1)rdisk(0)partition(8)ip2xboot"
+
+.align 2
+# FV 25: Read($a0=fd, $a1=buf, $a2=count, $a3=cnt_out) -> $v0 = status
+# Handles fd 0 (serial console) directly via Z8530 SCC A; other FDs fall
+# through to host doorbell fv_retry for VH/EFS/XFS/raw disk reads.
+fv_read_fast:
+    bnez    $a0, fv_retry
+    nop
+    beqz    $a2, fr_zero
+    nop
+    li      $t0, SCC_A_CTL
+fr_wait:
+    lbu     $t1, 0($t0)
+    andi    $t1, $t1, 0x01
+    beqz    $t1, fr_wait
+    nop
+    li      $t0, SCC_A_DATA
+    lbu     $t1, 0($t0)
+    sb      $t1, 0($a1)
+    beqz    $a3, fr_ok
+    nop
+    li      $t2, 1
+    sw      $t2, 0($a3)
+fr_ok:
+    move    $v0, $zero              # ARCS_ESUCCESS
+    jr      $ra
+    nop
+fr_zero:
+    beqz    $a3, fr_ok
+    nop
+    sw      $zero, 0($a3)
+    move    $v0, $zero              # ARCS_ESUCCESS
+    jr      $ra
+    nop
+
+# FV 27: Write($a0=fd, $a1=buf, $a2=count, $a3=cnt_out) -> $v0 = status
+# Handles fd 1/2 (serial console) directly via Z8530 SCC A.
+fv_write:
+    li      $t0, 1
+    beq     $a0, $t0, fw_ok_fd
+    nop
+    li      $t0, 2
+    bne     $a0, $t0, fw_ebadf
+    nop
+fw_ok_fd:
+    move    $t2, $a1                # buffer cursor
+    move    $t3, $a2                # remaining bytes
+    li      $t4, SCC_A_CTL
+    li      $t5, SCC_A_DATA
+fw_loop:
+    beqz    $t3, fw_done
+    nop
+    lbu     $t0, 0($t2)
+fw_txwait:
+    lbu     $t1, 0($t4)
+    andi    $t1, $t1, 0x04
+    beqz    $t1, fw_txwait
+    nop
+    sb      $t0, 0($t5)
+    addiu   $t2, $t2, 1
+    addiu   $t3, $t3, -1
+    b       fw_loop
+    nop
+fw_done:
+    beqz    $a3, fw_ret0
+    nop
+    sw      $a2, 0($a3)
+fw_ret0:
+    move    $v0, $zero              # ARCS_ESUCCESS
+    jr      $ra
+    nop
+fw_ebadf:
+    li      $v0, 4                  # ARCS_EBADF
+    jr      $ra
+    nop
+
+# FV 34: FlushAllCaches() -> $v0 = 0
+# R4400 CACHE instruction (op=0x2F, base=$zero, code=1, off=0):
+# triggers ifetch/JIT invalidation in mips_cpu.c.
+fv_flush_all_caches:
+    .word   0xBC010000
+    move    $v0, $zero              # ARCS_ESUCCESS
+    jr      $ra
+    nop
