@@ -1,0 +1,3 @@
+[submodule "BIOS"]
+	path = BIOS
+	url = https://github.com/rumblesnort/BIOS.git
