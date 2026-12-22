@@ -315,6 +315,12 @@ t_stat x86_vga_set_type (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
         } else if (*p == '\\' && (p[1] == 's' || p[1] == 'S')) {
             x86_kbd_inject_ascii (' ');
             p++;
+        } else if (*p == '\\' && (p[1] == 'd' || p[1] == 'D')) {
+            kbd_pace_push (0x50u); kbd_pace_push (0xD0u);   /* Down arrow */
+            p++;
+        } else if (*p == '\\' && (p[1] == 'u' || p[1] == 'U')) {
+            kbd_pace_push (0x48u); kbd_pace_push (0xC8u);   /* Up arrow */
+            p++;
         } else if (*p == '\\' && p[1] == '\\') {
             x86_kbd_inject_ascii ('\\');
             p++;

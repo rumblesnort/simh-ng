@@ -34,15 +34,30 @@ int16:
 
 keyb_get:
 	mov ax, [keybuf_tail]
-	xor ax, [keybuf_head]
-	and ax, 0x1E
-	jz keyb_done
-
+	cmp ax, [keybuf_head]
+	jne .have_key
+	sti
+	push cx
+	mov cx, 8
+	loop $
+	pop cx
+	cli
+	jmp keyb_get
+.have_key:
 	mov di, [keybuf_head]
-	mov ax, [di + 0x1E]
-	inc di
-	inc di
-	and di, 0x1E
+	cmp di, 0x1E
+	jb .rst_h
+	cmp di, 0x3E
+	jb .h_ok
+.rst_h:
+	mov di, 0x1E
+.h_ok:
+	mov ax, [di]
+	add di, 2
+	cmp di, 0x3E
+	jb .no_wrap
+	mov di, 0x1E
+.no_wrap:
 	mov [keybuf_head], di
 
 	xor di, di
@@ -51,12 +66,18 @@ keyb_get:
 
 keyb_peek:
 	mov ax, [keybuf_tail]
-	xor ax, [keybuf_head]
-	and ax, 0x1E
-	jz keyb_done
+	cmp ax, [keybuf_head]
+	je keyb_done
 
 	mov di, [keybuf_head]
-	mov ax, [di + 0x1E]
+	cmp di, 0x1E
+	jb .rst_p
+	cmp di, 0x3E
+	jb .p_ok
+.rst_p:
+	mov di, 0x1E
+.p_ok:
+	mov ax, [di]
 
 	xor di, di
 	add di, 1

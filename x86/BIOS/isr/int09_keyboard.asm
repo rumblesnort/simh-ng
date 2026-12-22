@@ -101,12 +101,21 @@ ascii_shift:
 	db 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 	
 int09_ok:
-	; Write char to keyboard buffer
+	; Write char to keyboard buffer (standard PC/AT offsets 0x1E..0x3E)
 	mov si, [keybuf_tail]
-	mov [si + 0x1E], ax
-	inc si
-	inc si
-	and si, 0x1E
+	cmp si, 0x1E
+	jb .reset_tail
+	cmp si, 0x3E
+	jb .tail_ok
+.reset_tail:
+	mov si, 0x1E
+.tail_ok:
+	mov [si], ax
+	add si, 2
+	cmp si, 0x3E
+	jb .no_wrap
+	mov si, 0x1E
+.no_wrap:
 	mov [keybuf_tail], si
 
 	cmp [keybuf_head], si
@@ -114,9 +123,11 @@ int09_ok:
 
 	; Buffer overflow -> remove 1 char
 	mov si, [keybuf_head]
-	inc si
-	inc si
-	and si, 0x1E
+	add si, 2
+	cmp si, 0x3E
+	jb .head_ok
+	mov si, 0x1E
+.head_ok:
 	mov [keybuf_head], si
 
 	; TODO: add beep here

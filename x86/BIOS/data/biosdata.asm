@@ -17,9 +17,9 @@ keyboard_flags:
 	dw 0			; 0x17 - keyboard flags
 	db 0			; 0x19 - Alt+charcode buffer
 keybuf_head:
-	dw 0			; 0x1A - keyboard buffer start
+	dw 0x1E			; 0x1A - keyboard buffer start (standard PC/AT offset from 0x40:0000)
 keybuf_tail:
-	dw 0			; 0x1C - keyboard buffer end
+	dw 0x1E			; 0x1C - keyboard buffer end
 keybuf:
 	times 16 dw 0		; 0x1E - keyboard buffer
 
