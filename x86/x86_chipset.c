@@ -1,0 +1,1454 @@
+/*
+ * Copyright (c) 2026 Richard Fogle
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * x86_chipset.c: Clean-room PC/AT chipset, memory/ROM/VGA text mapping,
+ * COM1 16550 UART, dual 8259A PIC, 8254 PIT, MC146818 CMOS/RTC, i8042/A20,
+ * primary IDE (0x1F0-0x1F7/0x3F6), and thin X86_BUS_CB callbacks.
+ *
+ * This file provides the thin bus callbacks so shared PC peripherals (such as
+ * decoupled FD0/IDE/KBD/VGA/SB16 devices from alpha_periph.c) can be registered
+ * with x86_register_periph() without coupling to Alpha headers.
+ */
+
+#include "x86_defs.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define X86_MAX_PERIPHS     16
+static const X86_PERIPH_OPS *x86_periphs[X86_MAX_PERIPHS];
+static int x86_periph_count = 0;
+
+void x86_register_periph (const X86_PERIPH_OPS *ops)
+{
+    if (ops != NULL && x86_periph_count < X86_MAX_PERIPHS) {
+        x86_periphs[x86_periph_count++] = ops;
+    }
+}
+
+/* =========================================================================
+ * Dual 8259A Programmable Interrupt Controller (master 0x20/21, slave 0xA0/A1)
+ * ========================================================================= */
+typedef struct {
+    uint8 irr;
+    uint8 imr;
+    uint8 isr;
+    uint8 icw_step;
+    uint8 icw[4];
+    uint8 vec_base;
+    t_bool read_isr;
+} PIC8259;
+
+static PIC8259 pic[2];
+
+static void pic_reset (void)
+{
+    memset (pic, 0, sizeof (pic));
+    pic[0].vec_base = 0x08u;
+    pic[1].vec_base = 0x70u;
+    pic[0].imr = 0xFFu;
+    pic[1].imr = 0xFFu;
+}
+
+void x86_pic_set_irq (uint32 irq, t_bool level)
+{
+    if (irq >= 16u)
+        return;
+    PIC8259 *p = &pic[irq >> 3];
+    uint8 bit = (uint8)(1u << (irq & 7u));
+    if (level)
+        p->irr |= bit;
+    else
+        p->irr &= (uint8)~bit;
+    if (irq >= 8u) {
+        if ((pic[1].irr & (uint8)~pic[1].imr) != 0)
+            pic[0].irr |= (1u << 2);
+        else
+            pic[0].irr &= (uint8)~(1u << 2);
+    }
+}
+
+t_bool x86_pic_has_irq (void)
+{
+    return (pic[0].irr & (uint8)~pic[0].imr & (uint8)~pic[0].isr) != 0;
+}
+
+uint8 x86_pic_ack_irq (void)
+{
+    uint8 pend = (uint8)(pic[0].irr & ~pic[0].imr & ~pic[0].isr);
+    for (int i = 0; i < 8; i++) {
+        uint8 bit = (uint8)(1u << i);
+        if (pend & bit) {
+            if (i == 2) {
+                uint8 spend = (uint8)(pic[1].irr & ~pic[1].imr & ~pic[1].isr);
+                for (int j = 0; j < 8; j++) {
+                    uint8 sbit = (uint8)(1u << j);
+                    if (spend & sbit) {
+                        pic[1].irr &= (uint8)~sbit;
+                        pic[1].isr |= sbit;
+                        return (uint8)(pic[1].vec_base + j);
+                    }
+                }
+            }
+            pic[0].irr &= (uint8)~bit;
+            pic[0].isr |= bit;
+            return (uint8)(pic[0].vec_base + i);
+        }
+    }
+    return 0xFFu;
+}
+
+static uint8 pic_rd (int idx, uint16 off)
+{
+    PIC8259 *p = &pic[idx];
+    if (off == 0)
+        return p->read_isr ? p->isr : p->irr;
+    return p->imr;
+}
+
+static void pic_wr (int idx, uint16 off, uint8 val)
+{
+    PIC8259 *p = &pic[idx];
+    if (off == 0) {
+        if (val & 0x10u) {              /* ICW1 */
+            p->icw[0] = val;
+            p->icw_step = 1;
+            p->isr = 0;
+            p->irr = 0;
+        } else if (val & 0x08u) {       /* OCW3 */
+            if (val & 0x02u)
+                p->read_isr = (val & 0x01u) != 0;
+        } else {                        /* OCW2 */
+            uint8 eoi = (uint8)(val >> 5);
+            if (eoi == 1) {             /* non-specific EOI */
+                for (int i = 0; i < 8; i++) {
+                    if (p->isr & (1u << i)) {
+                        p->isr &= (uint8)~(1u << i);
+                        break;
+                    }
+                }
+            } else if (eoi == 3) {      /* specific EOI */
+                p->isr &= (uint8)~(1u << (val & 7u));
+            }
+        }
+    } else {
+        if (p->icw_step == 1) {         /* ICW2: vector base */
+            p->vec_base = (uint8)(val & 0xF8u);
+            p->icw[1] = val;
+            p->icw_step = 2;
+        } else if (p->icw_step == 2) {  /* ICW3 */
+            p->icw[2] = val;
+            p->icw_step = (p->icw[0] & 1u) ? 3 : 0;
+        } else if (p->icw_step == 3) {  /* ICW4 */
+            p->icw[3] = val;
+            p->icw_step = 0;
+        } else {                        /* OCW1: IMR */
+            p->imr = val;
+        }
+    }
+}
+
+/* =========================================================================
+ * 8254 Programmable Interval Timer (0x40-0x43)
+ * ========================================================================= */
+typedef struct {
+    uint16 reload[3];
+    uint16 count[3];
+    uint16 latch[3];
+    t_bool latched[3];
+    t_bool wr_hi[3];
+    t_bool rd_hi[3];
+    uint8  ctrl[3];
+} PIT8254;
+
+static PIT8254 pit;
+
+static void pit_reset (void)
+{
+    memset (&pit, 0, sizeof (pit));
+}
+
+static uint8 pit_rd (uint16 port)
+{
+    int ch = port & 3;
+    if (ch == 3)
+        return 0xFFu;
+    uint16 v = pit.latched[ch] ? pit.latch[ch] : pit.count[ch];
+    uint8 res = pit.rd_hi[ch] ? (uint8)(v >> 8) : (uint8)(v & 0xFFu);
+    pit.rd_hi[ch] = !pit.rd_hi[ch];
+    if (!pit.rd_hi[ch])
+        pit.latched[ch] = FALSE;
+    return res;
+}
+
+static void pit_wr (uint16 port, uint8 val)
+{
+    int ch = port & 3;
+    if (ch == 3) {
+        int c = (val >> 6) & 3;
+        int rw = (val >> 4) & 3;
+        if (c == 3)
+            return;
+        if (rw == 0) {
+            pit.latch[c] = pit.count[c];
+            pit.latched[c] = TRUE;
+            pit.rd_hi[c] = FALSE;
+        } else {
+            pit.ctrl[c] = val;
+            pit.wr_hi[c] = (rw == 2);
+            pit.rd_hi[c] = (rw == 2);
+        }
+        return;
+    }
+    int rw = (pit.ctrl[ch] >> 4) & 3;
+    if (rw == 1) {
+        pit.reload[ch] = (uint16)((pit.reload[ch] & 0xFF00u) | val);
+        pit.count[ch] = pit.reload[ch];
+    } else if (rw == 2) {
+        pit.reload[ch] = (uint16)((pit.reload[ch] & 0x00FFu) | ((uint16)val << 8));
+        pit.count[ch] = pit.reload[ch];
+    } else {
+        if (!pit.wr_hi[ch]) {
+            pit.reload[ch] = (uint16)((pit.reload[ch] & 0xFF00u) | val);
+            pit.wr_hi[ch] = TRUE;
+        } else {
+            pit.reload[ch] = (uint16)((pit.reload[ch] & 0x00FFu) | ((uint16)val << 8));
+            pit.count[ch] = pit.reload[ch];
+            pit.wr_hi[ch] = FALSE;
+        }
+    }
+}
+
+/* =========================================================================
+ * MC146818 CMOS / Real-Time Clock (0x70-0x71)
+ * ========================================================================= */
+static uint8 cmos_idx = 0;
+static uint8 cmos_ram[128];
+
+static uint8 to_bcd (int v)
+{
+    return (uint8)(((v / 10) << 4) | (v % 10));
+}
+
+static void cmos_refresh_time (void)
+{
+    time_t now = time (NULL);
+    struct tm *t = gmtime (&now);
+    if (!t)
+        return;
+    cmos_ram[0x00] = to_bcd (t->tm_sec);
+    cmos_ram[0x02] = to_bcd (t->tm_min);
+    cmos_ram[0x04] = to_bcd (t->tm_hour);
+    cmos_ram[0x06] = to_bcd (t->tm_wday + 1);
+    cmos_ram[0x07] = to_bcd (t->tm_mday);
+    cmos_ram[0x08] = to_bcd (t->tm_mon + 1);
+    cmos_ram[0x09] = to_bcd (t->tm_year % 100);
+    cmos_ram[0x32] = to_bcd ((t->tm_year + 1900) / 100);
+}
+
+static void cmos_reset (void)
+{
+    memset (cmos_ram, 0, sizeof (cmos_ram));
+    cmos_ram[0x0A] = 0x26u;     /* 32.768 kHz timebase, 1024 Hz rate */
+    cmos_ram[0x0B] = 0x02u;     /* 24-hour mode, BCD */
+    cmos_ram[0x0D] = 0x80u;     /* CMOS battery valid */
+    cmos_ram[0x15] = 0x80u;     /* 640 KB base memory (0x0280) */
+    cmos_ram[0x16] = 0x02u;
+    uint32 ext_kb = (x86_sys.mem_size > 0x100000u) ? ((x86_sys.mem_size - 0x100000u) / 1024u) : 0u;
+    cmos_ram[0x17] = (uint8)(ext_kb & 0xFFu);
+    cmos_ram[0x18] = (uint8)((ext_kb >> 8) & 0xFFu);
+    cmos_ram[0x30] = cmos_ram[0x17];
+    cmos_ram[0x31] = cmos_ram[0x18];
+    cmos_refresh_time ();
+}
+
+/* =========================================================================
+ * 4 x NS16550A Serial Ports (COM1-COM4) + USRobotics Modem on COM2
+ *   COM1: 0x3F8-0x3FF (IRQ 4) - wired to SIMH console
+ *   COM2: 0x2F8-0x2FF (IRQ 3) - wired to USRobotics Sportster 56k AT modem
+ *   COM3: 0x3E8-0x3EF (IRQ 4) - 16550A loopback/stub
+ *   COM4: 0x2E8-0x2EF (IRQ 3) - 16550A loopback/stub
+ * ========================================================================= */
+#define X86_NUM_UARTS       4
+#define MODEM_BUF_SIZE      256
+
+static const uint16 uart_bases[X86_NUM_UARTS] = { 0x3F8u, 0x2F8u, 0x3E8u, 0x2E8u };
+static const uint32 uart_irqs[X86_NUM_UARTS]  = { 4u, 3u, 4u, 3u };
+
+typedef struct {
+    uint8  ier, iir, lcr, mcr, scr, dll, dlm;
+    uint8  rx_buf[MODEM_BUF_SIZE];
+    uint32 rx_head, rx_tail;
+} X86_UART;
+
+static X86_UART uarts[X86_NUM_UARTS];
+
+/* USRobotics Sportster/Courier Hayes AT modem state (attached to COM2) */
+static struct {
+    char   cmd[80];
+    int    cmd_len;
+    t_bool echo;
+    t_bool verbose;
+    t_bool online;
+} usr_modem = { "", 0, TRUE, TRUE, FALSE };
+
+static void uart_rx_push (int idx, uint8 b)
+{
+    X86_UART *u = &uarts[idx];
+    uint32 next = (u->rx_head + 1u) % MODEM_BUF_SIZE;
+    if (next != u->rx_tail) {
+        u->rx_buf[u->rx_head] = b;
+        u->rx_head = next;
+        if (u->ier & 0x01u)
+            x86_pic_set_irq (uart_irqs[idx], TRUE);
+    }
+}
+
+static t_bool uart_rx_has (int idx)
+{
+    return uarts[idx].rx_head != uarts[idx].rx_tail;
+}
+
+static uint8 uart_rx_pop (int idx)
+{
+    X86_UART *u = &uarts[idx];
+    if (u->rx_head == u->rx_tail)
+        return 0;
+    uint8 b = u->rx_buf[u->rx_tail];
+    u->rx_tail = (u->rx_tail + 1u) % MODEM_BUF_SIZE;
+    if (u->rx_head == u->rx_tail)
+        x86_pic_set_irq (uart_irqs[idx], FALSE);
+    return b;
+}
+
+static void modem_reply (const char *s)
+{
+    while (*s)
+        uart_rx_push (1, (uint8)*s++);
+}
+
+static void modem_reset (void)
+{
+    memset (&usr_modem, 0, sizeof (usr_modem));
+    usr_modem.echo = TRUE;
+    usr_modem.verbose = TRUE;
+}
+
+static void modem_exec_cmd (const char *cmd)
+{
+    if (cmd[0] != 'A' && cmd[0] != 'a')
+        return;
+    if (cmd[1] != 'T' && cmd[1] != 't')
+        return;
+    const char *p = cmd + 2;
+    if (*p == '\0') {
+        modem_reply (usr_modem.verbose ? "\r\nOK\r\n" : "0\r");
+        return;
+    }
+    if (*p == 'Z' || *p == 'z') {
+        modem_reset ();
+        modem_reply (usr_modem.verbose ? "\r\nOK\r\n" : "0\r");
+        return;
+    }
+    if (*p == 'E' || *p == 'e') {
+        usr_modem.echo = (p[1] != '0');
+        modem_reply (usr_modem.verbose ? "\r\nOK\r\n" : "0\r");
+        return;
+    }
+    if (*p == 'V' || *p == 'v') {
+        usr_modem.verbose = (p[1] != '0');
+        modem_reply (usr_modem.verbose ? "\r\nOK\r\n" : "0\r");
+        return;
+    }
+    if (*p == 'I' || *p == 'i') {
+        char id = p[1];
+        if (id == '0' || id == '\0')
+            modem_reply ("\r\n5601\r\nOK\r\n");
+        else if (id == '3')
+            modem_reply ("\r\nU.S. Robotics 56K FAX EXT V4.12.4\r\nOK\r\n");
+        else if (id == '4')
+            modem_reply ("\r\nU.S. Robotics Sportster 56000 Settings\r\nOK\r\n");
+        else
+            modem_reply ("\r\nUSRobotics Sportster 56K\r\nOK\r\n");
+        return;
+    }
+    if (*p == 'D' || *p == 'd') {
+        modem_reply ("\r\nNO CARRIER\r\n");
+        return;
+    }
+    if (*p == 'H' || *p == 'h') {
+        usr_modem.online = FALSE;
+        modem_reply (usr_modem.verbose ? "\r\nOK\r\n" : "0\r");
+        return;
+    }
+    modem_reply (usr_modem.verbose ? "\r\nOK\r\n" : "0\r");
+}
+
+static void modem_tx_byte (uint8 val)
+{
+    if (usr_modem.echo)
+        uart_rx_push (1, val);
+    if (val == '\r' || val == '\n') {
+        if (usr_modem.cmd_len > 0) {
+            usr_modem.cmd[usr_modem.cmd_len] = '\0';
+            modem_exec_cmd (usr_modem.cmd);
+            usr_modem.cmd_len = 0;
+        }
+    } else if (val == 0x08 || val == 0x7F) {
+        if (usr_modem.cmd_len > 0)
+            usr_modem.cmd_len--;
+    } else if (usr_modem.cmd_len < (int)sizeof (usr_modem.cmd) - 1) {
+        usr_modem.cmd[usr_modem.cmd_len++] = (char)val;
+    }
+}
+
+static void uarts_reset (void)
+{
+    memset (uarts, 0, sizeof (uarts));
+    for (int i = 0; i < X86_NUM_UARTS; i++) {
+        uarts[i].iir = 0xC1u;
+        uarts[i].dll = 1;
+    }
+    modem_reset ();
+}
+
+static uint8 uart_rd (int idx, uint16 off)
+{
+    X86_UART *u = &uarts[idx];
+    switch (off) {
+    case 0:
+        if (u->lcr & 0x80u)
+            return u->dll;
+        if (idx == 0 && !uart_rx_has (0)) {
+            int32 ch = sim_poll_kbd ();
+            if (ch & SCPE_KFLAG)
+                uart_rx_push (0, (uint8)(ch & 0xFF));
+        }
+        return uart_rx_pop (idx);
+    case 1:
+        return (u->lcr & 0x80u) ? u->dlm : u->ier;
+    case 2:
+        return (uart_rx_has (idx) && (u->ier & 0x01u)) ? 0xC4u : 0xC1u;
+    case 3:
+        return u->lcr;
+    case 4:
+        return u->mcr;
+    case 5: {
+        uint8 lsr = 0x60u;      /* THRE | TEMT always ready */
+        if (idx == 0 && !uart_rx_has (0)) {
+            int32 ch = sim_poll_kbd ();
+            if (ch & SCPE_KFLAG)
+                uart_rx_push (0, (uint8)(ch & 0xFF));
+        }
+        if (uart_rx_has (idx))
+            lsr |= 0x01u;
+        return lsr;
+    }
+    case 6:
+        return (idx == 1) ? 0x30u : 0xB0u; /* COM2 modem: DSR | CTS */
+    case 7:
+        return u->scr;
+    default:
+        return 0xFFu;
+    }
+}
+
+static void uart_wr (int idx, uint16 off, uint8 val)
+{
+    X86_UART *u = &uarts[idx];
+    switch (off) {
+    case 0:
+        if (u->lcr & 0x80u) {
+            u->dll = val;
+        } else if (u->mcr & 0x10u) {
+            uart_rx_push (idx, val);    /* 16550 local loopback mode */
+        } else if (idx == 0) {
+            sim_putchar (val);
+        } else if (idx == 1) {
+            modem_tx_byte (val);
+        }
+        break;
+    case 1:
+        if (u->lcr & 0x80u)
+            u->dlm = val;
+        else
+            u->ier = val;
+        break;
+    case 3:
+        u->lcr = val;
+        break;
+    case 4:
+        u->mcr = val;
+        break;
+    case 7:
+        u->scr = val;
+        break;
+    default:
+        break;
+    }
+}
+
+static int uart_match_port (uint16 port, uint16 *off)
+{
+    for (int i = 0; i < X86_NUM_UARTS; i++) {
+        if (port >= uart_bases[i] && port <= (uint16)(uart_bases[i] + 7u)) {
+            *off = (uint16)(port - uart_bases[i]);
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* =========================================================================
+ * i8042 PS/2 Keyboard stub & A20 gate (0x60, 0x64, 0x92)
+ * ========================================================================= */
+static uint8 kbd_port61 = 0;
+
+/* =========================================================================
+ * VGA text-mode CRTC stub (0x3D4-0x3D5, 0x3DA)
+ * ========================================================================= */
+static uint8 vga_crtc_idx = 0;
+static uint8 vga_crtc[32];
+static uint8 vga_status = 0;
+
+/* =========================================================================
+ * Minimal Primary IDE Controller (0x1F0-0x1F7, 0x3F6) backed by sim_disk
+ * Supports IDENTIFY DEVICE (0xEC), READ SECTORS (0x20/0x21), WRITE SECTORS
+ * (0x30/0x31), SET FEATURES (0xEF) for early BIOS/DOS bring-up.
+ * ========================================================================= */
+#define IDE_SR_BSY          0x80u
+#define IDE_SR_DRDY         0x40u
+#define IDE_SR_DSC          0x10u
+#define IDE_SR_DRQ          0x08u
+#define IDE_SR_ERR          0x01u
+
+typedef struct {
+    uint8  error;
+    uint8  features;
+    uint8  sec_cnt;
+    uint8  sec_num;
+    uint8  cyl_lo;
+    uint8  cyl_hi;
+    uint8  drive_head;
+    uint8  status;
+    uint8  ctrl;
+    uint8  buf[512];
+    uint32 buf_pos;
+    uint32 buf_len;
+    t_bool buf_write;
+    uint32 sec_rem;
+    t_uint64 cur_lba;
+} X86_IDE;
+
+static X86_IDE ide0;
+
+static UNIT ide_units[2] = {
+    { UDATA (NULL, UNIT_FIX + UNIT_ATTABLE + UNIT_DISABLE + UNIT_ROABLE, 0) },
+    { UDATA (NULL, UNIT_FIX + UNIT_ATTABLE + UNIT_DISABLE + UNIT_ROABLE, 0) }
+};
+
+static t_stat ide_attach (UNIT *uptr, CONST char *cptr)
+{
+    return sim_disk_attach (uptr, cptr, 512, 1, TRUE, 0, "IDE", 0, 0);
+}
+
+static t_stat ide_detach (UNIT *uptr)
+{
+    return sim_disk_detach (uptr);
+}
+
+static t_stat ide_reset (DEVICE *dptr)
+{
+    memset (&ide0, 0, sizeof (ide0));
+    ide0.sec_cnt = 1;
+    ide0.sec_num = 1;
+    ide0.drive_head = 0xA0u;
+    ide0.status = IDE_SR_DRDY | IDE_SR_DSC;
+    return SCPE_OK;
+}
+
+static t_uint64 ide_calc_lba (UNIT *u)
+{
+    if (ide0.drive_head & 0x40u) {
+        return (t_uint64)(ide0.sec_num) |
+               ((t_uint64)ide0.cyl_lo << 8) |
+               ((t_uint64)ide0.cyl_hi << 16) |
+               ((t_uint64)(ide0.drive_head & 0x0Fu) << 24);
+    }
+    /* Standard CHS fallback (16 heads, 63 sectors/track) */
+    uint32 cyl = (uint32)ide0.cyl_lo | ((uint32)ide0.cyl_hi << 8);
+    uint32 head = ide0.drive_head & 0x0Fu;
+    uint32 sec = ide0.sec_num ? ide0.sec_num : 1u;
+    (void)u;
+    return ((t_uint64)cyl * 16ull + head) * 63ull + (sec - 1ull);
+}
+
+static void ide_put_str (uint16 *w, int start, int nwords, const char *s)
+{
+    size_t len = strlen (s);
+    for (int i = 0; i < nwords; i++) {
+        uint8 hi = ((size_t)(i * 2) < len) ? (uint8)s[i * 2] : ' ';
+        uint8 lo = ((size_t)(i * 2 + 1) < len) ? (uint8)s[i * 2 + 1] : ' ';
+        w[start + i] = (uint16)(((uint16)hi << 8) | lo);
+    }
+}
+
+static void ide_read_next_sector (UNIT *u)
+{
+    uint32 sect_read = 0;
+    memset (ide0.buf, 0, sizeof (ide0.buf));
+    sim_disk_rdsect (u, (t_lba)ide0.cur_lba, ide0.buf, &sect_read, 1);
+    ide0.buf_pos = 0;
+    ide0.buf_len = 512;
+    ide0.buf_write = FALSE;
+    ide0.status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
+    x86_pic_set_irq (14, TRUE);
+}
+
+static void ide_cmd (uint8 cmd)
+{
+    UNIT *u = &ide_units[(ide0.drive_head >> 4) & 1u];
+    if (!(u->flags & UNIT_ATT)) {
+        ide0.error = 0x04u;     /* ABRT */
+        ide0.status = IDE_SR_DRDY | IDE_SR_ERR;
+        x86_pic_set_irq (14, TRUE);
+        return;
+    }
+
+    ide0.error = 0;
+    switch (cmd) {
+    case 0xECu: {               /* IDENTIFY DEVICE */
+        uint16 id[256];
+        memset (id, 0, sizeof (id));
+        uint32 total_sec = (uint32)(u->capac / 512u);
+        uint32 cyl = total_sec / (16u * 63u);
+        if (cyl > 16383u)
+            cyl = 16383u;
+        id[0]  = 0x0040u;
+        id[1]  = (uint16)cyl;
+        id[3]  = 16u;
+        id[6]  = 63u;
+        ide_put_str (id, 10, 10, "SIMH-X86-0001");
+        ide_put_str (id, 23, 4,  "1.0");
+        ide_put_str (id, 27, 20, "SIMH-NG x86 IDE Disk");
+        id[47] = 0x8001u;
+        id[49] = 0x0200u;       /* LBA supported */
+        id[53] = 0x0001u;
+        id[54] = id[1];
+        id[55] = id[3];
+        id[56] = id[6];
+        id[57] = (uint16)(total_sec & 0xFFFFu);
+        id[58] = (uint16)(total_sec >> 16);
+        id[60] = (uint16)(total_sec & 0xFFFFu);
+        id[61] = (uint16)(total_sec >> 16);
+        memcpy (ide0.buf, id, 512);
+        ide0.buf_pos = 0;
+        ide0.buf_len = 512;
+        ide0.buf_write = FALSE;
+        ide0.sec_rem = 1;
+        ide0.status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
+        x86_pic_set_irq (14, TRUE);
+        break;
+    }
+    case 0x20u:
+    case 0x21u:                 /* READ SECTORS */
+        ide0.cur_lba = ide_calc_lba (u);
+        ide0.sec_rem = ide0.sec_cnt ? ide0.sec_cnt : 256u;
+        ide_read_next_sector (u);
+        break;
+    case 0x30u:
+    case 0x31u:                 /* WRITE SECTORS */
+        ide0.cur_lba = ide_calc_lba (u);
+        ide0.sec_rem = ide0.sec_cnt ? ide0.sec_cnt : 256u;
+        ide0.buf_pos = 0;
+        ide0.buf_len = 512;
+        ide0.buf_write = TRUE;
+        ide0.status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
+        break;
+    case 0xA0u:                 /* ATAPI PACKET (CD-ROM) */
+        ide0.cyl_lo = 0x14u;
+        ide0.cyl_hi = 0xEBu;
+        ide0.buf_pos = 0;
+        ide0.buf_len = 12;
+        ide0.buf_write = TRUE;
+        ide0.status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
+        break;
+    case 0xA1u: {               /* ATAPI IDENTIFY PACKET DEVICE */
+        uint16 id[256];
+        memset (id, 0, sizeof (id));
+        id[0] = 0x8580u;        /* ATAPI CD-ROM, removable */
+        ide_put_str (id, 10, 10, "SIMH-CD-0001");
+        ide_put_str (id, 23, 4,  "1.0");
+        ide_put_str (id, 27, 20, "SIMH-NG ATAPI CD-ROM");
+        memcpy (ide0.buf, id, 512);
+        ide0.buf_pos = 0;
+        ide0.buf_len = 512;
+        ide0.buf_write = FALSE;
+        ide0.sec_rem = 1;
+        ide0.status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
+        x86_pic_set_irq (14, TRUE);
+        break;
+    }
+    case 0x91u:                 /* INITIALIZE DEVICE PARAMETERS */
+    case 0xEFu:                 /* SET FEATURES */
+        ide0.status = IDE_SR_DRDY | IDE_SR_DSC;
+        x86_pic_set_irq (14, TRUE);
+        break;
+    default:
+        ide0.error = 0x04u;
+        ide0.status = IDE_SR_DRDY | IDE_SR_ERR;
+        x86_pic_set_irq (14, TRUE);
+        break;
+    }
+}
+
+static uint16 ide_data_rd16 (void)
+{
+    if (!(ide0.status & IDE_SR_DRQ) || ide0.buf_write)
+        return 0;
+    uint16 v = (uint16)ide0.buf[ide0.buf_pos] |
+               ((uint16)ide0.buf[ide0.buf_pos + 1] << 8);
+    ide0.buf_pos += 2;
+    if (ide0.buf_pos >= ide0.buf_len) {
+        if (ide0.sec_rem > 1) {
+            ide0.sec_rem--;
+            ide0.cur_lba++;
+            UNIT *u = &ide_units[(ide0.drive_head >> 4) & 1u];
+            ide_read_next_sector (u);
+        } else {
+            ide0.sec_rem = 0;
+            ide0.status = IDE_SR_DRDY | IDE_SR_DSC;
+        }
+    }
+    return v;
+}
+
+static void ide_data_wr16 (uint16 v)
+{
+    if (!(ide0.status & IDE_SR_DRQ) || !ide0.buf_write)
+        return;
+    ide0.buf[ide0.buf_pos]     = (uint8)(v & 0xFFu);
+    ide0.buf[ide0.buf_pos + 1] = (uint8)(v >> 8);
+    ide0.buf_pos += 2;
+    if (ide0.buf_pos >= ide0.buf_len) {
+        UNIT *u = &ide_units[(ide0.drive_head >> 4) & 1u];
+        uint32 sect_wr = 0;
+        sim_disk_wrsect (u, (t_lba)ide0.cur_lba, ide0.buf, &sect_wr, 1);
+        ide0.buf_pos = 0;
+        if (ide0.sec_rem > 1) {
+            ide0.sec_rem--;
+            ide0.cur_lba++;
+            ide0.status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
+        } else {
+            ide0.sec_rem = 0;
+            ide0.status = IDE_SR_DRDY | IDE_SR_DSC;
+        }
+        x86_pic_set_irq (14, TRUE);
+    }
+}
+
+DEVICE ide_dev = {
+    "IDE", ide_units, NULL, NULL,
+    2, 16, 32, 1, 16, 8,
+    NULL, NULL, &ide_reset,
+    NULL, &ide_attach, &ide_detach,
+    NULL, DEV_DISK
+};
+
+/* =========================================================================
+ * Minimal FD0 device placeholder (ready for alpha_periph.c 82077AA hookup)
+ * ========================================================================= */
+static UNIT fd_units[1] = {
+    { UDATA (NULL, UNIT_FIX + UNIT_ATTABLE + UNIT_DISABLE + UNIT_ROABLE, 0) }
+};
+
+DEVICE fd_dev = {
+    "FD", fd_units, NULL, NULL,
+    1, 16, 32, 1, 16, 8,
+    NULL, NULL, NULL,
+    NULL, NULL, NULL,
+    NULL, DEV_DISK
+};
+
+/* =========================================================================
+ * BIOS ROM loader
+ * ========================================================================= */
+t_stat x86_load_bios_file (const char *path)
+{
+    FILE *f = fopen (path, "rb");
+    if (!f)
+        return SCPE_OPENERR;
+    fseek (f, 0, SEEK_END);
+    long sz = ftell (f);
+    fseek (f, 0, SEEK_SET);
+    if (sz <= 0 || sz > (long)X86_ROM_MAX) {
+        fclose (f);
+        return SCPE_FMT;
+    }
+    memset (x86_sys.rom, 0xFF, sizeof (x86_sys.rom));
+    size_t got = fread (x86_sys.rom, 1, (size_t)sz, f);
+    fclose (f);
+    if (got != (size_t)sz)
+        return SCPE_IOERR;
+    x86_sys.rom_size = (uint32)sz;
+    x86_sys.rom_base = X86_ROM_TOP - x86_sys.rom_size;
+    return SCPE_OK;
+}
+
+static UNIT rom_unit = { UDATA (NULL, UNIT_ATTABLE + UNIT_RO, 0) };
+
+static t_stat rom_attach (UNIT *uptr, CONST char *cptr)
+{
+    t_stat r = x86_load_bios_file (cptr);
+    if (r != SCPE_OK)
+        return r;
+    return attach_unit (uptr, cptr);
+}
+
+static t_stat rom_detach (UNIT *uptr)
+{
+    x86_sys.rom_size = 0;
+    x86_sys.rom_base = X86_ROM_TOP;
+    return detach_unit (uptr);
+}
+
+DEVICE rom_dev = {
+    "ROM", &rom_unit, NULL, NULL,
+    1, 16, 20, 1, 16, 8,
+    NULL, NULL, NULL,
+    NULL, &rom_attach, &rom_detach,
+    NULL, 0
+};
+
+/* =========================================================================
+ * Console / VGA placeholder devices
+ * ========================================================================= */
+static UNIT tti_unit = { UDATA (NULL, 0, 0) };
+DEVICE tti_dev = {
+    "TTI", &tti_unit, NULL, NULL,
+    1, 8, 8, 1, 8, 8,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0
+};
+
+static UNIT vga_unit = { UDATA (NULL, 0, 0) };
+DEVICE vga_dev = {
+    "VGA", &vga_unit, NULL, NULL,
+    1, 16, 20, 1, 16, 8,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0
+};
+
+/* =========================================================================
+ * P6 Local APIC (0xFEE00000-0xFEE00FFF) & 82093AA I/O APIC (0xFEC00000)
+ * ========================================================================= */
+static uint32 lapic_svr[X86_MAX_CPUS];
+static uint32 lapic_icr_lo[X86_MAX_CPUS];
+static uint32 lapic_icr_hi[X86_MAX_CPUS];
+static uint32 lapic_tpr[X86_MAX_CPUS];
+
+static uint32 ioapic_sel = 0;
+static uint32 ioapic_id  = 0x02000000u; /* I/O APIC ID = 2 */
+static uint32 ioapic_redir[24 * 2];
+
+static uint32 lapic_rd32 (uint32 off)
+{
+    switch (off & 0xFF0u) {
+    case 0x020: return x86_cur.apic_id << 24;   /* LAPIC ID */
+    case 0x030: return 0x00040011u;             /* P6 version: 0x11, 5 LVT entries */
+    case 0x080: return lapic_tpr[x86_cur_cpu];  /* Task Priority */
+    case 0x0F0: return lapic_svr[x86_cur_cpu];  /* Spurious Interrupt Vector */
+    case 0x300: return lapic_icr_lo[x86_cur_cpu] & ~(1u << 12); /* Delivery idle */
+    case 0x310: return lapic_icr_hi[x86_cur_cpu];
+    default:    return 0u;
+    }
+}
+
+static void lapic_wr32 (uint32 off, uint32 val)
+{
+    switch (off & 0xFF0u) {
+    case 0x080:
+        lapic_tpr[x86_cur_cpu] = val;
+        break;
+    case 0x0B0:
+        /* EOI */
+        break;
+    case 0x0F0:
+        lapic_svr[x86_cur_cpu] = val;
+        break;
+    case 0x300:
+        lapic_icr_lo[x86_cur_cpu] = val;
+        x86_lapic_send_ipi (val, lapic_icr_hi[x86_cur_cpu]);
+        break;
+    case 0x310:
+        lapic_icr_hi[x86_cur_cpu] = val;
+        break;
+    default:
+        break;
+    }
+}
+
+static uint32 ioapic_rd32 (uint32 off)
+{
+    if ((off & 0xFFu) == 0x00u)
+        return ioapic_sel;
+    if ((off & 0xFFu) == 0x10u) {
+        switch (ioapic_sel & 0xFFu) {
+        case 0x00: return ioapic_id;
+        case 0x01: return 0x00170011u;          /* 82093AA: ver 0x11, 24 entries */
+        case 0x02: return ioapic_id;            /* Arbitration ID */
+        default:
+            if (ioapic_sel >= 0x10u && ioapic_sel < 0x40u)
+                return ioapic_redir[ioapic_sel - 0x10u];
+            return 0u;
+        }
+    }
+    return 0u;
+}
+
+static void ioapic_wr32 (uint32 off, uint32 val)
+{
+    if ((off & 0xFFu) == 0x00u) {
+        ioapic_sel = val & 0xFFu;
+    } else if ((off & 0xFFu) == 0x10u) {
+        switch (ioapic_sel & 0xFFu) {
+        case 0x00:
+            ioapic_id = val & 0x0F000000u;
+            break;
+        default:
+            if (ioapic_sel >= 0x10u && ioapic_sel < 0x40u)
+                ioapic_redir[ioapic_sel - 0x10u] = val;
+            break;
+        }
+    }
+}
+
+/* =========================================================================
+ * Intel MultiProcessor Specification 1.4 Tables (_MP_ + PCMP)
+ * Enables Windows NT 4.0 / Linux SMP to discover both Pentium Pro CPUs.
+ * ========================================================================= */
+static uint8 mp_checksum (const uint8 *p, uint32 len)
+{
+    uint8 sum = 0;
+    for (uint32 i = 0; i < len; i++)
+        sum = (uint8)(sum + p[i]);
+    return (uint8)(0u - sum);
+}
+
+static void wr_le16 (uint8 *p, uint16 v)
+{
+    p[0] = (uint8)(v & 0xFFu);
+    p[1] = (uint8)(v >> 8);
+}
+
+static void wr_le32 (uint8 *p, uint32 v)
+{
+    p[0] = (uint8)(v & 0xFFu);
+    p[1] = (uint8)((v >> 8) & 0xFFu);
+    p[2] = (uint8)((v >> 16) & 0xFFu);
+    p[3] = (uint8)((v >> 24) & 0xFFu);
+}
+
+void x86_mp_build_tables (void)
+{
+    if (!x86_sys.mem || x86_sys.mem_size <= X86_MP_CT_ADDR + 256u)
+        return;
+
+    /* Build PCMP configuration table at X86_MP_CT_ADDR */
+    uint8 *ct = x86_sys.mem + X86_MP_CT_ADDR;
+    memset (ct, 0, 256);
+    memcpy (ct + 0,  "PCMP", 4);
+    wr_le16 (ct + 4, 0);                        /* base table length (filled below) */
+    ct[6] = 4;                                  /* MP Spec 1.4 */
+    memcpy (ct + 8,  "SIMH-NG ", 8);            /* OEM ID */
+    memcpy (ct + 16, "DUAL PPRO200", 12);       /* Product ID */
+    wr_le16 (ct + 34, 0);                       /* entry count (filled below) */
+    wr_le32 (ct + 36, X86_LAPIC_BASE);          /* Local APIC base */
+
+    uint32 off = 44;
+    uint16 entries = 0;
+
+    /* Processor entries (Type 0, 20 bytes each) */
+    for (uint32 i = 0; i < x86_sys.ncpus; i++) {
+        uint8 *e = ct + off;
+        e[0] = 0;                               /* Entry type: Processor */
+        e[1] = (uint8)i;                        /* Local APIC ID */
+        e[2] = 0x11;                            /* Local APIC version (P6) */
+        e[3] = (i == 0) ? 0x03 : 0x01;          /* EN=1, BP=1 for CPU0 */
+        wr_le32 (e + 4, PPRO_CPUID_SIG);        /* Family 6 / Model 1 / Stepping 9 */
+        wr_le32 (e + 8, PPRO_CPUID_EDX);        /* Feature flags */
+        off += 20;
+        entries++;
+    }
+
+    /* Bus entry: ISA (Type 1, 8 bytes) */
+    {
+        uint8 *e = ct + off;
+        e[0] = 1;                               /* Entry type: Bus */
+        e[1] = 0;                               /* Bus ID 0 */
+        memcpy (e + 2, "ISA   ", 6);
+        off += 8;
+        entries++;
+    }
+
+    /* I/O APIC entry (Type 2, 8 bytes) */
+    {
+        uint8 *e = ct + off;
+        e[0] = 2;                               /* Entry type: I/O APIC */
+        e[1] = 2;                               /* I/O APIC ID = 2 */
+        e[2] = 0x11;                            /* 82093AA version */
+        e[3] = 0x01;                            /* Enabled */
+        wr_le32 (e + 4, X86_IOAPIC_BASE);
+        off += 8;
+        entries++;
+    }
+
+    /* Local APIC LINT0/LINT1 entries (Type 4, 8 bytes each) */
+    for (uint8 lint = 0; lint < 2; lint++) {
+        uint8 *e = ct + off;
+        e[0] = 4;                               /* Local Interrupt Assignment */
+        e[1] = (lint == 0) ? 3 : 1;             /* LINT0 = ExtINT, LINT1 = NMI */
+        wr_le16 (e + 2, 0);                     /* Default polarity/trigger */
+        e[4] = 0;                               /* Source bus ISA */
+        e[5] = 0;                               /* Source IRQ */
+        e[6] = 0xFF;                            /* All Local APICs */
+        e[7] = lint;
+        off += 8;
+        entries++;
+    }
+
+    wr_le16 (ct + 4, (uint16)off);
+    wr_le16 (ct + 34, entries);
+    ct[7] = mp_checksum (ct, off);
+
+    /* Build _MP_ floating pointer structure at X86_MP_FP_ADDR (16 bytes) */
+    uint8 *fp = x86_sys.mem + X86_MP_FP_ADDR;
+    memset (fp, 0, 16);
+    memcpy (fp + 0, "_MP_", 4);
+    wr_le32 (fp + 4, X86_MP_CT_ADDR);
+    fp[8] = 1;                                  /* Length = 1 paragraph (16 bytes) */
+    fp[9] = 4;                                  /* MP Spec 1.4 */
+    fp[10] = mp_checksum (fp, 16);
+}
+
+/* =========================================================================
+ * Physical memory & I/O dispatch with thin peripheral callbacks
+ * ========================================================================= */
+uint8 x86_phys_rd8 (uint32 paddr)
+{
+    paddr &= x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
+    if (paddr >= X86_LAPIC_BASE && paddr < (X86_LAPIC_BASE + X86_LAPIC_SIZE)) {
+        uint32 v = lapic_rd32 (paddr - X86_LAPIC_BASE);
+        return (uint8)(v >> ((paddr & 3u) * 8u));
+    }
+    if (paddr >= X86_IOAPIC_BASE && paddr < (X86_IOAPIC_BASE + X86_IOAPIC_SIZE)) {
+        uint32 v = ioapic_rd32 (paddr - X86_IOAPIC_BASE);
+        return (uint8)(v >> ((paddr & 3u) * 8u));
+    }
+    for (int i = 0; i < x86_periph_count; i++) {
+        uint32 v = 0;
+        if (x86_periphs[i]->mem_rd && x86_periphs[i]->mem_rd (paddr, 1, &v))
+            return (uint8)v;
+    }
+    if (x86_sys.rom_size && paddr >= x86_sys.rom_base && paddr < X86_ROM_TOP)
+        return x86_sys.rom[paddr - x86_sys.rom_base];
+    if (paddr < x86_sys.mem_size)
+        return x86_sys.mem[paddr];
+    return 0xFFu;
+}
+
+uint16 x86_phys_rd16 (uint32 paddr)
+{
+    uint8 lo = x86_phys_rd8 (paddr);
+    uint8 hi = x86_phys_rd8 (paddr + 1u);
+    return (uint16)lo | ((uint16)hi << 8);
+}
+
+uint32 x86_phys_rd32 (uint32 paddr)
+{
+    paddr &= x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
+    if (paddr >= X86_LAPIC_BASE && paddr < (X86_LAPIC_BASE + X86_LAPIC_SIZE))
+        return lapic_rd32 (paddr - X86_LAPIC_BASE);
+    if (paddr >= X86_IOAPIC_BASE && paddr < (X86_IOAPIC_BASE + X86_IOAPIC_SIZE))
+        return ioapic_rd32 (paddr - X86_IOAPIC_BASE);
+    return (uint32)x86_phys_rd16 (paddr) | ((uint32)x86_phys_rd16 (paddr + 2u) << 16);
+}
+
+void x86_phys_wr8 (uint32 paddr, uint8 val)
+{
+    paddr &= x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
+    for (int i = 0; i < x86_periph_count; i++) {
+        if (x86_periphs[i]->mem_wr && x86_periphs[i]->mem_wr (paddr, val, 1))
+            return;
+    }
+    /* BIOS ROM is read-only */
+    if (x86_sys.rom_size && paddr >= x86_sys.rom_base && paddr < X86_ROM_TOP)
+        return;
+    if (paddr < x86_sys.mem_size)
+        x86_sys.mem[paddr] = val;
+}
+
+void x86_phys_wr16 (uint32 paddr, uint16 val)
+{
+    x86_phys_wr8 (paddr, (uint8)(val & 0xFFu));
+    x86_phys_wr8 (paddr + 1u, (uint8)(val >> 8));
+}
+
+void x86_phys_wr32 (uint32 paddr, uint32 val)
+{
+    paddr &= x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
+    if (paddr >= X86_LAPIC_BASE && paddr < (X86_LAPIC_BASE + X86_LAPIC_SIZE)) {
+        lapic_wr32 (paddr - X86_LAPIC_BASE, val);
+        return;
+    }
+    if (paddr >= X86_IOAPIC_BASE && paddr < (X86_IOAPIC_BASE + X86_IOAPIC_SIZE)) {
+        ioapic_wr32 (paddr - X86_IOAPIC_BASE, val);
+        return;
+    }
+    x86_phys_wr16 (paddr, (uint16)(val & 0xFFFFu));
+    x86_phys_wr16 (paddr + 2u, (uint16)(val >> 16));
+}
+
+uint8 x86_io_rd8 (uint16 port)
+{
+    for (int i = 0; i < x86_periph_count; i++) {
+        uint32 v = 0;
+        if (x86_periphs[i]->io_rd && x86_periphs[i]->io_rd (port, 1, &v))
+            return (uint8)v;
+    }
+    if (port == 0x20 || port == 0x21)
+        return pic_rd (0, port - 0x20);
+    if (port == 0xA0 || port == 0xA1)
+        return pic_rd (1, port - 0xA0);
+    if (port >= 0x40 && port <= 0x43)
+        return pit_rd (port);
+    if (port == 0x60)
+        return 0;
+    if (port == 0x61) {
+        kbd_port61 ^= 0x10u;    /* toggle refresh detect bit for BIOS delay loops */
+        return kbd_port61;
+    }
+    if (port == 0x64)
+        return 0x14u;           /* self-test passed, no output buffer full */
+    if (port == 0x71) {
+        cmos_refresh_time ();
+        return cmos_ram[cmos_idx & 0x7Fu];
+    }
+    if (port == 0x92)
+        return x86_sys.a20_enabled ? 0x02u : 0x00u;
+    if (port >= 0x1F0 && port <= 0x1F7) {
+        switch (port) {
+        case 0x1F0: return (uint8)(ide_data_rd16 () & 0xFFu);
+        case 0x1F1: return ide0.error;
+        case 0x1F2: return ide0.sec_cnt;
+        case 0x1F3: return ide0.sec_num;
+        case 0x1F4: return ide0.cyl_lo;
+        case 0x1F5: return ide0.cyl_hi;
+        case 0x1F6: return ide0.drive_head;
+        case 0x1F7:
+            x86_pic_set_irq (14, FALSE);
+            return ide0.status;
+        }
+    }
+    if (port == 0x3F6)
+        return ide0.status;
+    if (port == 0x3D4)
+        return vga_crtc_idx;
+    if (port == 0x3D5)
+        return vga_crtc[vga_crtc_idx & 0x1Fu];
+    if (port == 0x3DA) {
+        vga_status ^= 0x09u;    /* toggle VBlank/retrace for BIOS polls */
+        return vga_status;
+    }
+    {
+        uint16 uoff = 0;
+        int uidx = uart_match_port (port, &uoff);
+        if (uidx >= 0)
+            return uart_rd (uidx, uoff);
+    }
+    return 0xFFu;
+}
+
+uint16 x86_io_rd16 (uint16 port)
+{
+    if (port == 0x1F0)
+        return ide_data_rd16 ();
+    return (uint16)x86_io_rd8 (port) | ((uint16)x86_io_rd8 ((uint16)(port + 1)) << 8);
+}
+
+/* =========================================================================
+ * PCI Type-1 Config Space (0xCF8 / 0xCFC) - Intel 440FX + PIIX3 + S3 Trio64V+
+ *   00:00.0  Intel 440FX Natoma Host Bridge   (8086:1237, class 060000)
+ *   00:01.0  Intel PIIX3 ISA Bridge           (8086:7000, class 060100)
+ *   00:01.1  Intel PIIX3 IDE Controller       (8086:7010, class 010180)
+ *   00:02.0  S3 Trio64V+ VGA Adapter          (5333:8811, class 030000)
+ * ========================================================================= */
+static uint32 pci_cfg_addr = 0;
+
+static uint32 pci_cfg_rd32 (uint32 addr)
+{
+    if (!(addr & 0x80000000u))
+        return 0xFFFFFFFFu;
+    uint32 bus = (addr >> 16) & 0xFFu;
+    uint32 dev = (addr >> 11) & 0x1Fu;
+    uint32 fn  = (addr >> 8)  & 0x07u;
+    uint32 reg = addr & 0xFCu;
+    if (bus != 0)
+        return 0xFFFFFFFFu;
+
+    if (dev == 0 && fn == 0) {          /* 440FX Host Bridge */
+        if (reg == 0x00) return 0x12378086u;
+        if (reg == 0x08) return 0x06000002u;
+        return 0x00000000u;
+    }
+    if (dev == 1 && fn == 0) {          /* PIIX3 ISA Bridge */
+        if (reg == 0x00) return 0x70008086u;
+        if (reg == 0x08) return 0x06010000u;
+        if (reg == 0x0C) return 0x00800000u; /* multi-function header */
+        return 0x00000000u;
+    }
+    if (dev == 1 && fn == 1) {          /* PIIX3 IDE Controller */
+        if (reg == 0x00) return 0x70108086u;
+        if (reg == 0x08) return 0x01018000u;
+        return 0x00000000u;
+    }
+    if (dev == 2 && fn == 0) {          /* S3 Trio64V+ VGA */
+        if (reg == 0x00) return 0x88115333u;
+        if (reg == 0x08) return 0x03000000u;
+        return 0x00000000u;
+    }
+    return 0xFFFFFFFFu;
+}
+
+static uint32 x86_io_rd32_impl (uint16 port)
+{
+    if (port == 0xCF8u)
+        return pci_cfg_addr;
+    if (port >= 0xCFCu && port <= 0xCFFu)
+        return pci_cfg_rd32 (pci_cfg_addr);
+    return (uint32)x86_io_rd16 (port) | ((uint32)x86_io_rd16 ((uint16)(port + 2)) << 16);
+}
+
+static void x86_io_wr32_impl (uint16 port, uint32 val)
+{
+    if (port == 0xCF8u) {
+        pci_cfg_addr = val;
+        return;
+    }
+    if (port >= 0xCFCu && port <= 0xCFFu) {
+        return;
+    }
+    x86_io_wr16 (port, (uint16)(val & 0xFFFFu));
+    x86_io_wr16 ((uint16)(port + 2), (uint16)(val >> 16));
+}
+
+uint32 x86_io_rd32 (uint16 port)
+{
+    return x86_io_rd32_impl (port);
+}
+
+void x86_io_wr8 (uint16 port, uint8 val)
+{
+    for (int i = 0; i < x86_periph_count; i++) {
+        if (x86_periphs[i]->io_wr && x86_periphs[i]->io_wr (port, val, 1))
+            return;
+    }
+    if (port == 0x20 || port == 0x21) {
+        pic_wr (0, port - 0x20, val);
+        return;
+    }
+    if (port == 0xA0 || port == 0xA1) {
+        pic_wr (1, port - 0xA0, val);
+        return;
+    }
+    if (port >= 0x40 && port <= 0x43) {
+        pit_wr (port, val);
+        return;
+    }
+    if (port == 0x61) {
+        kbd_port61 = (uint8)((kbd_port61 & 0x10u) | (val & 0x0Fu));
+        return;
+    }
+    if (port == 0x70) {
+        cmos_idx = val;
+        return;
+    }
+    if (port == 0x71) {
+        cmos_ram[cmos_idx & 0x7Fu] = val;
+        return;
+    }
+    if (port == 0x92) {
+        x86_sys.a20_enabled = (val & 0x02u) != 0;
+        return;
+    }
+    if (port >= 0x1F0 && port <= 0x1F7) {
+        switch (port) {
+        case 0x1F0: ide_data_wr16 (val); break;
+        case 0x1F1: ide0.features = val; break;
+        case 0x1F2: ide0.sec_cnt = val; break;
+        case 0x1F3: ide0.sec_num = val; break;
+        case 0x1F4: ide0.cyl_lo = val; break;
+        case 0x1F5: ide0.cyl_hi = val; break;
+        case 0x1F6: ide0.drive_head = val; break;
+        case 0x1F7: ide_cmd (val); break;
+        }
+        return;
+    }
+    if (port == 0x3F6) {
+        if ((val & 0x04u) && !(ide0.ctrl & 0x04u))
+            ide_reset (&ide_dev);
+        ide0.ctrl = val;
+        return;
+    }
+    if (port == 0x3D4) {
+        vga_crtc_idx = val;
+        return;
+    }
+    if (port == 0x3D5) {
+        vga_crtc[vga_crtc_idx & 0x1Fu] = val;
+        return;
+    }
+    {
+        uint16 uoff = 0;
+        int uidx = uart_match_port (port, &uoff);
+        if (uidx >= 0) {
+            uart_wr (uidx, uoff, val);
+            return;
+        }
+    }
+    /* b-dmitry1/BIOS debug port (ioports.inc DEBUG_UART = 0xBC) */
+    if (port == 0xBC) {
+        sim_putchar (val);
+        return;
+    }
+}
+
+void x86_io_wr16 (uint16 port, uint16 val)
+{
+    if (port == 0x1F0) {
+        ide_data_wr16 (val);
+        return;
+    }
+    x86_io_wr8 (port, (uint8)(val & 0xFFu));
+    x86_io_wr8 ((uint16)(port + 1), (uint8)(val >> 8));
+}
+
+void x86_io_wr32 (uint16 port, uint32 val)
+{
+    x86_io_wr32_impl (port, val);
+}
+
+/* =========================================================================
+ * Bus callback table passed to external/shared PC peripherals
+ * ========================================================================= */
+static uint32 cb_io_rd (void *ctx, uint16 port, uint32 size)
+{
+    (void)ctx;
+    return (size >= 2) ? x86_io_rd16 (port) : x86_io_rd8 (port);
+}
+
+static void cb_io_wr (void *ctx, uint16 port, uint32 val, uint32 size)
+{
+    (void)ctx;
+    if (size >= 2)
+        x86_io_wr16 (port, (uint16)val);
+    else
+        x86_io_wr8 (port, (uint8)val);
+}
+
+static uint32 cb_mem_rd (void *ctx, uint32 paddr, uint32 size)
+{
+    (void)ctx;
+    return (size >= 2) ? x86_phys_rd16 (paddr) : x86_phys_rd8 (paddr);
+}
+
+static void cb_mem_wr (void *ctx, uint32 paddr, uint32 val, uint32 size)
+{
+    (void)ctx;
+    if (size >= 2)
+        x86_phys_wr16 (paddr, (uint16)val);
+    else
+        x86_phys_wr8 (paddr, (uint8)val);
+}
+
+static void cb_irq_set (void *ctx, uint32 irq, t_bool level)
+{
+    (void)ctx;
+    x86_pic_set_irq (irq, level);
+}
+
+static t_bool cb_dma_rd (void *ctx, uint32 paddr, uint8 *buf, uint32 len)
+{
+    (void)ctx;
+    for (uint32 i = 0; i < len; i++)
+        buf[i] = x86_phys_rd8 (paddr + i);
+    return TRUE;
+}
+
+static t_bool cb_dma_wr (void *ctx, uint32 paddr, const uint8 *buf, uint32 len)
+{
+    (void)ctx;
+    for (uint32 i = 0; i < len; i++)
+        x86_phys_wr8 (paddr + i, buf[i]);
+    return TRUE;
+}
+
+const X86_BUS_CB x86_bus = {
+    NULL,
+    cb_io_rd,
+    cb_io_wr,
+    cb_mem_rd,
+    cb_mem_wr,
+    cb_irq_set,
+    cb_dma_rd,
+    cb_dma_wr
+};
+
+t_stat x86_chipset_init (void)
+{
+    if (x86_sys.mem == NULL) {
+        x86_sys.ncpus = X86_MAX_CPUS;
+        x86_sys.mem_size = X86_MEM_DEFAULT;
+        x86_sys.mem = (uint8 *)calloc (1, x86_sys.mem_size);
+        if (x86_sys.mem == NULL)
+            return SCPE_MEM;
+        x86_vga_kbd_register ();
+        x86_ne2000_register ();
+    }
+    return SCPE_OK;
+}
+
+void x86_chipset_reset (void)
+{
+    pic_reset ();
+    pit_reset ();
+    cmos_reset ();
+    ide_reset (&ide_dev);
+    memset (lapic_svr, 0, sizeof (lapic_svr));
+    memset (lapic_icr_lo, 0, sizeof (lapic_icr_lo));
+    memset (lapic_icr_hi, 0, sizeof (lapic_icr_hi));
+    memset (lapic_tpr, 0, sizeof (lapic_tpr));
+    memset (ioapic_redir, 0, sizeof (ioapic_redir));
+    ioapic_sel = 0;
+    ioapic_id = 0x02000000u;
+    lapic_svr[0] = 0x000001FFu;
+    lapic_svr[1] = 0x000001FFu;
+    x86_mp_build_tables ();
+    kbd_port61 = 0;
+    vga_crtc_idx = 0;
+    vga_status = 0;
+    uarts_reset ();
+    for (int i = 0; i < x86_periph_count; i++) {
+        if (x86_periphs[i]->reset)
+            x86_periphs[i]->reset (&x86_bus);
+    }
+}
+
+void x86_chipset_tick (void)
+{
+    static uint32 div = 0;
+    if (++div >= 50000u) {
+        div = 0;
+        x86_pic_set_irq (0, TRUE);  /* PIT IRQ 0 heartbeat (~18.2 Hz target) */
+    }
+}

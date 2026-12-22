@@ -2247,6 +2247,9 @@ CDC1700_OPT = -I ${CDC1700D}
 # Alpha (Digital Personal WorkStation Miata) adds DEC 21143 Tulip NIC + ISA/PCI peripherals and requires
 # NETWORK_OPT (PCAP/VDE/NAT/UDP), VIDEO_CCDEFS/LDFLAGS, plus AIO_CCDEFS (async disk/console I/O) for UNIX/VMS guests.
 ALPHAD = ${SIMHD}/alpha
+X86D = ${SIMHD}/x86
+X86 = ${X86D}/x86_cpu.c ${X86D}/x86_chipset.c ${X86D}/x86_ne2000.c ${X86D}/x86_vga.c ${X86D}/x86_sys.c
+X86_OPT = -I ${X86D} -DUSE_INT64
 ALPHA_CORE = ${ALPHAD}/alpha_cpu.c ${ALPHAD}/alpha_fpi.c ${ALPHAD}/alpha_fpv.c \
     ${ALPHAD}/alpha_mmu.c ${ALPHAD}/alpha_sys.c ${ALPHAD}/alpha_jit.c
 ALPHA_EV5 = ${ALPHAD}/alpha_ev5_cons.c ${ALPHAD}/alpha_ev5_pal.c \
@@ -2978,6 +2981,12 @@ ${BIN}sigma${EXE} : ${SIGMA} ${SIM}
 ifneq (,$(call find_test,${SIGMAD},sigma))
 	$@ $(call find_test,${SIGMAD},sigma) ${TEST_ARG}
 endif
+
+x86 : ${BIN}x86${EXE}
+
+${BIN}x86${EXE} : ${X86} ${SIM}
+	${MKDIRBIN}
+	${CC} ${X86} ${SIM} ${X86_OPT} ${CC_OUTSPEC} ${LDFLAGS}
 
 miata : ${BIN}miata${EXE}
 

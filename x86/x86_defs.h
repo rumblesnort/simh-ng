@@ -1,0 +1,256 @@
+/*
+ * Copyright (c) 2026 Richard Fogle
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * x86_defs.h: Clean-room Dual Pentium Pro (P6) PC/AT simulator definitions
+ * and thin peripheral bus callbacks for SIMH.
+ *
+ * Emulated processor target:
+ *   - Dual Intel Pentium Pro 200 MHz (1 MB on-package L2 cache)
+ *   - CPUID Signature: 0x00000619 (Family 6, Model 1, Stepping 9)
+ *   - Vendor String:   "GenuineIntel"
+ *   - Dual SMP (2 CPUs: APIC ID 0 BSP, APIC ID 1 AP)
+ *
+ * Architecture references:
+ *   - Intel 64 and IA-32 Architectures Software Developer's Manual, Vol. 1, 2 & 3
+ *   - Intel Pentium Pro Family Developer's Manual, Vol. 1 & 2
+ *   - Intel MultiProcessor Specification, Version 1.4
+ *   - IBM PC/AT Technical Reference (8259A, 8254, 8237A, MC146818, 8042)
+ *   - ATA/ATAPI-4 Specification (IDE primary channel 0x1F0-0x1F7, 0x3F6)
+ *   - NS16550D UART Datasheet (COM1 0x3F8-0x3FF)
+ */
+
+#ifndef X86_DEFS_H_
+#define X86_DEFS_H_
+
+#include "sim_defs.h"
+#include "sim_disk.h"
+
+#define X86_MAX_CPUS        2u                     /* Dual Pentium Pro SMP */
+#define X86_MEM_DEFAULT     (64u * 1024u * 1024u)  /* 64 MB physical RAM */
+#define X86_ROM_MAX         (64u * 1024u)          /* up to 64 KB BIOS ROM */
+#define X86_ROM_TOP         0x100000u              /* 1 MB top of real-mode space */
+#define X86_A20_MASK_OFF    0x000FFFFFu
+#define X86_A20_MASK_ON     0xFFFFFFFFu
+
+/* Local APIC & I/O APIC bases (Intel P6 / 82093AA defaults) */
+#define X86_LAPIC_BASE      0xFEE00000u
+#define X86_LAPIC_SIZE      0x00001000u
+#define X86_IOAPIC_BASE     0xFEC00000u
+#define X86_IOAPIC_SIZE     0x00001000u
+#define X86_MP_FP_ADDR      0x0009FC00u /* _MP_ floating pointer in EBDA */
+#define X86_MP_CT_ADDR      0x0009FC20u /* PCMP configuration table */
+
+/* Pentium Pro CPUID identity & feature flags (SDM Vol. 2 / Pentium Pro DM) */
+#define PPRO_CPUID_MAX_LEAF 2u
+#define PPRO_CPUID_SIG      0x00000619u /* Family 6, Model 1, Stepping 9 */
+#define PPRO_FEAT_FPU       (1u << 0)
+#define PPRO_FEAT_VME       (1u << 1)
+#define PPRO_FEAT_DE        (1u << 2)
+#define PPRO_FEAT_PSE       (1u << 3)
+#define PPRO_FEAT_TSC       (1u << 4)
+#define PPRO_FEAT_MSR       (1u << 5)
+#define PPRO_FEAT_PAE       (1u << 6)
+#define PPRO_FEAT_MCE       (1u << 7)
+#define PPRO_FEAT_CX8       (1u << 8)
+#define PPRO_FEAT_APIC      (1u << 9)
+#define PPRO_FEAT_MTRR      (1u << 12)
+#define PPRO_FEAT_PGE       (1u << 13)
+#define PPRO_FEAT_MCA       (1u << 14)
+#define PPRO_FEAT_CMOV      (1u << 15)
+#define PPRO_CPUID_EDX      (PPRO_FEAT_FPU | PPRO_FEAT_VME | PPRO_FEAT_DE  | \
+                             PPRO_FEAT_PSE | PPRO_FEAT_TSC | PPRO_FEAT_MSR | \
+                             PPRO_FEAT_PAE | PPRO_FEAT_MCE | PPRO_FEAT_CX8 | \
+                             PPRO_FEAT_APIC | PPRO_FEAT_MTRR | PPRO_FEAT_PGE | \
+                             PPRO_FEAT_MCA | PPRO_FEAT_CMOV)
+
+/* Key P6 MSRs */
+#define MSR_IA32_TSC        0x00000010u
+#define MSR_IA32_APIC_BASE  0x0000001Bu
+#define MSR_IA32_MTRRCAP    0x000000FEu
+#define MSR_IA32_MTRR_DEF   0x000002FFu
+
+/* Stop codes */
+#define STOP_HALT           1
+#define STOP_IBKPT          2
+#define STOP_INVOP          3
+#define STOP_MEM            4
+
+/* General-purpose register indices (Intel encoding order) */
+#define REG_AX              0
+#define REG_CX              1
+#define REG_DX              2
+#define REG_BX              3
+#define REG_SP              4
+#define REG_BP              5
+#define REG_SI              6
+#define REG_DI              7
+
+/* Segment register indices */
+#define SEG_ES              0
+#define SEG_CS              1
+#define SEG_SS              2
+#define SEG_DS              3
+#define SEG_FS              4
+#define SEG_GS              5
+
+/* EFLAGS bits (architectural positions) */
+#define FL_CF               (1u << 0)
+#define FL_PF               (1u << 2)
+#define FL_AF               (1u << 4)
+#define FL_ZF               (1u << 6)
+#define FL_SF               (1u << 7)
+#define FL_TF               (1u << 8)
+#define FL_IF               (1u << 9)
+#define FL_DF               (1u << 10)
+#define FL_OF               (1u << 11)
+#define FL_ID               (1u << 21)
+#define FL_MASK             0x00240FD5u
+
+/*
+ * Thin bus/device callback interface.
+ * Allows PC/AT peripherals (including future decoupled alpha_periph.c devices:
+ * FD0 82077AA, IDE CMD646, KBD i8042, VGA S3 Trio64V+, SB16) to attach to the
+ * x86 machine without depending on Alpha CPU/MMU/PALcode headers.
+ */
+typedef struct x86_bus_cb {
+    void    *ctx;
+    uint32 (*io_rd)(void *ctx, uint16 port, uint32 size);
+    void   (*io_wr)(void *ctx, uint16 port, uint32 val, uint32 size);
+    uint32 (*mem_rd)(void *ctx, uint32 paddr, uint32 size);
+    void   (*mem_wr)(void *ctx, uint32 paddr, uint32 val, uint32 size);
+    void   (*irq_set)(void *ctx, uint32 irq, t_bool level);
+    t_bool (*dma_rd)(void *ctx, uint32 paddr, uint8 *buf, uint32 len);
+    t_bool (*dma_wr)(void *ctx, uint32 paddr, const uint8 *buf, uint32 len);
+} X86_BUS_CB;
+
+/* Thin external peripheral hook (for alpha_periph.c devices or add-ons) */
+typedef struct x86_periph_ops {
+    const char *name;
+    t_bool (*io_rd)(uint16 port, uint32 size, uint32 *val);
+    t_bool (*io_wr)(uint16 port, uint32 val, uint32 size);
+    t_bool (*mem_rd)(uint32 paddr, uint32 size, uint32 *val);
+    t_bool (*mem_wr)(uint32 paddr, uint32 val, uint32 size);
+    void   (*reset)(const X86_BUS_CB *cb);
+} X86_PERIPH_OPS;
+
+/* Descriptor table pseudo-register (GDTR / IDTR) */
+typedef struct x86_dtr {
+    uint32 base;
+    uint16 limit;
+} X86_DTR;
+
+/* Cached segment descriptor (hidden portion loaded on selector write) */
+typedef struct x86_seg_cache {
+    uint32 base;
+    uint32 limit;
+    uint8  access;
+    t_bool db32;            /* D/B bit: TRUE = 32-bit default operand/stack size */
+    t_bool gran;            /* G bit: TRUE = 4 KB limit granularity */
+} X86_SEG_CACHE;
+
+/* x87 FPU state (P6 integrated IEEE-754 FPU) */
+typedef struct x86_fpu_state {
+    double st[8];
+    uint16 fcw;             /* Control word (reset 0x037F) */
+    uint16 fsw;             /* Status word */
+    uint16 ftw;             /* Tag word (reset 0xFFFF = all empty) */
+    int    top;             /* Stack top index (0..7) */
+} X86_FPU;
+
+/* CR0 / CR4 control bits */
+#define CR0_PE              (1u << 0)
+#define CR0_ET              (1u << 4)
+#define CR0_NW              (1u << 29)
+#define CR0_CD              (1u << 30)
+#define CR0_PG              (1u << 31)
+#define CR4_PSE             (1u << 4)
+#define CR4_PAE             (1u << 5)
+
+/* Per-CPU state (Dual Pentium Pro SMP) */
+typedef struct x86_cpu_ctx {
+    uint32 apic_id;         /* 0 = BSP, 1 = AP */
+    t_bool active;          /* TRUE for BSP on reset; AP waits for INIT/SIPI */
+    uint32 er[8];           /* EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI */
+    uint16 seg[6];          /* ES, CS, SS, DS, FS, GS */
+    X86_SEG_CACHE segc[6];  /* Hidden descriptor cache */
+    uint32 eip;
+    uint32 eflags;
+    uint32 cr0, cr2, cr3, cr4;
+    X86_DTR gdtr, idtr;
+    uint16 ldtr, tr;
+    X86_FPU fpu;
+    t_uint64 msr_apic_base;
+    t_uint64 msr_mtrr_def;
+    t_uint64 tsc;
+    t_bool halted;
+    t_uint64 insn_count;
+} X86_CPU_CTX;
+
+/* Shared system state */
+typedef struct x86_sys_state {
+    uint32 ncpus;
+    t_bool a20_enabled;
+    uint32 mem_size;
+    uint8 *mem;
+    uint32 rom_base;        /* physical start of BIOS ROM (e.g. 0xFE000 or 0xF0000) */
+    uint32 rom_size;
+    uint8  rom[X86_ROM_MAX];
+} X86_SYS;
+
+extern X86_SYS x86_sys;
+extern X86_CPU_CTX x86_cpus[X86_MAX_CPUS];
+extern uint32 x86_cur_cpu;
+extern const X86_BUS_CB x86_bus;
+
+/* Convenience accessor for currently executing CPU */
+#define x86_cur             (x86_cpus[x86_cur_cpu])
+
+/* CPU functions (x86_cpu.c) */
+extern t_stat x86_cpu_reset (DEVICE *dptr);
+extern t_stat x86_cpu_boot (int32 unitno, DEVICE *dptr);
+extern void   x86_intr (uint8 vec);
+extern void   x86_register_periph (const X86_PERIPH_OPS *ops);
+
+/* Chipset / memory / I/O functions (x86_chipset.c) */
+extern t_stat x86_chipset_init (void);
+extern void   x86_chipset_reset (void);
+extern void   x86_chipset_tick (void);
+
+extern uint8  x86_phys_rd8  (uint32 paddr);
+extern uint16 x86_phys_rd16 (uint32 paddr);
+extern uint32 x86_phys_rd32 (uint32 paddr);
+extern void   x86_phys_wr8  (uint32 paddr, uint8 val);
+extern void   x86_phys_wr16 (uint32 paddr, uint16 val);
+extern void   x86_phys_wr32 (uint32 paddr, uint32 val);
+
+extern uint8  x86_io_rd8  (uint16 port);
+extern uint16 x86_io_rd16 (uint16 port);
+extern uint32 x86_io_rd32 (uint16 port);
+extern void   x86_io_wr8  (uint16 port, uint8 val);
+extern void   x86_io_wr16 (uint16 port, uint16 val);
+extern void   x86_io_wr32 (uint16 port, uint32 val);
+
+extern void   x86_pic_set_irq (uint32 irq, t_bool level);
+extern t_bool x86_pic_has_irq (void);
+extern uint8  x86_pic_ack_irq (void);
+
+extern t_stat x86_load_bios_file (const char *path);
+extern void   x86_mp_build_tables (void);
+extern void   x86_lapic_send_ipi (uint32 icr_lo, uint32 icr_hi);
+extern void   x86_ap_startup (uint32 apic_id, uint8 sipi_vec);
+extern void   x86_ap_init (uint32 apic_id);
+
+extern void   x86_ne2000_register (void);
+extern void   x86_vga_kbd_register (void);
+
+/* SIMH devices */
+extern DEVICE cpu_dev;
+extern DEVICE rom_dev;
+extern DEVICE ide_dev;
+extern DEVICE fd_dev;
+extern DEVICE ne_dev;
+extern DEVICE tti_dev;
+extern DEVICE vga_dev;
+
+#endif /* X86_DEFS_H_ */
