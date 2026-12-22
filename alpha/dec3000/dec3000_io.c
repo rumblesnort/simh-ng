@@ -1346,15 +1346,21 @@ switch (reg & 15u) {
 
 static uint32 tcds_rom_rd (uint32 off)
 {
-static const uint8 hdr[64] = {
+static const uint8 hdr[36] = {
     0x01, 0x04, 0x01, 0x08, 0x55, 0x00, 0xAA, 0xFF,     /* width=1,stride=4,size=1,slot=8,pat */
     'V','5','.','3',' ',' ',' ',' ',                    /* rev */
     'D','E','C',' ',' ',' ',' ',' ',                    /* vendor */
     'P','M','A','Z','-','D','S',' ',                    /* module */
     0x00, 0x00, 0x00, 0x00                              /* host bus = TC */
     };
-if (off >= 0x3E0u && off < 0x420u) return hdr[off - 0x3E0u];
-if (off >= 0x3C03E0u && off < 0x3C0420u) return hdr[off - 0x3C03E0u];
+if (off >= 0x3E0u && off < 0x470u) {
+    uint32 idx = (off - 0x3E0u) >> 2;
+    return (idx < sizeof (hdr)) ? hdr[idx] : 0u;
+    }
+if (off >= 0x3C03E0u && off < 0x3C0470u) {
+    uint32 idx = (off - 0x3C03E0u) >> 2;
+    return (idx < sizeof (hdr)) ? hdr[idx] : 0u;
+    }
 return 0u;
 }
 
@@ -1556,7 +1562,13 @@ if (pa >= TCDS_SPARSE_BASE && pa < TCDS_SPARSE_END) {
     return TRUE;
     }
 if (pa >= TCDS_DENSE_BASE && pa < TCDS_DENSE_END) {
-    tcds_reg_rd ((uint32) (pa - TCDS_DENSE_BASE), val);
+    uint32 off = (uint32) (pa - TCDS_DENSE_BASE);
+    tcds_reg_rd (off, val);
+    if (lnt == L_QUAD && (off < 0x1000u || off >= 0x3C0000u)) {
+        t_uint64 hi = 0;
+        tcds_reg_rd (off + 4u, &hi);
+        *val = (*val & 0xFFFFFFFFULL) | (hi << 32);
+        }
     return TRUE;
     }
 if (pa >= IOASIC_DENSE_BASE && pa < IOASIC_DENSE_END) {
@@ -1783,8 +1795,8 @@ switch (func) {
     case 0x22u: {
         uint32 var = (uint32) (R[17] & 0xFFu);
         t_uint64 va = R[18];
-        uint32 maxl = (uint32) (R[19] & 0xFFu), i;
-        const char *val = "";
+        uint32 maxl = (uint32) (R[19] & 0xFFFFFFFFu), i;
+        const char *val = NULL;
         if (var == 0x01u) val = "B";
         else if (var == 0x02u || var == 0x03u) val = (ccb_boot_unit == 4u) ? "DKA400" : "DKA0";
         else if (var == 0x04u) val = (ccb_boot_unit == 4u) ? "SCSI 0 6 0 4 400 0 0" : "SCSI 0 6 0 0 0 0 0";
@@ -1801,6 +1813,10 @@ switch (func) {
          * are attached. Returning "7 7" sets both scsi0 and scsi1 host IDs to 7.
          */
         else if (var == 0x42u) val = "7 7";
+        if (val == NULL) {
+            ret = 0x8000000000000000ULL;
+            break;
+            }
         for (i = 0; val[i] && i < maxl; i++) {
             t_uint64 pa = ccb_va_to_pa (va + i);
             if (ADDR_IS_MEM (pa)) WritePB (pa, (uint8) val[i]);
