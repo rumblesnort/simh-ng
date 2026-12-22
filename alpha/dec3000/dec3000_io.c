@@ -143,6 +143,7 @@ typedef struct {
     uint8 rbr[16], rbr_head, rbr_tail, rbr_cnt;
     uint8 wr[16], reg_ptr;
     uint32 sir_bit;
+    t_bool tx_ip;
 } SCC_CH;
 
 static SCC_CH scc_ch[4];                                /* 0=mouse,1=comm1,2=kybd,3=comm2 */
@@ -166,6 +167,17 @@ ioasic_sir |= sir_bit;
 kn15aa_eval_irq ();
 }
 
+static void scc_eval_irq (uint32 ch)
+{
+uint32 base = ch & ~1u;
+t_bool mie = (scc_ch[base].wr[9] & 0x08u) != 0u;
+t_bool pend = (scc_ch[base].rbr_cnt != 0u) || scc_ch[base].tx_ip ||
+              (scc_ch[base + 1u].rbr_cnt != 0u) || scc_ch[base + 1u].tx_ip;
+if (mie && pend) ioasic_sir |= scc_ch[base].sir_bit;
+else             ioasic_sir &= ~scc_ch[base].sir_bit;
+kn15aa_eval_irq ();
+}
+
 static uint32 scc_rd (uint32 ch, uint32 is_data)
 {
 SCC_CH *c = &scc_ch[ch & 3u];
@@ -176,10 +188,7 @@ if (is_data) {
         c->rbr_head = (c->rbr_head + 1u) & 15u;
         c->rbr_cnt--;
         }
-    if (c->rbr_cnt == 0u) {
-        ioasic_sir &= ~c->sir_bit;
-        kn15aa_eval_irq ();
-        }
+    scc_eval_irq (ch & 3u);
     return v;
     }
 else {
@@ -187,7 +196,14 @@ else {
     c->reg_ptr = 0;
     if (r == 0u) return 0x6Cu | ((c->rbr_cnt > 0u) ? 0x01u : 0x00u);
     if (r == 1u) return 0x01u;
-    if (r == 3u) return (c->rbr_cnt > 0u) ? 0x20u : 0x00u;
+    if (r == 3u) {                                      /* Z85C30 RR3 exists on Channel A (0/2) */
+        uint32 base = ch & ~1u;
+        if ((ch & 1u) != 0u) return 0u;
+        return ((scc_ch[base].rbr_cnt > 0u) ? 0x20u : 0x00u) |
+               (scc_ch[base].tx_ip          ? 0x10u : 0x00u) |
+               ((scc_ch[base + 1u].rbr_cnt > 0u) ? 0x04u : 0x00u) |
+               (scc_ch[base + 1u].tx_ip          ? 0x02u : 0x00u);
+        }
     return c->wr[r & 15u];
     }
 }
@@ -197,18 +213,34 @@ static void scc_wr (uint32 ch, uint32 is_data, uint8 v)
 SCC_CH *c = &scc_ch[ch & 3u];
 if (is_data) {
     if (ch == 1u || ch == 3u) sim_putchar (v);
+    if (c->wr[1] & 0x02u) {                             /* TX interrupt enable (TIE) */
+        c->tx_ip = TRUE;
+        scc_eval_irq (ch & 3u);
+        }
     return;
     }
 if (c->reg_ptr == 0u) {
-    if ((v & 0x38u) == 0x28u) {                         /* Reset Tx Int Pending */
-        ioasic_sir &= ~c->sir_bit;
-        kn15aa_eval_irq ();
+    uint8 cmd = (v >> 3) & 0x07u;
+    if (cmd == 0u)      c->reg_ptr = v & 0x07u;         /* Point Low (R0..R7) */
+    else if (cmd == 1u) c->reg_ptr = (v & 0x07u) | 0x08u; /* Point High (R8..R15) */
+    else if (cmd == 5u) {                               /* Reset Tx Int Pending (0x28) */
+        c->tx_ip = FALSE;
+        scc_eval_irq (ch & 3u);
         }
-    c->reg_ptr = v & 0x0Fu;
     }
 else {
-    c->wr[c->reg_ptr & 15u] = v;
+    uint8 r = c->reg_ptr & 15u;
+    c->wr[r] = v;
     c->reg_ptr = 0;
+    if (r == 9u) {                                      /* Master Interrupt Control (shared per chip) */
+        scc_ch[ch & ~1u].wr[9] = v;
+        scc_ch[(ch & ~1u) + 1u].wr[9] = v;
+        scc_eval_irq (ch & 3u);
+        }
+    else if (r == 1u && !(v & 0x02u)) {
+        c->tx_ip = FALSE;
+        scc_eval_irq (ch & 3u);
+        }
     }
 }
 
@@ -1424,7 +1456,14 @@ if (pa == KN15AA_IOSLOT)      { *val = kn15aa_ioslot; return TRUE; }
 if (pa == KN15AA_IOSLOT_MASK) { *val = kn15aa_ioslot_mask; return TRUE; }
 if (pa == KN15AA_IMR_RD)      { *val = kn15aa_imr; return TRUE; }
 if (pa == KN15AA_IR)          { *val = kn15aa_read_ir_val (); return TRUE; }
-if (pa == KN15AA_ERR)         { *val = 0u; return TRUE; }
+/*
+ * NetBSD/alpha (tc_3000_500_iointr) reads KN15AA TC interrupt + error status
+ * at 0x1D4C00000 (low bits 0..8 = slot IRQs, high bits 19..31 = TC/DMA errors),
+ * whereas Digital UNIX 4.0E reads 0x1D4800000. Returning 0 for the high error
+ * bits and kn15aa_read_ir_val() for the low slot bits prevents both the TC
+ * error storm (from the default 0xFFFFFFFF fallback) and lost TCDS/IOASIC IRQs.
+ */
+if (pa == KN15AA_ERR)         { *val = kn15aa_read_ir_val (); return TRUE; }
 if (pa >= KN15AA_SGMAP_BASE && pa < KN15AA_IMR_WR) {
     uint32 idx = (uint32) ((pa - KN15AA_SGMAP_BASE) >> 2) & 0x7FFFu;
     *val = kn15aa_sgmap[idx];
