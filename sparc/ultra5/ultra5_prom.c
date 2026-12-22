@@ -414,7 +414,12 @@ static void of_handle_tlb_miss(SPARC_CPU *cpu, t_bool is_immu)
             sparc_asi_store(cpu, 0, ASI_DTLB_DATA_IN, 8, tte);
         return;
     }
-    fprintf(stderr, "[OFW] unmapped %s TLB miss va=0x%llx\n", is_immu ? "IMMU" : "DMMU", (unsigned long long)va);
+    fprintf(stderr, "[OFW] unmapped %s TLB miss va=0x%llx tpc=0x%llx tnpc=0x%llx tl=%u tba=0x%llx o7=0x%llx\n",
+            is_immu ? "IMMU" : "DMMU", (unsigned long long)va,
+            (unsigned long long)(cpu->tl > 0 ? cpu->tpc[cpu->tl] : cpu->pc),
+            (unsigned long long)(cpu->tl > 0 ? cpu->tnpc[cpu->tl] : cpu->npc),
+            cpu->tl, (unsigned long long)cpu->tba,
+            (unsigned long long)sparc_get_reg(cpu, 15));
     sparc_halt_req = TRUE;
 }
 
@@ -1198,24 +1203,39 @@ typedef struct {
     uint32   cgmask;
     uint32   ipg;
     uint32   fpg;
+    t_bool   is_ufs2;
 } UFS_FS;
 
 static t_bool ufs_mount_dev(const BOOT_DEV *dev, UFS_FS *fs)
 {
+    static const t_uint64 sb_offs[3] = { 8192ULL, 65536ULL, 262144ULL };
     uint8 sb[1536];
-    if (!boot_dev_read(dev, 8192, sizeof(sb), sb))
-        return FALSE;
-    if (be32(sb + 1372) != 0x00011954u)
-        return FALSE;
-    fs->dev      = *dev;
-    fs->iblkno   = be32(sb + 16);
-    fs->cgoffset = be32(sb + 24);
-    fs->cgmask   = be32(sb + 28);
-    fs->bsize    = be32(sb + 48);
-    fs->fsize    = be32(sb + 52);
-    fs->ipg      = be32(sb + 184);
-    fs->fpg      = be32(sb + 188);
-    return (fs->bsize >= 4096 && fs->fsize >= 512 && fs->ipg > 0);
+    int k;
+    for (k = 0; k < 3; k++) {
+        uint32 magic;
+        if (!boot_dev_read(dev, sb_offs[k], sizeof(sb), sb))
+            continue;
+        magic = be32(sb + 1372);
+        /*
+         * Accept UFS1 (0x00011954), UFS2 (0x19540119, FreeBSD/OpenBSD), and
+         * NetBSD 11.1 FFSv2ea (0x19012038, FS_UFS2EA_MAGIC, same superblock
+         * and 256-byte dinode layout as UFS2).
+         */
+        if (magic != 0x00011954u && magic != 0x19540119u && magic != 0x19012038u)
+            continue;
+        fs->dev      = *dev;
+        fs->iblkno   = be32(sb + 16);
+        fs->cgoffset = be32(sb + 24);
+        fs->cgmask   = be32(sb + 28);
+        fs->bsize    = be32(sb + 48);
+        fs->fsize    = be32(sb + 52);
+        fs->ipg      = be32(sb + 184);
+        fs->fpg      = be32(sb + 188);
+        fs->is_ufs2  = (magic == 0x19540119u || magic == 0x19012038u);
+        if (fs->bsize >= 4096 && fs->fsize >= 512 && fs->ipg > 0)
+            return TRUE;
+    }
+    return FALSE;
 }
 
 static t_bool ufs_mount(int ide_unit, t_uint64 part_off, UFS_FS *fs)
@@ -1227,15 +1247,16 @@ static t_bool ufs_mount(int ide_unit, t_uint64 part_off, UFS_FS *fs)
     return ufs_mount_dev(&dev, fs);
 }
 
-static void ufs_read_indirect(const UFS_FS *fs, uint32 blk, int level,
+static void ufs_read_indirect(const UFS_FS *fs, t_uint64 blk, int level,
                               uint8 *buf, uint32 sz, uint32 *pos)
 {
-    uint32 nptrs = fs->bsize / 4u;
+    uint32 ptr_sz = fs->is_ufs2 ? 8u : 4u;
+    uint32 nptrs = fs->bsize / ptr_sz;
     uint8 *ptrs;
     uint32 i;
     if (*pos >= sz)
         return;
-    if (blk == 0u) {
+    if (blk == 0ULL) {
         t_uint64 span = fs->bsize;
         int lv;
         for (lv = 0; lv < level; lv++)
@@ -1249,13 +1270,13 @@ static void ufs_read_indirect(const UFS_FS *fs, uint32 blk, int level,
     ptrs = (uint8 *)malloc(fs->bsize);
     if (!ptrs)
         return;
-    if (boot_dev_read(&fs->dev, (t_uint64)blk * fs->fsize, fs->bsize, ptrs)) {
+    if (boot_dev_read(&fs->dev, blk * fs->fsize, fs->bsize, ptrs)) {
         for (i = 0; i < nptrs && *pos < sz; i++) {
-            uint32 ptr = be32(ptrs + i * 4u);
+            t_uint64 ptr = fs->is_ufs2 ? be64(ptrs + i * 8u) : (t_uint64)be32(ptrs + i * 4u);
             if (level == 1) {
                 uint32 chunk = (sz - *pos < fs->bsize) ? (sz - *pos) : fs->bsize;
                 if (ptr)
-                    boot_dev_read(&fs->dev, (t_uint64)ptr * fs->fsize, chunk, buf + *pos);
+                    boot_dev_read(&fs->dev, ptr * fs->fsize, chunk, buf + *pos);
                 *pos += chunk;
             } else {
                 ufs_read_indirect(fs, ptr, level - 1, buf, sz, pos);
@@ -1270,43 +1291,48 @@ static t_bool ufs_read_inode_data(const UFS_FS *fs, uint32 ino, uint8 **buf_out,
     uint32 cg = ino / fs->ipg;
     uint32 idx = ino % fs->ipg;
     uint32 cgstart = fs->fpg * cg + fs->cgoffset * (cg & ~fs->cgmask);
-    t_uint64 ioff = (t_uint64)(cgstart + fs->iblkno) * fs->fsize + (t_uint64)idx * 128ULL;
-    uint8 raw[128];
+    uint32 ino_sz = fs->is_ufs2 ? 256u : 128u;
+    t_uint64 ioff = (t_uint64)(cgstart + fs->iblkno) * fs->fsize + (t_uint64)idx * ino_sz;
+    uint8 raw[256];
     uint32 sz, pos = 0, i;
     uint16 mode;
     uint8 *buf;
 
-    if (!boot_dev_read(&fs->dev, ioff, 128, raw))
+    if (!boot_dev_read(&fs->dev, ioff, ino_sz, raw))
         return FALSE;
     mode = be16(raw + 0);
-    sz = (uint32)be64(raw + 8);
+    sz = (uint32)be64(raw + (fs->is_ufs2 ? 16u : 8u));
     if (sz > 384u * 1024u * 1024u)
         return FALSE;
     buf = (uint8 *)calloc(1, (size_t)sz + fs->bsize);
     if (!buf)
         return FALSE;
 
-    /* Fast symlink stored inline in direct block pointers (<= 60 bytes) */
-    if ((mode & 0170000u) == 0120000u && sz <= 60u && be32(raw + 40) != 0u && be32(raw + 104) == 0u) {
-        memcpy(buf, raw + 40, sz);
-        *buf_out = buf;
-        *sz_out = sz;
-        return TRUE;
+    /* Fast symlink stored inline in direct block pointers */
+    if ((mode & 0170000u) == 0120000u) {
+        uint32 max_inline = fs->is_ufs2 ? 120u : 60u;
+        uint32 db_off = fs->is_ufs2 ? 112u : 40u;
+        t_bool is_inline = fs->is_ufs2 ? (sz <= max_inline && be64(raw + 24) == 0ULL)
+                                       : (sz <= max_inline && be32(raw + 40) != 0u && be32(raw + 104) == 0u);
+        if (is_inline) {
+            memcpy(buf, raw + db_off, sz);
+            *buf_out = buf;
+            *sz_out = sz;
+            return TRUE;
+        }
     }
 
     for (i = 0; i < 12 && pos < sz; i++) {
-        uint32 blk = be32(raw + 40 + i * 4);
+        t_uint64 blk = fs->is_ufs2 ? be64(raw + 112 + i * 8) : (t_uint64)be32(raw + 40 + i * 4);
         uint32 chunk = (sz - pos < fs->bsize) ? (sz - pos) : fs->bsize;
         if (blk)
-            boot_dev_read(&fs->dev, (t_uint64)blk * fs->fsize, chunk, buf + pos);
+            boot_dev_read(&fs->dev, blk * fs->fsize, chunk, buf + pos);
         pos += chunk;
     }
-    if (pos < sz)
-        ufs_read_indirect(fs, be32(raw + 88), 1, buf, sz, &pos);
-    if (pos < sz)
-        ufs_read_indirect(fs, be32(raw + 92), 2, buf, sz, &pos);
-    if (pos < sz)
-        ufs_read_indirect(fs, be32(raw + 96), 3, buf, sz, &pos);
+    for (i = 0; i < 3 && pos < sz; i++) {
+        t_uint64 iblk = fs->is_ufs2 ? be64(raw + 208 + i * 8) : (t_uint64)be32(raw + 88 + i * 4);
+        ufs_read_indirect(fs, iblk, (int)i + 1, buf, sz, &pos);
+    }
 
     *buf_out = buf;
     *sz_out = sz;
@@ -1366,7 +1392,8 @@ static t_bool ufs_inode_mode(const UFS_FS *fs, uint32 ino, uint16 *mode_out)
     uint32 cg = ino / fs->ipg;
     uint32 idx = ino % fs->ipg;
     uint32 cgstart = fs->fpg * cg + fs->cgoffset * (cg & ~fs->cgmask);
-    t_uint64 ioff = (t_uint64)(cgstart + fs->iblkno) * fs->fsize + (t_uint64)idx * 128ULL;
+    uint32 ino_sz = fs->is_ufs2 ? 256u : 128u;
+    t_uint64 ioff = (t_uint64)(cgstart + fs->iblkno) * fs->fsize + (t_uint64)idx * ino_sz;
     uint8 raw[4];
     if (!boot_dev_read(&fs->dev, ioff, 4, raw))
         return FALSE;
@@ -2956,7 +2983,14 @@ static void handle_cif(SPARC_CPU *cpu)
                         (unsigned long long)a[4], (unsigned long long)a[5], (unsigned long long)a[6]);
                 fflush(stderr);
             }
-            sparc_asi_store(cpu, ret_va, ASI_P, 8, 0); /* catch = 0 */
+            /*
+             * Guard catch-result write against nrets == 0: OpenBSD 8.0 sparc64
+             * calls OF_call_method("map", ..., nrets=0) with its stack-protector
+             * canary immediately after the CIF args array, so an unconditional
+             * store to ret_va zeroes the canary and triggers __stack_smash_handler.
+             */
+            if (nrets >= 1)
+                sparc_asi_store(cpu, ret_va, ASI_P, 8, 0); /* catch = 0 */
             if (strcmp(mname, "block-size") == 0) {
                 sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, 512);
             } else if (strcmp(mname, "translate") == 0) {
@@ -3127,7 +3161,7 @@ static void handle_cif(SPARC_CPU *cpu)
             }
             if (of_trace_enabled() && strcmp(mname, "translate") != 0) {
                 t_uint64 r0 = 0, r1 = 0, r2 = 0;
-                sparc_asi_load(cpu, ret_va, ASI_P, 8, &r0);
+                if (nrets >= 1) sparc_asi_load(cpu, ret_va, ASI_P, 8, &r0);
                 if (nrets >= 2) sparc_asi_load(cpu, ret_va + 8, ASI_P, 8, &r1);
                 if (nrets >= 3) sparc_asi_load(cpu, ret_va + 16, ASI_P, 8, &r2);
                 fprintf(stderr, "[OFW]   -> r=[0x%llx,0x%llx,0x%llx]\n",

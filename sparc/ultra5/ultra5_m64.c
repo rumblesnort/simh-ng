@@ -161,30 +161,52 @@ static void m64_gui_exec(void)
     }
 }
 
+static t_bool m64_trace_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("SPARC_M64_TRACE");
+        cached = (env && env[0] && env[0] != '0') ? 1 : 0;
+    }
+    return cached ? TRUE : FALSE;
+}
+
 static uint32 m64_reg_read(uint32 reg)
 {
+    uint32 res;
     switch (reg) {
     case 0x0090: { /* CLOCK_CNTL */
         uint32 v = m64.regs[reg >> 2];
         uint32 pll_addr = (v >> 10) & 0x3Fu;
-        return (v & ~0x00FF0000u) | ((uint32)m64.pll[pll_addr] << 16);
+        res = (v & ~0x00FF0000u) | ((uint32)m64.pll[pll_addr] << 16);
+        break;
     }
     case 0x00C0: /* DAC_REGS */
-        return ((uint32)m64.dac_r_idx << 24) | ((uint32)m64.dac_mask << 16) | (uint32)m64.dac_w_idx;
+        res = ((uint32)m64.dac_r_idx << 24) | ((uint32)m64.dac_mask << 16) | (uint32)m64.dac_w_idx;
+        break;
     case 0x00E0: /* CONFIG_CHIP_ID */
-        return 0x9A004754u;
+        res = 0x9A004754u;
+        break;
     case 0x00E4: /* CONFIG_STAT0 */
-        return 0x00000004u;
+        res = 0x00000004u;
+        break;
     case 0x0310: /* FIFO_STAT */
     case 0x0338: /* GUI_STAT */
-        return 0x00000000u;
+        res = 0x00000000u;
+        break;
     default:
-        return m64.regs[reg >> 2];
+        res = m64.regs[reg >> 2];
+        break;
     }
+    if (m64_trace_enabled())
+        fprintf(stderr, "[M64] R reg=0x%03x -> 0x%08x\n", reg, res);
+    return res;
 }
 
 static void m64_reg_write(uint32 reg, uint32 val)
 {
+    if (m64_trace_enabled())
+        fprintf(stderr, "[M64] W reg=0x%03x <- 0x%08x\n", reg, val);
     m64.regs[reg >> 2] = val;
     if (reg == 0x0090u) {
         if (val & 0x00000200u) { /* PLL_WR_EN */
@@ -196,8 +218,30 @@ static void m64_reg_write(uint32 reg, uint32 val)
     }
 }
 
+static uint8 m64_dac_read_byte(uint32 b_off)
+{
+    uint8 v = 0;
+    switch (b_off & 3u) {
+    case 0u: v = m64.dac_w_idx; break;
+    case 1u:
+        v = m64.palette[m64.dac_r_idx][m64.dac_comp++];
+        if (m64.dac_comp >= 3u) {
+            m64.dac_comp = 0u;
+            m64.dac_r_idx++;
+        }
+        break;
+    case 2u: v = m64.dac_mask; break;
+    case 3u: v = m64.dac_r_idx; break;
+    }
+    if (m64_trace_enabled())
+        fprintf(stderr, "[M64] R DAC+%u -> 0x%02x\n", b_off & 3u, v);
+    return v;
+}
+
 static void m64_dac_write_byte(uint32 b_off, uint8 v)
 {
+    if (m64_trace_enabled())
+        fprintf(stderr, "[M64] W DAC+%u <- 0x%02x\n", b_off & 3u, v);
     switch (b_off & 3u) {
     case 0u: m64.dac_w_idx = v; m64.dac_comp = 0u; break;
     case 1u:
@@ -228,6 +272,8 @@ t_uint64 ultra5_m64_read(uint32 off, uint32 size)
     }
     if ((off >= 0x7FFC00u && off <= 0x7FFFFFu) || (off >= 0xFFFC00u && off <= 0xFFFFFFu)) {
         uint32 reg = off & 0x3FFu;
+        if (size == 1u && (reg & ~3u) == 0x00C0u)
+            return (t_uint64)m64_dac_read_byte(reg & 3u);
         uint32 v = m64_reg_read(reg & ~3u);
         if (size == 4u) return (t_uint64)m64_bswap32(v);
         if (size == 2u) return (t_uint64)m64_bswap16((uint16)((v >> ((reg & 2u) * 8u)) & 0xFFFFu));
@@ -236,6 +282,8 @@ t_uint64 ultra5_m64_read(uint32 off, uint32 size)
     if ((off >= 0x7FF800u && off <= 0x7FFBFFu) || (off >= 0xFFF800u && off <= 0xFFFBFFu)) {
         uint32 reg = off & 0x3FFu;
         uint32 v = m64.aux[reg >> 2];
+        if (m64_trace_enabled())
+            fprintf(stderr, "[M64] R aux=0x%03x sz=%u -> 0x%08x\n", reg, size, v);
         if (size == 4u) return (t_uint64)m64_bswap32(v);
         if (size == 2u) return (t_uint64)m64_bswap16((uint16)((v >> ((reg & 2u) * 8u)) & 0xFFFFu));
         return (t_uint64)((v >> ((reg & 3u) * 8u)) & 0xFFu);
@@ -279,7 +327,10 @@ void ultra5_m64_write(uint32 off, uint32 size, t_uint64 val)
     }
     if ((off >= 0x7FF800u && off <= 0x7FFBFFu) || (off >= 0xFFF800u && off <= 0xFFFBFFu)) {
         uint32 reg = off & 0x3FFu;
-        m64.aux[reg >> 2] = (size == 4u) ? m64_bswap32((uint32)val) : (uint32)val;
+        uint32 v = (size == 4u) ? m64_bswap32((uint32)val) : (uint32)val;
+        if (m64_trace_enabled())
+            fprintf(stderr, "[M64] W aux=0x%03x sz=%u <- 0x%08x\n", reg, size, v);
+        m64.aux[reg >> 2] = v;
     }
 }
 
@@ -325,10 +376,13 @@ static t_stat m64_reset(DEVICE *dptr)
     m64.pll[8] = 0x55u; /* VCLK1_FB_DIV */
     m64.pll[9] = 0x55u; /* VCLK2_FB_DIV */
     m64.pll[10] = 0x55u; /* VCLK3_FB_DIV */
+    /* Classic Sun console default palette: index 0 = white background,
+     * index 255 = black foreground, so zero-filled VRAM shows white. */
     for (i = 0; i < 256u; i++) {
-        m64.palette[i][0] = (uint8)i;
-        m64.palette[i][1] = (uint8)i;
-        m64.palette[i][2] = (uint8)i;
+        uint8 shade = (uint8)(255u - i);
+        m64.palette[i][0] = shade;
+        m64.palette[i][1] = shade;
+        m64.palette[i][2] = shade;
     }
     m64.width = M64_DEFAULT_W;
     m64.height = M64_DEFAULT_H;
@@ -336,7 +390,7 @@ static t_stat m64_reset(DEVICE *dptr)
     m64.regs[0x0008u >> 2] = 0x038303A0u; /* CRTC_V_TOTAL_DISP */
     m64.regs[0x0014u >> 2] = (M64_DEFAULT_W / 8u) << 22; /* CRTC_OFF_PITCH */
     m64.regs[0x001Cu >> 2] = 0x02000200u; /* CRTC_GEN_CNTL: CRTC_EN | 8bpp */
-    m64.regs[0x00B0u >> 2] = 0x00000004u; /* MEM_CNTL: 4 MB */
+    m64.regs[0x00B0u >> 2] = 0x00000007u; /* MEM_CNTL: 4 MB (GT-B MEM_SIZE_4M_GTB = 7) */
     m64.regs[0x00C4u >> 2] = 0x00000100u; /* DAC_CNTL: 8-bit */
     m64.dirty = TRUE;
 #ifdef USE_SIM_VIDEO

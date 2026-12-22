@@ -757,32 +757,46 @@ static void se_write(uint32 off, uint8 val)
 static uint8 su_read_port(uint32 port_idx, uint32 r)
 {
     uint8 is_primary = (port_idx == 0u);
+    uint8 lcr = is_primary ? su_uart.lcr : su1_uart.lcr;
+    uint8 fcr = is_primary ? su_uart.fcr : su1_uart.fcr;
+    uint8 mcr = is_primary ? su_uart.mcr : su1_uart.mcr;
+    uint8 iir_fifo = (fcr & 0x01u) ? 0xC0u : 0x00u; /* NS16550A: FIFO enabled -> IIR[7:6]=11 */
+    uint8 msr;
     r &= 7u;
+    if ((lcr & 0x80u) && r <= 1u) {
+        if (is_primary) return (r == 0u) ? su_uart.dll : su_uart.dlm;
+        return (r == 0u) ? su1_uart.dll : su1_uart.dlm;
+    }
+    if (mcr & 0x10u) {
+        /* Loopback mode (NS16550D MCR[4]): OUT2->DCD, OUT1->RI, DTR->DSR, RTS->CTS */
+        msr = (uint8)(((mcr & 0x08u) ? 0x80u : 0u) |
+                      ((mcr & 0x04u) ? 0x40u : 0u) |
+                      ((mcr & 0x01u) ? 0x20u : 0u) |
+                      ((mcr & 0x02u) ? 0x10u : 0u));
+    } else {
+        msr = is_primary ? su_uart.msr : su1_uart.msr;
+    }
     if (is_primary) {
-        if ((su_uart.lcr & 0x80u) && r <= 1u)
-            return (r == 0u) ? su_uart.dll : su_uart.dlm;
         switch (r) {
         case 0: return se_pop_rx();
         case 1: return su_uart.ier;
-        case 2: return (se_rx_cnt > 0u) ? 0x04u : 0x01u;
+        case 2: return (uint8)(iir_fifo | ((se_rx_cnt > 0u) ? 0x04u : 0x01u));
         case 3: return su_uart.lcr;
         case 4: return su_uart.mcr;
         case 5: return (uint8)(0x60u | (se_rx_cnt > 0u ? 1u : 0u));
-        case 6: return su_uart.msr;
+        case 6: return msr;
         case 7: return su_uart.scr;
         default: return 0;
         }
     }
-    if ((su1_uart.lcr & 0x80u) && r <= 1u)
-        return (r == 0u) ? su1_uart.dll : su1_uart.dlm;
     switch (r) {
     case 0: return 0;
     case 1: return su1_uart.ier;
-    case 2: return 0x01u; /* no interrupt pending */
+    case 2: return (uint8)(iir_fifo | 0x01u); /* no interrupt pending */
     case 3: return su1_uart.lcr;
     case 4: return su1_uart.mcr;
     case 5: return 0x60u; /* THRE | TEMT */
-    case 6: return su1_uart.msr;
+    case 6: return msr;
     case 7: return su1_uart.scr;
     default: return 0;
     }
