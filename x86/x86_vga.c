@@ -11,6 +11,8 @@
  */
 
 #include "x86_defs.h"
+#include "sim_video.h"
+#include <stdio.h>
 #include <string.h>
 
 /* =========================================================================
@@ -234,3 +236,71 @@ void x86_vga_kbd_register (void)
 {
     x86_register_periph (&vga_kbd_ops);
 }
+
+/* Public helper for i8042 keyboard scancode injection (e.g. from sim_video) */
+void x86_kbd_enqueue (uint8 scancode, t_bool aux)
+{
+    kbd_q_push (scancode, aux);
+}
+
+/* Render current 80x25 VGA text buffer (offset 0x18000 in VRAM = 0xB8000) to stream */
+t_stat x86_vga_show_text (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr;
+    (void)val;
+    (void)desc;
+    const uint8 *txt = vga.vram + 0x18000u; /* 0xB8000 - 0xA0000 */
+    fprintf (st, "--- VGA 80x25 Text Screen (0xB8000) ---\n");
+    for (int row = 0; row < 25; row++) {
+        char line[81];
+        int last = -1;
+        for (int col = 0; col < 80; col++) {
+            uint8 ch = txt[(row * 80 + col) * 2];
+            char c = (ch >= 32 && ch < 127) ? (char)ch : ' ';
+            line[col] = c;
+            if (c != ' ')
+                last = col;
+        }
+        line[last + 1] = '\0';
+        if (last >= 0)
+            fprintf (st, "%02d| %s\n", row, line);
+    }
+    return SCPE_OK;
+}
+
+#if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
+/* Optional SDL window framebuffer (640x400 / 320x200 mode 13h) when linked with libSDL */
+static t_bool vga_vid_open = FALSE;
+static uint32 vga_fb[640u * 400u];
+
+t_stat x86_vga_open_window (DEVICE *dptr)
+{
+    if (vga_vid_open)
+        return SCPE_OK;
+    t_stat r = vid_open (dptr, "SIMH-NG Dual Pentium Pro 200 VGA", 640, 400, 0);
+    if (r == SCPE_OK)
+        vga_vid_open = TRUE;
+    return r;
+}
+
+void x86_vga_refresh (void)
+{
+    if (!vga_vid_open)
+        return;
+    /* Mode 13h (320x200 256-color) scaled 2x to 640x400 */
+    for (uint32 y = 0; y < 200; y++) {
+        for (uint32 x = 0; x < 320; x++) {
+            uint8 idx = vga.vram[y * 320u + x];
+            uint32 r = (uint32)(vga.dac[idx * 3u + 0] << 2);
+            uint32 g = (uint32)(vga.dac[idx * 3u + 1] << 2);
+            uint32 b = (uint32)(vga.dac[idx * 3u + 2] << 2);
+            uint32 argb = 0xFF000000u | (r << 16) | (g << 8) | b;
+            uint32 *p0 = &vga_fb[(y * 2u) * 640u + (x * 2u)];
+            uint32 *p1 = p0 + 640u;
+            p0[0] = p0[1] = p1[0] = p1[1] = argb;
+        }
+    }
+    vid_draw (0, 0, 640, 400, vga_fb);
+    vid_refresh ();
+}
+#endif

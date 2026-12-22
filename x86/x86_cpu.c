@@ -661,6 +661,30 @@ static uint8 shift8 (int op, uint8 v, uint8 cnt)
     return v;
 }
 
+static uint32 shift32 (int op, uint32 v, uint8 cnt)
+{
+    cnt &= 0x1Fu;
+    if (cnt == 0)
+        return v;
+    uint32 cf = (x86_cur.eflags & FL_CF) ? 1u : 0u;
+    for (uint8 i = 0; i < cnt; i++) {
+        switch (op) {
+        case 0: cf = (v >> 31) & 1u; v = (v << 1) | cf; break;
+        case 1: cf = v & 1u; v = (v >> 1) | (cf << 31); break;
+        case 2: { uint32 ncf = (v >> 31) & 1u; v = (v << 1) | cf; cf = ncf; break; }
+        case 3: { uint32 ncf = v & 1u; v = (v >> 1) | (cf << 31); cf = ncf; break; }
+        case 4:
+        case 6: cf = (v >> 31) & 1u; v = v << 1; break;
+        case 5: cf = v & 1u; v = v >> 1; break;
+        case 7: cf = v & 1u; v = (uint32)((int32)v >> 1); break;
+        }
+    }
+    if (cf) x86_cur.eflags |= FL_CF; else x86_cur.eflags &= ~FL_CF;
+    if (op >= 4)
+        set_szp32 (v);
+    return v;
+}
+
 static uint16 shift16 (int op, uint16 v, uint8 cnt)
 {
     cnt &= 0x1Fu;
@@ -688,13 +712,33 @@ static uint16 shift16 (int op, uint16 v, uint8 cnt)
 void x86_intr (uint8 vec)
 {
     x86_cur.halted = FALSE;
+    if (x86_cur.cr0 & CR0_PE) {
+        /* Protected-mode IDT interrupt gate (8-byte descriptor) */
+        uint32 off = (uint32)vec * 8u;
+        if (off + 7u <= (uint32)x86_cur.idtr.limit) {
+            uint32 daddr = x86_cur.idtr.base + off;
+            uint32 lo = x86_phys_rd32 (daddr);
+            uint32 hi = x86_phys_rd32 (daddr + 4u);
+            uint16 sel = (uint16)(lo >> 16);
+            uint32 target = (lo & 0xFFFFu) | (hi & 0xFFFF0000u);
+            uint8  type = (uint8)((hi >> 8) & 0x0Fu);
+            push32 (x86_cur.eflags | 0x02u);
+            push32 ((uint32)x86_cur.seg[SEG_CS]);
+            push32 (x86_cur.eip);
+            if (type == 0x0Eu || type == 0x06u) /* Interrupt gate clears IF */
+                x86_cur.eflags &= ~(FL_IF | FL_TF);
+            seg_load (SEG_CS, sel);
+            x86_cur.eip = target;
+            return;
+        }
+    }
     push16 ((uint16)((x86_cur.eflags & 0xFFFFu) | 0xF002u));
     push16 (x86_cur.seg[SEG_CS]);
     push16 ((uint16)(x86_cur.eip & 0xFFFFu));
     x86_cur.eflags &= ~(FL_IF | FL_TF);
     uint32 ivt = (uint32)vec * 4u;
     x86_cur.eip = x86_phys_rd16 (ivt);
-    x86_cur.seg[SEG_CS] = x86_phys_rd16 (ivt + 2u);
+    seg_load (SEG_CS, x86_phys_rd16 (ivt + 2u));
 }
 
 /* =========================================================================
@@ -891,6 +935,79 @@ static t_stat x86_exec_0f (void)
         exec_cpuid ();
         return SCPE_OK;
 
+    case 0xA4: case 0xA5: { /* SHLD r/m, r, imm8/CL */
+        modrm = fetch_u8 ();
+        uint32 ea = 0;
+        if (x86_op32) {
+            uint32 dst = rd_rm32 (modrm, &ea);
+            uint32 src = x86_cur.er[(modrm >> 3) & 7];
+            uint8 cnt = (op2 == 0xA4) ? fetch_u8 () : get_r8 (REG_CX);
+            cnt &= 31u;
+            if (cnt) {
+                uint32 res = (dst << cnt) | (src >> (32u - cnt));
+                if ((dst >> (32u - cnt)) & 1u) x86_cur.eflags |= FL_CF; else x86_cur.eflags &= ~FL_CF;
+                set_szp32 (res);
+                wr_rm32 (modrm, res, ea, TRUE);
+            }
+        } else {
+            uint16 dst = rd_rm16 (modrm, &ea);
+            uint16 src = get_r16 ((modrm >> 3) & 7);
+            uint8 cnt = (op2 == 0xA4) ? fetch_u8 () : get_r8 (REG_CX);
+            cnt &= 31u;
+            if (cnt && cnt < 16u) {
+                uint16 res = (uint16)((dst << cnt) | (src >> (16u - cnt)));
+                if ((dst >> (16u - cnt)) & 1u) x86_cur.eflags |= FL_CF; else x86_cur.eflags &= ~FL_CF;
+                set_szp16 (res);
+                wr_rm16 (modrm, res, ea, TRUE);
+            }
+        }
+        return SCPE_OK;
+    }
+    case 0xAC: case 0xAD: { /* SHRD r/m, r, imm8/CL */
+        modrm = fetch_u8 ();
+        uint32 ea = 0;
+        if (x86_op32) {
+            uint32 dst = rd_rm32 (modrm, &ea);
+            uint32 src = x86_cur.er[(modrm >> 3) & 7];
+            uint8 cnt = (op2 == 0xAC) ? fetch_u8 () : get_r8 (REG_CX);
+            cnt &= 31u;
+            if (cnt) {
+                uint32 res = (dst >> cnt) | (src << (32u - cnt));
+                if ((dst >> (cnt - 1u)) & 1u) x86_cur.eflags |= FL_CF; else x86_cur.eflags &= ~FL_CF;
+                set_szp32 (res);
+                wr_rm32 (modrm, res, ea, TRUE);
+            }
+        } else {
+            uint16 dst = rd_rm16 (modrm, &ea);
+            uint16 src = get_r16 ((modrm >> 3) & 7);
+            uint8 cnt = (op2 == 0xAC) ? fetch_u8 () : get_r8 (REG_CX);
+            cnt &= 31u;
+            if (cnt && cnt < 16u) {
+                uint16 res = (uint16)((dst >> cnt) | (src << (16u - cnt)));
+                if ((dst >> (cnt - 1u)) & 1u) x86_cur.eflags |= FL_CF; else x86_cur.eflags &= ~FL_CF;
+                set_szp16 (res);
+                wr_rm16 (modrm, res, ea, TRUE);
+            }
+        }
+        return SCPE_OK;
+    }
+
+    case 0xB2: /* LSS */
+    case 0xB4: /* LFS */
+    case 0xB5: { /* LGS */
+        modrm = fetch_u8 ();
+        int sidx = (op2 == 0xB2) ? SEG_SS : (op2 == 0xB4) ? SEG_FS : SEG_GS;
+        uint32 addr = ea_calc (modrm, NULL, NULL);
+        if (x86_op32) {
+            x86_cur.er[(modrm >> 3) & 7] = x86_lin_rd32 (addr);
+            seg_load (sidx, x86_lin_rd16 (addr + 4u));
+        } else {
+            set_r16 ((modrm >> 3) & 7, x86_lin_rd16 (addr));
+            seg_load (sidx, x86_lin_rd16 (addr + 2u));
+        }
+        return SCPE_OK;
+    }
+
     case 0xB6: { /* MOVZX r16/32, r/m8 */
         modrm = fetch_u8 ();
         uint8 s = rd_rm8 (modrm, NULL);
@@ -902,6 +1019,54 @@ static t_stat x86_exec_0f (void)
         modrm = fetch_u8 ();
         uint16 s = rd_rm16 (modrm, NULL);
         x86_cur.er[(modrm >> 3) & 7] = s;
+        return SCPE_OK;
+    }
+    case 0xBC: { /* BSF r, r/m */
+        modrm = fetch_u8 ();
+        int reg = (modrm >> 3) & 7;
+        if (x86_op32) {
+            uint32 s = rd_rm32 (modrm, NULL);
+            if (s == 0) { x86_cur.eflags |= FL_ZF; }
+            else {
+                x86_cur.eflags &= ~FL_ZF;
+                uint32 idx = 0;
+                while (!(s & (1u << idx))) idx++;
+                x86_cur.er[reg] = idx;
+            }
+        } else {
+            uint16 s = rd_rm16 (modrm, NULL);
+            if (s == 0) { x86_cur.eflags |= FL_ZF; }
+            else {
+                x86_cur.eflags &= ~FL_ZF;
+                uint16 idx = 0;
+                while (!(s & (1u << idx))) idx++;
+                set_r16 (reg, idx);
+            }
+        }
+        return SCPE_OK;
+    }
+    case 0xBD: { /* BSR r, r/m */
+        modrm = fetch_u8 ();
+        int reg = (modrm >> 3) & 7;
+        if (x86_op32) {
+            uint32 s = rd_rm32 (modrm, NULL);
+            if (s == 0) { x86_cur.eflags |= FL_ZF; }
+            else {
+                x86_cur.eflags &= ~FL_ZF;
+                uint32 idx = 31;
+                while (!(s & (1u << idx))) idx--;
+                x86_cur.er[reg] = idx;
+            }
+        } else {
+            uint16 s = rd_rm16 (modrm, NULL);
+            if (s == 0) { x86_cur.eflags |= FL_ZF; }
+            else {
+                x86_cur.eflags &= ~FL_ZF;
+                uint16 idx = 15;
+                while (!(s & (1u << idx))) idx--;
+                set_r16 (reg, idx);
+            }
+        }
         return SCPE_OK;
     }
     case 0xBE: { /* MOVSX r16/32, r/m8 */
@@ -1005,18 +1170,20 @@ static t_stat x86_step (void)
     case 0x1E: push16 (x86_cur.seg[SEG_DS]); break;
     case 0x1F: seg_load (SEG_DS, pop16 ()); break;
 
-    /* INC/DEC r16 */
+    /* INC/DEC r16/r32 */
     case 0x40: case 0x41: case 0x42: case 0x43:
     case 0x44: case 0x45: case 0x46: case 0x47: {
         uint32 cf = x86_cur.eflags & FL_CF;
-        set_r16 (op & 7, alu16 (0, get_r16 (op & 7), 1u));
+        if (x86_op32) x86_cur.er[op & 7] = alu32 (0, x86_cur.er[op & 7], 1u);
+        else set_r16 (op & 7, alu16 (0, get_r16 (op & 7), 1u));
         x86_cur.eflags = (x86_cur.eflags & ~FL_CF) | cf;
         break;
     }
     case 0x48: case 0x49: case 0x4A: case 0x4B:
     case 0x4C: case 0x4D: case 0x4E: case 0x4F: {
         uint32 cf = x86_cur.eflags & FL_CF;
-        set_r16 (op & 7, alu16 (5, get_r16 (op & 7), 1u));
+        if (x86_op32) x86_cur.er[op & 7] = alu32 (5, x86_cur.er[op & 7], 1u);
+        else set_r16 (op & 7, alu16 (5, get_r16 (op & 7), 1u));
         x86_cur.eflags = (x86_cur.eflags & ~FL_CF) | cf;
         break;
     }
@@ -1032,6 +1199,12 @@ static t_stat x86_step (void)
         if (x86_op32) x86_cur.er[op & 7] = pop32 ();
         else set_r16 (op & 7, pop16 ());
         break;
+    case 0x8F: { /* POP r/m16/32 */
+        modrm = fetch_u8 ();
+        if (x86_op32) wr_rm32 (modrm, pop32 (), 0, FALSE);
+        else wr_rm16 (modrm, pop16 (), 0, FALSE);
+        break;
+    }
 
     /* 80186 PUSHA / POPA / PUSH imm */
     case 0x60: {
@@ -1056,6 +1229,54 @@ static t_stat x86_step (void)
         if (x86_op32) push32 ((uint32)(int32)fetch_s8 ());
         else push16 ((uint16)fetch_s8 ());
         break;
+    case 0x6C: case 0x6D: case 0x6E: case 0x6F: { /* INSB/INSW/OUTSB/OUTSW */
+        int delta = (x86_cur.eflags & FL_DF) ? -1 : 1;
+        int src_si = (x86_seg_ovr >= 0) ? x86_seg_ovr : SEG_DS;
+        uint16 port = get_r16 (REG_DX);
+        do {
+            if (x86_rep && get_r16 (REG_CX) == 0)
+                break;
+            if (op == 0x6C) {
+                x86_lin_wr8 (seg_addr (SEG_ES, get_r16 (REG_DI)), x86_io_rd8 (port));
+                set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta));
+            } else if (op == 0x6D) {
+                if (x86_op32) { x86_lin_wr32 (seg_addr (SEG_ES, get_r16 (REG_DI)), x86_io_rd32 (port)); set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta * 4)); }
+                else          { x86_lin_wr16 (seg_addr (SEG_ES, get_r16 (REG_DI)), x86_io_rd16 (port)); set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta * 2)); }
+            } else if (op == 0x6E) {
+                x86_io_wr8 (port, x86_lin_rd8 (seg_addr (src_si, get_r16 (REG_SI))));
+                set_r16 (REG_SI, (uint16)(get_r16 (REG_SI) + delta));
+            } else {
+                if (x86_op32) { x86_io_wr32 (port, x86_lin_rd32 (seg_addr (src_si, get_r16 (REG_SI)))); set_r16 (REG_SI, (uint16)(get_r16 (REG_SI) + delta * 4)); }
+                else          { x86_io_wr16 (port, x86_lin_rd16 (seg_addr (src_si, get_r16 (REG_SI)))); set_r16 (REG_SI, (uint16)(get_r16 (REG_SI) + delta * 2)); }
+            }
+            if (x86_rep)
+                set_r16 (REG_CX, (uint16)(get_r16 (REG_CX) - 1u));
+        } while (x86_rep && get_r16 (REG_CX) != 0);
+        break;
+    }
+    case 0xD7: { /* XLATB */
+        int si = (x86_seg_ovr >= 0) ? x86_seg_ovr : SEG_DS;
+        uint32 off = (uint32)(uint16)(get_r16 (REG_BX) + get_r8 (REG_AX));
+        set_r8 (REG_AX, x86_lin_rd8 (seg_addr (si, off)));
+        break;
+    }
+    case 0xD4: { /* AAM */
+        uint8 base = fetch_u8 ();
+        if (base == 0) { x86_intr (0); break; }
+        uint8 al = get_r8 (REG_AX);
+        set_r8 (4, (uint8)(al / base));
+        set_r8 (REG_AX, (uint8)(al % base));
+        set_szp8 (get_r8 (REG_AX));
+        break;
+    }
+    case 0xD5: { /* AAD */
+        uint8 base = fetch_u8 ();
+        uint8 res = (uint8)(get_r8 (4) * base + get_r8 (REG_AX));
+        set_r8 (REG_AX, res);
+        set_r8 (4, 0);
+        set_szp8 (res);
+        break;
+    }
 
     /* Jcc rel8 */
     case 0x70: case 0x71: case 0x72: case 0x73:
@@ -1079,16 +1300,28 @@ static t_stat x86_step (void)
     }
     case 0x81: {
         modrm = fetch_u8 ();
-        uint16 d = rd_rm16 (modrm, &ea);
-        uint16 imm = fetch_u16 ();
-        wr_rm16 (modrm, alu16 ((modrm >> 3) & 7, d, imm), ea, TRUE);
+        if (x86_op32) {
+            uint32 d = rd_rm32 (modrm, &ea);
+            uint32 imm = fetch_u32 ();
+            wr_rm32 (modrm, alu32 ((modrm >> 3) & 7, d, imm), ea, TRUE);
+        } else {
+            uint16 d = rd_rm16 (modrm, &ea);
+            uint16 imm = fetch_u16 ();
+            wr_rm16 (modrm, alu16 ((modrm >> 3) & 7, d, imm), ea, TRUE);
+        }
         break;
     }
     case 0x83: {
         modrm = fetch_u8 ();
-        uint16 d = rd_rm16 (modrm, &ea);
-        uint16 imm = (uint16)fetch_s8 ();
-        wr_rm16 (modrm, alu16 ((modrm >> 3) & 7, d, imm), ea, TRUE);
+        if (x86_op32) {
+            uint32 d = rd_rm32 (modrm, &ea);
+            uint32 imm = (uint32)(int32)fetch_s8 ();
+            wr_rm32 (modrm, alu32 ((modrm >> 3) & 7, d, imm), ea, TRUE);
+        } else {
+            uint16 d = rd_rm16 (modrm, &ea);
+            uint16 imm = (uint16)fetch_s8 ();
+            wr_rm16 (modrm, alu16 ((modrm >> 3) & 7, d, imm), ea, TRUE);
+        }
         break;
     }
 
@@ -1102,9 +1335,15 @@ static t_stat x86_step (void)
     }
     case 0x85: {
         modrm = fetch_u8 ();
-        uint16 r = (uint16)(rd_rm16 (modrm, NULL) & get_r16 ((modrm >> 3) & 7));
-        x86_cur.eflags &= ~(FL_CF | FL_OF | FL_AF);
-        set_szp16 (r);
+        if (x86_op32) {
+            uint32 r = rd_rm32 (modrm, NULL) & x86_cur.er[(modrm >> 3) & 7];
+            x86_cur.eflags &= ~(FL_CF | FL_OF | FL_AF);
+            set_szp32 (r);
+        } else {
+            uint16 r = (uint16)(rd_rm16 (modrm, NULL) & get_r16 ((modrm >> 3) & 7));
+            x86_cur.eflags &= ~(FL_CF | FL_OF | FL_AF);
+            set_szp16 (r);
+        }
         break;
     }
     case 0xA8: {
@@ -1114,9 +1353,15 @@ static t_stat x86_step (void)
         break;
     }
     case 0xA9: {
-        uint16 r = (uint16)(get_r16 (REG_AX) & fetch_u16 ());
-        x86_cur.eflags &= ~(FL_CF | FL_OF | FL_AF);
-        set_szp16 (r);
+        if (x86_op32) {
+            uint32 r = x86_cur.er[REG_AX] & fetch_u32 ();
+            x86_cur.eflags &= ~(FL_CF | FL_OF | FL_AF);
+            set_szp32 (r);
+        } else {
+            uint16 r = (uint16)(get_r16 (REG_AX) & fetch_u16 ());
+            x86_cur.eflags &= ~(FL_CF | FL_OF | FL_AF);
+            set_szp16 (r);
+        }
         break;
     }
 
@@ -1223,15 +1468,28 @@ static t_stat x86_step (void)
         if (x86_op32) x86_cur.er[op & 7] = fetch_u32 ();
         else set_r16 (op & 7, fetch_u16 ());
         break;
-    case 0xC6:
+    case 0xC6: {
         modrm = fetch_u8 ();
-        wr_rm8 (modrm, fetch_u8 (), 0, FALSE);
+        if ((modrm >> 6) == 3) {
+            set_r8 (modrm & 7, fetch_u8 ());
+        } else {
+            uint32 dst_ea = ea_calc (modrm, NULL, NULL);
+            x86_lin_wr8 (dst_ea, fetch_u8 ());
+        }
         break;
-    case 0xC7:
+    }
+    case 0xC7: {
         modrm = fetch_u8 ();
-        if (x86_op32) wr_rm32 (modrm, fetch_u32 (), 0, FALSE);
-        else wr_rm16 (modrm, fetch_u16 (), 0, FALSE);
+        if ((modrm >> 6) == 3) {
+            if (x86_op32) x86_cur.er[modrm & 7] = fetch_u32 ();
+            else set_r16 (modrm & 7, fetch_u16 ());
+        } else {
+            uint32 dst_ea = ea_calc (modrm, NULL, NULL);
+            if (x86_op32) x86_lin_wr32 (dst_ea, fetch_u32 ());
+            else x86_lin_wr16 (dst_ea, fetch_u16 ());
+        }
         break;
+    }
 
     /* CBW/CWDE, CWD/CDQ, PUSHF/POPF */
     case 0x98:
@@ -1244,11 +1502,11 @@ static t_stat x86_step (void)
         break;
     case 0x9C:
         if (x86_op32) push32 (x86_cur.eflags | 0x00000002u);
-        else push16 ((uint16)((x86_cur.eflags & 0xFFFFu) | 0xF002u));
+        else push16 ((uint16)((x86_cur.eflags & 0x7FD5u) | 0x0002u));
         break;
     case 0x9D:
-        if (x86_op32) x86_cur.eflags = (pop32 () & FL_MASK) | 0x02u;
-        else x86_cur.eflags = (x86_cur.eflags & 0xFFFF0000u) | (pop16 () & 0x0FD5u) | 0x02u;
+        if (x86_op32) x86_cur.eflags = (pop32 () & (FL_MASK | 0x7000u)) | 0x02u;
+        else x86_cur.eflags = (x86_cur.eflags & 0xFFFF0000u) | (pop16 () & 0x7FD5u) | 0x02u;
         break;
     case 0x9E: x86_cur.eflags = (x86_cur.eflags & 0xFFFFFF00u) | (get_r8 (4) & 0xD5u) | 0x02u; break;
     case 0x9F: set_r8 (4, (uint8)((x86_cur.eflags & 0xD5u) | 0x02u)); break;
@@ -1290,6 +1548,43 @@ static t_stat x86_step (void)
         break;
     }
 
+    /* CMPSB/CMPSW/SCASB/SCASW (with optional REPE/REPNE) */
+    case 0xA6: case 0xA7: case 0xAE: case 0xAF: {
+        int delta = (x86_cur.eflags & FL_DF) ? -1 : 1;
+        int src_si = (x86_seg_ovr >= 0) ? x86_seg_ovr : SEG_DS;
+        do {
+            if (x86_rep && get_r16 (REG_CX) == 0)
+                break;
+            if (op == 0xA6) {
+                uint8 a = x86_lin_rd8 (seg_addr (src_si, get_r16 (REG_SI)));
+                uint8 b = x86_lin_rd8 (seg_addr (SEG_ES, get_r16 (REG_DI)));
+                (void)alu8 (7, a, b);
+                set_r16 (REG_SI, (uint16)(get_r16 (REG_SI) + delta));
+                set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta));
+            } else if (op == 0xA7) {
+                uint16 a = x86_lin_rd16 (seg_addr (src_si, get_r16 (REG_SI)));
+                uint16 b = x86_lin_rd16 (seg_addr (SEG_ES, get_r16 (REG_DI)));
+                (void)alu16 (7, a, b);
+                set_r16 (REG_SI, (uint16)(get_r16 (REG_SI) + delta * 2));
+                set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta * 2));
+            } else if (op == 0xAE) {
+                uint8 b = x86_lin_rd8 (seg_addr (SEG_ES, get_r16 (REG_DI)));
+                (void)alu8 (7, get_r8 (REG_AX), b);
+                set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta));
+            } else {
+                uint16 b = x86_lin_rd16 (seg_addr (SEG_ES, get_r16 (REG_DI)));
+                (void)alu16 (7, get_r16 (REG_AX), b);
+                set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta * 2));
+            }
+            if (x86_rep) {
+                set_r16 (REG_CX, (uint16)(get_r16 (REG_CX) - 1u));
+                if (x86_rep == 1 && !(x86_cur.eflags & FL_ZF)) break; /* REPE */
+                if (x86_rep == 2 &&  (x86_cur.eflags & FL_ZF)) break; /* REPNE */
+            }
+        } while (x86_rep && get_r16 (REG_CX) != 0);
+        break;
+    }
+
     /* LES / LDS */
     case 0xC4:
     case 0xC5: {
@@ -1310,35 +1605,69 @@ static t_stat x86_step (void)
     }
     case 0xC1: case 0xD1: case 0xD3: {
         modrm = fetch_u8 ();
-        uint16 v = rd_rm16 (modrm, &ea);
-        uint8 cnt = (op == 0xD1) ? 1u : (op == 0xD3) ? get_r8 (REG_CX) : fetch_u8 ();
-        wr_rm16 (modrm, shift16 ((modrm >> 3) & 7, v, cnt), ea, TRUE);
+        if (x86_op32) {
+            uint32 v = rd_rm32 (modrm, &ea);
+            uint8 cnt = (op == 0xD1) ? 1u : (op == 0xD3) ? get_r8 (REG_CX) : fetch_u8 ();
+            wr_rm32 (modrm, shift32 ((modrm >> 3) & 7, v, cnt), ea, TRUE);
+        } else {
+            uint16 v = rd_rm16 (modrm, &ea);
+            uint8 cnt = (op == 0xD1) ? 1u : (op == 0xD3) ? get_r8 (REG_CX) : fetch_u8 ();
+            wr_rm16 (modrm, shift16 ((modrm >> 3) & 7, v, cnt), ea, TRUE);
+        }
         break;
     }
 
     /* CALL / RET / JMP / IRET / INT */
-    case 0xC2: { uint16 n = fetch_u16 (); x86_cur.eip = pop16 (); set_r16 (REG_SP, (uint16)(get_r16 (REG_SP) + n)); break; }
-    case 0xC3: x86_cur.eip = pop16 (); break;
-    case 0xCA: { uint16 n = fetch_u16 (); x86_cur.eip = pop16 (); x86_cur.seg[SEG_CS] = pop16 (); set_r16 (REG_SP, (uint16)(get_r16 (REG_SP) + n)); break; }
-    case 0xCB: x86_cur.eip = pop16 (); x86_cur.seg[SEG_CS] = pop16 (); break;
+    case 0xC2: {
+        uint16 n = fetch_u16 ();
+        x86_cur.eip = x86_op32 ? pop32 () : pop16 ();
+        if (x86_cur.segc[SEG_SS].db32) x86_cur.er[REG_SP] += n;
+        else set_r16 (REG_SP, (uint16)(get_r16 (REG_SP) + n));
+        break;
+    }
+    case 0xC3: x86_cur.eip = x86_op32 ? pop32 () : pop16 (); break;
+    case 0xCA: {
+        uint16 n = fetch_u16 ();
+        x86_cur.eip = x86_op32 ? pop32 () : pop16 ();
+        seg_load (SEG_CS, (uint16)(x86_op32 ? pop32 () : pop16 ()));
+        if (x86_cur.segc[SEG_SS].db32) x86_cur.er[REG_SP] += n;
+        else set_r16 (REG_SP, (uint16)(get_r16 (REG_SP) + n));
+        break;
+    }
+    case 0xCB:
+        x86_cur.eip = x86_op32 ? pop32 () : pop16 ();
+        seg_load (SEG_CS, (uint16)(x86_op32 ? pop32 () : pop16 ()));
+        break;
     case 0xCC: x86_intr (3); break;
     case 0xCD: x86_intr (fetch_u8 ()); break;
     case 0xCF:
-        x86_cur.eip = pop16 ();
-        x86_cur.seg[SEG_CS] = pop16 ();
-        x86_cur.eflags = (x86_cur.eflags & 0xFFFF0000u) | (pop16 () & 0x0FD5u) | 0x02u;
+        if (x86_op32) {
+            x86_cur.eip = pop32 ();
+            seg_load (SEG_CS, (uint16)pop32 ());
+            x86_cur.eflags = (pop32 () & FL_MASK) | 0x02u;
+        } else {
+            x86_cur.eip = pop16 ();
+            seg_load (SEG_CS, pop16 ());
+            x86_cur.eflags = (x86_cur.eflags & 0xFFFF0000u) | (pop16 () & 0x0FD5u) | 0x02u;
+        }
         break;
     case 0x9A: {
-        uint16 off = fetch_u16 ();
+        uint32 off = x86_op32 ? fetch_u32 () : fetch_u16 ();
         uint16 seg = fetch_u16 ();
-        push16 (x86_cur.seg[SEG_CS]);
-        push16 ((uint16)x86_cur.eip);
-        x86_cur.seg[SEG_CS] = seg;
+        if (x86_op32) { push32 ((uint32)x86_cur.seg[SEG_CS]); push32 (x86_cur.eip); }
+        else          { push16 (x86_cur.seg[SEG_CS]); push16 ((uint16)x86_cur.eip); }
+        seg_load (SEG_CS, seg);
         x86_cur.eip = off;
         break;
     }
-    case 0xE8: { int16 d = fetch_s16 (); push16 ((uint16)x86_cur.eip); x86_cur.eip = (uint16)(x86_cur.eip + d); break; }
-    case 0xE9: { int16 d = fetch_s16 (); x86_cur.eip = (uint16)(x86_cur.eip + d); break; }
+    case 0xE8:
+        if (x86_op32) { int32 d = fetch_s32 (); push32 (x86_cur.eip); x86_cur.eip = (uint32)((int32)x86_cur.eip + d); }
+        else          { int16 d = fetch_s16 (); push16 ((uint16)x86_cur.eip); x86_cur.eip = (uint16)(x86_cur.eip + d); }
+        break;
+    case 0xE9:
+        if (x86_op32) { int32 d = fetch_s32 (); x86_cur.eip = (uint32)((int32)x86_cur.eip + d); }
+        else          { int16 d = fetch_s16 (); x86_cur.eip = (uint16)(x86_cur.eip + d); }
+        break;
     case 0xEA: {
         uint32 off = x86_op32 ? fetch_u32 () : fetch_u16 ();
         uint16 seg = fetch_u16 ();
@@ -1464,6 +1793,35 @@ static t_stat x86_step (void)
     case 0xF7: {
         modrm = fetch_u8 ();
         int sub = (modrm >> 3) & 7;
+        if (x86_op32) {
+            uint32 v = rd_rm32 (modrm, &ea);
+            switch (sub) {
+            case 0: case 1: {
+                uint32 r = v & fetch_u32 ();
+                x86_cur.eflags &= ~(FL_CF | FL_OF | FL_AF);
+                set_szp32 (r);
+                break;
+            }
+            case 2: wr_rm32 (modrm, ~v, ea, TRUE); break;
+            case 3: wr_rm32 (modrm, alu32 (5, 0, v), ea, TRUE); break;
+            case 4: {
+                t_uint64 p = (t_uint64)x86_cur.er[REG_AX] * v;
+                x86_cur.er[REG_AX] = (uint32)p;
+                x86_cur.er[REG_DX] = (uint32)(p >> 32);
+                if (p > 0xFFFFFFFFull) x86_cur.eflags |= (FL_CF | FL_OF); else x86_cur.eflags &= ~(FL_CF | FL_OF);
+                break;
+            }
+            case 6: {
+                if (v == 0) { x86_intr (0); break; }
+                t_uint64 num = ((t_uint64)x86_cur.er[REG_DX] << 32) | x86_cur.er[REG_AX];
+                x86_cur.er[REG_AX] = (uint32)(num / v);
+                x86_cur.er[REG_DX] = (uint32)(num % v);
+                break;
+            }
+            default: return STOP_INVOP;
+            }
+            break;
+        }
         uint16 v = rd_rm16 (modrm, &ea);
         switch (sub) {
         case 0: case 1: {
@@ -1513,7 +1871,41 @@ static t_stat x86_step (void)
         case 0: wr_rm16 (modrm, alu16 (0, rd_rm16 (modrm, &ea), 1u), ea, TRUE); x86_cur.eflags = (x86_cur.eflags & ~FL_CF) | cf; break;
         case 1: wr_rm16 (modrm, alu16 (5, rd_rm16 (modrm, &ea), 1u), ea, TRUE); x86_cur.eflags = (x86_cur.eflags & ~FL_CF) | cf; break;
         case 2: { uint16 t = rd_rm16 (modrm, NULL); push16 ((uint16)x86_cur.eip); x86_cur.eip = t; break; }
+        case 3: { /* CALL FAR m16:16/32 */
+            uint32 addr = ea_calc (modrm, NULL, NULL);
+            if (x86_op32) {
+                uint32 off = x86_lin_rd32 (addr);
+                uint16 sel = x86_lin_rd16 (addr + 4u);
+                push32 ((uint32)x86_cur.seg[SEG_CS]);
+                push32 (x86_cur.eip);
+                seg_load (SEG_CS, sel);
+                x86_cur.eip = off;
+            } else {
+                uint16 off = x86_lin_rd16 (addr);
+                uint16 sel = x86_lin_rd16 (addr + 2u);
+                push16 (x86_cur.seg[SEG_CS]);
+                push16 ((uint16)x86_cur.eip);
+                seg_load (SEG_CS, sel);
+                x86_cur.eip = off;
+            }
+            break;
+        }
         case 4: x86_cur.eip = rd_rm16 (modrm, NULL); break;
+        case 5: { /* JMP FAR m16:16/32 */
+            uint32 addr = ea_calc (modrm, NULL, NULL);
+            if (x86_op32) {
+                uint32 off = x86_lin_rd32 (addr);
+                uint16 sel = x86_lin_rd16 (addr + 4u);
+                seg_load (SEG_CS, sel);
+                x86_cur.eip = off;
+            } else {
+                uint16 off = x86_lin_rd16 (addr);
+                uint16 sel = x86_lin_rd16 (addr + 2u);
+                seg_load (SEG_CS, sel);
+                x86_cur.eip = off;
+            }
+            break;
+        }
         case 6: push16 (rd_rm16 (modrm, NULL)); break;
         default: return STOP_INVOP;
         }
