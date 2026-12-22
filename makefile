@@ -2252,7 +2252,7 @@ ALPHA_CORE = ${ALPHAD}/alpha_cpu.c ${ALPHAD}/alpha_fpi.c ${ALPHAD}/alpha_fpv.c \
 ALPHA_EV5 = ${ALPHAD}/alpha_ev5_cons.c ${ALPHAD}/alpha_ev5_pal.c \
     ${ALPHAD}/alpha_ev5_tlb.c
 ALPHA_DEV = ${ALPHAD}/alpha_tulip.c ${ALPHAD}/alpha_periph.c \
-    ${ALPHAD}/alpha_storage.c
+    ${ALPHAD}/alpha_storage.c ${ALPHAD}/alpha_isp1020.c
 
 MIATAD = ${ALPHAD}/miata
 MIATA = ${MIATAD}/miata_syslist.c ${MIATAD}/miata_io.c \
