@@ -1,3 +1,5 @@
+; Copyright (c) 2026 Richard Fogle
+; SPDX-License-Identifier: BSD-3-Clause
 ; /*
 ;  * clipper_hw.inc - DEC AlphaServer ES40 / DS20 / DP264 (Clipper / 21272 Tsunami)
 ;  * Clean-room hardware constants (44-bit physical address map)

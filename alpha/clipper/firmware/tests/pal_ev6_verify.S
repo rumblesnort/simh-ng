@@ -1,3 +1,5 @@
+; Copyright (c) 2026 Richard Fogle
+; SPDX-License-Identifier: BSD-3-Clause
 ; /*
 ;  * pal_ev6_verify.S - Clean-room EV6 PALcode & Clipper 21272 verification suite
 ;  * Loaded at PA 0x400000, entered via KSEG 0xFFFFFC0000400000 in kernel mode.

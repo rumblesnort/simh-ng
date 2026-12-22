@@ -1,8 +1,8 @@
-# DEC Alpha Clean-Room PALcode & Miata (PWS 433au) SRM Firmware Sources
+# DEC Alpha Clean-Room PALcode & Firmware Sources (`dec3000`, `alcor`, `miata`, `clipper`)
 
-All assembly source files, definitions, and tooling under `alpha/PALcode/` and `alpha/miata/firmware/` are authored clean-room from published Digital Equipment Corporation (DEC), Compaq, and Digital Press hardware manuals and architecture reference specifications. No Compaq/HP binary PALcode or firmware images were copied or disassembled into these sources.
+All assembly source files, definitions, simulator hardware models, and tooling under `alpha/` (including `alpha/PALcode/`, `alpha/dec3000/firmware/`, `alpha/alcor/firmware/`, `alpha/miata/firmware/`, and `alpha/clipper/firmware/`) are authored clean-room from published Digital Equipment Corporation (DEC), Compaq, and Digital Press hardware manuals and architecture reference specifications. No Compaq/HP binary PALcode or firmware images were copied or disassembled into these sources.
 
-## Primary Reference Works Cited in Source Comments
+## 1. Primary Vendor Manuals & Standards Cited in Source Comments
 
 1. **`[AARM3]` — _Alpha Architecture Reference Manual_, Third Edition**
    - Authors: Richard L. Sites & Richard T. Witek
@@ -57,3 +57,30 @@ All assembly source files, definitions, and tooling under `alpha/PALcode/` and `
 
 9. **`[ISO9660]` — _ECMA-119 / ISO 9660_ & _Microsoft FAT12/FAT16 File System Specification_**
    - Cited Sections: ISO-9660 Primary Volume Descriptor (sector 16), directory records & `;1` version suffix; FAT12/FAT16 BPB, FAT cluster chains, 8.3 directory entries.
+
+10. **`[EV4HRM]` — _DECchip 21064 / 21064A Microprocessor Hardware Reference Manual_ & _DEC 3000 300/400/500/600/700/800/900 AXP Models System Programmer's Manual_ (`dec3000`)**
+    - DEC Order No. `EC-Q9Z1B-TE` (21064 HRM) / `EK-D3SYS-PM` (DEC 3000 System Programmer's Manual)
+    - Used for: EV4 IPR definitions, KN15AA TURBOchannel slot map, IOASIC CSRs/DMA registers, dual-channel TCDS (NCR 53C94) SCSI routing, SCC (`Z85C30`) serial console, LANCE Ethernet, and SFB/CFB framebuffer registers.
+
+11. **`[CIA]` — _Alpha 21171 / 21172 Core Logic Chip (CIA / ALCOR) Technical Reference Manual_ & _AlphaStation 500/600 Series System Technical Summary_ (`alcor`)**
+    - DEC Order No. `EC-QAEMA-TE` / `EK-AS500-TS`
+    - Used for: `KN20AA` 40-bit physical I/O map, CIA CSRs/DMA scatter-gather windows, PCI0/EISA topology, ISP1020 SCSI (`PCI0`), Tulip Ethernet, and legacy ISA console/FDC/PIC/PIT/RTC routing.
+
+12. **`[EV6HRM]` — _Alpha 21264 / 21264A (EV6/EV67) Microprocessor Hardware Reference Manual_ (`clipper`)**
+    - Order No. `DS-0027B-TE` (Compaq Computer Corporation)
+    - Used for: EV6 IPR indices (Tables 5-1 & 5-2), `PAL_BASE`/`I_CTL`/`M_CTL`/`VA_CTL`/`CM`/`IER_CM`/`ISUM`, hardware PAL entry offsets, and EV6 PALcode (`pal_ev6_osf1.S`, `pal_ev6_vms.S`).
+
+13. **`[TSUNAMI]` — _21272 / 21274 Core Logic Chipset (Tsunami / Typhoon) Data Sheet_ & _AlphaServer ES40/ES45 System Reference_ (`clipper`)**
+    - Order No. `DS-0026A-TE` (Compaq Computer Corporation)
+    - Used for: 44-bit physical address map (`0x801_8000_0000` Pchip0, `0x801_A000_0000` Cchip, `0x801_FC00_0000` PCI0 I/O, `0x801_FE00_0000` PCI0 Config), Pchip0 DMA windows, and ES40/ES45 PCI/ISA interrupt routing.
+
+## 2. Permissive BSD / MIT Hardware Cross-References
+
+Factual register-layout and quirk cross-verification only (no code copied or adapted):
+- NetBSD (`sys/arch/alpha/`) — MIT/BSD-licensed reference for KN15AA/TCDS, KN20AA/CIA, Pyxis, and Tsunami/Typhoon register offsets and interrupt maps.
+- OpenBSD (`sys/arch/alpha/`) — ISC/BSD-licensed reference for TURBOchannel/CIA/Tsunami device probing and DMA edge cases.
+
+## 3. Black-Box Guest-OS Test Targets
+
+Used exclusively as black-box boot/install verification targets (never disassembled or copied into repository sources):
+- Digital UNIX 4.0E / Tru64 UNIX, NetBSD 11.1, OpenBSD 8.0, OpenVMS Alpha V7.3 & V8.4, Debian 13 (`linux/alpha`), Windows NT 4.0 Alpha (in progress on `miata`).

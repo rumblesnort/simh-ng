@@ -1,3 +1,5 @@
+; Copyright (c) 2026 Richard Fogle
+; SPDX-License-Identifier: BSD-3-Clause
 ; /*
 ;  * ev6_ipr.inc - Alpha 21264 (EV6) Internal Processor Registers and PAL vectors
 ;  *

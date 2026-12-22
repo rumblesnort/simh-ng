@@ -1,4 +1,4 @@
-# Alpha (`miata` EV56 & `clipper` EV6) Performance Optimizations
+# Alpha (`dec3000` EV4, `alcor` EV5, `miata` EV56 & `clipper` EV6) Performance Optimizations
 
 This document catalogs every CPU, MMU, TLB, I/O, DMA, storage, framebuffer, and architecture-aware optimization in `alpha/`, its compile-time guard, and its behavior across all supported host targets.
 
@@ -22,9 +22,9 @@ This document catalogs every CPU, MMU, TLB, I/O, DMA, storage, framebuffer, and 
 
 | Optimization | Files / Functions | Guard | macOS ARM64 | Linux ARM64 | Linux x86_64 | Portable C Fallback |
 |---|---|---|---|---|---|---|
-| **8 KB Page-Chunked PCI / SG DMA** | `alpha/miata/miata_io.c`, `alpha/clipper/clipper_io.c` (`cia_dma_rd`, `cia_dma_wr`) | `ALPHA_HOST_LITTLE_ENDIAN` | 1 `cia_dma_trans()` + `memcpy` per 8 KB page; `alpha_ifetch_invalidate_phys()` on writes | Same | Same | 1 `cia_dma_trans()` per 8 KB page + byte-wise `ReadPB`/`WritePB` |
+| **8 KB Page-Chunked PCI / SG DMA** | `alpha/miata/miata_io.c`, `alpha/alcor/alcor_io.c`, `alpha/clipper/clipper_io.c` (`cia_dma_rd`, `cia_dma_wr`) | `ALPHA_HOST_LITTLE_ENDIAN` | 1 `cia_dma_trans()` + `memcpy` per 8 KB page; `alpha_ifetch_invalidate_phys()` on writes | Same | Same | 1 `cia_dma_trans()` per 8 KB page + byte-wise `ReadPB`/`WritePB` |
 | **Unified Zero-Copy Aligned Disk I/O & Multi-Threaded GZIP** | `alpha/alpha_storage.c` (`alpha_disk_read_bytes`, `alpha_disk_write_bytes`, `alpha_disk_attach`, `alpha_disk_detach`), `alpha/clipper/clipper_io.c`, `alpha/clipper/alpha_sys_defs.h` | `HAVE_ZLIB` / `HAVE_ZLIB_NG`, `ALPHA_HAS_PTHREAD` | Direct 512B-aligned `sim_disk_rdsect`/`wrsect` without `malloc`/`memcpy`; multi-threaded `.gz` | Same | Same | Same aligned fast-path; sequential `.gz` if `!ALPHA_HAS_PTHREAD` |
-| **Static 2 MB ISP1020 Transfer Buffer** | `alpha/clipper/clipper_io.c` (`isp_exec_iocb`) | Unconditional (Portable C) | Static 2 MB buffer for `READ(6/10)` & `WRITE(6/10)` (heap fallback only `>2 MB`) | Same | Same | Same |
+| **Static 2 MB ISP1020 Transfer Buffer** | `alpha/clipper/clipper_io.c`, `alpha/alcor/alcor_io.c`, `alpha/miata/miata_io.c` (`isp_exec_iocb`) | Unconditional (Portable C) | Static 2 MB buffer for `READ(6/10)` & `WRITE(6/10)` (heap fallback only `>2 MB`) | Same | Same | Same |
 | **64 KB CMD646 IDE BMDMA Buffer** | `alpha/alpha_periph.c` (`ide_finish_dma`) | Unconditional (Portable C) | Static 64 KB buffer transfers a full PRD entry in one disk + DMA call | Same | Same | Same |
 | **Precomputed Host RGB LUTs** | `alpha/alpha_periph.c` (`vga_svc`) | `USE_SIM_VIDEO` | Cached `vga_dac_lut[256]`, `tga_cmap_lut[256]`, `tga_cur_lut[4]`, `vga_text_lut[16]` rebuilt only on `vga_cmap_dirty` | Same | Same | Same |
 
@@ -35,7 +35,7 @@ This document catalogs every CPU, MMU, TLB, I/O, DMA, storage, framebuffer, and 
 | **`static inline` Physical RAM Fast Paths** | `alpha/alpha_defs.h` (`ReadPB`..`WritePQ`), `alpha/alpha_mmu.c` | `ALPHA_HOST_LITTLE_ENDIAN` | Inlined RAM `memcpy`/`M[pa>>3]`; MMIO sets `alpha_irq_dirty = 1` | Same | Same | Inlined shift/mask `M[pa>>3]`; MMIO sets `alpha_irq_dirty = 1` |
 | **256-Entry Direct-Mapped `utlb` + 8 KB `ifetch_page`** | `alpha/alpha_defs.h`, `alpha/alpha_mmu.c` (`ReadI`, `ReadI_slow`, `ReadB..WriteQ`, `alpha_utlb_flush`) | Unconditional (Portable C) | O(1) `(va >> 13) & 0xFF` uTLB + 8 KB `ifetch_page` for PAL & virtual RAM | Same | Same | Same |
 | **Remove `qsort()` from Architectural TLB** | `alpha/alpha_ev5_tlb.c`, `alpha/alpha_ev6_tlb.c` | Unconditional (Portable C) | Linear scan only on `utlb` + `mini_tlb` misses; preserves NLU & `SHOW CPU ITLB/DTLB` | Same | Same | Same |
-| **Dirty-Flag Interrupt Evaluation** | `alpha/alpha_cpu.c` (`sim_instr`), `miata_io.c`, `clipper_io.c`, `alpha_ev6_pal.c` | Unconditional (Portable C) | Evaluates `pal_eval_intr(1)` only when `alpha_irq_dirty` is set | Same | Same | Same |
+| **Dirty-Flag Interrupt Evaluation** | `alpha/alpha_cpu.c` (`sim_instr`), `dec3000_io.c`, `alcor_io.c`, `miata_io.c`, `clipper_io.c`, `alpha_ev6_pal.c` | Unconditional (Portable C) | Evaluates `pal_eval_intr(1)` only when `alpha_irq_dirty` is set | Same | Same | Same |
 | **16-Repeat Gated `idle_snap_r`** | `alpha/alpha_cpu.c` (`sim_instr`) | Unconditional (Portable C) | Avoids 248-byte `memcpy`/`memcmp` until 16 consecutive backward-branch repeats | Same | Same | Same |
 
 ### 3. Architecture-Aware Intrinsics & Optional JIT

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Richard Fogle
+# SPDX-License-Identifier: BSD-3-Clause
 """Run clean-room EV6 Clipper firmware & PALcode verification tests via SRM BOOT DKA0."""
 
 import os

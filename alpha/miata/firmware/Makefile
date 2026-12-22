@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Richard Fogle
+# SPDX-License-Identifier: BSD-3-Clause
 PYTHON ?= python3
 PALCODE_DIR := ../../PALcode
 ASM    := $(PYTHON) $(PALCODE_DIR)/tools/alpha_asm.py

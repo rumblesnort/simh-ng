@@ -1,3 +1,5 @@
+; Copyright (c) 2026 Richard Fogle
+; SPDX-License-Identifier: BSD-3-Clause
 ; /*
 ;  * clipper_srm.S - Clean-Room Clipper SRM Console & ISP1020 Bootloader
 ;  */

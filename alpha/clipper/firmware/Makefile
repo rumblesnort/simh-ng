@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Richard Fogle
+# SPDX-License-Identifier: BSD-3-Clause
 ASM = python3 ../../PALcode/tools/alpha_asm.py --arch ev6
 SIM = ../../../BIN/clipper
 

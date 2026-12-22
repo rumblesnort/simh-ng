@@ -1,3 +1,5 @@
+; Copyright (c) 2026 Richard Fogle
+; SPDX-License-Identifier: BSD-3-Clause
 ; /*
 ;  * entry_resident.S - Clipper Resident Firmware, Tsunami Init & HWRPB Setup
 ;  */
