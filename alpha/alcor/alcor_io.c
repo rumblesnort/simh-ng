@@ -7,6 +7,7 @@
 #include "alpha_defs.h"
 #include "alpha_sys_defs.h"
 #include "alpha_isp1020.h"
+#include "alpha_isa.h"
 #include "sim_disk.h"
 #include <ctype.h>
 #include <time.h>
@@ -237,95 +238,19 @@ return TRUE;
    2. ISA Fabric: Dual 8259A PICs, 8254 PIT, MC146818 RTC, 16550A COM1/2
    ====================================================================== */
 
-static struct {
-    uint8 irr, imr, isr, icw_step, icw[4], read_isr, auto_eoi;
-} pic[2];
-static uint8 elcr[2] = { 0, 0 };
-
-static void pic_eval_irq (void)
+static void alcor_pic_out_irq (t_bool active)
 {
-uint8 m_pend = pic[0].irr & ~pic[0].imr;
-uint8 s_pend = pic[1].irr & ~pic[1].imr;
-if (s_pend) m_pend |= 0x04u;
-pyxis_set_irq (31u, (m_pend != 0u));                   /* KN20AA_PCEB_IRQ = GRU bit 31 */
+pyxis_set_irq (31u, active);                            /* KN20AA_PCEB_IRQ = GRU bit 31 */
 }
 
-void isa_set_irq (uint32 irq, t_bool active)
-{
-uint32 c = (irq >> 3) & 1u, b = 1u << (irq & 7u);
-if (irq >= 16u) return;
-if (active) pic[c].irr |= b;
-else        pic[c].irr &= ~b;
-pic_eval_irq ();
-}
+static ALPHA_PIC_CTX alcor_pic = { { { 0 }, { 0 } }, { 0, 0 }, alcor_pic_out_irq };
 
+static void pic_eval_irq (void) { alpha_pic_eval_irq (&alcor_pic); }
+void isa_set_irq (uint32 irq, t_bool active) { alpha_pic_set_irq (&alcor_pic, irq, active); }
 void isa_set_irq_ext (uint32 irq, t_bool active) { isa_set_irq (irq, active); }
-
-static uint8 pic_iack (void)
-{
-uint8 m = pic[0].irr & ~pic[0].imr;
-uint32 i;
-if (pic[1].irr & ~pic[1].imr) m |= 0x04u;
-for (i = 0; i < 8u; i++) {
-    if (m & (1u << i)) {
-        if (i == 2u) {
-            uint8 s = pic[1].irr & ~pic[1].imr;
-            uint32 j;
-            for (j = 0; j < 8u; j++) {
-                if (s & (1u << j)) {
-                    if (!(elcr[1] & (1u << j))) pic[1].irr &= ~(1u << j);
-                    if (!pic[1].auto_eoi) pic[1].isr |= (1u << j);
-                    pic_eval_irq ();
-                    return (uint8) (0x70u + j);
-                    }
-                }
-            }
-        if (!(elcr[0] & (1u << i))) pic[0].irr &= ~(1u << i);
-        if (!pic[0].auto_eoi) pic[0].isr |= (1u << i);
-        pic_eval_irq ();
-        return (uint8) (0x08u + i);
-        }
-    }
-return 0x0Fu;
-}
-
-static uint8 pic_rd (uint32 c, uint32 a)
-{
-if (a == 0u) return pic[c].read_isr ? pic[c].isr : pic[c].irr;
-return pic[c].imr;
-}
-
-static void pic_wr (uint32 c, uint32 a, uint8 v)
-{
-if (a == 0u) {
-    if (v & 0x10u) {
-        pic[c].icw[0] = v; pic[c].icw_step = 1u;
-        pic[c].imr = 0; pic[c].isr = 0; pic[c].irr = 0;
-        pic[c].read_isr = 0; pic[c].auto_eoi = 0;
-        }
-    else if (v & 0x08u) {
-        if (v & 0x02u) pic[c].read_isr = v & 0x01u;
-        }
-    else {
-        uint8 cmd = (v >> 5) & 7u;
-        if (cmd == 1u) {
-            uint32 i;
-            for (i = 0; i < 8u; i++) {
-                if (pic[c].isr & (1u << i)) { pic[c].isr &= ~(1u << i); break; }
-                }
-            }
-        else if (cmd == 3u)
-            pic[c].isr &= ~(1u << (v & 7u));
-        }
-    }
-else {
-    if (pic[c].icw_step == 1u)      { pic[c].icw[1] = v; pic[c].icw_step = 2u; }
-    else if (pic[c].icw_step == 2u) { pic[c].icw[2] = v; pic[c].icw_step = (pic[c].icw[0] & 0x01u) ? 3u : 0u; }
-    else if (pic[c].icw_step == 3u) { pic[c].icw[3] = v; pic[c].auto_eoi = (v & 0x02u) ? 1u : 0u; pic[c].icw_step = 0u; }
-    else                            { pic[c].imr = v; }
-    }
-pic_eval_irq ();
-}
+static uint8 pic_iack (void) { return alpha_pic_iack (&alcor_pic); }
+static uint8 pic_rd (uint32 c, uint32 a) { return alpha_pic_rd (&alcor_pic, c, a); }
+static void pic_wr (uint32 c, uint32 a, uint8 v) { alpha_pic_wr (&alcor_pic, c, a, v); }
 
 /* MC146818 RTC (Ports 0x70-0x71) */
 static uint8 rtc_ram[128];
@@ -335,11 +260,7 @@ static uint32 rtc_tick_div = 0;
 #define TMR_CLK 0
 #endif
 
-static uint8 rtc_to_fmt (int v)
-{
-if (rtc_ram[0x0B] & 0x04u) return (uint8) v;
-return (uint8) (((v / 10) << 4) | (v % 10));
-}
+static uint8 rtc_to_fmt (int v) { return alpha_rtc_enc (v, (rtc_ram[0x0B] & 0x04u) != 0); }
 
 static void rtc_sync_to_ram (void)
 {
@@ -400,58 +321,14 @@ DEVICE rtc_dev = {
     };
 
 /* 8254 PIT & Port 0x61 */
-static struct { uint16 reload, count, latch; uint8 rw_mode, mode, r_msb, w_msb, latched, out; } pit_ch[3];
-static uint8 port61 = 0;
-static uint8 lpt_ctrl = 0x0Cu;
+static ALPHA_PIT_CTX alcor_pit = { { { 0 }, { 0 }, { 0 } }, 0, 0x0Cu };
+#define port61   (alcor_pit.port61)
+#define lpt_ctrl (alcor_pit.lpt_ctrl)
 
-static void pit_wr (uint32 port, uint8 v)
-{
-uint32 ch = port & 3u;
-if (ch == 3u) {
-    uint32 s = (v >> 6) & 3u;
-    if (s == 3u) return;
-    if (((v >> 4) & 3u) == 0u) {
-        pit_ch[s].latch = pit_ch[s].count;
-        pit_ch[s].latched = 1u;
-        pit_ch[s].r_msb = 0u;
-        }
-    else {
-        pit_ch[s].rw_mode = (v >> 4) & 3u;
-        pit_ch[s].mode = (v >> 1) & 7u;
-        pit_ch[s].r_msb = 0u; pit_ch[s].w_msb = 0u;
-        }
-    return;
-    }
-if (pit_ch[ch].rw_mode == 1u)      pit_ch[ch].reload = (pit_ch[ch].reload & 0xFF00u) | v;
-else if (pit_ch[ch].rw_mode == 2u) pit_ch[ch].reload = (pit_ch[ch].reload & 0x00FFu) | ((uint16) v << 8);
-else {
-    if (!pit_ch[ch].w_msb) { pit_ch[ch].reload = (pit_ch[ch].reload & 0xFF00u) | v; pit_ch[ch].w_msb = 1u; }
-    else { pit_ch[ch].reload = (pit_ch[ch].reload & 0x00FFu) | ((uint16) v << 8); pit_ch[ch].w_msb = 0u; pit_ch[ch].count = pit_ch[ch].reload; }
-    }
-}
-
-static uint8 pit_rd (uint32 port)
-{
-uint32 ch = port & 3u;
-uint16 val;
-if (ch >= 3u) return 0xFFu;
-val = pit_ch[ch].latched ? pit_ch[ch].latch : pit_ch[ch].count;
-if (pit_ch[ch].rw_mode == 1u)      { pit_ch[ch].latched = 0u; return (uint8) (val & 0xFFu); }
-else if (pit_ch[ch].rw_mode == 2u) { pit_ch[ch].latched = 0u; return (uint8) (val >> 8); }
-if (!pit_ch[ch].r_msb) { pit_ch[ch].r_msb = 1u; return (uint8) (val & 0xFFu); }
-pit_ch[ch].r_msb = 0u; pit_ch[ch].latched = 0u;
-return (uint8) (val >> 8);
-}
+static uint8 pit_rd (uint32 port) { return alpha_pit_rd (&alcor_pit, port); }
+static void pit_wr (uint32 port, uint8 v) { alpha_pit_wr (&alcor_pit, port, v); }
 
 /* 16550A COM1 (0x3F8, IRQ 4) & COM2 (0x2F8, IRQ 3) */
-typedef struct {
-    uint8 rbr[16], rbr_head, rbr_tail, rbr_cnt;
-    uint8 ier, iir, lcr, mcr, lsr, msr, scr, dll, dlm, fcr;
-    uint8 thre_int;
-    uint32 irq;
-} UART16550;
-
-static UART16550 uart[2];
 static t_stat com_tx_svc (UNIT *uptr);
 static t_stat tti_svc (UNIT *uptr);
 static UNIT tti_units[3] = {
@@ -460,112 +337,24 @@ static UNIT tti_units[3] = {
     { UDATA (&com_tx_svc, 0, 0), 2000 }
     };
 
-/*
- * Workaround/parity with miata_io.c & clipper_io.c for OpenVMS OPDRIVER/TTDRIVER:
- * - Do not gate COM1/COM2 ISA IRQ on MCR.OUT2 (0x08); Alpha OpenVMS console UART
- *   drivers assert IER without requiring MCR.OUT2 to route IRQ4/IRQ3.
- * - Defer THRE interrupts via com_tx_svc() after THR writes rather than asserting
- *   IRQ4 synchronously inside uart_wr(), preventing lost edge-triggered THRE IRQs
- *   before the guest ISR finishes EOI.
- */
-static void uart_eval_irq (UART16550 *u)
-{
-uint8 iid = 0x01u;
-if ((u->ier & 0x01u) && (u->rbr_cnt > 0u)) iid = 0x04u;
-else if ((u->ier & 0x02u) && u->thre_int)  iid = 0x02u;
-u->iir = ((u->fcr & 0x01u) ? 0xC0u : 0x00u) | iid;
-isa_set_irq (u->irq, (iid != 0x01u));
-}
+static ALPHA_UART_CTX alcor_uart = { { { { 0 } }, { { 0 } } }, &tti_units[1], isa_set_irq, NULL };
+#define uart (alcor_uart.ch)
+#define elcr (alcor_pic.elcr)
+#define pic  (alcor_pic.chip)
 
-static void uart_rx_push (UART16550 *u, uint8 ch)
-{
-if (u->rbr_cnt < 16u) {
-    u->rbr[u->rbr_tail] = ch;
-    u->rbr_tail = (u->rbr_tail + 1u) & 15u;
-    u->rbr_cnt++;
-    }
-u->lsr |= 0x01u;
-uart_eval_irq (u);
-}
-
-static uint8 uart_rd (UART16550 *u, uint32 reg)
-{
-uint8 v = 0;
-switch (reg & 7u) {
-    case 0u:
-        if (u->lcr & 0x80u) return u->dll;
-        if (u->rbr_cnt > 0u) {
-            v = u->rbr[u->rbr_head];
-            u->rbr_head = (u->rbr_head + 1u) & 15u;
-            u->rbr_cnt--;
-            if (u->rbr_cnt == 0u) u->lsr &= ~0x01u;
-            }
-        uart_eval_irq (u);
-        return v;
-    case 1u: return (u->lcr & 0x80u) ? u->dlm : u->ier;
-    case 2u:
-        uart_eval_irq (u);
-        v = u->iir;
-        if ((v & 0x0Fu) == 0x02u) { u->thre_int = 0; uart_eval_irq (u); }
-        return v;
-    case 3u: return u->lcr;
-    case 4u: return u->mcr;
-    case 5u: return u->lsr | 0x60u;
-    case 6u: return (u->mcr & 0x10u) ? ((u->mcr & 0x0Fu) << 4) : u->msr;
-    case 7u: return u->scr;
-    }
-return 0xFFu;
-}
-
-static void uart_wr (UART16550 *u, uint32 reg, uint8 v, uint32 idx)
-{
-uint32 u_i = idx & 1u;
-switch (reg & 7u) {
-    case 0u:
-        if (u->lcr & 0x80u) { u->dll = v; break; }
-        if (u->mcr & 0x10u) uart_rx_push (u, v);
-        else if (u_i == 0u) sim_putchar (v);
-        u->lsr |= 0x60u;
-        u->thre_int = 0u;
-        uart_eval_irq (u);
-        sim_cancel (&tti_units[1u + u_i]);
-        sim_activate (&tti_units[1u + u_i], tti_units[1u + u_i].wait);
-        break;
-    case 1u:
-        if (u->lcr & 0x80u) u->dlm = v;
-        else {
-            u->ier = v & 0x0Fu;
-            if (u->ier & 0x02u) { sim_cancel (&tti_units[1u + u_i]); u->thre_int = 1u; }
-            else { u->thre_int = 0u; sim_cancel (&tti_units[1u + u_i]); }
-            uart_eval_irq (u);
-            }
-        break;
-    case 2u:
-        u->fcr = v;
-        if (v & 0x02u) { u->rbr_head = u->rbr_tail = u->rbr_cnt = 0; u->lsr &= ~0x01u; }
-        uart_eval_irq (u);
-        break;
-    case 3u: u->lcr = v; break;
-    case 4u: u->mcr = v & 0x1Fu; uart_eval_irq (u); break;
-    case 7u: u->scr = v; break;
-    }
-}
+static uint8 uart_rd (ALPHA_UART_CH *u, uint32 reg) { return alpha_uart_rd (&alcor_uart, (uint32) (u - uart), reg); }
+static void uart_wr (ALPHA_UART_CH *u, uint32 reg, uint8 v, uint32 idx) { (void) u; alpha_uart_wr (&alcor_uart, idx, reg, v); }
 
 static t_stat com_tx_svc (UNIT *uptr)
 {
-uint32 idx = (uint32) (uptr - &tti_units[1]);
-if (idx < 2u && (uart[idx].ier & 0x02u)) {
-    uart[idx].thre_int = 1u;
-    uart_eval_irq (&uart[idx]);
-    }
-return SCPE_OK;
+return alpha_uart_tx_svc (&alcor_uart, (uint32) (uptr - &tti_units[1]));
 }
 
 static t_stat tti_svc (UNIT *uptr)
 {
 int32 c = sim_poll_kbd ();
 if (c >= SCPE_KFLAG)
-    uart_rx_push (&uart[0], (uint8) (c & 0x7F));
+    alpha_uart_rx_push (&alcor_uart, 0u, (uint8) (c & 0x7F));
 if (sim_clock_coschedule_tmr (uptr, TMR_CLK, 20) != SCPE_OK)
     sim_activate (uptr, 5000);
 return SCPE_OK;
@@ -574,11 +363,7 @@ return SCPE_OK;
 static t_stat tti_reset (DEVICE *dptr)
 {
 (void) dptr;
-sim_cancel (&tti_units[1]);
-sim_cancel (&tti_units[2]);
-memset (uart, 0, sizeof (uart));
-uart[0].irq = 4u; uart[0].lsr = 0x60u; uart[0].msr = 0xB0u; uart[0].iir = 0x01u;
-uart[1].irq = 3u; uart[1].lsr = 0x60u; uart[1].msr = 0xB0u; uart[1].iir = 0x01u;
+alpha_uart_reset (&alcor_uart);
 if (sim_clock_coschedule_tmr (dptr->units, TMR_CLK, 20) != SCPE_OK)
     sim_activate (dptr->units, 5000);
 return SCPE_OK;
@@ -1284,8 +1069,7 @@ isp_cfg[0x00] = 0x77u; isp_cfg[0x01] = 0x10u; isp_cfg[0x02] = 0x20u; isp_cfg[0x0
 isp_cfg[0x04] = 0x07u; isp_cfg[0x08] = 0x02u; isp_cfg[0x0A] = 0x00u; isp_cfg[0x0B] = 0x01u; isp_cfg[0x3D] = 0x01u;
 isp_cfg[0x3C] = 12u;
 alpha_isp_reset (&alcor_isp);
-memset (pic, 0, sizeof (pic));
-pic[0].imr = 0xFFu; pic[1].imr = 0xFFu;
+alpha_pic_reset (&alcor_pic);
 int_req[1] = 0u;
 return SCPE_OK;
 }

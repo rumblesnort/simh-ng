@@ -29,6 +29,7 @@
 #include "alpha_defs.h"
 #include "alpha_sys_defs.h"
 #include "alpha_isp1020.h"
+#include "alpha_isa.h"
 #include "alpha_ev5_defs.h"
 #include "sim_timer.h"
 #include "sim_tmxr.h"
@@ -1803,99 +1804,18 @@ else {
 pic_eval_irq ();
 }
 
-/* 8254 PIT Read / Write */
+/* 8254 PIT Read / Write (shared alpha_isa.c) */
+static ALPHA_PIT_CTX miata_pit = { { { 0 }, { 0 }, { 0 } }, 0, 0x0Cu };
 
 static uint8 pit_rd (uint32 port)
 {
-uint32 ch = port & 3;
-PIT_CH *c;
-uint16 v;
-
-if (ch >= 3) return 0;
-c = &pit_ch[ch];
-if (!c->latched) {
-    if (c->count > 10) c->count -= 10;
-    else {
-        c->count = c->reload? c->reload: 0xFFFF;
-        c->out = 1;
-        }
-    }
-v = c->latched? c->latch: c->count;
-switch (c->rw_mode) {
-    case 1:
-        c->latched = 0;
-        return (uint8) (v & M8);
-    case 2:
-        c->latched = 0;
-        return (uint8) ((v >> 8) & M8);
-    case 3:
-    default:
-        if (!c->r_msb) {
-            c->r_msb = 1;
-            return (uint8) (v & M8);
-            }
-        else {
-            c->r_msb = 0;
-            c->latched = 0;
-            return (uint8) ((v >> 8) & M8);
-            }
-    }
+return alpha_pit_rd (&miata_pit, port);
 }
 
 static void pit_wr (uint32 port, uint8 val)
 {
-uint32 ch = port & 3;
-PIT_CH *c;
-
 sim_debug (CIA_DBG_IO, &cia_dev, "pit_wr port=0x%02X <- 0x%02X\n", port, val);
-
-if (ch == 3) {
-    uint32 sel = (val >> 6) & 3;
-    uint32 rw = (val >> 4) & 3;
-    if (sel >= 3) return;
-    c = &pit_ch[sel];
-    if (rw == 0) {
-        c->latch = c->count;
-        c->latched = 1;
-        c->r_msb = 0;
-        }
-    else {
-        c->rw_mode = (uint8) rw;
-        c->mode = (val >> 1) & 7;
-        c->r_msb = 0;
-        c->w_msb = 0;
-        c->latched = 0;
-        c->out = (c->mode == 0)? 0: 1;
-        }
-    return;
-    }
-
-c = &pit_ch[ch];
-switch (c->rw_mode) {
-    case 1:
-        c->reload = (c->reload & 0xFF00) | val;
-        c->count = c->reload;
-        c->out = (c->mode == 0 || c->mode == 1) ? 0 : 1;
-        break;
-    case 2:
-        c->reload = (c->reload & 0x00FF) | (((uint16) val) << 8);
-        c->count = c->reload;
-        c->out = (c->mode == 0 || c->mode == 1) ? 0 : 1;
-        break;
-    case 3:
-    default:
-        if (!c->w_msb) {
-            c->reload = (c->reload & 0xFF00) | val;
-            c->w_msb = 1;
-            }
-        else {
-            c->reload = (c->reload & 0x00FF) | (((uint16) val) << 8);
-            c->count = c->reload;
-            c->out = (c->mode == 0 || c->mode == 1) ? 0 : 1;
-            c->w_msb = 0;
-            }
-        break;
-    }
+alpha_pit_wr (&miata_pit, port, val);
 }
 
 /* MC146818 / Dallas DS1287 TOY RTC & CMOS NVRAM (Ports 0x70-0x73) */
@@ -1924,17 +1844,8 @@ if (rtc_epoch == RTC_EPOCH_SRM) return FALSE;
 return (pal_type == PAL_NT);
 }
 
-static uint8 rtc_enc (int v, t_bool bin)
-{
-if (bin) return (uint8) (v & 0xFF);
-return (uint8) ((((v / 10) % 10) << 4) | (v % 10));
-}
-
-static int rtc_dec (uint8 v, t_bool bin)
-{
-if (bin) return (int) v;
-return ((int) ((v >> 4) & 0x0F) * 10) + (int) (v & 0x0F);
-}
+static uint8 rtc_enc (int v, t_bool bin) { return alpha_rtc_enc (v, bin); }
+static int rtc_dec (uint8 v, t_bool bin) { return alpha_rtc_dec (v, bin); }
 
 static void rtc_sync_to_ram (void)
 {
