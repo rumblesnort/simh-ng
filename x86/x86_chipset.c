@@ -569,13 +569,29 @@ static t_stat ide_detach (UNIT *uptr)
     return sim_disk_detach (uptr);
 }
 
-static t_stat ide_reset (DEVICE *dptr)
+static void ide_load_sig (void)
 {
-    memset (&ide0, 0, sizeof (ide0));
+    int dev = (ide0.drive_head >> 4) & 1;
+    UNIT *u = &ide_units[dev];
     ide0.sec_cnt = 1;
     ide0.sec_num = 1;
+    if (dev == 1 && (u->flags & UNIT_ATT)) {
+        /* ATAPI CD-ROM signature (0xEB14) so OAKCDROM.SYS detects IDE1 */
+        ide0.cyl_lo = 0x14u;
+        ide0.cyl_hi = 0xEBu;
+    } else {
+        ide0.cyl_lo = 0x00u;
+        ide0.cyl_hi = 0x00u;
+    }
+}
+
+static t_stat ide_reset (DEVICE *dptr)
+{
+    (void)dptr;
+    memset (&ide0, 0, sizeof (ide0));
     ide0.drive_head = 0xA0u;
     ide0.status = IDE_SR_DRDY | IDE_SR_DSC;
+    ide_load_sig ();
     return SCPE_OK;
 }
 
@@ -790,6 +806,15 @@ static void ide_cmd (uint8 cmd)
     ide0.error = 0;
     switch (cmd) {
     case 0xECu: {               /* IDENTIFY DEVICE */
+        if (((ide0.drive_head >> 4) & 1u) == 1u) {
+            /* ATAPI CD-ROM on IDE1 must abort ATA IDENTIFY with 0xEB14 signature */
+            ide0.error  = 0x04u;
+            ide0.cyl_lo = 0x14u;
+            ide0.cyl_hi = 0xEBu;
+            ide0.status = IDE_SR_DRDY | IDE_SR_ERR;
+            x86_pic_set_irq (14, TRUE);
+            break;
+        }
         uint16 id[256];
         memset (id, 0, sizeof (id));
         uint32 total_sec = (uint32)(u->capac / 512u);
@@ -836,6 +861,20 @@ static void ide_cmd (uint8 cmd)
         ide0.buf_len = 512;
         ide0.buf_write = TRUE;
         ide0.status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
+        break;
+    case 0x08u:                 /* ATAPI DEVICE RESET */
+        ide0.error = 0x01u;
+        ide0.sec_cnt = 1;
+        ide0.sec_num = 1;
+        if (((ide0.drive_head >> 4) & 1u) == 1u && (ide_units[1].flags & UNIT_ATT)) {
+            ide0.cyl_lo = 0x14u;
+            ide0.cyl_hi = 0xEBu;
+            ide0.status = IDE_SR_DRDY | IDE_SR_DSC;
+        } else {
+            ide0.cyl_lo = 0x00u;
+            ide0.cyl_hi = 0x00u;
+            ide0.status = IDE_SR_DRDY | IDE_SR_DSC;
+        }
         break;
     case 0xA0u:                 /* ATAPI PACKET (CD-ROM) */
         ide0.cyl_lo = 0x14u;
@@ -1477,7 +1516,9 @@ void x86_io_wr8 (uint16 port, uint8 val)
         case 0x1F3: ide0.sec_num = val; break;
         case 0x1F4: ide0.cyl_lo = val; break;
         case 0x1F5: ide0.cyl_hi = val; break;
-        case 0x1F6: ide0.drive_head = val; break;
+        case 0x1F6:
+            ide0.drive_head = val;
+            break;
         case 0x1F7: ide_cmd (val); break;
         }
         return;

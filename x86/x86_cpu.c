@@ -935,6 +935,53 @@ static t_stat x86_exec_0f (void)
         exec_cpuid ();
         return SCPE_OK;
 
+    case 0xA3: /* BT r/m, r */
+    case 0xAB: /* BTS r/m, r */
+    case 0xB3: /* BTR r/m, r */
+    case 0xBB: { /* BTC r/m, r */
+        modrm = fetch_u8 ();
+        int b_op = (op2 == 0xA3) ? 4 : (op2 == 0xAB) ? 5 : (op2 == 0xB3) ? 6 : 7;
+        uint32 ea = 0;
+        if (x86_op32) {
+            uint32 bit = x86_cur.er[(modrm >> 3) & 7] & 31u;
+            uint32 v = rd_rm32 (modrm, &ea);
+            if ((v >> bit) & 1u) x86_cur.eflags |= FL_CF; else x86_cur.eflags &= ~FL_CF;
+            if (b_op == 5) wr_rm32 (modrm, v | (1u << bit), ea, TRUE);
+            else if (b_op == 6) wr_rm32 (modrm, v & ~(1u << bit), ea, TRUE);
+            else if (b_op == 7) wr_rm32 (modrm, v ^ (1u << bit), ea, TRUE);
+        } else {
+            uint16 bit = get_r16 ((modrm >> 3) & 7) & 15u;
+            uint16 v = rd_rm16 (modrm, &ea);
+            if ((v >> bit) & 1u) x86_cur.eflags |= FL_CF; else x86_cur.eflags &= ~FL_CF;
+            if (b_op == 5) wr_rm16 (modrm, (uint16)(v | (1u << bit)), ea, TRUE);
+            else if (b_op == 6) wr_rm16 (modrm, (uint16)(v & ~(1u << bit)), ea, TRUE);
+            else if (b_op == 7) wr_rm16 (modrm, (uint16)(v ^ (1u << bit)), ea, TRUE);
+        }
+        return SCPE_OK;
+    }
+
+    case 0xBA: { /* Group 8: BT/BTS/BTR/BTC r/m, imm8 */
+        modrm = fetch_u8 ();
+        int b_op = (modrm >> 3) & 7;
+        uint32 ea = 0;
+        if (x86_op32) {
+            uint32 v = rd_rm32 (modrm, &ea);
+            uint32 bit = fetch_u8 () & 31u;
+            if ((v >> bit) & 1u) x86_cur.eflags |= FL_CF; else x86_cur.eflags &= ~FL_CF;
+            if (b_op == 5) wr_rm32 (modrm, v | (1u << bit), ea, TRUE);
+            else if (b_op == 6) wr_rm32 (modrm, v & ~(1u << bit), ea, TRUE);
+            else if (b_op == 7) wr_rm32 (modrm, v ^ (1u << bit), ea, TRUE);
+        } else {
+            uint16 v = rd_rm16 (modrm, &ea);
+            uint16 bit = fetch_u8 () & 15u;
+            if ((v >> bit) & 1u) x86_cur.eflags |= FL_CF; else x86_cur.eflags &= ~FL_CF;
+            if (b_op == 5) wr_rm16 (modrm, (uint16)(v | (1u << bit)), ea, TRUE);
+            else if (b_op == 6) wr_rm16 (modrm, (uint16)(v & ~(1u << bit)), ea, TRUE);
+            else if (b_op == 7) wr_rm16 (modrm, (uint16)(v ^ (1u << bit)), ea, TRUE);
+        }
+        return SCPE_OK;
+    }
+
     case 0xA4: case 0xA5: { /* SHLD r/m, r, imm8/CL */
         modrm = fetch_u8 ();
         uint32 ea = 0;
