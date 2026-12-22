@@ -869,7 +869,11 @@ while (i < len) {
     if (use_sg) {
         uint32 pte_idx = (uint32) ((cur_addr >> 13) & 0x7FFFu);
         uint32 pte = kn15aa_sgmap[pte_idx];
-        pa = (((t_uint64) (pte & 0x001FFFFFu)) << 13) | (cur_addr & 0x1FFFu);
+        /* Fall back to direct physical DMA when no valid S/G PTE is populated. */
+        if ((pte & 0x001FFFFFu) != 0u)
+            pa = (((t_uint64) (pte & 0x001FFFFFu)) << 13) | (cur_addr & 0x1FFFu);
+        else
+            pa = cur_addr & PA_MASK;
         }
     else {
         pa = cur_addr & PA_MASK;
@@ -1531,6 +1535,12 @@ if (pa == KN15AA_ERR)         { return TRUE; }
 if (pa >= KN15AA_SGMAP_BASE && pa < KN15AA_IMR_WR) {
     uint32 idx = (uint32) ((pa - KN15AA_SGMAP_BASE) >> 2) & 0x7FFFu;
     kn15aa_sgmap[idx] = (uint32) dat;
+    return TRUE;
+    }
+if (pa >= KN15AA_SGMAP2_BASE && pa < KN15AA_SGMAP2_END) {
+    /* OpenBSD/alpha 8.0 writes KN15AA TC S/G PTEs at 0x1D5000000 (stride 8, V=bit<23>, PFN=bits<22:4>). */
+    uint32 idx = (uint32) ((pa - KN15AA_SGMAP2_BASE) >> 3) & 0x7FFFu;
+    kn15aa_sgmap[idx] = ((uint32) dat & 0x00800000u) ? (((uint32) dat >> 4) & 0x0007FFFFu) : 0u;
     return TRUE;
     }
 if (cfb_enabled && pa >= CFB_DENSE_BASE && pa < CFB_DENSE_END) {
