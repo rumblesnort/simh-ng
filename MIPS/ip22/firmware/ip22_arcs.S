@@ -2091,10 +2091,8 @@ ael_ph_next:
     nop
 
 ael_ok:
-    # Invalidate host JIT/icache via ARCS FV 34 (FlushAllCaches)
-    li      $t8, 34
-    li      $t9, ARCS_DOORBELL_CALL
-    sw      $t8, 0($t9)
+    # Invalidate host JIT/icache directly via R4400 CACHE instruction
+    .word   0xBC010000
     move    $v0, $s2
     b       ael_done
     nop
@@ -2155,8 +2153,15 @@ arcs_vh_boot_asm:
     move    $a1, $s3
     jal     arcs_elf32_load
     nop
+    bnez    $v0, avb_loaded
+    nop
+    li      $a0, ARCS_STAGE_VA
+    move    $a1, $s3
+    jal     arcs_ecoff_load
+    nop
     beqz    $v0, avb_fail
     nop
+avb_loaded:
     move    $s4, $v0                # entry_va
 
     # Update OSLoadPartition / OSLoadFilename for ip2xboot
@@ -2466,3 +2471,417 @@ fof_ok:
 
 str_serial:  .asciiz "serial"
 str_console: .asciiz "console"
+
+.align 2
+# ======================================================================
+# arcs_ecoff_load($a0=buf_va, $a1=buf_sz) -> $v0=entry_va or 0
+# Clean-room big-endian MIPS ECOFF loader (magic 0x0160 / 0x0163) with:
+#   - R_MIPS_32, R_MIPS_26, R_MIPS_HI16, R_MIPS_LO16 relocations
+#   - R4400 CACHE invalidation (.word 0xBC010000)
+#   - Wired 4 MB KUSEG TLB entries 0..2 when loading un-relocated <2GB VAs
+# Sources: SGI/MIPS ECOFF Object File Format Specification, MIPS R4000
+#          Microprocessor User's Manual (CP0 TLB / CACHE instructions).
+# ======================================================================
+arcs_ecoff_load:
+    addiu   $sp, $sp, -336
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    sw      $s1, 8($sp)
+    sw      $s2, 12($sp)
+    sw      $s3, 16($sp)
+    sw      $s4, 20($sp)
+    sw      $s5, 24($sp)
+    sw      $s6, 28($sp)
+    sw      $s7, 32($sp)
+
+    move    $s0, $a0                # buf_va
+    move    $s1, $a1                # buf_sz
+
+    # Require sz >= 76 and magic == 0x0160 or 0x0163
+    li      $t0, 76
+    sltu    $t1, $s1, $t0
+    bnez    $t1, eco_fail
+    nop
+    lhu     $t0, 0($s0)
+    li      $t1, 0x0160
+    beq     $t0, $t1, eco_magic_ok
+    nop
+    li      $t1, 0x0163
+    bne     $t0, $t1, eco_fail
+    nop
+
+eco_magic_ok:
+    lhu     $s2, 2($s0)             # nscns
+    sw      $s2, 60($sp)
+    lw      $t0, 8($s0)             # f_symptr
+    sw      $t0, 48($sp)
+    lhu     $t1, 16($s0)            # opthdr
+    addiu   $s3, $s0, 20
+    addu    $s3, $s3, $t1           # scn_base = buf + 20 + opthdr
+    sw      $s3, 64($sp)
+    lw      $s4, 36($s0)            # entry
+    lw      $s5, 40($s0)            # text_start
+
+    # Pass 1: check if any section has relocations (snreloc > 0)
+    move    $s6, $zero              # has_relocs = 0
+    move    $t0, $s3
+    move    $t1, $s2
+eco_chk_rel:
+    beqz    $t1, eco_chk_rel_done
+    nop
+    lhu     $t2, 32($t0)            # snreloc
+    bnez    $t2, eco_has_rel
+    nop
+    addiu   $t0, $t0, 40
+    addiu   $t1, $t1, -1
+    b       eco_chk_rel
+    nop
+eco_has_rel:
+    li      $s6, 1
+eco_chk_rel_done:
+
+    # delta = (has_relocs && text_start < 0x80000000) ? (0x88800000 - text_start) : 0
+    move    $s7, $zero              # delta = 0
+    beqz    $s6, eco_no_delta
+    nop
+    bgez    $s5, eco_calc_delta     # < 0x80000000 as unsigned == >= 0 as signed
+    nop
+    b       eco_no_delta
+    nop
+eco_calc_delta:
+    li      $t0, 0x88800000
+    subu    $s7, $t0, $s5
+eco_no_delta:
+    sw      $s7, 36($sp)
+    addu    $s4, $s4, $s7           # entry += delta
+    sw      $s4, 44($sp)
+    sw      $zero, 40($sp)          # need_kuseg_tlb = 0
+
+    # Pass 2: load each section
+    move    $t0, $s3                # shdr cursor
+    move    $t1, $s2                # remaining sections
+eco_ld_lp:
+    beqz    $t1, eco_ld_done
+    nop
+    lw      $t2, 12($t0)            # s_vaddr
+    lw      $t3, 16($t0)            # s_size
+    lw      $t4, 20($t0)            # s_scnptr
+    beqz    $t3, eco_ld_next
+    nop
+
+    # Compute destination KSEG0 VA
+    beqz    $s7, eco_ld_nodelta
+    nop
+    addu    $t5, $t2, $s7
+    li      $t6, 0x1FFFFFFF
+    and     $t5, $t5, $t6
+    lui     $t6, 0x8000
+    or      $t5, $t5, $t6
+    b       eco_ld_copy
+    nop
+eco_ld_nodelta:
+    bltz    $t2, eco_ld_kseg        # >= 0x80000000 signed negative
+    nop
+    li      $t6, 1
+    sw      $t6, 40($sp)            # need_kuseg_tlb = 1
+    li      $t6, 0x00FFFFFF
+    and     $t5, $t2, $t6
+    li      $t6, 0x88800000
+    addu    $t5, $t5, $t6
+    b       eco_ld_copy
+    nop
+eco_ld_kseg:
+    li      $t6, 0x1FFFFFFF
+    and     $t5, $t2, $t6
+    lui     $t6, 0x8000
+    or      $t5, $t5, $t6
+
+eco_ld_copy:
+    move    $t7, $zero              # j = 0
+    addu    $t8, $s0, $t4           # src = buf + s_scnptr
+eco_cp_lp:
+    beq     $t7, $t3, eco_ld_next
+    nop
+    beqz    $t4, eco_cp_zero
+    nop
+    addu    $t9, $t4, $t7
+    sltu    $t9, $t9, $s1
+    beqz    $t9, eco_cp_zero
+    nop
+    lbu     $t9, 0($t8)
+    sb      $t9, 0($t5)
+    addiu   $t8, $t8, 1
+    addiu   $t5, $t5, 1
+    addiu   $t7, $t7, 1
+    b       eco_cp_lp
+    nop
+eco_cp_zero:
+    sb      $zero, 0($t5)
+    addiu   $t5, $t5, 1
+    addiu   $t7, $t7, 1
+    b       eco_cp_lp
+    nop
+
+eco_ld_next:
+    addiu   $t0, $t0, 40
+    addiu   $t1, $t1, -1
+    b       eco_ld_lp
+    nop
+
+eco_ld_done:
+    # Pass 3: apply ECOFF relocations if present and symbolic header magic == 0x7009
+    beqz    $s6, eco_post
+    nop
+    lw      $t0, 48($sp)            # f_symptr
+    addiu   $t1, $t0, 96
+    sltu    $t2, $s1, $t1
+    bnez    $t2, eco_post
+    nop
+    addu    $t0, $s0, $t0
+    lhu     $t1, 0($t0)
+    li      $t2, 0x7009
+    bne     $t1, $t2, eco_post
+    nop
+    lw      $t1, 88($t0)            # iextMax
+    sw      $t1, 52($sp)
+    lw      $t1, 92($t0)            # cbExtOffset
+    sw      $t1, 56($sp)
+
+    move    $s2, $zero              # section index i = 0
+eco_rel_scn:
+    lw      $t0, 60($sp)            # nscns
+    beq     $s2, $t0, eco_post
+    nop
+    lw      $t1, 64($sp)            # scn_base
+    li      $t2, 40
+    multu   $s2, $t2
+    mflo    $t2
+    addu    $t1, $t1, $t2
+    lw      $s3, 24($t1)            # srelptr
+    lhu     $s4, 32($t1)            # snreloc
+    sw      $zero, 68($sp)          # hi_cnt = 0
+    beqz    $s4, eco_rel_scn_next
+    nop
+    beqz    $s3, eco_rel_scn_next
+    nop
+
+    move    $s5, $zero              # r = 0
+eco_rel_lp:
+    beq     $s5, $s4, eco_rel_scn_next
+    nop
+    sll     $t0, $s5, 3
+    addu    $t0, $s3, $t0           # roff = srelptr + r*8
+    addiu   $t1, $t0, 8
+    sltu    $t2, $s1, $t1
+    bnez    $t2, eco_rel_scn_next
+    nop
+    addu    $t0, $s0, $t0
+    lw      $t6, 0($t0)             # rvaddr
+    lw      $t7, 4($t0)             # rinfo
+    srl     $t8, $t7, 8
+    li      $t9, 0x00FFFFFF
+    and     $t8, $t8, $t9           # r_symndx
+    srl     $t9, $t7, 1
+    andi    $t9, $t9, 0x0F          # r_type
+    andi    $t7, $t7, 1             # r_extern
+
+    # dst_va = KSEG0((rvaddr + delta) & 0x1FFFFFFF)
+    addu    $t0, $t6, $s7
+    li      $t1, 0x1FFFFFFF
+    and     $t0, $t0, $t1
+    lui     $t1, 0x8000
+    or      $t0, $t0, $t1           # $t0 = dst_va
+
+    # S = delta (or sym_val + delta if r_extern)
+    move    $t5, $s7
+    beqz    $t7, eco_rel_have_s
+    nop
+    lw      $t1, 52($sp)            # iextMax
+    sltu    $t2, $t8, $t1
+    beqz    $t2, eco_rel_have_s
+    nop
+    lw      $t1, 56($sp)            # cbExtOffset
+    sll     $t2, $t8, 4
+    addu    $t1, $t1, $t2
+    addiu   $t2, $t1, 16
+    sltu    $t3, $s1, $t2
+    bnez    $t3, eco_rel_have_s
+    nop
+    addu    $t1, $s0, $t1
+    lw      $t2, 8($t1)             # sym_val
+    addu    $t5, $t2, $s7           # S = sym_val + delta
+
+eco_rel_have_s:
+    lw      $t3, 0($t0)             # w
+    li      $t1, 2
+    beq     $t9, $t1, eco_r_32
+    nop
+    li      $t1, 3
+    beq     $t9, $t1, eco_r_26
+    nop
+    li      $t1, 4
+    beq     $t9, $t1, eco_r_hi16
+    nop
+    li      $t1, 5
+    beq     $t9, $t1, eco_r_lo16
+    nop
+    b       eco_rel_next
+    nop
+
+eco_r_32:
+    addu    $t3, $t3, $t5
+    sw      $t3, 0($t0)
+    b       eco_rel_next
+    nop
+
+eco_r_26:
+    li      $t1, 0x03FFFFFF
+    and     $t2, $t3, $t1
+    sll     $t2, $t2, 2
+    beqz    $t7, eco_r_26_loc
+    nop
+    addu    $t2, $t2, $t5
+    b       eco_r_26_wr
+    nop
+eco_r_26_loc:
+    lui     $t4, 0xF000
+    and     $t4, $t6, $t4
+    or      $t2, $t2, $t4
+    addu    $t2, $t2, $s7
+eco_r_26_wr:
+    srl     $t2, $t2, 2
+    and     $t2, $t2, $t1
+    li      $t1, 0xFC000000
+    and     $t3, $t3, $t1
+    or      $t3, $t3, $t2
+    sw      $t3, 0($t0)
+    b       eco_rel_next
+    nop
+
+eco_r_hi16:
+    lw      $t1, 68($sp)            # hi_cnt
+    li      $t2, 32
+    sltu    $t3, $t1, $t2
+    beqz    $t3, eco_rel_next
+    nop
+    sll     $t2, $t1, 3
+    addiu   $t3, $sp, 72
+    addu    $t3, $t3, $t2
+    sw      $t0, 0($t3)             # hi_pend[hi_cnt].dst_va
+    sw      $t5, 4($t3)             # hi_pend[hi_cnt].s_val
+    addiu   $t1, $t1, 1
+    sw      $t1, 68($sp)
+    b       eco_rel_next
+    nop
+
+eco_r_lo16:
+    sll     $t4, $t3, 16
+    sra     $t4, $t4, 16            # a_lo = (int32)(int16)(w & 0xFFFF)
+    lw      $t1, 68($sp)            # hi_cnt
+    addiu   $t2, $sp, 72            # hi_pend cursor
+eco_lo_lp:
+    beqz    $t1, eco_lo_done
+    nop
+    lw      $t6, 0($t2)             # hi_va
+    lw      $t7, 4($t2)             # hi_s
+    lw      $t8, 0($t6)             # hw
+    andi    $t9, $t8, 0xFFFF
+    sll     $t9, $t9, 16
+    addu    $t9, $t9, $t4           # + a_lo
+    addu    $t9, $t9, $t7           # + hi_s
+    li      $t7, 0x8000
+    addu    $t9, $t9, $t7
+    srl     $t9, $t9, 16
+    andi    $t9, $t9, 0xFFFF
+    li      $t7, 0xFFFF0000
+    and     $t8, $t8, $t7
+    or      $t8, $t8, $t9
+    sw      $t8, 0($t6)
+    addiu   $t2, $t2, 8
+    addiu   $t1, $t1, -1
+    b       eco_lo_lp
+    nop
+eco_lo_done:
+    sw      $zero, 68($sp)          # hi_cnt = 0
+    addu    $t4, $t4, $t5
+    andi    $t4, $t4, 0xFFFF
+    li      $t7, 0xFFFF0000
+    and     $t3, $t3, $t7
+    or      $t3, $t3, $t4
+    sw      $t3, 0($t0)
+
+eco_rel_next:
+    addiu   $s5, $s5, 1
+    b       eco_rel_lp
+    nop
+
+eco_rel_scn_next:
+    addiu   $s2, $s2, 1
+    b       eco_rel_scn
+    nop
+
+eco_post:
+    # Flush caches via R4400 CACHE instruction
+    .word   0xBC010000
+
+    lw      $t0, 40($sp)            # need_kuseg_tlb
+    beqz    $t0, eco_ok
+    nop
+
+    # Program wired 4 MB R4400 TLB entries 0..2:
+    #   entry 0: VA 0x10000000 -> PA 0x08800000 / 0x08C00000
+    #   entry 1: VA 0x10800000 -> PA 0x09000000 / 0x09400000
+    #   entry 2: VA 0x00000000 -> PA 0x08000000 / 0x08400000
+    li      $t1, 0x007FE000
+    mtc0    $t1, $pagemask
+
+    mtc0    $zero, $index
+    li      $t2, 0x10000000
+    mtc0    $t2, $entryhi
+    li      $t3, 0x0022001F
+    mtc0    $t3, $entrylo0
+    li      $t3, 0x0023001F
+    mtc0    $t3, $entrylo1
+    tlbwi
+
+    li      $t1, 1
+    mtc0    $t1, $index
+    li      $t2, 0x10800000
+    mtc0    $t2, $entryhi
+    li      $t3, 0x0024001F
+    mtc0    $t3, $entrylo0
+    li      $t3, 0x0025001F
+    mtc0    $t3, $entrylo1
+    tlbwi
+
+    li      $t1, 2
+    mtc0    $t1, $index
+    mtc0    $zero, $entryhi
+    li      $t3, 0x0020001F
+    mtc0    $t3, $entrylo0
+    li      $t3, 0x0021001F
+    mtc0    $t3, $entrylo1
+    tlbwi
+
+    li      $t1, 3
+    mtc0    $t1, $wired
+
+eco_ok:
+    lw      $v0, 44($sp)            # entry
+    b       eco_done
+    nop
+eco_fail:
+    move    $v0, $zero
+eco_done:
+    lw      $ra, 0($sp)
+    lw      $s0, 4($sp)
+    lw      $s1, 8($sp)
+    lw      $s2, 12($sp)
+    lw      $s3, 16($sp)
+    lw      $s4, 20($sp)
+    lw      $s5, 24($sp)
+    lw      $s6, 28($sp)
+    lw      $s7, 32($sp)
+    addiu   $sp, $sp, 336
+    jr      $ra
+    nop
