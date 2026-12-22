@@ -714,6 +714,8 @@ s_fw_to_myself:    .asciz "to my-self"
 s_fw_depth:        .asciz "depth"
 s_fw_my_unit_dep:  .asciz "my-unit depth"
 s_cm_block_size:   .asciz "block-size"
+s_cm_nblocks:      .asciz "#blocks"
+s_cm_nblocks64:    .asciz "#blocks64"
 s_cm_translate:    .asciz "translate"
 
     .align 4

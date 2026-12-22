@@ -151,6 +151,7 @@ static OF_MAP of_maps[OF_MAX_MAPS];
  *   +0x020: of_kmem64_pagemask (uint64)
  *   +0x028: of_kmem64_template (uint64)
  *   +0x030: of_map_count       (uint32, high-water slot count <= 1024)
+ *   +0x040: ide_sectors[4]     (uint64 each: total 512-byte sectors per IDE unit)
  *   +0x100: of_ihandles[32]    (16 B each: used, phandle, ide_unit, flags)
  *   +0x400: of_maps[1024]      (32 B each: va, pa, size [0=free], mode)
  */
@@ -161,6 +162,7 @@ static OF_MAP of_maps[OF_MAX_MAPS];
 #define OF_SRAM_KMEM64_MASK (U5_PROM_SCRATCH_OFF + 0x020u)
 #define OF_SRAM_KMEM64_TMPL (U5_PROM_SCRATCH_OFF + 0x028u)
 #define OF_SRAM_MAP_COUNT   (U5_PROM_SCRATCH_OFF + 0x030u)
+#define OF_SRAM_IDE_SECTS   (U5_PROM_SCRATCH_OFF + 0x040u)
 #define OF_SRAM_IHANDLES    (U5_PROM_SCRATCH_OFF + 0x100u)
 #define OF_SRAM_MAPS        (U5_PROM_SCRATCH_OFF + 0x400u)
 
@@ -168,6 +170,7 @@ static uint32 of_map_hwm = 0;
 
 static void of_sync_header_to_sram(void)
 {
+    uint32 u;
     ultra5_prom_patch_u64(OF_SRAM_MEM_SIZE,    sparc_mem_size);
     ultra5_prom_patch_u64(OF_SRAM_MYSELF,      of_myself);
     ultra5_prom_patch_u64(OF_SRAM_KMEM64_BASE, of_kmem64_base);
@@ -175,6 +178,9 @@ static void of_sync_header_to_sram(void)
     ultra5_prom_patch_u64(OF_SRAM_KMEM64_MASK, of_kmem64_pagemask);
     ultra5_prom_patch_u64(OF_SRAM_KMEM64_TMPL, of_kmem64_template);
     ultra5_prom_patch_u32(OF_SRAM_MAP_COUNT,   of_map_hwm);
+    for (u = 0; u < 4u; u++)
+        ultra5_prom_patch_u64(OF_SRAM_IDE_SECTS + u * 8u,
+                              (t_uint64)ultra5_ide_sector_count((int)u));
 }
 
 static void of_sync_ihandle_to_sram(uint32 idx)
@@ -2419,6 +2425,74 @@ t_stat ultra5_prom_boot_device(int ide_unit)
                 of_set_str(of_chosen_id, "bootargs", ba ? ba : "console=ttyS1,9600 ---");
             }
             return SCPE_OK;
+        }
+    }
+
+    /* Path 4: Sun SPARC a.out bootblock (sectors 1..15 at offset 0x200, e.g. GRUB boot.img) */
+    {
+        uint8 blk[15 * 512];
+        if (ultra5_ide_read_sectors(ide_unit, 1ULL, 15u, blk)) {
+            uint32 magic = be32(blk);
+            uint32 a_text = be32(blk + 4);
+            uint32 a_data = be32(blk + 8);
+            uint32 a_bss = be32(blk + 12);
+            uint32 a_entry = be32(blk + 20);
+            if (magic == 0x01030107u && a_text > 0u && a_text + a_data <= sizeof(blk) - 32u &&
+                a_entry >= 0x4000u && (t_uint64)a_entry + a_text + a_data + a_bss <= sparc_mem_size) {
+                t_uint64 j;
+                if (OF_MAX_IHANDLES > OF_IH_DYN_START)
+                    memset(&of_ihandles[OF_IH_DYN_START], 0,
+                           sizeof(of_ihandles[0]) * (OF_MAX_IHANDLES - OF_IH_DYN_START));
+                if (sparc_mem && sparc_mem_size > 0)
+                    memset(sparc_mem, 0, (size_t)sparc_mem_size);
+                for (j = 0; j < (t_uint64)(a_text + a_data); j++)
+                    sparc_phys_write((t_uint64)a_entry + j, 1, blk[32u + j]);
+                cpu_dev.reset(&cpu_dev);
+                memset(of_maps, 0, sizeof(of_maps));
+                of_n_phys_used = 0;
+                of_n_virt_used = 0;
+                of_kmem64_base = 0;
+                of_kmem64_end = 0;
+                of_kmem64_pagemask = 0;
+                of_kmem64_template = 0;
+                of_phys_limit = 0ULL;
+                of_phys_next = 0x00800000ULL;
+                of_virt_next = 0x00800000ULL;
+                of_claim_next = 0x00800000ULL;
+                of_install_tte_range(0ULL, 0ULL, 0x00800000ULL, TRUE, FALSE);
+                of_maps[0].va = 0ULL; of_maps[0].pa = 0ULL; of_maps[0].size = 0x00800000ULL; of_maps[0].mode = 0x36ULL; of_maps[0].valid = TRUE;
+                of_maps[1].va = 0xF0000000ULL; of_maps[1].pa = U5_PHYS_PROM; of_maps[1].size = 0x00080000ULL; of_maps[1].mode = 0x0EULL; of_maps[1].valid = TRUE;
+                of_install_tte_range(0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, TRUE, TRUE);
+#if SPARC_MACH_BUS == SPARC_BUS_SABRE
+                of_maps[2].va = U5_OFW_EEPROM_VA;
+                of_maps[2].pa = U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE;
+                of_maps[2].size = 0x2000ULL;
+                of_maps[2].mode = 0x0EULL;
+                of_maps[2].valid = TRUE;
+                of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE, 0x2000ULL, FALSE, TRUE);
+#endif
+                of_sync_all_to_sram();
+                sparc_cpu.lsu_ctrl = LSU_IM | LSU_DM;
+                sparc_cpu.tba = 0xF0000000ULL;
+                sparc_cpu.pstate = PSTATE_PRIV | PSTATE_PEF;
+                sparc_cpu.tl = 0;
+                sparc_cpu.cwp = 0;
+                sparc_cpu.cansave = 6;
+                sparc_cpu.canrestore = 0;
+                sparc_cpu.cleanwin = 7;
+                sparc_cpu.otherwin = 0;
+                sparc_cpu.wstate = 0;
+                sparc_set_reg(&sparc_cpu, 8, 0);
+                sparc_set_reg(&sparc_cpu, 9, 0);
+                sparc_set_reg(&sparc_cpu, 10, 0);
+                sparc_set_reg(&sparc_cpu, 11, 0);
+                sparc_set_reg(&sparc_cpu, 12, 0xF0002000ULL); /* %o4 = cif_entry */
+                sparc_set_reg(&sparc_cpu, 14, 0x000FE000ULL - 2047ULL);
+                sparc_cpu.pc = (t_uint64)a_entry;
+                sparc_cpu.npc = (t_uint64)a_entry + 4ULL;
+                prom_puts("Booting Sun a.out bootblock...\n");
+                return SCPE_OK;
+            }
         }
     }
 

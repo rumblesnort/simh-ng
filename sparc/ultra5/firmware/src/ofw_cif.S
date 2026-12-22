@@ -45,8 +45,8 @@
 !       * SUNW,dtlb-load(idx, tte, va)
 !       * instance-to-package(ihandle)
 !       * interpret(cmd, ...) [my-self, to my-self, depth, my-unit depth]
-!       * call-method(method, ih, ...) [nrets==0 guard, block-size, SUNW,itlb-load,
-!                                       SUNW,dtlb-load, translate]
+!       * call-method(method, ih, ...) [nrets==0 guard, block-size, #blocks, #blocks64,
+!                                       SUNW,itlb-load, SUNW,dtlb-load, translate]
 !   - Dynamic nodes (/memory, /virtual-memory, /chosen, /options) and stateful
 !     device/storage services (open/close/read/write/seek/claim/release/
 !     setprop/boot/exit) and unimplemented methods fall through cleanly to `hcall 1`.
@@ -1069,6 +1069,59 @@ cif_cm_done:
     retl
     nop
 
+! [IEEE1275] block device #blocks / #blocks64: returns 512-byte sector count for ih.
+! Reads OF_SRAM_IHANDLES (+0x100) and OF_SRAM_IDE_SECTS (+0x040) via ASI_PHYS_USE_EC.
+cif_cm_nblocks:
+    ldx     [%o0 + 8], %o2
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    add     %o0, %o2, %o2            ! %o2 = ret_va
+    ldx     [%o0 + 16], %o3          ! %o3 = nrets
+    cmp     %o3, 1
+    bl      %xcc, cif_cm_done
+    nop
+    stx     %g0, [%o2 + 0]           ! catch = 0
+    cmp     %o3, 2
+    bl      %xcc, cif_cm_done
+    nop
+    ldx     [%o0 + 32], %o1          ! a[1] = ihandle
+    srl     %o1, 0, %o1
+    set     0xE0000000, %o5
+    srl     %o5, 0, %o5
+    sub     %o1, %o5, %o1            ! idx = ih - OF_IH_BASE
+    cmp     %o1, 32
+    bgeu    %xcc, cif_cm_nb_zero
+    nop
+    sethi   %hi(0x1FFF0000), %o5
+    sllx    %o5, 12, %o5
+    sethi   %hi(0x70000), %g1
+    or      %o5, %g1, %o5            ! %o5 = scratch SRAM PA (0x1FFF0070000)
+    sllx    %o1, 4, %o1              ! idx * 16
+    add     %o1, 0x100, %o1          ! OF_SRAM_IHANDLES + idx * 16
+    lduwa   [%o5 + %o1] 0x14, %g1    ! used
+    brz     %g1, cif_cm_nb_zero
+    nop
+    add     %o1, 8, %o1
+    ldswa   [%o5 + %o1] 0x14, %o1    ! ide_unit (signed int32)
+    cmp     %o1, 0
+    bl      %xcc, cif_cm_nb_zero
+    nop
+    cmp     %o1, 4
+    bge     %xcc, cif_cm_nb_zero
+    nop
+    sllx    %o1, 3, %o1              ! unit * 8
+    add     %o1, 0x040, %o1          ! OF_SRAM_IDE_SECTS + unit * 8
+    ldxa    [%o5 + %o1] 0x14, %g1    ! sector count (uint64)
+    stx     %g1, [%o2 + 8]
+    clr     %o0
+    retl
+    nop
+cif_cm_nb_zero:
+    stx     %g0, [%o2 + 8]
+    clr     %o0
+    retl
+    nop
+
 ! call-method("SUNW,itlb-load", mmu_ih, va=a[2], tte=a[3], slot=a[4])
 cif_cm_itlb_load:
     ldx     [%o0 + 8], %o5
@@ -1391,6 +1444,8 @@ cif_interp_table:
 
 cif_cm_table:
     .word s_cm_block_size - ofw_tree_base,   cif_cm_block_size - cif_pc_ref
+    .word s_cm_nblocks - ofw_tree_base,      cif_cm_nblocks - cif_pc_ref
+    .word s_cm_nblocks64 - ofw_tree_base,    cif_cm_nblocks - cif_pc_ref
     .word s_svc_itlb_load - ofw_tree_base,   cif_cm_itlb_load - cif_pc_ref
     .word s_svc_dtlb_load - ofw_tree_base,   cif_cm_dtlb_load - cif_pc_ref
     .word s_cm_translate - ofw_tree_base,    cif_cm_translate - cif_pc_ref

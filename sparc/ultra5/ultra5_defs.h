@@ -103,6 +103,7 @@ t_bool ultra5_ide_read_sectors(int unit, t_uint64 lba, uint32 count, uint8 *buf)
 t_bool ultra5_ide_write_sectors(int unit, t_uint64 lba, uint32 count, const uint8 *buf);
 t_bool ultra5_ide_is_attached(int unit);
 t_bool ultra5_ide_is_cdrom(int unit);
+uint32 ultra5_ide_sector_count(int unit);
 void ultra5_prom_init_ram(void);
 void ultra5_prom_patch_u32(uint32 off, uint32 val);
 void ultra5_prom_patch_u64(uint32 off, t_uint64 val);

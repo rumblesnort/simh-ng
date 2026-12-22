@@ -1173,6 +1173,13 @@ t_bool ultra5_ide_is_cdrom(int unit)
     return (unit == 2);
 }
 
+uint32 ultra5_ide_sector_count(int unit)
+{
+    if (!ultra5_ide_is_attached(unit))
+        return 0u;
+    return (uint32)ide_units[unit].capac;
+}
+
 t_bool ultra5_ide_read_sectors(int unit, t_uint64 lba, uint32 count, uint8 *buf)
 {
     UNIT *uptr;
