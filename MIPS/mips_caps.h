@@ -45,16 +45,20 @@
 #endif
 
 /* Host architecture detection */
+#ifndef MIPS_HOST_ARM64
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define MIPS_HOST_ARM64 1
 #else
 #define MIPS_HOST_ARM64 0
 #endif
+#endif
 
+#ifndef MIPS_HOST_X86_64
 #if defined(__x86_64__) || defined(_M_X64)
 #define MIPS_HOST_X86_64 1
 #else
 #define MIPS_HOST_X86_64 0
+#endif
 #endif
 
 /* POSIX pthread availability */

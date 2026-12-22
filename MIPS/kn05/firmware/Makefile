@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Richard Fogle
+# SPDX-License-Identifier: BSD-3-Clause
+
 PYTHON ?= python3
 ASM    := $(PYTHON) tools/mips_asm.py
 SIMH   ?= ../../../BIN/ds5900
