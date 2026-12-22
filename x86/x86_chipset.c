@@ -63,7 +63,7 @@ void x86_pic_set_irq (uint32 irq, t_bool level)
     else
         p->irr &= (uint8)~bit;
     if (irq >= 8u) {
-        if ((pic[1].irr & (uint8)~pic[1].imr) != 0)
+        if ((pic[1].irr & (uint8)~pic[1].imr & (uint8)~pic[1].isr) != 0)
             pic[0].irr |= (1u << 2);
         else
             pic[0].irr &= (uint8)~(1u << 2);
@@ -88,9 +88,14 @@ uint8 x86_pic_ack_irq (void)
                     if (spend & sbit) {
                         pic[1].irr &= (uint8)~sbit;
                         pic[1].isr |= sbit;
+                        if ((pic[1].irr & (uint8)~pic[1].imr & (uint8)~pic[1].isr) == 0)
+                            pic[0].irr &= (uint8)~(1u << 2);
+                        pic[0].isr |= (1u << 2);
                         return (uint8)(pic[1].vec_base + j);
                     }
                 }
+                pic[0].irr &= (uint8)~(1u << 2);
+                continue;
             }
             pic[0].irr &= (uint8)~bit;
             pic[0].isr |= bit;
@@ -132,6 +137,12 @@ static void pic_wr (int idx, uint16 off, uint8 val)
             } else if (eoi == 3) {      /* specific EOI */
                 p->isr &= (uint8)~(1u << (val & 7u));
             }
+            if (idx == 1) {
+                if ((pic[1].irr & (uint8)~pic[1].imr & (uint8)~pic[1].isr) != 0)
+                    pic[0].irr |= (1u << 2);
+                else
+                    pic[0].irr &= (uint8)~(1u << 2);
+            }
         }
     } else {
         if (p->icw_step == 1) {         /* ICW2: vector base */
@@ -146,6 +157,12 @@ static void pic_wr (int idx, uint16 off, uint8 val)
             p->icw_step = 0;
         } else {                        /* OCW1: IMR */
             p->imr = val;
+            if (idx == 1) {
+                if ((pic[1].irr & (uint8)~pic[1].imr & (uint8)~pic[1].isr) != 0)
+                    pic[0].irr |= (1u << 2);
+                else
+                    pic[0].irr &= (uint8)~(1u << 2);
+            }
         }
     }
 }
@@ -876,7 +893,13 @@ static void ide_cmd (uint8 cmd)
             ide0.status = IDE_SR_DRDY | IDE_SR_DSC;
         }
         break;
-    case 0xA0u:                 /* ATAPI PACKET (CD-ROM) */
+    case 0xA0u:                 /* ATAPI PACKET (CD-ROM on IDE1 only) */
+        if (((ide0.drive_head >> 4) & 1u) != 1u) {
+            ide0.error = 0x04u; /* ABRT on ATA HDD/floppy IDE0 */
+            ide0.status = IDE_SR_DRDY | IDE_SR_ERR;
+            x86_pic_set_irq (14, TRUE);
+            break;
+        }
         ide0.cyl_lo = 0x14u;
         ide0.cyl_hi = 0xEBu;
         ide0.sec_cnt = 0x01u;   /* I/O=0, CoD=1 (expecting command packet) */
@@ -887,7 +910,13 @@ static void ide_cmd (uint8 cmd)
         ide0.atapi_data_read = FALSE;
         ide0.status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
         break;
-    case 0xA1u: {               /* ATAPI IDENTIFY PACKET DEVICE */
+    case 0xA1u: {               /* ATAPI IDENTIFY PACKET DEVICE (IDE1 only) */
+        if (((ide0.drive_head >> 4) & 1u) != 1u) {
+            ide0.error = 0x04u;
+            ide0.status = IDE_SR_DRDY | IDE_SR_ERR;
+            x86_pic_set_irq (14, TRUE);
+            break;
+        }
         uint16 id[256];
         memset (id, 0, sizeof (id));
         id[0] = 0x8580u;        /* ATAPI CD-ROM, removable */
