@@ -686,7 +686,14 @@ static uint8 se_read(uint32 off)
 {
     int ch = (off >= 0x40u) ? 1 : 0;
     uint32 reg = off & 0x3Fu;
-    t_bool rfdf_pair = (se_regs[ch][0x27] & 0x10u) == 0u; /* RFC.RFDF: 0 = (data, status) pairs, 1 = data-only */
+    /*
+     * Per [SAB82532] Sec. 3.3.15 (RFC, offset 0x27), bit 4 (RFDF) = 0 stores
+     * data bytes only in RFIFO; bit 4 = 1 stores (data, status) pairs.
+     * Previously this was inverted, so Solaris 8/9/10 (which write RFC=0x00)
+     * saw a spurious NUL (0x00) after every typed character (e.g. "3^@") and
+     * Solaris 10's installer looped on the terminal selection prompt.
+     */
+    t_bool rfdf_pair = (se_regs[ch][0x27] & 0x10u) != 0u;
     uint8 res;
     if (reg < 0x20u) {
         if (ch == 0 && rfdf_pair) {
