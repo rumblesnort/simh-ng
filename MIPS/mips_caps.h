@@ -81,10 +81,10 @@
 #endif
 #endif
 
-/* ARM64 basic-block JIT: default 0 on ARM64, forced 0 on non-ARM64 or unsupported OS */
+/* ARM64 basic-block JIT: default 1 on ARM64 macOS/Linux, forced 0 otherwise */
 #if MIPS_HOST_ARM64 && (MIPS_JIT_OS_APPLE || MIPS_JIT_OS_LINUX)
 #ifndef MIPS_JIT_ENABLE
-#define MIPS_JIT_ENABLE 0
+#define MIPS_JIT_ENABLE 1
 #endif
 #else
 #ifdef MIPS_JIT_ENABLE
