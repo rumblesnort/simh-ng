@@ -271,8 +271,12 @@ static void cmos_reset (void)
     cmos_ram[0x0A] = 0x26u;     /* 32.768 kHz timebase, 1024 Hz rate */
     cmos_ram[0x0B] = 0x02u;     /* 24-hour mode, BCD */
     cmos_ram[0x0D] = 0x80u;     /* CMOS battery valid */
+    cmos_ram[0x10] = 0x40u;     /* Drive A: 1.44 MB 3.5" floppy, Drive B: none */
+    cmos_ram[0x12] = 0xF0u;     /* Fixed disk C: extended type (reg 0x19) */
+    cmos_ram[0x14] = 0x05u;     /* Equipment: 1 floppy, FPU, EGA/VGA */
     cmos_ram[0x15] = 0x80u;     /* 640 KB base memory (0x0280) */
     cmos_ram[0x16] = 0x02u;
+    cmos_ram[0x19] = 47u;       /* Fixed disk C: user-defined type 47 */
     uint32 ext_kb = (x86_sys.mem_size > 0x100000u) ? ((x86_sys.mem_size - 0x100000u) / 1024u) : 0u;
     cmos_ram[0x17] = (uint8)(ext_kb & 0xFFu);
     cmos_ram[0x18] = (uint8)((ext_kb >> 8) & 0xFFu);
@@ -531,9 +535,16 @@ static uint8 vga_crtc[32];
 static uint8 vga_status = 0;
 
 /* =========================================================================
- * Minimal Primary IDE Controller (0x1F0-0x1F7, 0x3F6) backed by sim_disk
- * Supports IDENTIFY DEVICE (0xEC), READ SECTORS (0x20/0x21), WRITE SECTORS
- * (0x30/0x31), SET FEATURES (0xEF) for early BIOS/DOS bring-up.
+ * Dual-Channel Primary/Secondary IDE Controller (0x1F0/0x3F6 IRQ 14 and
+ * 0x170/0x376 IRQ 15) backed by sim_disk (4 units: IDE0-IDE3).
+ *   IDE0 (Primary Master):   ATA Hard Disk (C:, DL=0x80)
+ *   IDE1 (Primary Slave):    ATAPI CD-ROM
+ *   IDE2 (Secondary Master): ATAPI CD-ROM
+ *   IDE3 (Secondary Slave):  ATA Hard Disk
+ * Supports IDENTIFY DEVICE (0xEC), IDENTIFY PACKET DEVICE (0xA1),
+ * ATAPI PACKET (0xA0), DEVICE RESET (0x08), READ/WRITE SECTORS (0x20/0x30),
+ * and SET FEATURES (0xEF).
+ * Reference: ANSI ATA-2 (X3.279-1996) & SFF-8020i ATAPI Specification.
  * ========================================================================= */
 #define IDE_SR_BSY          0x80u
 #define IDE_SR_DRDY         0x40u
@@ -563,12 +574,25 @@ typedef struct {
     uint8  sense_asc;
 } X86_IDE;
 
-static X86_IDE ide0;
+static X86_IDE ide_ch[2];
 
-static UNIT ide_units[2] = {
+static UNIT ide_units[4] = {
+    { UDATA (NULL, UNIT_ATTABLE + UNIT_DISABLE + UNIT_ROABLE, 0) },
+    { UDATA (NULL, UNIT_ATTABLE + UNIT_DISABLE + UNIT_ROABLE, 0) },
     { UDATA (NULL, UNIT_ATTABLE + UNIT_DISABLE + UNIT_ROABLE, 0) },
     { UDATA (NULL, UNIT_ATTABLE + UNIT_DISABLE + UNIT_ROABLE, 0) }
 };
+
+static inline uint32 ide_irq_num (int ch)
+{
+    return (ch == 0) ? 14u : 15u;
+}
+
+static inline t_bool ide_is_atapi (int ch, int dev)
+{
+    /* IDE1 (Primary Slave) and IDE2 (Secondary Master) act as ATAPI CD-ROMs */
+    return (ch == 0 && dev == 1) || (ch == 1 && dev == 0);
+}
 
 static t_stat ide_attach (UNIT *uptr, CONST char *cptr)
 {
@@ -586,39 +610,48 @@ static t_stat ide_detach (UNIT *uptr)
     return sim_disk_detach (uptr);
 }
 
-static void ide_load_sig (void)
+static void ide_load_sig (int ch)
 {
-    int dev = (ide0.drive_head >> 4) & 1;
-    UNIT *u = &ide_units[dev];
-    ide0.sec_cnt = 1;
-    ide0.sec_num = 1;
-    if (dev == 1 && (u->flags & UNIT_ATT)) {
-        /* ATAPI CD-ROM signature (0xEB14) so OAKCDROM.SYS detects IDE1 */
-        ide0.cyl_lo = 0x14u;
-        ide0.cyl_hi = 0xEBu;
+    X86_IDE *ide = &ide_ch[ch];
+    int dev = (ide->drive_head >> 4) & 1;
+    UNIT *u = &ide_units[ch * 2 + dev];
+    ide->sec_cnt = 1;
+    ide->sec_num = 1;
+    if (ide_is_atapi (ch, dev) && (u->flags & UNIT_ATT)) {
+        /* ATAPI CD-ROM signature (0xEB14) so OAKCDROM.SYS detects CD-ROM */
+        ide->cyl_lo = 0x14u;
+        ide->cyl_hi = 0xEBu;
     } else {
-        ide0.cyl_lo = 0x00u;
-        ide0.cyl_hi = 0x00u;
+        ide->cyl_lo = 0x00u;
+        ide->cyl_hi = 0x00u;
     }
+}
+
+static void ide_reset_ch (int ch)
+{
+    X86_IDE *ide = &ide_ch[ch];
+    memset (ide, 0, sizeof (*ide));
+    ide->drive_head = 0xA0u;
+    ide->status = IDE_SR_DRDY | IDE_SR_DSC;
+    ide_load_sig (ch);
 }
 
 static t_stat ide_reset (DEVICE *dptr)
 {
     (void)dptr;
-    memset (&ide0, 0, sizeof (ide0));
-    ide0.drive_head = 0xA0u;
-    ide0.status = IDE_SR_DRDY | IDE_SR_DSC;
-    ide_load_sig ();
+    ide_reset_ch (0);
+    ide_reset_ch (1);
     return SCPE_OK;
 }
 
-static t_uint64 ide_calc_lba (UNIT *u)
+static t_uint64 ide_calc_lba (int ch, UNIT *u)
 {
-    if (ide0.drive_head & 0x40u) {
-        return (t_uint64)(ide0.sec_num) |
-               ((t_uint64)ide0.cyl_lo << 8) |
-               ((t_uint64)ide0.cyl_hi << 16) |
-               ((t_uint64)(ide0.drive_head & 0x0Fu) << 24);
+    X86_IDE *ide = &ide_ch[ch];
+    if (ide->drive_head & 0x40u) {
+        return (t_uint64)(ide->sec_num) |
+               ((t_uint64)ide->cyl_lo << 8) |
+               ((t_uint64)ide->cyl_hi << 16) |
+               ((t_uint64)(ide->drive_head & 0x0Fu) << 24);
     }
     /* Match CHS geometry to attached image:
      * 1.44 MB floppy (1,474,560 B) uses 2 heads x 18 spt;
@@ -632,9 +665,9 @@ static t_uint64 ide_calc_lba (UNIT *u)
         heads = 2u;
         spt   = 9u;
     }
-    uint32 cyl = (uint32)ide0.cyl_lo | ((uint32)ide0.cyl_hi << 8);
-    uint32 head = ide0.drive_head & 0x0Fu;
-    uint32 sec = ide0.sec_num ? ide0.sec_num : 1u;
+    uint32 cyl = (uint32)ide->cyl_lo | ((uint32)ide->cyl_hi << 8);
+    uint32 head = ide->drive_head & 0x0Fu;
+    uint32 sec = ide->sec_num ? ide->sec_num : 1u;
     return ((t_uint64)cyl * heads + head) * spt + (sec - 1ull);
 }
 
@@ -648,98 +681,101 @@ static void ide_put_str (uint16 *w, int start, int nwords, const char *s)
     }
 }
 
-static void ide_read_atapi_sector (UNIT *u)
+static void ide_read_atapi_sector (int ch, UNIT *u)
 {
+    X86_IDE *ide = &ide_ch[ch];
     uint32 sect_read = 0;
-    memset (ide0.buf, 0, 2048);
-    sim_disk_rdsect (u, (t_lba)(ide0.cur_lba * 4u), ide0.buf, &sect_read, 4);
-    ide0.buf_pos = 0;
-    ide0.buf_len = 2048;
-    ide0.buf_write = FALSE;
-    ide0.atapi_data_read = TRUE;
-    ide0.sec_cnt = 0x02u;       /* I/O=1, CoD=0 (data to host) */
-    ide0.cyl_lo  = 0x00u;       /* 2048 = 0x0800 */
-    ide0.cyl_hi  = 0x08u;
-    ide0.status  = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
-    x86_pic_set_irq (14, TRUE);
+    memset (ide->buf, 0, 2048);
+    sim_disk_rdsect (u, (t_lba)(ide->cur_lba * 4u), ide->buf, &sect_read, 4);
+    ide->buf_pos = 0;
+    ide->buf_len = 2048;
+    ide->buf_write = FALSE;
+    ide->atapi_data_read = TRUE;
+    ide->sec_cnt = 0x02u;       /* I/O=1, CoD=0 (data to host) */
+    ide->cyl_lo  = 0x00u;       /* 2048 = 0x0800 */
+    ide->cyl_hi  = 0x08u;
+    ide->status  = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
+    x86_pic_set_irq (ide_irq_num (ch), TRUE);
 }
 
-static void atapi_set_data (uint32 len)
+static void atapi_set_data (int ch, uint32 len)
 {
-    ide0.buf_pos = 0;
-    ide0.buf_len = len;
-    ide0.buf_write = FALSE;
-    ide0.atapi_data_read = FALSE;
-    ide0.sec_rem = 1;
-    ide0.sec_cnt = 0x02u;       /* I/O=1, CoD=0 */
-    ide0.cyl_lo  = (uint8)(len & 0xFFu);
-    ide0.cyl_hi  = (uint8)((len >> 8) & 0xFFu);
-    ide0.status  = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
-    x86_pic_set_irq (14, TRUE);
+    X86_IDE *ide = &ide_ch[ch];
+    ide->buf_pos = 0;
+    ide->buf_len = len;
+    ide->buf_write = FALSE;
+    ide->atapi_data_read = FALSE;
+    ide->sec_rem = 1;
+    ide->sec_cnt = 0x02u;       /* I/O=1, CoD=0 */
+    ide->cyl_lo  = (uint8)(len & 0xFFu);
+    ide->cyl_hi  = (uint8)((len >> 8) & 0xFFu);
+    ide->status  = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
+    x86_pic_set_irq (ide_irq_num (ch), TRUE);
 }
 
-static void atapi_exec_cdb (UNIT *u, const uint8 *cdb)
+static void atapi_exec_cdb (int ch, UNIT *u, const uint8 *cdb)
 {
+    X86_IDE *ide = &ide_ch[ch];
     uint8 op = cdb[0];
-    ide0.atapi_cdb_wait = FALSE;
-    ide0.error = 0;
+    ide->atapi_cdb_wait = FALSE;
+    ide->error = 0;
 
     if (!(u->flags & UNIT_ATT) && op != 0x12u && op != 0x03u) {
-        ide0.sense_key = 0x02u; /* NOT READY */
-        ide0.sense_asc = 0x3Au; /* MEDIUM NOT PRESENT */
-        ide0.error = (uint8)(ide0.sense_key << 4);
-        ide0.sec_cnt = 0x03u;   /* I/O=1, CoD=1 (status) */
-        ide0.status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_ERR;
-        x86_pic_set_irq (14, TRUE);
+        ide->sense_key = 0x02u; /* NOT READY */
+        ide->sense_asc = 0x3Au; /* MEDIUM NOT PRESENT */
+        ide->error = (uint8)(ide->sense_key << 4);
+        ide->sec_cnt = 0x03u;   /* I/O=1, CoD=1 (status) */
+        ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_ERR;
+        x86_pic_set_irq (ide_irq_num (ch), TRUE);
         return;
     }
 
     switch (op) {
     case 0x00u:                 /* TEST UNIT READY */
-        ide0.sense_key = 0;
-        ide0.sense_asc = 0;
-        ide0.sec_cnt = 0x03u;
-        ide0.status = IDE_SR_DRDY | IDE_SR_DSC;
-        x86_pic_set_irq (14, TRUE);
+        ide->sense_key = 0;
+        ide->sense_asc = 0;
+        ide->sec_cnt = 0x03u;
+        ide->status = IDE_SR_DRDY | IDE_SR_DSC;
+        x86_pic_set_irq (ide_irq_num (ch), TRUE);
         break;
 
     case 0x03u:                 /* REQUEST SENSE */
-        memset (ide0.buf, 0, 18);
-        ide0.buf[0]  = 0x70u;
-        ide0.buf[2]  = ide0.sense_key;
-        ide0.buf[7]  = 10u;
-        ide0.buf[12] = ide0.sense_asc;
-        ide0.sense_key = 0;
-        ide0.sense_asc = 0;
-        atapi_set_data (18);
+        memset (ide->buf, 0, 18);
+        ide->buf[0]  = 0x70u;
+        ide->buf[2]  = ide->sense_key;
+        ide->buf[7]  = 10u;
+        ide->buf[12] = ide->sense_asc;
+        ide->sense_key = 0;
+        ide->sense_asc = 0;
+        atapi_set_data (ch, 18);
         break;
 
     case 0x12u:                 /* INQUIRY */
-        memset (ide0.buf, 0, 36);
-        ide0.buf[0] = 0x05u;    /* CD-ROM / DVD */
-        ide0.buf[1] = 0x80u;    /* Removable */
-        ide0.buf[2] = 0x00u;
-        ide0.buf[3] = 0x21u;
-        ide0.buf[4] = 31u;
-        memcpy (ide0.buf + 8,  "SIMH-NG ", 8);
-        memcpy (ide0.buf + 16, "ATAPI CD-ROM    ", 16);
-        memcpy (ide0.buf + 32, "1.0 ", 4);
-        atapi_set_data (36);
+        memset (ide->buf, 0, 36);
+        ide->buf[0] = 0x05u;    /* CD-ROM / DVD */
+        ide->buf[1] = 0x80u;    /* Removable */
+        ide->buf[2] = 0x00u;
+        ide->buf[3] = 0x21u;
+        ide->buf[4] = 31u;
+        memcpy (ide->buf + 8,  "SIMH-NG ", 8);
+        memcpy (ide->buf + 16, "ATAPI CD-ROM    ", 16);
+        memcpy (ide->buf + 32, "1.0 ", 4);
+        atapi_set_data (ch, 36);
         break;
 
     case 0x25u: {               /* READ CAPACITY(10) */
         uint32 blocks = (uint32)(u->capac / 2048u);
         uint32 last = blocks ? (blocks - 1u) : 0u;
-        memset (ide0.buf, 0, 8);
-        ide0.buf[0] = (uint8)((last >> 24) & 0xFFu);
-        ide0.buf[1] = (uint8)((last >> 16) & 0xFFu);
-        ide0.buf[2] = (uint8)((last >> 8)  & 0xFFu);
-        ide0.buf[3] = (uint8)(last & 0xFFu);
-        ide0.buf[4] = 0x00u;
-        ide0.buf[5] = 0x00u;
-        ide0.buf[6] = 0x08u;    /* 2048 bytes/sector */
-        ide0.buf[7] = 0x00u;
-        atapi_set_data (8);
+        memset (ide->buf, 0, 8);
+        ide->buf[0] = (uint8)((last >> 24) & 0xFFu);
+        ide->buf[1] = (uint8)((last >> 16) & 0xFFu);
+        ide->buf[2] = (uint8)((last >> 8)  & 0xFFu);
+        ide->buf[3] = (uint8)(last & 0xFFu);
+        ide->buf[4] = 0x00u;
+        ide->buf[5] = 0x00u;
+        ide->buf[6] = 0x08u;    /* 2048 bytes/sector */
+        ide->buf[7] = 0x00u;
+        atapi_set_data (ch, 8);
         break;
     }
 
@@ -748,88 +784,91 @@ static void atapi_exec_cdb (UNIT *u, const uint8 *cdb)
                      ((uint32)cdb[4] << 8)  | (uint32)cdb[5];
         uint32 cnt = ((uint32)cdb[7] << 8)  | (uint32)cdb[8];
         if (cnt == 0) {
-            ide0.sec_cnt = 0x03u;
-            ide0.status = IDE_SR_DRDY | IDE_SR_DSC;
-            x86_pic_set_irq (14, TRUE);
+            ide->sec_cnt = 0x03u;
+            ide->status = IDE_SR_DRDY | IDE_SR_DSC;
+            x86_pic_set_irq (ide_irq_num (ch), TRUE);
             break;
         }
-        ide0.cur_lba = lba;
-        ide0.sec_rem = cnt;
-        ide_read_atapi_sector (u);
+        ide->cur_lba = lba;
+        ide->sec_rem = cnt;
+        ide_read_atapi_sector (ch, u);
         break;
     }
 
     case 0x43u: {               /* READ TOC */
         uint32 blocks = (uint32)(u->capac / 2048u);
-        memset (ide0.buf, 0, 20);
-        ide0.buf[0]  = 0x00u;
-        ide0.buf[1]  = 0x12u;   /* data length = 18 */
-        ide0.buf[2]  = 1u;      /* first track */
-        ide0.buf[3]  = 1u;      /* last track */
+        memset (ide->buf, 0, 20);
+        ide->buf[0]  = 0x00u;
+        ide->buf[1]  = 0x12u;   /* data length = 18 */
+        ide->buf[2]  = 1u;      /* first track */
+        ide->buf[3]  = 1u;      /* last track */
         /* Track 1 entry */
-        ide0.buf[5]  = 0x14u;   /* data track */
-        ide0.buf[6]  = 1u;
+        ide->buf[5]  = 0x14u;   /* data track */
+        ide->buf[6]  = 1u;
         /* Lead-out track 0xAA */
-        ide0.buf[13] = 0x14u;
-        ide0.buf[14] = 0xAAu;
-        ide0.buf[16] = (uint8)((blocks >> 24) & 0xFFu);
-        ide0.buf[17] = (uint8)((blocks >> 16) & 0xFFu);
-        ide0.buf[18] = (uint8)((blocks >> 8)  & 0xFFu);
-        ide0.buf[19] = (uint8)(blocks & 0xFFu);
-        atapi_set_data (20);
+        ide->buf[13] = 0x14u;
+        ide->buf[14] = 0xAAu;
+        ide->buf[16] = (uint8)((blocks >> 24) & 0xFFu);
+        ide->buf[17] = (uint8)((blocks >> 16) & 0xFFu);
+        ide->buf[18] = (uint8)((blocks >> 8)  & 0xFFu);
+        ide->buf[19] = (uint8)(blocks & 0xFFu);
+        atapi_set_data (ch, 20);
         break;
     }
 
     case 0x5Au:                 /* MODE SENSE(10) */
-        memset (ide0.buf, 0, 8);
-        ide0.buf[1] = 6u;
-        ide0.buf[2] = 0x01u;    /* 120mm CD-ROM data */
-        atapi_set_data (8);
+        memset (ide->buf, 0, 8);
+        ide->buf[1] = 6u;
+        ide->buf[2] = 0x01u;    /* 120mm CD-ROM data */
+        atapi_set_data (ch, 8);
         break;
 
     default:
-        ide0.sense_key = 0x05u; /* ILLEGAL REQUEST */
-        ide0.sense_asc = 0x20u; /* INVALID COMMAND OPERATION CODE */
-        ide0.error = (uint8)(ide0.sense_key << 4);
-        ide0.sec_cnt = 0x03u;
-        ide0.status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_ERR;
-        x86_pic_set_irq (14, TRUE);
+        ide->sense_key = 0x05u; /* ILLEGAL REQUEST */
+        ide->sense_asc = 0x20u; /* INVALID COMMAND OPERATION CODE */
+        ide->error = (uint8)(ide->sense_key << 4);
+        ide->sec_cnt = 0x03u;
+        ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_ERR;
+        x86_pic_set_irq (ide_irq_num (ch), TRUE);
         break;
     }
 }
 
-static void ide_read_next_sector (UNIT *u)
+static void ide_read_next_sector (int ch, UNIT *u)
 {
+    X86_IDE *ide = &ide_ch[ch];
     uint32 sect_read = 0;
-    memset (ide0.buf, 0, sizeof (ide0.buf));
-    sim_disk_rdsect (u, (t_lba)ide0.cur_lba, ide0.buf, &sect_read, 1);
-    ide0.buf_pos = 0;
-    ide0.buf_len = 512;
-    ide0.buf_write = FALSE;
-    ide0.status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
-    x86_pic_set_irq (14, TRUE);
+    memset (ide->buf, 0, sizeof (ide->buf));
+    sim_disk_rdsect (u, (t_lba)ide->cur_lba, ide->buf, &sect_read, 1);
+    ide->buf_pos = 0;
+    ide->buf_len = 512;
+    ide->buf_write = FALSE;
+    ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
+    x86_pic_set_irq (ide_irq_num (ch), TRUE);
 }
 
-static void ide_cmd (uint8 cmd)
+static void ide_cmd (int ch, uint8 cmd)
 {
-    UNIT *u = &ide_units[(ide0.drive_head >> 4) & 1u];
+    X86_IDE *ide = &ide_ch[ch];
+    int dev = (ide->drive_head >> 4) & 1;
+    UNIT *u = &ide_units[ch * 2 + dev];
     if (!(u->flags & UNIT_ATT)) {
-        ide0.error = 0x04u;     /* ABRT */
-        ide0.status = IDE_SR_DRDY | IDE_SR_ERR;
-        x86_pic_set_irq (14, TRUE);
+        ide->error = 0x04u;     /* ABRT */
+        ide->status = IDE_SR_DRDY | IDE_SR_ERR;
+        x86_pic_set_irq (ide_irq_num (ch), TRUE);
         return;
     }
 
-    ide0.error = 0;
+    ide->error = 0;
     switch (cmd) {
     case 0xECu: {               /* IDENTIFY DEVICE */
-        if (((ide0.drive_head >> 4) & 1u) == 1u) {
-            /* ATAPI CD-ROM on IDE1 must abort ATA IDENTIFY with 0xEB14 signature */
-            ide0.error  = 0x04u;
-            ide0.cyl_lo = 0x14u;
-            ide0.cyl_hi = 0xEBu;
-            ide0.status = IDE_SR_DRDY | IDE_SR_ERR;
-            x86_pic_set_irq (14, TRUE);
+        if (ide_is_atapi (ch, dev)) {
+            /* ATAPI CD-ROM must abort ATA IDENTIFY with 0xEB14 signature */
+            ide->error  = 0x04u;
+            ide->cyl_lo = 0x14u;
+            ide->cyl_hi = 0xEBu;
+            ide->status = IDE_SR_DRDY | IDE_SR_ERR;
+            x86_pic_set_irq (ide_irq_num (ch), TRUE);
             break;
         }
         uint16 id[256];
@@ -855,66 +894,57 @@ static void ide_cmd (uint8 cmd)
         id[58] = (uint16)(total_sec >> 16);
         id[60] = (uint16)(total_sec & 0xFFFFu);
         id[61] = (uint16)(total_sec >> 16);
-        memcpy (ide0.buf, id, 512);
-        ide0.buf_pos = 0;
-        ide0.buf_len = 512;
-        ide0.buf_write = FALSE;
-        ide0.sec_rem = 1;
-        ide0.status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
-        x86_pic_set_irq (14, TRUE);
+        memcpy (ide->buf, id, 512);
+        ide->buf_pos = 0;
+        ide->buf_len = 512;
+        ide->buf_write = FALSE;
+        ide->sec_rem = 1;
+        ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
+        x86_pic_set_irq (ide_irq_num (ch), TRUE);
         break;
     }
     case 0x20u:
     case 0x21u:                 /* READ SECTORS */
-        ide0.cur_lba = ide_calc_lba (u);
-        ide0.sec_rem = ide0.sec_cnt ? ide0.sec_cnt : 256u;
-        ide_read_next_sector (u);
+        ide->cur_lba = ide_calc_lba (ch, u);
+        ide->sec_rem = ide->sec_cnt ? ide->sec_cnt : 256u;
+        ide_read_next_sector (ch, u);
         break;
     case 0x30u:
     case 0x31u:                 /* WRITE SECTORS */
-        ide0.cur_lba = ide_calc_lba (u);
-        ide0.sec_rem = ide0.sec_cnt ? ide0.sec_cnt : 256u;
-        ide0.buf_pos = 0;
-        ide0.buf_len = 512;
-        ide0.buf_write = TRUE;
-        ide0.status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
+        ide->cur_lba = ide_calc_lba (ch, u);
+        ide->sec_rem = ide->sec_cnt ? ide->sec_cnt : 256u;
+        ide->buf_pos = 0;
+        ide->buf_len = 512;
+        ide->buf_write = TRUE;
+        ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
         break;
     case 0x08u:                 /* ATAPI DEVICE RESET */
-        ide0.error = 0x01u;
-        ide0.sec_cnt = 1;
-        ide0.sec_num = 1;
-        if (((ide0.drive_head >> 4) & 1u) == 1u && (ide_units[1].flags & UNIT_ATT)) {
-            ide0.cyl_lo = 0x14u;
-            ide0.cyl_hi = 0xEBu;
-            ide0.status = IDE_SR_DRDY | IDE_SR_DSC;
-        } else {
-            ide0.cyl_lo = 0x00u;
-            ide0.cyl_hi = 0x00u;
-            ide0.status = IDE_SR_DRDY | IDE_SR_DSC;
-        }
+        ide->error = 0x01u;
+        ide_load_sig (ch);
+        ide->status = IDE_SR_DRDY | IDE_SR_DSC;
         break;
-    case 0xA0u:                 /* ATAPI PACKET (CD-ROM on IDE1 only) */
-        if (((ide0.drive_head >> 4) & 1u) != 1u) {
-            ide0.error = 0x04u; /* ABRT on ATA HDD/floppy IDE0 */
-            ide0.status = IDE_SR_DRDY | IDE_SR_ERR;
-            x86_pic_set_irq (14, TRUE);
+    case 0xA0u:                 /* ATAPI PACKET */
+        if (!ide_is_atapi (ch, dev)) {
+            ide->error = 0x04u;
+            ide->status = IDE_SR_DRDY | IDE_SR_ERR;
+            x86_pic_set_irq (ide_irq_num (ch), TRUE);
             break;
         }
-        ide0.cyl_lo = 0x14u;
-        ide0.cyl_hi = 0xEBu;
-        ide0.sec_cnt = 0x01u;   /* I/O=0, CoD=1 (expecting command packet) */
-        ide0.buf_pos = 0;
-        ide0.buf_len = 12;
-        ide0.buf_write = TRUE;
-        ide0.atapi_cdb_wait = TRUE;
-        ide0.atapi_data_read = FALSE;
-        ide0.status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
+        ide->cyl_lo = 0x14u;
+        ide->cyl_hi = 0xEBu;
+        ide->sec_cnt = 0x01u;   /* I/O=0, CoD=1 (expecting command packet) */
+        ide->buf_pos = 0;
+        ide->buf_len = 12;
+        ide->buf_write = TRUE;
+        ide->atapi_cdb_wait = TRUE;
+        ide->atapi_data_read = FALSE;
+        ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
         break;
-    case 0xA1u: {               /* ATAPI IDENTIFY PACKET DEVICE (IDE1 only) */
-        if (((ide0.drive_head >> 4) & 1u) != 1u) {
-            ide0.error = 0x04u;
-            ide0.status = IDE_SR_DRDY | IDE_SR_ERR;
-            x86_pic_set_irq (14, TRUE);
+    case 0xA1u: {               /* ATAPI IDENTIFY PACKET DEVICE */
+        if (!ide_is_atapi (ch, dev)) {
+            ide->error = 0x04u;
+            ide->status = IDE_SR_DRDY | IDE_SR_ERR;
+            x86_pic_set_irq (ide_irq_num (ch), TRUE);
             break;
         }
         uint16 id[256];
@@ -923,103 +953,468 @@ static void ide_cmd (uint8 cmd)
         ide_put_str (id, 10, 10, "SIMH-CD-0001");
         ide_put_str (id, 23, 4,  "1.0");
         ide_put_str (id, 27, 20, "SIMH-NG ATAPI CD-ROM");
-        memcpy (ide0.buf, id, 512);
-        ide0.buf_pos = 0;
-        ide0.buf_len = 512;
-        ide0.buf_write = FALSE;
-        ide0.sec_rem = 1;
-        ide0.status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
-        x86_pic_set_irq (14, TRUE);
+        memcpy (ide->buf, id, 512);
+        ide->buf_pos = 0;
+        ide->buf_len = 512;
+        ide->buf_write = FALSE;
+        ide->sec_rem = 1;
+        ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
+        x86_pic_set_irq (ide_irq_num (ch), TRUE);
         break;
     }
     case 0x91u:                 /* INITIALIZE DEVICE PARAMETERS */
     case 0xEFu:                 /* SET FEATURES */
-        ide0.status = IDE_SR_DRDY | IDE_SR_DSC;
-        x86_pic_set_irq (14, TRUE);
+        ide->status = IDE_SR_DRDY | IDE_SR_DSC;
+        x86_pic_set_irq (ide_irq_num (ch), TRUE);
         break;
     default:
-        ide0.error = 0x04u;
-        ide0.status = IDE_SR_DRDY | IDE_SR_ERR;
-        x86_pic_set_irq (14, TRUE);
+        ide->error = 0x04u;
+        ide->status = IDE_SR_DRDY | IDE_SR_ERR;
+        x86_pic_set_irq (ide_irq_num (ch), TRUE);
         break;
     }
 }
 
-static uint16 ide_data_rd16 (void)
+static uint16 ide_data_rd16 (int ch)
 {
-    if (!(ide0.status & IDE_SR_DRQ) || ide0.buf_write)
+    X86_IDE *ide = &ide_ch[ch];
+    if (!(ide->status & IDE_SR_DRQ) || ide->buf_write)
         return 0;
-    uint16 v = (uint16)ide0.buf[ide0.buf_pos] |
-               ((uint16)ide0.buf[ide0.buf_pos + 1] << 8);
-    ide0.buf_pos += 2;
-    if (ide0.buf_pos >= ide0.buf_len) {
-        if (ide0.sec_rem > 1) {
-            ide0.sec_rem--;
-            ide0.cur_lba++;
-            UNIT *u = &ide_units[(ide0.drive_head >> 4) & 1u];
-            if (ide0.atapi_data_read)
-                ide_read_atapi_sector (u);
+    uint16 v = (uint16)ide->buf[ide->buf_pos] |
+               ((uint16)ide->buf[ide->buf_pos + 1] << 8);
+    ide->buf_pos += 2;
+    if (ide->buf_pos >= ide->buf_len) {
+        if (ide->sec_rem > 1) {
+            ide->sec_rem--;
+            ide->cur_lba++;
+            int dev = (ide->drive_head >> 4) & 1;
+            UNIT *u = &ide_units[ch * 2 + dev];
+            if (ide->atapi_data_read)
+                ide_read_atapi_sector (ch, u);
             else
-                ide_read_next_sector (u);
+                ide_read_next_sector (ch, u);
         } else {
-            ide0.sec_rem = 0;
-            ide0.atapi_data_read = FALSE;
-            ide0.sec_cnt = 0x03u;   /* I/O=1, CoD=1 (command complete) */
-            ide0.status = IDE_SR_DRDY | IDE_SR_DSC;
-            x86_pic_set_irq (14, TRUE);
+            ide->sec_rem = 0;
+            ide->atapi_data_read = FALSE;
+            ide->sec_cnt = 0x03u;   /* I/O=1, CoD=1 (command complete) */
+            ide->status = IDE_SR_DRDY | IDE_SR_DSC;
+            x86_pic_set_irq (ide_irq_num (ch), TRUE);
         }
     }
     return v;
 }
 
-static void ide_data_wr16 (uint16 v)
+static void ide_data_wr16 (int ch, uint16 v)
 {
-    if (!(ide0.status & IDE_SR_DRQ) || !ide0.buf_write)
+    X86_IDE *ide = &ide_ch[ch];
+    if (!(ide->status & IDE_SR_DRQ) || !ide->buf_write)
         return;
-    ide0.buf[ide0.buf_pos]     = (uint8)(v & 0xFFu);
-    ide0.buf[ide0.buf_pos + 1] = (uint8)(v >> 8);
-    ide0.buf_pos += 2;
-    if (ide0.buf_pos >= ide0.buf_len) {
-        UNIT *u = &ide_units[(ide0.drive_head >> 4) & 1u];
-        if (ide0.atapi_cdb_wait) {
-            atapi_exec_cdb (u, ide0.buf);
+    ide->buf[ide->buf_pos]     = (uint8)(v & 0xFFu);
+    ide->buf[ide->buf_pos + 1] = (uint8)(v >> 8);
+    ide->buf_pos += 2;
+    if (ide->buf_pos >= ide->buf_len) {
+        int dev = (ide->drive_head >> 4) & 1;
+        UNIT *u = &ide_units[ch * 2 + dev];
+        if (ide->atapi_cdb_wait) {
+            atapi_exec_cdb (ch, u, ide->buf);
             return;
         }
         uint32 sect_wr = 0;
-        sim_disk_wrsect (u, (t_lba)ide0.cur_lba, ide0.buf, &sect_wr, 1);
-        ide0.buf_pos = 0;
-        if (ide0.sec_rem > 1) {
-            ide0.sec_rem--;
-            ide0.cur_lba++;
-            ide0.status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
+        sim_disk_wrsect (u, (t_lba)ide->cur_lba, ide->buf, &sect_wr, 1);
+        ide->buf_pos = 0;
+        if (ide->sec_rem > 1) {
+            ide->sec_rem--;
+            ide->cur_lba++;
+            ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
         } else {
-            ide0.sec_rem = 0;
-            ide0.status = IDE_SR_DRDY | IDE_SR_DSC;
+            ide->sec_rem = 0;
+            ide->status = IDE_SR_DRDY | IDE_SR_DSC;
         }
-        x86_pic_set_irq (14, TRUE);
+        x86_pic_set_irq (ide_irq_num (ch), TRUE);
     }
 }
 
 DEVICE ide_dev = {
     "IDE", ide_units, NULL, NULL,
-    2, 16, 32, 1, 16, 8,
+    4, 16, 32, 1, 16, 8,
     NULL, NULL, &ide_reset,
     NULL, &ide_attach, &ide_detach,
     NULL, DEV_DISK
 };
 
 /* =========================================================================
- * Minimal FD0 device placeholder (ready for alpha_periph.c 82077AA hookup)
+ * Intel 8237A ISA DMA1 Controller (0x00-0x0F, page 0x81-0x83/0x87)
+ * Used by the 82077AA Floppy Disk Controller (DMA Channel 2, page 0x81).
+ * Reference: Intel 8237A High Performance Programmable DMA Controller &
+ * IBM PC/AT Technical Reference.
+ * ========================================================================= */
+static struct {
+    uint16 addr[4];
+    uint16 count[4];
+    uint8  page[4];
+    uint8  mode[4];
+    uint8  mask;
+    t_bool flipflop;
+} dma1;
+
+static void dma1_reset (void)
+{
+    memset (&dma1, 0, sizeof (dma1));
+    dma1.mask = 0x0Fu;
+}
+
+static uint8 dma1_rd (uint16 port)
+{
+    if (port < 0x08u) {
+        int ch = port >> 1;
+        uint16 v = (port & 1u) ? dma1.count[ch] : dma1.addr[ch];
+        uint8 res = dma1.flipflop ? (uint8)(v >> 8) : (uint8)(v & 0xFFu);
+        dma1.flipflop = !dma1.flipflop;
+        return res;
+    }
+    if (port == 0x08u)
+        return 0x00u;
+    return 0xFFu;
+}
+
+static void dma1_wr (uint16 port, uint8 val)
+{
+    if (port < 0x08u) {
+        int ch = port >> 1;
+        uint16 *dst = (port & 1u) ? &dma1.count[ch] : &dma1.addr[ch];
+        if (!dma1.flipflop)
+            *dst = (uint16)((*dst & 0xFF00u) | val);
+        else
+            *dst = (uint16)((*dst & 0x00FFu) | ((uint16)val << 8));
+        dma1.flipflop = !dma1.flipflop;
+        return;
+    }
+    switch (port) {
+    case 0x0Au:
+        if (val & 0x04u) dma1.mask |= (uint8)(1u << (val & 3u));
+        else             dma1.mask &= (uint8)~(1u << (val & 3u));
+        break;
+    case 0x0Bu:
+        dma1.mode[val & 3u] = val;
+        break;
+    case 0x0Cu:
+        dma1.flipflop = FALSE;
+        break;
+    case 0x0Du:
+        dma1_reset ();
+        break;
+    case 0x0Eu:
+        dma1.mask = 0;
+        break;
+    case 0x0Fu:
+        dma1.mask = val & 0x0Fu;
+        break;
+    default:
+        break;
+    }
+}
+
+static void dma1_xfer (int ch, uint8 *buf, uint32 len, t_bool to_mem)
+{
+    uint32 base = (uint32)dma1.page[ch] << 16;
+    uint16 off  = dma1.addr[ch];
+    for (uint32 i = 0; i < len; i++) {
+        uint32 paddr = base | off;
+        if (to_mem)
+            x86_phys_wr8 (paddr, buf[i]);
+        else
+            buf[i] = x86_phys_rd8 (paddr);
+        off = (uint16)(off + 1u);
+    }
+    dma1.addr[ch] = off;
+    dma1.count[ch] = (uint16)(dma1.count[ch] - len);
+}
+
+/* =========================================================================
+ * Intel 82077AA / NEC uPD765 Floppy Disk Controller (0x3F2, 0x3F4-0x3F5, 0x3F7)
+ * Backed by sim_disk on FD0 (1.44 MB / 720 KB), IRQ 6, DMA Channel 2.
+ * Reference: Intel 82077AA CHMOS Floppy Disk Controller Datasheet (290166-007).
  * ========================================================================= */
 static UNIT fd_units[1] = {
-    { UDATA (NULL, UNIT_FIX + UNIT_ATTABLE + UNIT_DISABLE + UNIT_ROABLE, 0) }
+    { UDATA (NULL, UNIT_ATTABLE + UNIT_DISABLE + UNIT_ROABLE, 0) }
 };
+
+static struct {
+    uint8  dor;
+    uint8  ccr;
+    uint8  pcn;
+    uint8  st0;
+    uint8  cmd_buf[10];
+    uint32 cmd_pos;
+    uint32 cmd_len;
+    uint8  res_buf[8];
+    uint32 res_pos;
+    uint32 res_len;
+    t_bool irq_pend;
+} fdc;
+
+static t_stat fd_attach (UNIT *uptr, CONST char *cptr)
+{
+    FILE *tf = sim_fopen (cptr, "rb");
+    if (tf) {
+        uptr->capac = (t_addr)sim_fsize_ex (tf);
+        fclose (tf);
+    }
+    return sim_disk_attach (uptr, cptr, 512, 1, TRUE, 0, "FD", 0, 0);
+}
+
+static t_stat fd_detach (UNIT *uptr)
+{
+    return sim_disk_detach (uptr);
+}
+
+static t_stat fd_reset (DEVICE *dptr)
+{
+    (void)dptr;
+    memset (&fdc, 0, sizeof (fdc));
+    fdc.dor = 0x0Cu;            /* DMA/IRQ enabled, not in reset */
+    return SCPE_OK;
+}
+
+static uint32 fdc_cmd_expected_len (uint8 cmd)
+{
+    switch (cmd & 0x1Fu) {
+    case 0x03u: return 3u;      /* SPECIFY */
+    case 0x04u: return 2u;      /* SENSE DRIVE STATUS */
+    case 0x05u: return 9u;      /* WRITE DATA */
+    case 0x06u: return 9u;      /* READ DATA */
+    case 0x07u: return 2u;      /* RECALIBRATE */
+    case 0x08u: return 1u;      /* SENSE INTERRUPT STATUS */
+    case 0x0Au: return 2u;      /* READ ID */
+    case 0x0Du: return 6u;      /* FORMAT TRACK */
+    case 0x0Fu: return 3u;      /* SEEK */
+    case 0x10u: return 1u;      /* VERSION */
+    case 0x13u: return 4u;      /* CONFIGURE */
+    default:    return 1u;
+    }
+}
+
+static void fdc_raise_irq (void)
+{
+    fdc.irq_pend = TRUE;
+    if (fdc.dor & 0x08u)
+        x86_pic_set_irq (6u, TRUE);
+}
+
+static void fdc_exec_cmd (void)
+{
+    uint8 cmd = fdc.cmd_buf[0] & 0x1Fu;
+    UNIT *u = &fd_units[0];
+    uint32 spt = (u->capac == 737280u) ? 9u : 18u;
+
+    fdc.res_pos = 0;
+    fdc.res_len = 0;
+
+    switch (cmd) {
+    case 0x03u:                 /* SPECIFY */
+    case 0x13u:                 /* CONFIGURE */
+        break;
+
+    case 0x04u: {               /* SENSE DRIVE STATUS */
+        uint8 hd = (fdc.cmd_buf[1] >> 2) & 1u;
+        uint8 st3 = (uint8)(0x28u | (hd << 2) | ((fdc.pcn == 0) ? 0x10u : 0x00u));
+        if (u->flags & UNIT_RO)
+            st3 |= 0x40u;
+        fdc.res_buf[0] = st3;
+        fdc.res_len = 1;
+        break;
+    }
+
+    case 0x07u:                 /* RECALIBRATE */
+        fdc.pcn = 0;
+        fdc.st0 = (uint8)(0x20u | (fdc.cmd_buf[1] & 3u));
+        fdc_raise_irq ();
+        break;
+
+    case 0x08u:                 /* SENSE INTERRUPT STATUS */
+        if (fdc.irq_pend) {
+            fdc.res_buf[0] = fdc.st0;
+            fdc.res_buf[1] = fdc.pcn;
+            fdc.res_len = 2;
+            fdc.irq_pend = FALSE;
+            x86_pic_set_irq (6u, FALSE);
+        } else {
+            fdc.res_buf[0] = 0x80u; /* invalid command (no pending IRQ) */
+            fdc.res_len = 1;
+        }
+        break;
+
+    case 0x0Fu:                 /* SEEK */
+        fdc.pcn = fdc.cmd_buf[2];
+        fdc.st0 = (uint8)(0x20u | (fdc.cmd_buf[1] & 7u));
+        fdc_raise_irq ();
+        break;
+
+    case 0x10u:                 /* VERSION (82077AA) */
+        fdc.res_buf[0] = 0x90u;
+        fdc.res_len = 1;
+        break;
+
+    case 0x0Au:                 /* READ ID */
+        fdc.res_buf[0] = (uint8)(fdc.cmd_buf[1] & 7u);
+        fdc.res_buf[1] = 0;
+        fdc.res_buf[2] = 0;
+        fdc.res_buf[3] = fdc.pcn;
+        fdc.res_buf[4] = (fdc.cmd_buf[1] >> 2) & 1u;
+        fdc.res_buf[5] = 1;
+        fdc.res_buf[6] = 2;
+        fdc.res_len = 7;
+        fdc_raise_irq ();
+        break;
+
+    case 0x06u:                 /* READ DATA */
+    case 0x05u: {               /* WRITE DATA */
+        uint8 drv = fdc.cmd_buf[1] & 3u;
+        uint8 c   = fdc.cmd_buf[2];
+        uint8 h   = fdc.cmd_buf[3];
+        uint8 r   = fdc.cmd_buf[4];
+        uint8 eot = fdc.cmd_buf[6];
+        uint32 dma_bytes = (uint32)dma1.count[2] + 1u;
+        uint32 nsecs = dma_bytes / 512u;
+        if (nsecs == 0)
+            nsecs = 1;
+        if (drv != 0 || !(u->flags & UNIT_ATT)) {
+            fdc.res_buf[0] = (uint8)(0x48u | (h << 2) | drv); /* abnormal + not ready */
+            fdc.res_buf[1] = 0x04u;
+            fdc.res_buf[2] = 0x00u;
+            fdc.res_buf[3] = c;
+            fdc.res_buf[4] = h;
+            fdc.res_buf[5] = r;
+            fdc.res_buf[6] = 2;
+            fdc.res_len = 7;
+            fdc_raise_irq ();
+            break;
+        }
+        uint8 sbuf[512];
+        for (uint32 i = 0; i < nsecs; i++) {
+            uint32 lba = ((uint32)c * 2u + h) * spt + (uint32)(r ? (r - 1u) : 0u);
+            uint32 done = 0;
+            if (cmd == 0x06u) {
+                memset (sbuf, 0, sizeof (sbuf));
+                sim_disk_rdsect (u, (t_lba)lba, sbuf, &done, 1);
+                dma1_xfer (2, sbuf, 512u, TRUE);
+            } else {
+                dma1_xfer (2, sbuf, 512u, FALSE);
+                sim_disk_wrsect (u, (t_lba)lba, sbuf, &done, 1);
+            }
+            if (r < eot && r < spt) {
+                r++;
+            } else {
+                r = 1;
+                if (h == 0) h = 1;
+                else { h = 0; c++; }
+            }
+        }
+        fdc.pcn = c;
+        fdc.res_buf[0] = (uint8)((h << 2) | drv);
+        fdc.res_buf[1] = 0;
+        fdc.res_buf[2] = 0;
+        fdc.res_buf[3] = c;
+        fdc.res_buf[4] = h;
+        fdc.res_buf[5] = r;
+        fdc.res_buf[6] = 2;
+        fdc.res_len = 7;
+        fdc_raise_irq ();
+        break;
+    }
+
+    case 0x0Du:                 /* FORMAT TRACK */
+        fdc.res_buf[0] = (uint8)(fdc.cmd_buf[1] & 7u);
+        fdc.res_buf[1] = 0;
+        fdc.res_buf[2] = 0;
+        fdc.res_buf[3] = fdc.pcn;
+        fdc.res_buf[4] = (fdc.cmd_buf[1] >> 2) & 1u;
+        fdc.res_buf[5] = 1;
+        fdc.res_buf[6] = 2;
+        fdc.res_len = 7;
+        fdc_raise_irq ();
+        break;
+
+    default:
+        fdc.res_buf[0] = 0x80u; /* invalid command */
+        fdc.res_len = 1;
+        break;
+    }
+}
+
+static uint8 fdc_rd (uint16 port)
+{
+    switch (port) {
+    case 0x3F2u:
+        return fdc.dor;
+    case 0x3F4u: {              /* Main Status Register (MSR) */
+        uint8 msr = 0x80u;      /* RQM=1 (ready for CPU transfer) */
+        if (fdc.res_pos < fdc.res_len)
+            msr |= 0x50u;       /* DIO=1 (FDC->CPU) | CB=1 */
+        else if (fdc.cmd_pos > 0)
+            msr |= 0x10u;       /* CB=1 */
+        return msr;
+    }
+    case 0x3F5u:                /* Data FIFO */
+        if (fdc.res_pos < fdc.res_len) {
+            uint8 v = fdc.res_buf[fdc.res_pos++];
+            if (fdc.res_pos >= fdc.res_len) {
+                fdc.res_pos = 0;
+                fdc.res_len = 0;
+                x86_pic_set_irq (6u, FALSE);
+            }
+            return v;
+        }
+        return 0x00u;
+    case 0x3F7u:                /* Digital Input Register (DIR) */
+        return (fd_units[0].flags & UNIT_ATT) ? 0x00u : 0x80u;
+    default:
+        return 0xFFu;
+    }
+}
+
+static void fdc_wr (uint16 port, uint8 val)
+{
+    switch (port) {
+    case 0x3F2u: {              /* Digital Output Register (DOR) */
+        t_bool was_reset = (fdc.dor & 0x04u) == 0;
+        fdc.dor = val;
+        if (!(val & 0x04u)) {
+            fdc.cmd_pos = 0;
+            fdc.cmd_len = 0;
+            fdc.res_pos = 0;
+            fdc.res_len = 0;
+            fdc.pcn = 0;
+        } else if (was_reset) {
+            fdc.st0 = 0xC0u;    /* reset polling status */
+            fdc_raise_irq ();
+        }
+        break;
+    }
+    case 0x3F5u:                /* Data FIFO */
+        if (fdc.cmd_pos == 0)
+            fdc.cmd_len = fdc_cmd_expected_len (val);
+        if (fdc.cmd_pos < sizeof (fdc.cmd_buf))
+            fdc.cmd_buf[fdc.cmd_pos++] = val;
+        if (fdc.cmd_pos >= fdc.cmd_len) {
+            fdc.cmd_pos = 0;
+            fdc.cmd_len = 0;
+            fdc_exec_cmd ();
+        }
+        break;
+    case 0x3F7u:                /* Configuration Control Register (CCR) */
+        fdc.ccr = val & 0x03u;
+        break;
+    default:
+        break;
+    }
+}
 
 DEVICE fd_dev = {
     "FD", fd_units, NULL, NULL,
     1, 16, 32, 1, 16, 8,
-    NULL, NULL, NULL,
-    NULL, NULL, NULL,
+    NULL, NULL, &fd_reset,
+    NULL, &fd_attach, &fd_detach,
     NULL, DEV_DISK
 };
 
@@ -1085,6 +1480,9 @@ DEVICE tti_dev = {
 
 static MTAB vga_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, "TEXT", NULL, NULL, &x86_vga_show_text, NULL, "Display 80x25 VGA text buffer" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, "TYPE", "TYPE", &x86_vga_set_type, NULL, NULL, "Inject ASCII keystrokes into i8042" },
+    { MTAB_XTD | MTAB_VDV, 1, NULL, "WINDOW", &x86_vga_set_window, NULL, NULL, "Open SDL2 VGA display window" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NOWINDOW", &x86_vga_set_window, NULL, NULL, "Close SDL2 VGA display window" },
     { 0 }
 };
 
@@ -1372,6 +1770,12 @@ uint8 x86_io_rd8 (uint16 port)
         if (x86_periphs[i]->io_rd && x86_periphs[i]->io_rd (port, 1, &v))
             return (uint8)v;
     }
+    if (port <= 0x0Fu)
+        return dma1_rd (port);
+    if (port == 0x81u) return dma1.page[2];
+    if (port == 0x82u) return dma1.page[3];
+    if (port == 0x83u) return dma1.page[1];
+    if (port == 0x87u) return dma1.page[0];
     if (port == 0x20 || port == 0x21)
         return pic_rd (0, port - 0x20);
     if (port == 0xA0 || port == 0xA1)
@@ -1392,22 +1796,29 @@ uint8 x86_io_rd8 (uint16 port)
     }
     if (port == 0x92)
         return x86_sys.a20_enabled ? 0x02u : 0x00u;
-    if (port >= 0x1F0 && port <= 0x1F7) {
-        switch (port) {
-        case 0x1F0: return (uint8)(ide_data_rd16 () & 0xFFu);
-        case 0x1F1: return ide0.error;
-        case 0x1F2: return ide0.sec_cnt;
-        case 0x1F3: return ide0.sec_num;
-        case 0x1F4: return ide0.cyl_lo;
-        case 0x1F5: return ide0.cyl_hi;
-        case 0x1F6: return ide0.drive_head;
-        case 0x1F7:
-            x86_pic_set_irq (14, FALSE);
-            return ide0.status;
+    if ((port >= 0x1F0 && port <= 0x1F7) || (port >= 0x170 && port <= 0x177)) {
+        int ch = (port >= 0x1F0) ? 0 : 1;
+        uint16 off = (uint16)(port & 7u);
+        X86_IDE *ide = &ide_ch[ch];
+        switch (off) {
+        case 0: return (uint8)(ide_data_rd16 (ch) & 0xFFu);
+        case 1: return ide->error;
+        case 2: return ide->sec_cnt;
+        case 3: return ide->sec_num;
+        case 4: return ide->cyl_lo;
+        case 5: return ide->cyl_hi;
+        case 6: return ide->drive_head;
+        case 7:
+            x86_pic_set_irq (ide_irq_num (ch), FALSE);
+            return ide->status;
         }
     }
     if (port == 0x3F6)
-        return ide0.status;
+        return ide_ch[0].status;
+    if (port == 0x376)
+        return ide_ch[1].status;
+    if (port == 0x3F2 || port == 0x3F4 || port == 0x3F5 || port == 0x3F7)
+        return fdc_rd (port);
     if (port == 0x3D4)
         return vga_crtc_idx;
     if (port == 0x3D5)
@@ -1427,8 +1838,15 @@ uint8 x86_io_rd8 (uint16 port)
 
 uint16 x86_io_rd16 (uint16 port)
 {
+    for (int i = 0; i < x86_periph_count; i++) {
+        uint32 v = 0;
+        if (x86_periphs[i]->io_rd && x86_periphs[i]->io_rd (port, 2, &v))
+            return (uint16)v;
+    }
     if (port == 0x1F0)
-        return ide_data_rd16 ();
+        return ide_data_rd16 (0);
+    if (port == 0x170)
+        return ide_data_rd16 (1);
     return (uint16)x86_io_rd8 (port) | ((uint16)x86_io_rd8 ((uint16)(port + 1)) << 8);
 }
 
@@ -1509,6 +1927,14 @@ void x86_io_wr8 (uint16 port, uint8 val)
         if (x86_periphs[i]->io_wr && x86_periphs[i]->io_wr (port, val, 1))
             return;
     }
+    if (port <= 0x0Fu) {
+        dma1_wr (port, val);
+        return;
+    }
+    if (port == 0x81u) { dma1.page[2] = val; return; }
+    if (port == 0x82u) { dma1.page[3] = val; return; }
+    if (port == 0x83u) { dma1.page[1] = val; return; }
+    if (port == 0x87u) { dma1.page[0] = val; return; }
     if (port == 0x20 || port == 0x21) {
         pic_wr (0, port - 0x20, val);
         return;
@@ -1537,25 +1963,31 @@ void x86_io_wr8 (uint16 port, uint8 val)
         x86_sys.a20_enabled = (val & 0x02u) != 0;
         return;
     }
-    if (port >= 0x1F0 && port <= 0x1F7) {
-        switch (port) {
-        case 0x1F0: ide_data_wr16 (val); break;
-        case 0x1F1: ide0.features = val; break;
-        case 0x1F2: ide0.sec_cnt = val; break;
-        case 0x1F3: ide0.sec_num = val; break;
-        case 0x1F4: ide0.cyl_lo = val; break;
-        case 0x1F5: ide0.cyl_hi = val; break;
-        case 0x1F6:
-            ide0.drive_head = val;
-            break;
-        case 0x1F7: ide_cmd (val); break;
+    if ((port >= 0x1F0 && port <= 0x1F7) || (port >= 0x170 && port <= 0x177)) {
+        int ch = (port >= 0x1F0) ? 0 : 1;
+        uint16 off = (uint16)(port & 7u);
+        X86_IDE *ide = &ide_ch[ch];
+        switch (off) {
+        case 0: ide_data_wr16 (ch, val); break;
+        case 1: ide->features = val; break;
+        case 2: ide->sec_cnt = val; break;
+        case 3: ide->sec_num = val; break;
+        case 4: ide->cyl_lo = val; break;
+        case 5: ide->cyl_hi = val; break;
+        case 6: ide->drive_head = val; break;
+        case 7: ide_cmd (ch, val); break;
         }
         return;
     }
-    if (port == 0x3F6) {
-        if ((val & 0x04u) && !(ide0.ctrl & 0x04u))
-            ide_reset (&ide_dev);
-        ide0.ctrl = val;
+    if (port == 0x3F6 || port == 0x376) {
+        int ch = (port == 0x3F6) ? 0 : 1;
+        if ((val & 0x04u) && !(ide_ch[ch].ctrl & 0x04u))
+            ide_reset_ch (ch);
+        ide_ch[ch].ctrl = val;
+        return;
+    }
+    if (port == 0x3F2 || port == 0x3F5 || port == 0x3F7) {
+        fdc_wr (port, val);
         return;
     }
     if (port == 0x3D4) {
@@ -1583,8 +2015,16 @@ void x86_io_wr8 (uint16 port, uint8 val)
 
 void x86_io_wr16 (uint16 port, uint16 val)
 {
+    for (int i = 0; i < x86_periph_count; i++) {
+        if (x86_periphs[i]->io_wr && x86_periphs[i]->io_wr (port, val, 2))
+            return;
+    }
     if (port == 0x1F0) {
-        ide_data_wr16 (val);
+        ide_data_wr16 (0, val);
+        return;
+    }
+    if (port == 0x170) {
+        ide_data_wr16 (1, val);
         return;
     }
     x86_io_wr8 (port, (uint8)(val & 0xFFu));
@@ -1681,6 +2121,8 @@ void x86_chipset_reset (void)
     pic_reset ();
     pit_reset ();
     cmos_reset ();
+    dma1_reset ();
+    fd_reset (&fd_dev);
     ide_reset (&ide_dev);
     memset (lapic_svr, 0, sizeof (lapic_svr));
     memset (lapic_icr_lo, 0, sizeof (lapic_icr_lo));
@@ -1705,6 +2147,12 @@ void x86_chipset_reset (void)
 void x86_chipset_tick (void)
 {
     static uint32 div = 0;
+    static uint32 kdiv = 0;
+    if (++kdiv >= 4000u) {
+        kdiv = 0;
+        x86_vga_poll ();
+        x86_ne2000_poll ();
+    }
     if (++div >= 50000u) {
         div = 0;
         x86_pic_set_irq (0, TRUE);  /* PIT IRQ 0 heartbeat (~18.2 Hz target) */

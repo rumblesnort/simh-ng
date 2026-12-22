@@ -242,9 +242,14 @@ extern void   x86_ap_startup (uint32 apic_id, uint8 sipi_vec);
 extern void   x86_ap_init (uint32 apic_id);
 
 extern void   x86_ne2000_register (void);
+extern void   x86_ne2000_poll (void);
 extern void   x86_vga_kbd_register (void);
 extern void   x86_kbd_enqueue (uint8 scancode, t_bool aux);
+extern void   x86_kbd_inject_ascii (uint8 ch);
+extern void   x86_vga_poll (void);
 extern t_stat x86_vga_show_text (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+extern t_stat x86_vga_set_type (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+extern t_stat x86_vga_set_window (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
 /* SIMH devices */
 extern DEVICE cpu_dev;

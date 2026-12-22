@@ -35,7 +35,8 @@ static struct {
 /* =========================================================================
  * i8042 PS/2 Keyboard & Mouse Controller (0x60 / 0x64)
  * ========================================================================= */
-#define KBD_QSIZE           32
+#define KBD_QSIZE           256
+#define KBD_PACE_QSIZE      512
 
 static struct {
     uint8  cmd_byte;
@@ -44,7 +45,18 @@ static struct {
     uint8  q[KBD_QSIZE];
     uint32 q_head, q_tail;
     t_bool aux_data;
+    uint8  pace_q[KBD_PACE_QSIZE];
+    uint32 pace_head, pace_tail;
 } kbd;
+
+static void kbd_pace_push (uint8 sc)
+{
+    uint32 next = (kbd.pace_head + 1u) % KBD_PACE_QSIZE;
+    if (next != kbd.pace_tail) {
+        kbd.pace_q[kbd.pace_head] = sc;
+        kbd.pace_head = next;
+    }
+}
 
 static void kbd_q_push (uint8 b, t_bool aux)
 {
@@ -243,6 +255,231 @@ void x86_kbd_enqueue (uint8 scancode, t_bool aux)
     kbd_q_push (scancode, aux);
 }
 
+/* IBM PC Set-1 XT scancode lookup for ASCII 0x20..0x7E (bit 7 = needs Shift) */
+static uint8 ascii_to_xt (uint8 ch)
+{
+    static const uint8 map[95] = {
+        /* 20..2F: sp ! " # $ % & ' ( ) * + , - . / */
+        0x39, 0x82, 0xA8, 0x84, 0x85, 0x86, 0x88, 0x28,
+        0x8A, 0x8B, 0x89, 0x8D, 0x33, 0x0C, 0x34, 0x35,
+        /* 30..3F: 0..9 : ; < = > ? */
+        0x0B, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        0x09, 0x0A, 0xA7, 0x27, 0xB3, 0x0D, 0xB4, 0xB5,
+        /* 40..4F: @ A..O */
+        0x83, 0x9E, 0xB0, 0xAE, 0xA0, 0x92, 0xA1, 0xA2,
+        0xA3, 0x97, 0xA4, 0xA5, 0xA6, 0xB2, 0xB1, 0x98,
+        /* 50..5F: P..Z [ \ ] ^ _ */
+        0x99, 0x90, 0x93, 0x9F, 0x94, 0x96, 0xAF, 0x91,
+        0xAD, 0x95, 0xAC, 0x1A, 0x2B, 0x1B, 0x87, 0x8C,
+        /* 60..6F: ` a..o */
+        0x29, 0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22,
+        0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18,
+        /* 70..7E: p..z { | } ~ */
+        0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11,
+        0x2D, 0x15, 0x2C, 0x9A, 0xAB, 0x9B, 0xA9
+    };
+    if (ch == '\r' || ch == '\n') return 0x1Cu;
+    if (ch == '\b' || ch == 0x7Fu) return 0x0Eu;
+    if (ch == '\t') return 0x0Fu;
+    if (ch == 0x1Bu) return 0x01u;
+    if (ch >= 0x20u && ch <= 0x7Eu)
+        return map[ch - 0x20u];
+    return 0;
+}
+
+void x86_kbd_inject_ascii (uint8 ch)
+{
+    uint8 code = ascii_to_xt (ch);
+    if (code == 0)
+        return;
+    t_bool shift = (code & 0x80u) != 0;
+    uint8 sc = code & 0x7Fu;
+    if (shift) kbd_pace_push (0x2Au);       /* Left Shift make */
+    kbd_pace_push (sc);                     /* Key make */
+    kbd_pace_push ((uint8)(sc | 0x80u));    /* Key break */
+    if (shift) kbd_pace_push (0xAAu);       /* Left Shift break */
+}
+
+/* SET VGA TYPE=<text> : inject keystrokes (supports \n / \r escapes) */
+t_stat x86_vga_set_type (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr;
+    (void)val;
+    (void)desc;
+    if (!cptr)
+        return SCPE_ARG;
+    for (const char *p = cptr; *p; p++) {
+        if (*p == '\\' && (p[1] == 'n' || p[1] == 'N' || p[1] == 'r' || p[1] == 'R')) {
+            x86_kbd_inject_ascii ('\r');
+            p++;
+        } else if (*p == '\\' && (p[1] == 's' || p[1] == 'S')) {
+            x86_kbd_inject_ascii (' ');
+            p++;
+        } else if (*p == '\\' && p[1] == '\\') {
+            x86_kbd_inject_ascii ('\\');
+            p++;
+        } else {
+            x86_kbd_inject_ascii ((uint8)*p);
+        }
+    }
+    return SCPE_OK;
+}
+
+#if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
+/* Optional SDL window framebuffer (640x400 text & mode 13h) when linked with libSDL */
+static t_bool vga_vid_open = FALSE;
+static uint32 vga_fb[640u * 400u];
+
+/* Clean-room 5x7 uppercase/ASCII bitmap glyphs rendered into 8x16 cells */
+static const uint32 vga_pal16[16] = {
+    0xFF000000u, 0xFF0000AAu, 0xFF00AA00u, 0xFF00AAAAu,
+    0xFFAA0000u, 0xFFAA00AAu, 0xFFAA5500u, 0xFFAAAAAAu,
+    0xFF555555u, 0xFF5555FFu, 0xFF55FF55u, 0xFF55FFFFu,
+    0xFFFF5555u, 0xFFFF55FFu, 0xFFFFFF55u, 0xFFFFFFFFu
+};
+
+static uint8 vga_sim_key_to_xt (uint32 k)
+{
+    if (k >= SIM_KEY_A && k <= SIM_KEY_Z) {
+        static const uint8 az[26] = {
+            0x1E,0x30,0x2E,0x20,0x12,0x21,0x22,0x23,0x17,0x24,0x25,0x26,0x32,
+            0x31,0x18,0x19,0x10,0x13,0x1F,0x14,0x16,0x2F,0x11,0x2D,0x15,0x2C
+        };
+        return az[k - SIM_KEY_A];
+    }
+    if (k >= SIM_KEY_0 && k <= SIM_KEY_9)
+        return (k == SIM_KEY_0) ? 0x0Bu : (uint8)(0x02u + (k - SIM_KEY_1));
+    switch (k) {
+    case SIM_KEY_ENTER:      return 0x1Cu;
+    case SIM_KEY_ESC:        return 0x01u;
+    case SIM_KEY_BACKSPACE:  return 0x0Eu;
+    case SIM_KEY_TAB:        return 0x0Fu;
+    case SIM_KEY_SPACE:      return 0x39u;
+    case SIM_KEY_MINUS:      return 0x0Cu;
+    case SIM_KEY_EQUALS:     return 0x0Du;
+    case SIM_KEY_LEFT_BRACKET:  return 0x1Au;
+    case SIM_KEY_RIGHT_BRACKET: return 0x1Bu;
+    case SIM_KEY_BACKSLASH:  return 0x2Bu;
+    case SIM_KEY_SEMICOLON:  return 0x27u;
+    case SIM_KEY_SINGLE_QUOTE: return 0x28u;
+    case SIM_KEY_BACKQUOTE:  return 0x29u;
+    case SIM_KEY_COMMA:      return 0x33u;
+    case SIM_KEY_PERIOD:     return 0x34u;
+    case SIM_KEY_SLASH:      return 0x35u;
+    case SIM_KEY_SHIFT_L:    return 0x2Au;
+    case SIM_KEY_SHIFT_R:    return 0x36u;
+    case SIM_KEY_CTRL_L:     return 0x1Du;
+    case SIM_KEY_ALT_L:      return 0x38u;
+    default:                 return 0;
+    }
+}
+
+t_stat x86_vga_open_window (DEVICE *dptr)
+{
+    if (vga_vid_open)
+        return SCPE_OK;
+    t_stat r = vid_open (dptr, "SIMH-NG Dual Pentium Pro 200 VGA", 640, 400, 0);
+    if (r == SCPE_OK)
+        vga_vid_open = TRUE;
+    return r;
+}
+
+void x86_vga_refresh (void)
+{
+    if (!vga_vid_open)
+        return;
+    /* Poll SDL keyboard events and forward to i8042 */
+    SIM_KEY_EVENT kev;
+    while (vid_poll_kb (&kev) == SCPE_OK) {
+        uint8 sc = vga_sim_key_to_xt (kev.key);
+        if (sc) {
+            if (kev.state == SIM_KEYPRESS_UP)
+                sc |= 0x80u;
+            kbd_pace_push (sc);
+        }
+    }
+    if ((vga.gc[6] & 0x01u) == 0) {
+        /* 80x25 VGA text mode (0xB8000): render using BIOS CGA 8x8 font at 0xFFA6E */
+        const uint8 *txt = vga.vram + 0x18000u;
+        for (uint32 row = 0; row < 25; row++) {
+            for (uint32 col = 0; col < 80; col++) {
+                uint8 ch = txt[(row * 80u + col) * 2u];
+                uint8 attr = txt[(row * 80u + col) * 2u + 1u];
+                uint32 fg = vga_pal16[attr & 0x0Fu];
+                uint32 bg = vga_pal16[(attr >> 4) & 0x0Fu];
+                uint32 font_pa = 0xFFA6Eu + (uint32)(ch & 0x7Fu) * 8u;
+                for (uint32 gy = 0; gy < 8; gy++) {
+                    uint8 bits = x86_phys_rd8 (font_pa + gy);
+                    uint32 *p0 = &vga_fb[(row * 16u + gy * 2u) * 640u + col * 8u];
+                    uint32 *p1 = p0 + 640u;
+                    for (uint32 gx = 0; gx < 8; gx++) {
+                        uint32 pix = (bits & (0x80u >> gx)) ? fg : bg;
+                        p0[gx] = p1[gx] = pix;
+                    }
+                }
+            }
+        }
+    } else {
+        /* Mode 13h (320x200 256-color) scaled 2x to 640x400 */
+        for (uint32 y = 0; y < 200; y++) {
+            for (uint32 x = 0; x < 320; x++) {
+                uint8 idx = vga.vram[y * 320u + x];
+                uint32 r = (uint32)(vga.dac[idx * 3u + 0] << 2);
+                uint32 g = (uint32)(vga.dac[idx * 3u + 1] << 2);
+                uint32 b = (uint32)(vga.dac[idx * 3u + 2] << 2);
+                uint32 argb = 0xFF000000u | (r << 16) | (g << 8) | b;
+                uint32 *p0 = &vga_fb[(y * 2u) * 640u + (x * 2u)];
+                uint32 *p1 = p0 + 640u;
+                p0[0] = p0[1] = p1[0] = p1[1] = argb;
+            }
+        }
+    }
+    vid_draw (0, 0, 640, 400, vga_fb);
+    vid_refresh ();
+}
+
+t_stat x86_vga_set_window (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr;
+    (void)cptr;
+    (void)desc;
+    if (val)
+        return x86_vga_open_window (&vga_dev);
+    if (vga_vid_open) {
+        vid_close ();
+        vga_vid_open = FALSE;
+    }
+    return SCPE_OK;
+}
+#else
+t_stat x86_vga_set_window (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr;
+    (void)val;
+    (void)cptr;
+    (void)desc;
+    return SCPE_NOFNC;
+}
+#endif
+
+/* Periodic poll: console stdin + paced XT scancodes -> i8042 IRQ 1 + SDL refresh */
+void x86_vga_poll (void)
+{
+    int32 c = sim_poll_kbd ();
+    if (c >= SCPE_KFLAG) {
+        uint8 ch = (uint8)(c & 0x7Fu);
+        x86_kbd_inject_ascii (ch);
+    }
+    if (!kbd_q_has () && kbd.pace_head != kbd.pace_tail) {
+        uint8 sc = kbd.pace_q[kbd.pace_tail];
+        kbd.pace_tail = (kbd.pace_tail + 1u) % KBD_PACE_QSIZE;
+        kbd_q_push (sc, FALSE);
+    }
+#if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
+    x86_vga_refresh ();
+#endif
+}
+
 /* Render current 80x25 VGA text buffer (offset 0x18000 in VRAM = 0xB8000) to stream */
 t_stat x86_vga_show_text (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
@@ -267,40 +504,3 @@ t_stat x86_vga_show_text (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
     }
     return SCPE_OK;
 }
-
-#if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
-/* Optional SDL window framebuffer (640x400 / 320x200 mode 13h) when linked with libSDL */
-static t_bool vga_vid_open = FALSE;
-static uint32 vga_fb[640u * 400u];
-
-t_stat x86_vga_open_window (DEVICE *dptr)
-{
-    if (vga_vid_open)
-        return SCPE_OK;
-    t_stat r = vid_open (dptr, "SIMH-NG Dual Pentium Pro 200 VGA", 640, 400, 0);
-    if (r == SCPE_OK)
-        vga_vid_open = TRUE;
-    return r;
-}
-
-void x86_vga_refresh (void)
-{
-    if (!vga_vid_open)
-        return;
-    /* Mode 13h (320x200 256-color) scaled 2x to 640x400 */
-    for (uint32 y = 0; y < 200; y++) {
-        for (uint32 x = 0; x < 320; x++) {
-            uint8 idx = vga.vram[y * 320u + x];
-            uint32 r = (uint32)(vga.dac[idx * 3u + 0] << 2);
-            uint32 g = (uint32)(vga.dac[idx * 3u + 1] << 2);
-            uint32 b = (uint32)(vga.dac[idx * 3u + 2] << 2);
-            uint32 argb = 0xFF000000u | (r << 16) | (g << 8) | b;
-            uint32 *p0 = &vga_fb[(y * 2u) * 640u + (x * 2u)];
-            uint32 *p1 = p0 + 640u;
-            p0[0] = p0[1] = p1[0] = p1[1] = argb;
-        }
-    }
-    vid_draw (0, 0, 640, 400, vga_fb);
-    vid_refresh ();
-}
-#endif
