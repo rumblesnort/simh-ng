@@ -1873,5 +1873,5 @@ t_bool cia_dma_wr (uint32 pci_addr, const uint8 *buf, uint32 len) { (void) pci_a
 uint32 pyxis_resolve_pci_irq (uint8 cfg3c, uint32 default_bit) { (void) cfg3c; return default_bit; }
 void pyxis_set_irq (uint32 irq, t_bool active) { (void) irq; (void) active; }
 void pyxis_set_pci_irq (uint8 cfg3c, uint32 default_bit, uint32 *asserted_bit, t_bool active) { (void) cfg3c; (void) default_bit; (void) asserted_bit; (void) active; }
-void alpha_pci_cfg_wr_bytes (uint8 *cfg, uint32 reg, uint32 val, uint32 lnt, uint32 ro_lo, uint32 ro_hi) { (void) cfg; (void) reg; (void) val; (void) lnt; (void) ro_lo; (void) ro_hi; }
+/* alpha_pci_cfg_wr_bytes() is provided by shared alpha_cia.c */
 void isa_set_irq_ext (uint32 irq, t_bool active) { (void) irq; (void) active; }

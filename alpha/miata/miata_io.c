@@ -30,6 +30,7 @@
 #include "alpha_sys_defs.h"
 #include "alpha_isp1020.h"
 #include "alpha_isa.h"
+#include "alpha_cia.h"
 #include "alpha_ev5_defs.h"
 #include "sim_timer.h"
 #include "sim_tmxr.h"
@@ -833,22 +834,7 @@ switch (lnt) {
  * p2p_cfg[0x0E], causing Linux to ignore PCI bus 1 (tlp0 + isp0). OSF/1 and BSD
  * walked the bridge via class code 0x060400 regardless, masking the bug.
  */
-void alpha_pci_cfg_wr_bytes (uint8 *cfg, uint32 reg, uint32 val, uint32 lnt,
-                             uint32 ro_lo, uint32 ro_hi)
-{
-uint32 nbytes = (lnt >= L_LONG) ? 4u : ((lnt >= L_WORD) ? 2u : 1u);
-uint32 i;
-
-for (i = 0; i < nbytes; i++) {
-    uint32 off = (reg + i) & 0xFFu;
-    uint8 b = (uint8) ((val >> (i * 8u)) & M8);
-    if (off < 0x04u) continue;                          /* Vendor/Device ID RO */
-    if (off >= 0x08u && off <= 0x0Bu) continue;         /* Rev/ProgIF/Class RO */
-    if (off == 0x0Eu) continue;                         /* Header Type RO */
-    if (ro_lo <= ro_hi && off >= ro_lo && off <= ro_hi) continue;
-    cfg[off] = b;
-    }
-}
+/* Shared PCI config byte-write helper lives in alpha_cia.c */
 
 void pci_cfg_wr (uint32 bus, uint32 slot, uint32 func, uint32 reg, uint32 val, uint32 lnt)
 {
@@ -1180,56 +1166,15 @@ for (w = 0; w < 4; w++) {
 return FALSE;
 }
 
-/* PERF [Little-Endian 64-bit: ARM64 + Linux x86_64]: Page-chunked 8 KB PCI/SG DMA
-   with direct memcpy in little-endian mode and byte-wise fallback otherwise;
-   DMA writes invalidate cached instruction pages and JIT blocks. */
+/* Page-chunked 8 KB PCI DMA read/write (shared alpha_cia.c) */
 t_bool cia_dma_rd (uint32 pci_addr, uint8 *buf, uint32 len)
 {
-uint32 pos = 0;
-while (pos < len) {
-    t_uint64 pa = 0;
-    uint32 page_rem = 0x2000u - ((pci_addr + pos) & 0x1FFFu);
-    uint32 chunk = ((len - pos) < page_rem) ? (len - pos) : page_rem;
-    if (!cia_dma_trans (pci_addr + pos, &pa) || !ADDR_IS_MEM (pa) ||
-        ((t_uint64) chunk > (MEMSIZE - pa)))
-        return FALSE;
-#if ALPHA_HOST_LITTLE_ENDIAN
-    memcpy (buf + pos, (const uint8 *) M + pa, chunk);
-#else
-    {
-        uint32 j;
-        for (j = 0; j < chunk; j++)
-            buf[pos + j] = (uint8) ReadPB (pa + j);
-    }
-#endif
-    pos += chunk;
-    }
-return TRUE;
+return alpha_dma_rd_pages (cia_dma_trans, pci_addr, buf, len, NULL, 0);
 }
 
 t_bool cia_dma_wr (uint32 pci_addr, const uint8 *buf, uint32 len)
 {
-uint32 pos = 0;
-while (pos < len) {
-    t_uint64 pa = 0;
-    uint32 page_rem = 0x2000u - ((pci_addr + pos) & 0x1FFFu);
-    uint32 chunk = ((len - pos) < page_rem) ? (len - pos) : page_rem;
-    if (!cia_dma_trans (pci_addr + pos, &pa) || !ADDR_IS_MEM (pa) ||
-        ((t_uint64) chunk > (MEMSIZE - pa)))
-        return FALSE;
-#if ALPHA_HOST_LITTLE_ENDIAN
-    memcpy ((uint8 *) M + pa, buf + pos, chunk);
-#else
-    {
-        uint32 j;
-        for (j = 0; j < chunk; j++)
-            WritePB (pa + j, buf[pos + j]);
-    }
-#endif
-    alpha_ifetch_invalidate_phys (pa, chunk);
-    pos += chunk;
-    }
-return TRUE;
+return alpha_dma_wr_pages (cia_dma_trans, pci_addr, buf, len, NULL, 0);
 }
 
 /* Decode Alpha Sparse Length Code (<4:3>) to SIMH L_BYTE/L_WORD/L_LONG */

@@ -8,6 +8,7 @@
 #include "alpha_sys_defs.h"
 #include "alpha_isp1020.h"
 #include "alpha_isa.h"
+#include "alpha_cia.h"
 #include "sim_disk.h"
 #include <ctype.h>
 #include <time.h>
@@ -43,15 +44,7 @@ extern void   fdc_io_wr (uint32 port, uint32 val, uint32 lnt, t_bool *hit);
 extern uint32 dma8237_io_rd (uint32 port, uint32 lnt, t_bool *hit);
 extern void   dma8237_io_wr (uint32 port, uint32 val, uint32 lnt, t_bool *hit);
 
-void alpha_pci_cfg_wr_bytes (uint8 *cfg, uint32 reg, uint32 val, uint32 lnt, uint32 ro_lo, uint32 ro_hi)
-{
-uint32 i, n = (lnt == L_BYTE) ? 1u : ((lnt == L_WORD) ? 2u : 4u);
-for (i = 0; i < n; i++) {
-    uint32 r = (reg + i) & 0xFFu;
-    if (r >= 0x04u && (r < ro_lo || r > ro_hi))
-        cfg[r] = (uint8) ((val >> (i * 8u)) & 0xFFu);
-    }
-}
+/* Shared PCI config byte-write helper lives in alpha_cia.c */
 
 /* ======================================================================
    1. CIA & Alcor GRU State, CPU Models & Interrupt Controller
@@ -143,95 +136,20 @@ else {
     }
 }
 
-/* CIA DMA Translation (4 windows; matches DEC 21171 CIA / miata_io.c) */
+/* CIA DMA Translation & Page-Chunked DMA (shared alpha_cia.c) */
 t_bool cia_dma_trans (uint32 pci_addr, t_uint64 *phys_addr)
 {
-uint32 w;
-for (w = 0; w < 4u; w++) {
-    uint32 wsba = cia_w_base[w];
-    uint32 wmask = (cia_w_mask[w] & 0xFFF00000u) | 0xFFFFFu;
-    uint32 tba = cia_t_base[w];
-    if (!(wsba & 1u)) continue;
-    if ((pci_addr & ~wmask) == (wsba & ~wmask & 0xFFF00000u)) {
-        if (wsba & 2u) {
-            /* Scatter-Gather translation: T_BASE<31:8> << 2 = PA<33:10> of 1KB-aligned SG PTE table */
-            t_uint64 sg_base = ((t_uint64) (tba & 0xFFFFFF00u)) << 2;
-            uint32 vpn = (pci_addr & wmask) >> 13;
-            t_uint64 pte_pa = (sg_base + (((t_uint64) vpn) << 3)) & PA_MASK;
-            if (ADDR_IS_MEM (pte_pa)) {
-                t_uint64 pte = M[pte_pa >> 3];
-                if (pte & 1ULL) {
-                    *phys_addr = (((pte >> 1) & 0x7FFFFFFFULL) << 13) | (pci_addr & 0x1FFFULL);
-                    return TRUE;
-                    }
-                }
-            return FALSE;
-            }
-        /* Direct-mapped DMA window: T_BASE<31:2> << 18 supplies PA<39:20> */
-        *phys_addr = ((((t_uint64) (tba & 0xFFFFFFFCu)) << 18) | ((t_uint64) (pci_addr & wmask))) & PA_MASK;
-        return TRUE;
-        }
-    }
-if (ADDR_IS_MEM ((t_uint64) pci_addr)) {
-    *phys_addr = (t_uint64) pci_addr;
-    return TRUE;
-    }
-return FALSE;
+return alpha_cia_dma_trans (cia_w_base, cia_w_mask, cia_t_base, pci_addr, phys_addr);
 }
 
-/* PERF [Little-Endian 64-bit: ARM64 + Linux x86_64]: Page-chunked 8 KB PCI/SG DMA
-   with direct memcpy in little-endian mode and byte-wise fallback otherwise. */
 t_bool cia_dma_rd (uint32 pci_addr, uint8 *buf, uint32 len)
 {
-uint32 pos = 0;
-while (pos < len) {
-    t_uint64 pa = 0;
-    uint32 page_rem = 0x2000u - ((pci_addr + pos) & 0x1FFFu);
-    uint32 chunk = ((len - pos) < page_rem) ? (len - pos) : page_rem;
-    if (!cia_dma_trans (pci_addr + pos, &pa) || !ADDR_IS_MEM (pa) ||
-        ((t_uint64) chunk > (MEMSIZE - pa))) {
-        sim_debug (CIA_DBG_DMA, &cia_dev, "dma_rd FAIL pci=0x%08X len=%u\n", pci_addr + pos, len);
-        return FALSE;
-        }
-#if ALPHA_HOST_LITTLE_ENDIAN
-    memcpy (buf + pos, (const uint8 *) M + pa, chunk);
-#else
-    {
-        uint32 j;
-        for (j = 0; j < chunk; j++)
-            buf[pos + j] = (uint8) ReadPB (pa + j);
-    }
-#endif
-    pos += chunk;
-    }
-return TRUE;
+return alpha_dma_rd_pages (cia_dma_trans, pci_addr, buf, len, &cia_dev, CIA_DBG_DMA);
 }
 
 t_bool cia_dma_wr (uint32 pci_addr, const uint8 *buf, uint32 len)
 {
-uint32 pos = 0;
-while (pos < len) {
-    t_uint64 pa = 0;
-    uint32 page_rem = 0x2000u - ((pci_addr + pos) & 0x1FFFu);
-    uint32 chunk = ((len - pos) < page_rem) ? (len - pos) : page_rem;
-    if (!cia_dma_trans (pci_addr + pos, &pa) || !ADDR_IS_MEM (pa) ||
-        ((t_uint64) chunk > (MEMSIZE - pa))) {
-        sim_debug (CIA_DBG_DMA, &cia_dev, "dma_wr FAIL pci=0x%08X len=%u\n", pci_addr + pos, len);
-        return FALSE;
-        }
-#if ALPHA_HOST_LITTLE_ENDIAN
-    memcpy ((uint8 *) M + pa, buf + pos, chunk);
-#else
-    {
-        uint32 j;
-        for (j = 0; j < chunk; j++)
-            WritePB (pa + j, buf[pos + j]);
-    }
-#endif
-    alpha_ifetch_invalidate_phys (pa, (t_uint64) chunk);
-    pos += chunk;
-    }
-return TRUE;
+return alpha_dma_wr_pages (cia_dma_trans, pci_addr, buf, len, &cia_dev, CIA_DBG_DMA);
 }
 
 /* ======================================================================
