@@ -89,8 +89,28 @@ REG cpu_reg[] = {
     { NULL }
 };
 
+static t_stat cpu_show_jit(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr;
+    (void)val;
+    (void)desc;
+#if SPARC_HAS_ARM64_JIT
+    {
+        t_uint64 compiled, execs, insns, invals;
+        sparc_jit_stats(&compiled, &execs, &insns, &invals);
+        fprintf(st, "jit=on (compiled=%llu, exec=%llu, insns=%llu, invals=%llu)",
+                (unsigned long long)compiled, (unsigned long long)execs,
+                (unsigned long long)insns, (unsigned long long)invals);
+    }
+#else
+    fprintf(st, "jit=off");
+#endif
+    return SCPE_OK;
+}
+
 MTAB cpu_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, SPARC_MACH_CPU_DESC, NULL, NULL, NULL, NULL, "Display CPU configuration" },
+    { MTAB_XTD | MTAB_VDV, 0, "JIT", NULL, NULL, &cpu_show_jit, NULL, "Display ARM64 JIT statistics" },
     { MTAB_XTD | MTAB_VDV, 64u * 1024u * 1024u,  NULL, "64M",  &cpu_set_size },
     { MTAB_XTD | MTAB_VDV, 128u * 1024u * 1024u, NULL, "128M", &cpu_set_size },
     { MTAB_XTD | MTAB_VDV, 256u * 1024u * 1024u, NULL, "256M", &cpu_set_size },

@@ -11,7 +11,7 @@ This document catalogs every CPU, MMU, TLB, I/O, and architecture-aware optimiza
 | `SPARC_HOST_LITTLE_ENDIAN` | Little-endian host RAM layout | `1` | `1` | `1` | `0` (or `1` if LE) |
 | `SPARC_HAS_BIT_BUILTINS` | GCC/Clang `__builtin_bswap*` / `__builtin_popcountll` | `1` | `1` | `1` | `0` |
 | `SPARC_FAST_TLB` | 256-entry direct-mapped uTLB + 8 KB `ifetch_page` | `1` (default) | `1` (default) | `1` (default) | `0` (architectural TLB) |
-| `SPARC_HAS_ARM64_JIT` | `SPARC_JIT_ENABLE && SPARC_HOST_ARM64 && (APPLE \|\| LINUX)` | `0` (default) / `1` | `0` (default) / `1` | `0` (forced) | `0` (forced) |
+| `SPARC_HAS_ARM64_JIT` | `SPARC_JIT_ENABLE && SPARC_HOST_ARM64 && (APPLE \|\| LINUX)` | `1` (default) / `0` | `1` (default) / `0` | `0` (forced) | `0` (forced) |
 
 ---
 
@@ -24,4 +24,4 @@ This document catalogs every CPU, MMU, TLB, I/O, and architecture-aware optimiza
 | **Dirty-Flag Interrupt Evaluation** | `sparc/sparc_cpu.c` (`sim_instr`), `sparc/sparc_mmu.c`, `sparc/ultra5/ultra5_io.c` | Unconditional (Portable C) | Evaluates `sparc_check_irqs()` / `SOFTINT` only when `sparc_irq_dirty` is set | Same | Same | Same |
 | **Hardware `POPC`** | `sparc/sparc_cpu.c` | `SPARC_HAS_BIT_BUILTINS` | `__builtin_popcountll` | Same | Same | Bit-counting loop |
 | **Static 64 KB CMD646 BMDMA Buffer** | `sparc/ultra5/ultra5_io.c` | Unconditional (Portable C) | Transfers a full PRD entry without per-IO `malloc`/`free` | Same | Same | Same |
-| **Optional ARM64 Basic-Block JIT** | `sparc/sparc_jit.h`, `sparc/sparc_jit.c`, `sparc/sparc_cpu.c` | `SPARC_HAS_ARM64_JIT` | `MAP_JIT` + `pthread_jit_write_protect_np` + `sys_icache_invalidate` (opt-in) | `mprotect` W^X + `__builtin___clear_cache` (opt-in) | Compiled out (`typedef int sparc_jit_unused_tu_t;`) | Compiled out |
+| **ARM64 Basic-Block JIT** | `sparc/sparc_jit.h`, `sparc/sparc_jit.c`, `sparc/sparc_cpu.c` | `SPARC_HAS_ARM64_JIT` | `MAP_JIT` + `pthread_jit_write_protect_np` + `sys_icache_invalidate` (default-on) | `mprotect` W^X + `__builtin___clear_cache` (default-on) | Compiled out (`typedef int sparc_jit_unused_tu_t;`) | Compiled out |
