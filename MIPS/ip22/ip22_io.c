@@ -534,6 +534,8 @@ t_bool ioasic_scc1_rx_dma_put(uint8 ch)
    avoids 0x88002000, where NetBSD/sgimips ip2xboot links and loads. */
 #define ARCS_ENV_TOP_OFF    0x2000u
 #define ARCS_ENV_CNT_OFF    0x1400u
+#define ARCS_FD_OFF         0x1500u /* 16 x 32-byte BE slots in top 8 KB */
+#define ARCS_FD_SLOT_SZ     0x20u
 
 #define ARCS_ESUCCESS       0u
 #define ARCS_EBADF          4u
@@ -560,6 +562,11 @@ static uint32 arcs_env_ram_off(void)
     return (uint32)ip22_ram_size - ARCS_ENV_TOP_OFF;
 }
 
+static uint32 arcs_fd_ram_off(uint32 fd)
+{
+    return arcs_env_ram_off() + ARCS_FD_OFF + fd * ARCS_FD_SLOT_SZ;
+}
+
 static uint32 arcs_env_get_count(void)
 {
     uint32 n = (uint32)be_load(ip22_ram, arcs_env_ram_off() + ARCS_ENV_CNT_OFF, 4);
@@ -579,6 +586,36 @@ static ARCS_ENV *arcs_env_slot(uint32 idx)
 static ARCS_FD arcs_fds[16];
 static uint32 arcs_boot_entry = 0;
 static uint32 arcs_retry_flag = 0;
+
+static void arcs_fd_sync_to_ram(uint32 fd)
+{
+    uint32 off = arcs_fd_ram_off(fd);
+    const ARCS_FD *f = &arcs_fds[fd];
+    ram_be_store32(off + 0x00u, f->open ? 1u : 0u);
+    ram_be_store32(off + 0x04u, f->unit);
+    ram_be_store32(off + 0x08u, f->lbn_start);
+    ram_be_store32(off + 0x0Cu, (f->mem_buf != NULL) ? 1u : 0u);
+    ram_be_store32(off + 0x10u, (uint32)(f->size >> 32));
+    ram_be_store32(off + 0x14u, (uint32)(f->size & 0xFFFFFFFFULL));
+    ram_be_store32(off + 0x18u, (uint32)(f->pos >> 32));
+    ram_be_store32(off + 0x1Cu, (uint32)(f->pos & 0xFFFFFFFFULL));
+}
+
+static void arcs_fd_pull_pos(uint32 fd)
+{
+    uint32 off = arcs_fd_ram_off(fd);
+    t_uint64 hi = be_load(ip22_ram, off + 0x18u, 4);
+    t_uint64 lo = be_load(ip22_ram, off + 0x1Cu, 4);
+    arcs_fds[fd].pos = (hi << 32) | (lo & 0xFFFFFFFFULL);
+}
+
+static t_bool arcs_fd_is_open(uint32 fd)
+{
+    uint32 off = arcs_fd_ram_off(fd);
+    t_bool op = (be_load(ip22_ram, off + 0x00u, 4) != 0);
+    arcs_fds[fd].open = op;
+    return op;
+}
 
 static void arcs_setenv_c(const char *k, const char *v)
 {
@@ -625,6 +662,8 @@ static void arcs_init_state(void)
     memset(arcs_fds, 0, sizeof(arcs_fds));
     arcs_fds[0].open = TRUE; /* stdin */
     arcs_fds[1].open = TRUE; /* stdout */
+    for (i = 0; i < 16u; i++)
+        arcs_fd_sync_to_ram(i);
 
     /* Pass host-configured RAM size, NG1 enable state, model arcs_sysid, and
        model description to ip22_arcs.S, which builds SPB, RB, FVT, PVT, SystemId,
@@ -729,12 +768,13 @@ static t_bool arcs_open_vh_file(uint32 unit_id, const char *fname, uint32 *fd_ou
         if (nbytes > 0 && strcmp(entry, fname) == 0) {
             uint32 fd;
             for (fd = 2; fd < 16u; fd++) {
-                if (!arcs_fds[fd].open) {
+                if (!arcs_fd_is_open(fd)) {
                     arcs_fds[fd].open = TRUE;
                     arcs_fds[fd].unit = unit_id;
                     arcs_fds[fd].lbn_start = lbn;
                     arcs_fds[fd].size = nbytes;
                     arcs_fds[fd].pos = 0;
+                    arcs_fd_sync_to_ram(fd);
                     *fd_out = fd;
                     return TRUE;
                 }
@@ -1289,12 +1329,13 @@ static t_bool arcs_open_raw_part(uint32 unit_id, uint32 part_num, uint32 *fd_out
         lbn = 0;
     }
     for (fd = 2; fd < 16u; fd++) {
-        if (!arcs_fds[fd].open) {
+        if (!arcs_fd_is_open(fd)) {
             arcs_fds[fd].open = TRUE;
             arcs_fds[fd].unit = unit_id;
             arcs_fds[fd].lbn_start = lbn;
             arcs_fds[fd].size = (t_uint64)nblocks * 512ULL;
             arcs_fds[fd].pos = 0;
+            arcs_fd_sync_to_ram(fd);
             *fd_out = fd;
             return TRUE;
         }
@@ -1337,6 +1378,7 @@ static void arcs_handle_fv_call(uint32 vec_idx)
             free(arcs_fds[fi].mem_buf);
             arcs_fds[fi].mem_buf = NULL;
             arcs_fds[fi].open = FALSE;
+            arcs_fd_sync_to_ram(fi);
         }
         int_local0_stat = 0;
         int_local0_mask = 0;
@@ -1416,13 +1458,14 @@ static void arcs_handle_fv_call(uint32 vec_idx)
                         uint32 fdi;
                         ret = ARCS_ENOENT;
                         for (fdi = 2u; fdi < 16u; fdi++) {
-                            if (!arcs_fds[fdi].open) {
+                            if (!arcs_fd_is_open(fdi)) {
                                 arcs_fds[fdi].open = TRUE;
                                 arcs_fds[fdi].unit = unit_id;
                                 arcs_fds[fdi].lbn_start = 0;
                                 arcs_fds[fdi].size = esz;
                                 arcs_fds[fdi].pos = 0;
                                 arcs_fds[fdi].mem_buf = ebuf;
+                                arcs_fd_sync_to_ram(fdi);
                                 mips_phys_write_debug(pa2, 4, fdi);
                                 fd = fdi;
                                 ret = ARCS_ESUCCESS;
@@ -1447,11 +1490,12 @@ static void arcs_handle_fv_call(uint32 vec_idx)
         sim_debug(0x01, &ip22_dev, "ARCS Open -> ret=%u fd=%u\n", ret, fd);
         break;
     }
-    case 24: /* Close */
+    case 24: /* Close (mem_buf FDs trap here to free host buffer) */
         if (a0 >= 2 && a0 < 16) {
             free(arcs_fds[a0].mem_buf);
             arcs_fds[a0].mem_buf = NULL;
             arcs_fds[a0].open = FALSE;
+            arcs_fd_sync_to_ram(a0);
         }
         ret = ARCS_ESUCCESS;
         break;
@@ -1460,12 +1504,16 @@ static void arcs_handle_fv_call(uint32 vec_idx)
     case 25: /* Read */
     {
         uint32 i;
-        if (a0 < 16 && arcs_fds[a0].open) {
+        if (a0 < 16 && arcs_fd_is_open(a0)) {
             ARCS_FD *f = &arcs_fds[a0];
             UNIT *u = rz_dev.units + f->unit;
-            t_uint64 rem = (f->pos < f->size) ? (f->size - f->pos) : 0;
-            uint32 cnt = ((t_uint64)a2 < rem) ? a2 : (uint32)rem;
+            t_uint64 rem, cnt64;
+            uint32 cnt;
             uint32 pa1 = 0, pa3 = 0;
+            arcs_fd_pull_pos(a0);
+            rem = (f->pos < f->size) ? (f->size - f->pos) : 0;
+            cnt64 = ((t_uint64)a2 < rem) ? (t_uint64)a2 : rem;
+            cnt = (uint32)cnt64;
             arcs_va_to_pa(a1, &pa1);
             arcs_va_to_pa(a3, &pa3);
             if (cnt > 0) {
@@ -1497,6 +1545,7 @@ static void arcs_handle_fv_call(uint32 vec_idx)
                     }
                 }
             }
+            arcs_fd_sync_to_ram(a0);
             mips_phys_write_debug(pa3, 4, cnt);
             ret = ARCS_ESUCCESS;
         } else {
@@ -1504,48 +1553,9 @@ static void arcs_handle_fv_call(uint32 vec_idx)
         }
         break;
     }
-    /* FV 26 (GetReadStatus) and FV 27 (Write) are handled directly in
-       ip22_arcs.S. */
-    case 28: /* Seek(fd, &large_int_offset, mode) */
-        if (a0 >= 2 && a0 < 16 && arcs_fds[a0].open) {
-            t_uint64 hi = 0, lo = 0, off64;
-            uint32 pa1 = 0;
-            arcs_va_to_pa(a1, &pa1);
-            mips_phys_read_debug(pa1 + 0u, 4, &hi);
-            mips_phys_read_debug(pa1 + 4u, 4, &lo);
-            off64 = (hi << 32) | (lo & 0xFFFFFFFFULL);
-            sim_debug(0x01, &ip22_dev, "ARCS Seek(fd=%u, off=0x%llX, mode=%u)\n",
-                      a0, (unsigned long long)off64, a2);
-            if (a2 == 0)
-                arcs_fds[a0].pos = off64;
-            else if (a2 == 1)
-                arcs_fds[a0].pos += off64;
-            else if (a2 == 2)
-                arcs_fds[a0].pos = arcs_fds[a0].size + off64;
-            ret = 0;
-        } else {
-            ret = ARCS_EBADF;
-        }
-        break;
-    /* FV 30 (GetEnvironmentVariable) and FV 31 (SetEnvironmentVariable) are
-       handled directly in ip22_arcs.S against shared guest RAM ARCS_ENV_VA. */
-    case 32: /* GetFileInformation(fd, &info) */
-        if (a0 >= 2 && a0 < 16 && arcs_fds[a0].open) {
-            uint32 pa = 0;
-            arcs_va_to_pa(a1, &pa);
-            mips_phys_write_debug(pa + 0u, 4, 0u);
-            mips_phys_write_debug(pa + 4u, 4, 0u);
-            mips_phys_write_debug(pa + 8u, 4, (uint32)(arcs_fds[a0].size >> 32));
-            mips_phys_write_debug(pa + 12u, 4, (uint32)(arcs_fds[a0].size & 0xFFFFFFFFULL));
-            mips_phys_write_debug(pa + 16u, 4, (uint32)(arcs_fds[a0].pos >> 32));
-            mips_phys_write_debug(pa + 20u, 4, (uint32)(arcs_fds[a0].pos & 0xFFFFFFFFULL));
-            ret = 0;
-        } else {
-            ret = ARCS_EBADF;
-        }
-        break;
-    /* FV 34 (FlushAllCaches) is handled directly in ip22_arcs.S via the
-       R4400 CACHE instruction. */
+    /* FV 26 (GetReadStatus), 27 (Write), 28 (Seek), 30 (GetEnvironmentVariable),
+       31 (SetEnvironmentVariable), 32 (GetFileInformation), and 34 (FlushAllCaches)
+       are handled directly in ip22_arcs.S against shared guest RAM. */
     default:
         ret = 0;
         break;
@@ -1830,14 +1840,17 @@ static t_bool arcs_boot_vh(uint32 unit_id, const char *fname, const char *arg1)
     buf = (uint8 *)malloc(sz);
     if (buf == NULL) {
         arcs_fds[fd].open = FALSE;
+        arcs_fd_sync_to_ram(fd);
         return FALSE;
     }
     if (!arcs_read_unit_bytes(u, (t_uint64)arcs_fds[fd].lbn_start * 512ULL, buf, sz)) {
         free(buf);
         arcs_fds[fd].open = FALSE;
+        arcs_fd_sync_to_ram(fd);
         return FALSE;
     }
     arcs_fds[fd].open = FALSE;
+    arcs_fd_sync_to_ram(fd);
     ok = arcs_boot_buf(unit_id, 8u, fname, buf, sz, 0, NULL);
     free(buf);
     return ok;

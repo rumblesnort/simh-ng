@@ -52,6 +52,7 @@
 .equ ARCS_STRINGS_VA,    0x88001D00
 .equ ARCS_ENV_TOP_OFF,   0x2000     # env lives at 0x88000000 + ram_size - 0x2000
 .equ ARCS_ENV_CNT_OFF,   0x1400     # big-endian uint32 env entry count offset
+.equ ARCS_FD_OFF,        0x1500     # 16 x 32-byte BE ARCS FD slots
 .equ ARCS_TRAMP_BASE,    0xBFC01000
 .equ SCSI0_ASR,          0xBFBC0003
 .equ SCSI0_REG_PTR,      0xBFBC0003
@@ -460,11 +461,14 @@ ait_memdesc:
 #   FV 18 GetMemoryDescriptor
 #   FV 21 GetRelativeTime
 #   FV 23 Open (serial/console fast-path)
+#   FV 24 Close (non-mem_buf FDs; mem_buf falls through to fv_retry)
 #   FV 25 Read (fd 0 serial console fast-path)
 #   FV 26 GetReadStatus
 #   FV 27 Write (fd 1/2 serial console)
+#   FV 28 Seek
 #   FV 30 GetEnvironmentVariable
 #   FV 31 SetEnvironmentVariable
+#   FV 32 GetFileInformation
 #   FV 34 FlushAllCaches
 arcs_fv_dispatch:
     li      $t9, 9
@@ -488,6 +492,9 @@ arcs_fv_dispatch:
     li      $t9, 23
     beq     $t8, $t9, fv_open_fast
     nop
+    li      $t9, 24
+    beq     $t8, $t9, fv_close_fast
+    nop
     li      $t9, 25
     beq     $t8, $t9, fv_read_fast
     nop
@@ -497,11 +504,17 @@ arcs_fv_dispatch:
     li      $t9, 27
     beq     $t8, $t9, fv_write
     nop
+    li      $t9, 28
+    beq     $t8, $t9, fv_seek
+    nop
     li      $t9, 30
     beq     $t8, $t9, fv_get_env
     nop
     li      $t9, 31
     beq     $t8, $t9, fv_set_env
+    nop
+    li      $t9, 32
+    beq     $t8, $t9, fv_get_file_info
     nop
     li      $t9, 34
     beq     $t8, $t9, fv_flush_all_caches
@@ -2883,5 +2896,140 @@ eco_done:
     lw      $s6, 28($sp)
     lw      $s7, 32($sp)
     addiu   $sp, $sp, 336
+    jr      $ra
+    nop
+
+# ======================================================================
+# Shared Guest-RAM ARCS FD Table Handlers
+# Slot layout at (0x88000000 + ram_size - 0x2000 + 0x1500 + fd * 0x20):
+#   +0x00 uint32 open        +0x10 uint64 size (BE: hi=+0x10, lo=+0x14)
+#   +0x04 uint32 unit        +0x18 uint64 pos  (BE: hi=+0x18, lo=+0x1C)
+#   +0x08 uint32 lbn_start
+#   +0x0C uint32 has_mem_buf
+# ======================================================================
+
+# Helper: compute FD slot VA in $t0 for $a0=fd (returns $v0=0 if invalid/closed)
+# Preserves $a0..$a3 and $ra.
+arcs_fd_slot_open:
+    sltiu   $t0, $a0, 2
+    bnez    $t0, afs_bad
+    nop
+    sltiu   $t0, $a0, 16
+    beqz    $t0, afs_bad
+    nop
+    li      $t0, ARCS_CFG_VA
+    lw      $t0, 0x00($t0)          # ram_size
+    li      $t1, 0x88000000
+    addu    $t0, $t0, $t1
+    addiu   $t0, $t0, -ARCS_ENV_TOP_OFF
+    addiu   $t0, $t0, ARCS_FD_OFF
+    sll     $t1, $a0, 5             # fd * 32
+    addu    $t0, $t0, $t1
+    lw      $t1, 0x00($t0)          # open
+    beqz    $t1, afs_bad
+    nop
+    li      $v0, 1
+    jr      $ra
+    nop
+afs_bad:
+    move    $v0, $zero
+    jr      $ra
+    nop
+
+# FV 24: Close($a0=fd) -> $v0 = 0
+# Closes non-mem_buf FDs directly in guest RAM; mem_buf FDs fall through
+# to host doorbell fv_retry to free host heap buffer.
+fv_close_fast:
+    move    $t7, $ra
+    jal     arcs_fd_slot_open
+    nop
+    beqz    $v0, fcf_ok
+    nop
+    lw      $t1, 0x0C($t0)          # has_mem_buf
+    beqz    $t1, fcf_clear
+    nop
+    move    $ra, $t7
+    li      $t8, 24
+    b       fv_retry
+    nop
+fcf_clear:
+    sw      $zero, 0x00($t0)
+fcf_ok:
+    move    $ra, $t7
+    move    $v0, $zero              # ARCS_ESUCCESS
+    jr      $ra
+    nop
+
+# FV 28: Seek($a0=fd, $a1=&large_int_offset, $a2=mode) -> $v0 = status
+fv_seek:
+    move    $t7, $ra
+    jal     arcs_fd_slot_open
+    nop
+    beqz    $v0, fsk_ebadf
+    nop
+    lw      $t1, 0x00($a1)          # off_hi
+    lw      $t2, 0x04($a1)          # off_lo
+    beqz    $a2, fsk_store          # mode 0: SeekAbsolute
+    nop
+    li      $t3, 1
+    beq     $a2, $t3, fsk_rel       # mode 1: SeekRelative
+    nop
+    li      $t3, 2
+    beq     $a2, $t3, fsk_end       # mode 2: from end (size + off)
+    nop
+    b       fsk_ok
+    nop
+fsk_rel:
+    lw      $t3, 0x18($t0)          # pos_hi
+    lw      $t4, 0x1C($t0)          # pos_lo
+    b       fsk_add64
+    nop
+fsk_end:
+    lw      $t3, 0x10($t0)          # size_hi
+    lw      $t4, 0x14($t0)          # size_lo
+fsk_add64:
+    addu    $t5, $t4, $t2           # new_lo
+    sltu    $t6, $t5, $t4           # carry
+    addu    $t1, $t3, $t1           # new_hi = base_hi + off_hi
+    addu    $t1, $t1, $t6           # + carry
+    move    $t2, $t5
+fsk_store:
+    sw      $t1, 0x18($t0)
+    sw      $t2, 0x1C($t0)
+fsk_ok:
+    move    $ra, $t7
+    move    $v0, $zero              # ARCS_ESUCCESS
+    jr      $ra
+    nop
+fsk_ebadf:
+    move    $ra, $t7
+    li      $v0, 4                  # ARCS_EBADF
+    jr      $ra
+    nop
+
+# FV 32: GetFileInformation($a0=fd, $a1=&info) -> $v0 = status
+fv_get_file_info:
+    move    $t7, $ra
+    jal     arcs_fd_slot_open
+    nop
+    beqz    $v0, fgfi_ebadf
+    nop
+    sw      $zero, 0x00($a1)
+    sw      $zero, 0x04($a1)
+    lw      $t1, 0x10($t0)          # size_hi
+    lw      $t2, 0x14($t0)          # size_lo
+    sw      $t1, 0x08($a1)
+    sw      $t2, 0x0C($a1)
+    lw      $t1, 0x18($t0)          # pos_hi
+    lw      $t2, 0x1C($t0)          # pos_lo
+    sw      $t1, 0x10($a1)
+    sw      $t2, 0x14($a1)
+    move    $ra, $t7
+    move    $v0, $zero              # ARCS_ESUCCESS
+    jr      $ra
+    nop
+fgfi_ebadf:
+    move    $ra, $t7
+    li      $v0, 4                  # ARCS_EBADF
     jr      $ra
     nop
