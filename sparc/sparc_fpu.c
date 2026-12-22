@@ -104,10 +104,20 @@ static SIM_INLINE void set_f64_bits(SPARC_CPU *cpu, uint32 r, t_uint64 bits)
     cpu->fprs |= (idx < 32) ? FPRS_DL : FPRS_DU;
 }
 
-static void check_fp_enabled(SPARC_CPU *cpu)
+static t_bool check_fp_enabled(SPARC_CPU *cpu)
 {
-    if (!(cpu->pstate & PSTATE_PEF) || !(cpu->fprs & FPRS_FEF))
+    /*
+     * Return FALSE immediately after raising TT_FP_DIS: sparc_trap() sets
+     * PSTATE.PEF=1 on trap entry per [SPARCV9] Sec. 7.5.1, so re-checking
+     * PSTATE.PEF after check_fp_enabled() falsely sees PEF=1 and executes the
+     * faulting FP/VIS instruction inside the TT_FP_DIS handler (crashing NetBSD
+     * 11.1 OpenSSL probing faesencx with a recursive TT_ILL_INSN at pc=0x1000400).
+     */
+    if (!(cpu->pstate & PSTATE_PEF) || !(cpu->fprs & FPRS_FEF)) {
         sparc_trap(cpu, TT_FP_DIS);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 static void set_fcc(SPARC_CPU *cpu, uint32 cc, uint32 fcc_val)
@@ -126,8 +136,7 @@ void sparc_exec_fpop1(SPARC_CPU *cpu, uint32 insn)
     uint32 rs2 = SPARC_RS2(insn);
     uint32 rd  = SPARC_RD(insn);
 
-    check_fp_enabled(cpu);
-    if (!(cpu->pstate & PSTATE_PEF) || !(cpu->fprs & FPRS_FEF))
+    if (!check_fp_enabled(cpu))
         return;
 
     switch (opf) {
@@ -286,8 +295,7 @@ void sparc_exec_fpop2(SPARC_CPU *cpu, uint32 insn)
     uint32 rd  = SPARC_RD(insn);
     uint32 cc  = rd & 3u;
 
-    check_fp_enabled(cpu);
-    if (!(cpu->pstate & PSTATE_PEF) || !(cpu->fprs & FPRS_FEF))
+    if (!check_fp_enabled(cpu))
         return;
 
     /* FCMPs / FCMPEs */
@@ -413,8 +421,7 @@ void sparc_exec_vis(SPARC_CPU *cpu, uint32 insn)
         return;
     }
 
-    check_fp_enabled(cpu);
-    if (!(cpu->pstate & PSTATE_PEF) || !(cpu->fprs & FPRS_FEF))
+    if (!check_fp_enabled(cpu))
         return;
 
     switch (opf) {
