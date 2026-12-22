@@ -397,9 +397,21 @@ vms_intr_handler:
     HW_MTPR r13, EV5_ASTRR
     LDA     r8, SCB_SAST(r31)
     BR      r31, vms_post_scb_kernel
-11: ; [AARM3] Part II-A Sec. 5.4: Clear board-specific interval clock interrupt
-    ; (RTC Reg C) before dispatching SCB_CLOCK (0x600). OpenVMS EXE$HWCLKINT
-    ; relies on PALcode to acknowledge the interval clock interrupt.
+11: ; [AARM3] Part II-A Sec. 2.18 / Sec. 5.4: Advance the 64-bit monotonic System
+    ; Cycle Counter (RSCC) on every 1024 Hz interval clock tick so 32-bit PCC<31:0>
+    ; wrap-arounds are never missed, then ack the board-specific RTC Reg C before
+    ; dispatching SCB_CLOCK (0x600).
+    RPCC    r8
+    ZAPNOT  r8, 0x0F, r8
+    LI      r10, vms_scc_state
+    HW_LD/VQ r11, 0(r10)
+    ZAPNOT  r11, 0x0F, r12
+    SRL     r11, 32, r11
+    CMPULT  r8, r12, r13
+    ADDQ    r11, r13, r11
+    SLL     r11, 32, r11
+    BIS     r11, r8, r11
+    HW_ST/VQ r11, 0(r10)
     BR      r31, pal_board_vms_clock_ack
 12: ; Software interrupt vector = SCB_SISR0 (0x500) + ipl*16
     SLL     r9, 4, r8
@@ -894,8 +906,7 @@ vms_dtbm_handler:
     HW_REI
 
     .org PAL_VMS_BASE + PALO_CALLUNPR + (0x1D << 6)
-    RPCC    v0                           ; 0x9D RSCC
-    HW_REI
+    BR      r31, vms_rscc_handler        ; 0x9D RSCC (64-bit monotonic system cycle counter)
 
     .org PAL_VMS_BASE + PALO_CALLUNPR + (0x1E << 6)
     HW_MFPR v0, PT_UNIQUE                ; 0x9E RD_UNQ
@@ -2324,3 +2335,28 @@ vms_algn_wr_tbl:
     BR      r31, vms_algn_wr_done
     BIS     r31, r31, r31
     BR      r31, vms_algn_wr_done
+
+; -----------------------------------------------------------------------------
+; CALL_PAL RSCC (0x9D): Read 64-bit System Cycle Counter ([AARM3] Part II-A Sec. 2.18)
+; Workaround/contract for OpenVMS Alpha EXE$WAIT_US: EXE$WAIT_US computes a 64-bit
+; target (start + delta) and spins with CMPULE until RSCC > target. Raw 32-bit RPCC
+; leaves bits <63:32> zero, hanging forever whenever start + delta wraps past 2^32.
+; Maintain a 64-bit monotonic counter in vms_scc_state (<63:32>=wraps, <31:0>=last_pcc).
+; -----------------------------------------------------------------------------
+vms_rscc_handler:
+    RPCC    r8
+    ZAPNOT  r8, 0x0F, r8
+    LI      r9, vms_scc_state
+    HW_LD/VQ r10, 0(r9)
+    ZAPNOT  r10, 0x0F, r11
+    SRL     r10, 32, r12
+    CMPULT  r8, r11, r13
+    ADDQ    r12, r13, r12
+    SLL     r12, 32, r12
+    BIS     r12, r8, v0
+    HW_ST/VQ v0, 0(r9)
+    HW_REI
+
+    .align  3
+vms_scc_state:
+    .quad   0

@@ -66,6 +66,7 @@
         .equ    VMS_SCR_VA_NOBACK,  0x190
         .equ    VMS_SCR_VA_PTE,     0x198
         .equ    VMS_SCR_OLD_SP,     0x1A0
+        .equ    VMS_SCR_SCC_STATE,  0x1A8
 
         .equ    RTC_REG_C,          0x0C
 
@@ -528,6 +529,19 @@ vms_intr_clk:
         stb     $5, 0x70($4)
         ldbu    $5, 0x71($4)
         mb
+        ; /* Track 32-bit PCCL wraps on every 1024 Hz tick for 64-bit RSCC */
+        rpcc    $4
+        zapnot  $4, 0x0F, $4
+        hw_mfpr $5, EV6_PAL_BASE
+        lda     $5, VMS_SCR_OFF($5)
+        hw_ld/pq $7, VMS_SCR_SCC_STATE($5)
+        zapnot  $7, 0x0F, $20
+        srl     $7, 32, $21
+        cmpult  $4, $20, $22
+        addq    $21, $22, $21
+        sll     $21, 32, $21
+        bis     $21, $4, $21
+        hw_st/pq $21, VMS_SCR_SCC_STATE($5)
         lda     $4, SCB_CLOCK($31)
         lda     $5, 22($31)
         br      $31, vms_post_scb_kernel
@@ -1060,9 +1074,7 @@ vms_scratch_area:
         hw_ret  ($6)
 
         .org    PALO_CALLUNPR + (0x1D << 6) ; /* 0x9D RSCC */
-        hw_mfpr $6, EV6_EXC_ADDR
-        rpcc    $0
-        hw_ret  ($6)
+        br      $31, vms_rscc_handler
 
         .org    PALO_CALLUNPR + (0x1E << 6) ; /* 0x9E RD_UNQ */
         hw_mfpr $6, EV6_EXC_ADDR
@@ -2848,6 +2860,27 @@ vms_algn_wr_tbl:
         br      $31, vms_algn_wr_done
         bis     $31, $31, $31
         br      $31, vms_algn_wr_done
+
+; /* CALL_PAL RSCC (0x9D): Read 64-bit System Cycle Counter ([AARM3] Part II-A Sec. 2.18)
+;  * Workaround/contract for OpenVMS Alpha EXE$WAIT_US: EXE$WAIT_US computes a 64-bit
+;  * target (start + delta) and spins with CMPULE until RSCC > target. Raw 32-bit RPCC
+;  * leaves bits <63:32> zero, hanging forever whenever start + delta wraps past 2^32.
+;  * Maintain a 64-bit monotonic counter in VMS_SCR_SCC_STATE (<63:32>=wraps, <31:0>=last_pcc). */
+vms_rscc_handler:
+        hw_mfpr $6, EV6_EXC_ADDR
+        rpcc    $4
+        zapnot  $4, 0x0F, $4
+        hw_mfpr $5, EV6_PAL_BASE
+        lda     $5, VMS_SCR_OFF($5)
+        hw_ld/pq $7, VMS_SCR_SCC_STATE($5)
+        zapnot  $7, 0x0F, $20
+        srl     $7, 32, $21
+        cmpult  $4, $20, $22
+        addq    $21, $22, $21
+        sll     $21, 32, $21
+        bis     $21, $4, $0
+        hw_st/pq $0, VMS_SCR_SCC_STATE($5)
+        hw_ret  ($6)
 
         .org    0x8000
 pal_ev6_vms_end:

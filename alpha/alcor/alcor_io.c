@@ -36,6 +36,10 @@ extern uint32 vga_pci_cfg_rd (uint32 bus, uint32 slot, uint32 func, uint32 reg, 
 extern void   vga_pci_cfg_wr (uint32 bus, uint32 slot, uint32 func, uint32 reg, uint32 val, uint32 lnt, t_bool *hit);
 extern uint32 kbd_io_rd (uint32 port, uint32 lnt, t_bool *hit);
 extern void   kbd_io_wr (uint32 port, uint32 val, uint32 lnt, t_bool *hit);
+extern uint32 fdc_io_rd (uint32 port, uint32 lnt, t_bool *hit);
+extern void   fdc_io_wr (uint32 port, uint32 val, uint32 lnt, t_bool *hit);
+extern uint32 dma8237_io_rd (uint32 port, uint32 lnt, t_bool *hit);
+extern void   dma8237_io_wr (uint32 port, uint32 val, uint32 lnt, t_bool *hit);
 
 void alpha_pci_cfg_wr_bytes (uint8 *cfg, uint32 reg, uint32 val, uint32 lnt, uint32 ro_lo, uint32 ro_hi)
 {
@@ -70,6 +74,19 @@ static uint32 gru_int_lvl = 0;
 t_uint64 pyxis_int_mask = 0;
 
 static uint8 alcor_rom[ROMSIZE];
+
+#define CIA_DBG_ISP     0x0001u
+#define CIA_DBG_IRQ     0x0002u
+#define CIA_DBG_DMA     0x0004u
+
+static DEBTAB cia_deb[] = {
+    { "ISP", CIA_DBG_ISP, "QLogic ISP1020 SCSI mailbox & IOCB activity" },
+    { "IRQ", CIA_DBG_IRQ, "Alcor GRU interrupt activity" },
+    { "DMA", CIA_DBG_DMA, "CIA PCI DMA window & translation activity" },
+    { NULL, 0 }
+    };
+
+extern DEVICE cia_dev;
 
 static void gru_eval_irq (void)
 {
@@ -124,7 +141,7 @@ else {
     }
 }
 
-/* CIA DMA Translation (4 windows) */
+/* CIA DMA Translation (4 windows; matches DEC 21171 CIA / miata_io.c) */
 t_bool cia_dma_trans (uint32 pci_addr, t_uint64 *phys_addr)
 {
 uint32 w;
@@ -135,7 +152,10 @@ for (w = 0; w < 4u; w++) {
     if (!(wsba & 1u)) continue;
     if ((pci_addr & ~wmask) == (wsba & ~wmask & 0xFFF00000u)) {
         if (wsba & 2u) {
-            t_uint64 pte_pa = ((t_uint64) (tba & ~0x3FFu) << 10) + ((((t_uint64) pci_addr & wmask) >> 13) * 8ULL);
+            /* Scatter-Gather translation: T_BASE<31:8> << 2 = PA<33:10> of 1KB-aligned SG PTE table */
+            t_uint64 sg_base = ((t_uint64) (tba & 0xFFFFFF00u)) << 2;
+            uint32 vpn = (pci_addr & wmask) >> 13;
+            t_uint64 pte_pa = (sg_base + (((t_uint64) vpn) << 3)) & PA_MASK;
             if (ADDR_IS_MEM (pte_pa)) {
                 t_uint64 pte = M[pte_pa >> 3];
                 if (pte & 1ULL) {
@@ -145,7 +165,8 @@ for (w = 0; w < 4u; w++) {
                 }
             return FALSE;
             }
-        *phys_addr = ((t_uint64) (tba & 0x7FF00000u)) | ((t_uint64) (pci_addr & wmask));
+        /* Direct-mapped DMA window: T_BASE<31:2> << 18 supplies PA<39:20> */
+        *phys_addr = ((((t_uint64) (tba & 0xFFFFFFFCu)) << 18) | ((t_uint64) (pci_addr & wmask))) & PA_MASK;
         return TRUE;
         }
     }
@@ -166,8 +187,10 @@ while (pos < len) {
     uint32 page_rem = 0x2000u - ((pci_addr + pos) & 0x1FFFu);
     uint32 chunk = ((len - pos) < page_rem) ? (len - pos) : page_rem;
     if (!cia_dma_trans (pci_addr + pos, &pa) || !ADDR_IS_MEM (pa) ||
-        ((t_uint64) chunk > (MEMSIZE - pa)))
+        ((t_uint64) chunk > (MEMSIZE - pa))) {
+        sim_debug (CIA_DBG_DMA, &cia_dev, "dma_rd FAIL pci=0x%08X len=%u\n", pci_addr + pos, len);
         return FALSE;
+        }
 #if ALPHA_HOST_LITTLE_ENDIAN
     memcpy (buf + pos, (const uint8 *) M + pa, chunk);
 #else
@@ -190,8 +213,10 @@ while (pos < len) {
     uint32 page_rem = 0x2000u - ((pci_addr + pos) & 0x1FFFu);
     uint32 chunk = ((len - pos) < page_rem) ? (len - pos) : page_rem;
     if (!cia_dma_trans (pci_addr + pos, &pa) || !ADDR_IS_MEM (pa) ||
-        ((t_uint64) chunk > (MEMSIZE - pa)))
+        ((t_uint64) chunk > (MEMSIZE - pa))) {
+        sim_debug (CIA_DBG_DMA, &cia_dev, "dma_wr FAIL pci=0x%08X len=%u\n", pci_addr + pos, len);
         return FALSE;
+        }
 #if ALPHA_HOST_LITTLE_ENDIAN
     memcpy ((uint8 *) M + pa, buf + pos, chunk);
 #else
@@ -376,6 +401,7 @@ DEVICE rtc_dev = {
 /* 8254 PIT & Port 0x61 */
 static struct { uint16 reload, count, latch; uint8 rw_mode, mode, r_msb, w_msb, latched, out; } pit_ch[3];
 static uint8 port61 = 0;
+static uint8 lpt_ctrl = 0x0Cu;
 
 static void pit_wr (uint32 port, uint8 v)
 {
@@ -425,14 +451,40 @@ typedef struct {
 } UART16550;
 
 static UART16550 uart[2];
+static t_stat com_tx_svc (UNIT *uptr);
+static t_stat tti_svc (UNIT *uptr);
+static UNIT tti_units[3] = {
+    { UDATA (&tti_svc, UNIT_IDLE, 0), 5000 },
+    { UDATA (&com_tx_svc, 0, 0), 2000 },
+    { UDATA (&com_tx_svc, 0, 0), 2000 }
+    };
 
+/*
+ * Workaround/parity with miata_io.c & clipper_io.c for OpenVMS OPDRIVER/TTDRIVER:
+ * - Do not gate COM1/COM2 ISA IRQ on MCR.OUT2 (0x08); Alpha OpenVMS console UART
+ *   drivers assert IER without requiring MCR.OUT2 to route IRQ4/IRQ3.
+ * - Defer THRE interrupts via com_tx_svc() after THR writes rather than asserting
+ *   IRQ4 synchronously inside uart_wr(), preventing lost edge-triggered THRE IRQs
+ *   before the guest ISR finishes EOI.
+ */
 static void uart_eval_irq (UART16550 *u)
 {
 uint8 iid = 0x01u;
 if ((u->ier & 0x01u) && (u->rbr_cnt > 0u)) iid = 0x04u;
 else if ((u->ier & 0x02u) && u->thre_int)  iid = 0x02u;
 u->iir = ((u->fcr & 0x01u) ? 0xC0u : 0x00u) | iid;
-isa_set_irq (u->irq, (iid != 0x01u) && ((u->mcr & 0x08u) != 0));
+isa_set_irq (u->irq, (iid != 0x01u));
+}
+
+static void uart_rx_push (UART16550 *u, uint8 ch)
+{
+if (u->rbr_cnt < 16u) {
+    u->rbr[u->rbr_tail] = ch;
+    u->rbr_tail = (u->rbr_tail + 1u) & 15u;
+    u->rbr_cnt++;
+    }
+u->lsr |= 0x01u;
+uart_eval_irq (u);
 }
 
 static uint8 uart_rd (UART16550 *u, uint32 reg)
@@ -458,7 +510,7 @@ switch (reg & 7u) {
     case 3u: return u->lcr;
     case 4u: return u->mcr;
     case 5u: return u->lsr | 0x60u;
-    case 6u: return u->msr;
+    case 6u: return (u->mcr & 0x10u) ? ((u->mcr & 0x0Fu) << 4) : u->msr;
     case 7u: return u->scr;
     }
 return 0xFFu;
@@ -466,16 +518,26 @@ return 0xFFu;
 
 static void uart_wr (UART16550 *u, uint32 reg, uint8 v, uint32 idx)
 {
+uint32 u_i = idx & 1u;
 switch (reg & 7u) {
     case 0u:
         if (u->lcr & 0x80u) { u->dll = v; break; }
-        if (idx == 0u) sim_putchar (v);
-        u->thre_int = 1u;
+        if (u->mcr & 0x10u) uart_rx_push (u, v);
+        else if (u_i == 0u) sim_putchar (v);
+        u->lsr |= 0x60u;
+        u->thre_int = 0u;
         uart_eval_irq (u);
+        sim_cancel (&tti_units[1u + u_i]);
+        sim_activate (&tti_units[1u + u_i], tti_units[1u + u_i].wait);
         break;
     case 1u:
         if (u->lcr & 0x80u) u->dlm = v;
-        else { u->ier = v & 0x0Fu; if (u->ier & 0x02u) u->thre_int = 1u; uart_eval_irq (u); }
+        else {
+            u->ier = v & 0x0Fu;
+            if (u->ier & 0x02u) { sim_cancel (&tti_units[1u + u_i]); u->thre_int = 1u; }
+            else { u->thre_int = 0u; sim_cancel (&tti_units[1u + u_i]); }
+            uart_eval_irq (u);
+            }
         break;
     case 2u:
         u->fcr = v;
@@ -483,40 +545,46 @@ switch (reg & 7u) {
         uart_eval_irq (u);
         break;
     case 3u: u->lcr = v; break;
-    case 4u: u->mcr = v; uart_eval_irq (u); break;
+    case 4u: u->mcr = v & 0x1Fu; uart_eval_irq (u); break;
     case 7u: u->scr = v; break;
     }
+}
+
+static t_stat com_tx_svc (UNIT *uptr)
+{
+uint32 idx = (uint32) (uptr - &tti_units[1]);
+if (idx < 2u && (uart[idx].ier & 0x02u)) {
+    uart[idx].thre_int = 1u;
+    uart_eval_irq (&uart[idx]);
+    }
+return SCPE_OK;
 }
 
 static t_stat tti_svc (UNIT *uptr)
 {
 int32 c = sim_poll_kbd ();
-sim_clock_coschedule (uptr, 1000);
-if (c < SCPE_KFLAG) return SCPE_OK;
-c = c & 0x7F;
-if (uart[0].rbr_cnt < 16u) {
-    uart[0].rbr[uart[0].rbr_tail] = (uint8) c;
-    uart[0].rbr_tail = (uart[0].rbr_tail + 1u) & 15u;
-    uart[0].rbr_cnt++;
-    uart[0].lsr |= 0x01u;
-    uart_eval_irq (&uart[0]);
-    }
+if (c >= SCPE_KFLAG)
+    uart_rx_push (&uart[0], (uint8) (c & 0x7F));
+if (sim_clock_coschedule_tmr (uptr, TMR_CLK, 20) != SCPE_OK)
+    sim_activate (uptr, 5000);
 return SCPE_OK;
 }
 
 static t_stat tti_reset (DEVICE *dptr)
 {
 (void) dptr;
+sim_cancel (&tti_units[1]);
+sim_cancel (&tti_units[2]);
 memset (uart, 0, sizeof (uart));
 uart[0].irq = 4u; uart[0].lsr = 0x60u; uart[0].msr = 0xB0u; uart[0].iir = 0x01u;
 uart[1].irq = 3u; uart[1].lsr = 0x60u; uart[1].msr = 0xB0u; uart[1].iir = 0x01u;
-sim_activate (&dptr->units[0], 1000);
+if (sim_clock_coschedule_tmr (dptr->units, TMR_CLK, 20) != SCPE_OK)
+    sim_activate (dptr->units, 5000);
 return SCPE_OK;
 }
 
-static UNIT tti_unit = { UDATA (&tti_svc, UNIT_IDLE, 0) };
 DEVICE tti_dev = {
-    "TTI", &tti_unit, NULL, NULL, 1, 16, 8, 1, 16, 8,
+    "TTI", tti_units, NULL, NULL, 3, 16, 8, 1, 16, 8,
     NULL, NULL, &tti_reset, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
 
@@ -697,6 +765,13 @@ t_bool is_cd;
 uint32 sec_sz, total_secs;
 
 if (!cia_dma_rd (pci_addr, iocb, 64u)) return;
+sim_debug (CIA_DBG_ISP, &cia_dev,
+           "iocb pa=0x%08X type=0x%02X tgt=%u lun=%u cdb=%02X %02X %02X %02X %02X %02X hdl=0x%08X seg=%u\n",
+           pci_addr, iocb[0], iocb[9], iocb[8],
+           iocb[20], iocb[21], iocb[22], iocb[23], iocb[24], iocb[25],
+           ((uint32) iocb[4]) | (((uint32) iocb[5]) << 8) |
+           (((uint32) iocb[6]) << 16) | (((uint32) iocb[7]) << 24),
+           ((uint32) iocb[18]) | (((uint32) iocb[19]) << 8));
 if (iocb[0] == 0x04u) return;
 if (iocb[0] != 0x01u && iocb[0] != 0x09u && iocb[0] != 0x11u) return;
 handle = ((uint32) iocb[4]) | (((uint32) iocb[5]) << 8) |
@@ -739,6 +814,40 @@ switch (cdb[0]) {
         break;
         }
     case 0x12u: {
+        if (cdb[1] & 1u) {                              /* EVPD */
+            uint8 pg = cdb[2], vpd[64];
+            uint32 alen = cdb[4];
+            memset (vpd, 0, sizeof (vpd));
+            if (pg == 0x00u) {
+                vpd[0] = is_cd ? 0x05u : 0x00u; vpd[1] = 0x00u; vpd[3] = 3u;
+                vpd[4] = 0x00u; vpd[5] = 0x80u; vpd[6] = 0x83u;
+                if (alen > 7u) alen = 7u;
+                if (alen > 0u) isp_dma_xfer (iocb, vpd, alen, TRUE);
+                isp_push_rsp (handle, 0, 0, 0x0F00u, 0);
+                }
+            else if (pg == 0x80u) {
+                vpd[0] = is_cd ? 0x05u : 0x00u; vpd[1] = 0x80u; vpd[3] = 8u;
+                memcpy (vpd + 4, "ALCOR000", 8);
+                if (alen > 12u) alen = 12u;
+                if (alen > 0u) isp_dma_xfer (iocb, vpd, alen, TRUE);
+                isp_push_rsp (handle, 0, 0, 0x0F00u, 0);
+                }
+            else if (pg == 0x83u) {
+                vpd[0] = is_cd ? 0x05u : 0x00u; vpd[1] = 0x83u; vpd[3] = 12u;
+                vpd[4] = 0x02u; vpd[5] = 0x01u; vpd[7] = 8u;
+                memcpy (vpd + 8, "ALCOR000", 8);
+                if (alen > 16u) alen = 16u;
+                if (alen > 0u) isp_dma_xfer (iocb, vpd, alen, TRUE);
+                isp_push_rsp (handle, 0, 0, 0x0F00u, 0);
+                }
+            else {
+                memset (isp_sense, 0, sizeof (isp_sense));
+                isp_sense[0] = 0x70u; isp_sense[2] = 0x05u; isp_sense[7] = 10u; isp_sense[12] = 0x24u;
+                isp_push_rsp (handle, 0x02u, 0, 0x0E00u, 0);
+                }
+            break;
+            }
+        {
         uint8 inq[36];
         uint32 alen = cdb[4];
         memset (inq, 0, sizeof (inq));
@@ -751,6 +860,7 @@ switch (cdb[0]) {
         if (alen > 36u) alen = 36u;
         if (alen > 0u) isp_dma_xfer (iocb, inq, alen, TRUE);
         isp_push_rsp (handle, 0, 0, 0x0F00u, 0);
+        }
         break;
         }
     case 0x25u: {
@@ -809,44 +919,192 @@ switch (cdb[0]) {
         isp_push_rsp (handle, 0, 0, 0x0F00u, 0);
         break;
         }
-    case 0x1Au: case 0x5Au: {
+    case 0x1Au: case 0x5Au: {                           /* MODE SENSE(6/10) */
+        /*
+         * Workaround/SCSI parity with clipper_io.c & miata_io.c:
+         * - OpenVMS DKDRIVER queries MODE SENSE(6) page 0x01 (Read-Write Error Recovery)
+         *   and checks the WP bit (0x80) for CD-ROMs; omitting page 0x01 causes DKDRIVER
+         *   to loop INQUIRY/READ CAPACITY/MODE SENSE(6) indefinitely during mount.
+         * - Digital UNIX V4.0E disklabel requires valid pages 0x03/0x04 + block descriptor.
+         */
         t_bool m10 = (cdb[0] == 0x5Au);
+        uint32 pc = (cdb[2] >> 6) & 3u;
         uint32 page = cdb[2] & 0x3Fu;
         uint32 dbd = cdb[1] & 0x08u;
         uint32 alen = m10 ? ((((uint32) cdb[7]) << 8) | cdb[8]) : cdb[4];
-        uint8 ms[64];
         uint32 pos = m10 ? 8u : 4u;
+        uint32 xfer;
+        uint8 ms[256];
+        t_bool valid_page = is_cd
+            ? (page == 0x00u || page == 0x01u || page == 0x2Au || page == 0x3Fu)
+            : (page == 0x00u || page == 0x01u || page == 0x02u || page == 0x03u ||
+               page == 0x04u || page == 0x08u || page == 0x0Au || page == 0x3Fu);
+        if (!valid_page) {
+            memset (isp_sense, 0, sizeof (isp_sense));
+            isp_sense[0] = 0x70u; isp_sense[2] = 0x05u; isp_sense[7] = 10u; isp_sense[12] = 0x24u;
+            isp_push_rsp (handle, 0x02u, 0, 0x0E00u, 0);
+            break;
+            }
         memset (ms, 0, sizeof (ms));
+        if (m10) {
+            ms[3] = (is_cd || (u->flags & UNIT_RO)) ? 0x80u : 0x00u;
+            ms[7] = dbd ? 0u : 8u;
+            }
+        else {
+            ms[2] = (is_cd || (u->flags & UNIT_RO)) ? 0x80u : 0x00u;
+            ms[3] = dbd ? 0u : 8u;
+            }
         if (!dbd) {
-            uint32 nblks = (total_secs > 0xFFFFFFu) ? 0xFFFFFFu : total_secs;
-            if (m10) { ms[6] = 0; ms[7] = 8u; } else ms[3] = 8u;
-            ms[pos + 1] = (uint8) (nblks >> 16); ms[pos + 2] = (uint8) (nblks >> 8); ms[pos + 3] = (uint8) nblks;
-            ms[pos + 5] = (uint8) (sec_sz >> 16); ms[pos + 6] = (uint8) (sec_sz >> 8); ms[pos + 7] = (uint8) sec_sz;
+            uint32 nblks_bd = (total_secs > 0xFFFFFFu) ? 0xFFFFFFu : total_secs;
+            ms[pos + 1u] = (uint8) (nblks_bd >> 16);
+            ms[pos + 2u] = (uint8) (nblks_bd >> 8);
+            ms[pos + 3u] = (uint8) nblks_bd;
+            ms[pos + 5u] = (uint8) (sec_sz >> 16);
+            ms[pos + 6u] = (uint8) (sec_sz >> 8);
+            ms[pos + 7u] = (uint8) sec_sz;
             pos += 8u;
             }
-        if (page == 0x03u || page == 0x3Fu) {
-            ms[pos] = 0x03u; ms[pos + 1] = 22u;
-            ms[pos + 10] = 0; ms[pos + 11] = 64u;
-            ms[pos + 12] = (uint8) (sec_sz >> 8); ms[pos + 13] = (uint8) sec_sz;
+        if (page == 0x01u || page == 0x3Fu) {           /* Read-Write Error Recovery */
+            ms[pos + 0u] = 0x01u; ms[pos + 1u] = 0x0Au;
+            if (pc != 1u) { ms[pos + 3u] = 0x03u; ms[pos + 8u] = 0x03u; }
+            pos += 12u;
+            }
+        if (!is_cd && (page == 0x02u || page == 0x3Fu)) { /* Disconnect-Reconnect */
+            ms[pos + 0u] = 0x02u; ms[pos + 1u] = 0x0Eu;
+            pos += 16u;
+            }
+        if (!is_cd && (page == 0x03u || page == 0x3Fu)) { /* Format Device */
+            uint32 spt = 64u;
+            ms[pos + 0u] = 0x03u; ms[pos + 1u] = 0x16u;
+            if (pc != 1u) {
+                ms[pos + 10u] = (uint8) (spt >> 8); ms[pos + 11u] = (uint8) spt;
+                ms[pos + 12u] = (uint8) (sec_sz >> 8); ms[pos + 13u] = (uint8) sec_sz;
+                ms[pos + 15u] = 1u; ms[pos + 20u] = 0x40u;
+                }
             pos += 24u;
             }
-        if (page == 0x04u || page == 0x3Fu) {
-            uint32 cyl = (total_secs + 1023u) / 1024u;
-            if (cyl == 0u) cyl = 1u;
-            ms[pos] = 0x04u; ms[pos + 1] = 22u;
-            ms[pos + 2] = (uint8) (cyl >> 16); ms[pos + 3] = (uint8) (cyl >> 8); ms[pos + 4] = (uint8) cyl;
-            ms[pos + 5] = 16u;
+        if (!is_cd && (page == 0x04u || page == 0x3Fu)) { /* Rigid Disk Geometry */
+            uint32 heads = 16u, spt = 64u;
+            uint32 ncyl = total_secs / (heads * spt);
+            if (ncyl == 0u) ncyl = 1u;
+            ms[pos + 0u] = 0x04u; ms[pos + 1u] = 0x16u;
+            if (pc != 1u) {
+                ms[pos + 2u] = (uint8) (ncyl >> 16); ms[pos + 3u] = (uint8) (ncyl >> 8);
+                ms[pos + 4u] = (uint8) ncyl; ms[pos + 5u] = (uint8) heads;
+                ms[pos + 20u] = 0x15u; ms[pos + 21u] = 0x18u;
+                }
             pos += 24u;
             }
-        if (m10) { ms[0] = (uint8) ((pos - 2u) >> 8); ms[1] = (uint8) (pos - 2u); }
-        else       ms[0] = (uint8) (pos - 1u);
-        if (alen > pos) alen = pos;
-        if (alen > 0u) isp_dma_xfer (iocb, ms, alen, TRUE);
+        if (!is_cd && (page == 0x08u || page == 0x3Fu)) { /* Caching */
+            ms[pos + 0u] = 0x08u; ms[pos + 1u] = 0x0Au;
+            if (pc != 1u) ms[pos + 2u] = 0x04u;         /* WCE=1 */
+            pos += 12u;
+            }
+        if (!is_cd && (page == 0x0Au || page == 0x3Fu)) { /* Control Mode */
+            ms[pos + 0u] = 0x0Au; ms[pos + 1u] = 0x06u;
+            pos += 8u;
+            }
+        if (m10) {
+            ms[0] = (uint8) (((pos - 2u) >> 8) & 0xFFu);
+            ms[1] = (uint8) ((pos - 2u) & 0xFFu);
+            }
+        else {
+            ms[0] = (uint8) (pos - 1u);
+            }
+        xfer = (alen < pos) ? alen : pos;
+        if (xfer > 0u) isp_dma_xfer (iocb, ms, xfer, TRUE);
+        isp_push_rsp (handle, 0, 0, 0x0F00u, 0);
+        break;
+        }
+    case 0x15u: {                                       /* MODE SELECT(6) */
+        /*
+         * Workaround/SCSI contract for OpenVMS DKDRIVER on DEC RRD46 CD-ROMs:
+         * OpenVMS issues MODE SELECT(6) with block length 512 to switch the CD-ROM
+         * from 2048-byte to 512-byte sectors before reading ODS-2 volume blocks.
+         * Without updating dka_blk_sz[tid], subsequent READ(6)/(10) LBAs are
+         * multiplied by 2048 instead of 512 and return wrong data.
+         */
+        uint32 alen = (cdb[4] < 64u) ? cdb[4] : 64u;
+        uint8 msel[64];
+        if (alen > 0u) {
+            memset (msel, 0, sizeof (msel));
+            isp_dma_xfer (iocb, msel, alen, FALSE);
+            if (is_cd && alen >= 12u && msel[3] >= 8u) {
+                uint32 nsz = (((uint32) msel[9]) << 16) | (((uint32) msel[10]) << 8) | msel[11];
+                if (nsz == 512u || nsz == 2048u)
+                    dka_blk_sz[tid] = nsz;
+                }
+            }
+        isp_push_rsp (handle, 0, 0, 0x0F00u, 0);
+        break;
+        }
+    case 0x55u: {                                       /* MODE SELECT(10) */
+        uint32 alen = (((uint32) cdb[7]) << 8) | cdb[8];
+        uint8 msel[256];
+        if (alen > 256u) alen = 256u;
+        if (alen > 0u)
+            isp_dma_xfer (iocb, msel, alen, FALSE);
+        isp_push_rsp (handle, 0, 0, 0x0F00u, 0);
+        break;
+        }
+    case 0x43u: {                                       /* READ TOC */
+        uint8 toc[12];
+        uint32 alen = (((uint32) cdb[7]) << 8) | cdb[8];
+        if (!is_cd) {
+            memset (isp_sense, 0, sizeof (isp_sense));
+            isp_sense[0] = 0x70u; isp_sense[2] = 0x05u; isp_sense[7] = 10u; isp_sense[12] = 0x20u;
+            isp_push_rsp (handle, 0x02u, 0, 0x0E00u, 0);
+            break;
+            }
+        memset (toc, 0, sizeof (toc));
+        toc[1] = 10u; toc[2] = 1u; toc[3] = 1u;
+        toc[5] = 0x14u; toc[6] = 1u;
+        if (alen > sizeof (toc)) alen = sizeof (toc);
+        if (alen > 0u) isp_dma_xfer (iocb, toc, alen, TRUE);
+        isp_push_rsp (handle, 0, 0, 0x0F00u, 0);
+        break;
+        }
+    case 0x46u: {                                       /* GET CONFIGURATION */
+        uint8 cfg[16];
+        uint32 alen = (((uint32) cdb[7]) << 8) | cdb[8];
+        if (!is_cd) {
+            memset (isp_sense, 0, sizeof (isp_sense));
+            isp_sense[0] = 0x70u; isp_sense[2] = 0x05u; isp_sense[7] = 10u; isp_sense[12] = 0x20u;
+            isp_push_rsp (handle, 0x02u, 0, 0x0E00u, 0);
+            break;
+            }
+        if (alen > 16u) alen = 16u;
+        memset (cfg, 0, sizeof (cfg));
+        cfg[3] = 12u; cfg[7] = (tid == 3u) ? 0x10u : 0x08u;
+        if (alen > 0u) isp_dma_xfer (iocb, cfg, alen, TRUE);
+        isp_push_rsp (handle, 0, 0, 0x0F00u, 0);
+        break;
+        }
+    case 0xADu: {                                       /* READ DVD STRUCTURE */
+        uint8 dvd[20];
+        uint32 alen = (((uint32) cdb[8]) << 8) | cdb[9];
+        if (!is_cd) {
+            memset (isp_sense, 0, sizeof (isp_sense));
+            isp_sense[0] = 0x70u; isp_sense[2] = 0x05u; isp_sense[7] = 10u; isp_sense[12] = 0x20u;
+            isp_push_rsp (handle, 0x02u, 0, 0x0E00u, 0);
+            break;
+            }
+        if (alen > 20u) alen = 20u;
+        memset (dvd, 0, sizeof (dvd));
+        dvd[1] = 18u; dvd[4] = 0x01u;
+        if (alen > 0u) isp_dma_xfer (iocb, dvd, alen, TRUE);
         isp_push_rsp (handle, 0, 0, 0x0F00u, 0);
         break;
         }
     default:
-        isp_push_rsp (handle, 0, 0, 0x0F00u, 0);
+        /*
+         * Workaround for OpenVMS DKDRIVER: unsupported SCSI commands (such as 0x51
+         * READ DISC INFORMATION) are retried infinitely if GOOD status is returned
+         * without data; return CHECK CONDITION / Illegal Request (0x05/0x20) instead.
+         */
+        memset (isp_sense, 0, sizeof (isp_sense));
+        isp_sense[0] = 0x70u; isp_sense[2] = 0x05u; isp_sense[7] = 10u; isp_sense[12] = 0x20u;
+        isp_push_rsp (handle, 0x02u, 0, 0x0E00u, 0);
         break;
     }
 }
@@ -881,6 +1139,7 @@ switch (off) {
     case 0x06u: isp_cfg1 = val; break;
     case 0x08u:
         if (val & 0x0001u) {
+            memset (dka_blk_sz, 0, sizeof (dka_blk_sz));
             isp_icr = 0; isp_isr = 0; isp_sema = 0; isp_hccr = 0x0020u;
             isp_req_len = isp_rsp_len = 0;
             isp_req_in = isp_req_out = isp_rsp_in = isp_rsp_out = 0;
@@ -897,20 +1156,23 @@ switch (off) {
     case 0x74u: isp_mbox[2] = val; break;
     case 0x76u: isp_mbox[3] = val; break;
     case 0x78u:
-        isp_mbox[4] = val;
-        if (isp_req_len > 0u) {
-            isp_req_in = val % isp_req_len;
+        if (isp_req_len > 0u && val < isp_req_len) {
+            isp_req_in = val;
             while (isp_req_out != isp_req_in) {
                 uint32 pa = isp_req_addr + (isp_req_out * 64u);
                 isp_req_out = (isp_req_out + 1u) % isp_req_len;
                 isp_exec_iocb (pa);
                 }
+            isp_mbox[4] = isp_req_out;
             }
+        else isp_mbox[4] = val;
         break;
     case 0x7Au:
-        isp_mbox[5] = val;
-        isp_rsp_out = val;
-        if (isp_rsp_out == isp_rsp_in) { isp_isr &= ~0x800Cu; isp_eval_irq (); }
+        if (isp_rsp_len > 0u && val < isp_rsp_len) {
+            isp_rsp_out = val;
+            if (isp_rsp_out == isp_rsp_in) { isp_isr &= ~0x800Cu; isp_eval_irq (); }
+            }
+        else isp_mbox[5] = val;
         break;
     case 0x7Cu: isp_mbox[6] = val; break;
     case 0x7Eu: isp_mbox[7] = val; break;
@@ -934,8 +1196,12 @@ switch (off) {
             }
         else if (cmd == 0x7u) { isp_isr &= ~0x800Cu; isp_hccr &= ~0x0040u; isp_eval_irq (); }
         else if (cmd == 0x5u) {
+            uint16 mcmd = isp_mbox[0];
             isp_hccr |= 0x0080u;
-            switch (isp_mbox[0]) {
+            sim_debug (CIA_DBG_ISP, &cia_dev,
+                       "mbox cmd=0x%04X [1]=0x%04X [2]=0x%04X [3]=0x%04X [4]=0x%04X [5]=0x%04X\n",
+                       mcmd, isp_mbox[1], isp_mbox[2], isp_mbox[3], isp_mbox[4], isp_mbox[5]);
+            switch (mcmd) {
                 case 0x0001u: case 0x0009u: case 0x000Bu: {
                     uint32 raddr = isp_mbox[1];
                     uint32 dma = (((uint32) isp_mbox[2]) << 16) | isp_mbox[3];
@@ -991,13 +1257,13 @@ switch (off) {
                 case 0x0010u: case 0x0052u:
                     isp_req_len = isp_mbox[1];
                     isp_req_addr = ((uint32) isp_mbox[2] << 16) | isp_mbox[3];
-                    isp_req_in = isp_mbox[4]; isp_req_out = 0;
+                    isp_req_in = isp_req_out = isp_mbox[4];
                     isp_mbox[0] = 0x4000u;
                     break;
                 case 0x0011u: case 0x0053u:
                     isp_rsp_len = isp_mbox[1];
                     isp_rsp_addr = ((uint32) isp_mbox[2] << 16) | isp_mbox[3];
-                    isp_rsp_out = isp_mbox[5]; isp_rsp_in = 0;
+                    isp_rsp_in = isp_rsp_out = isp_mbox[5];
                     isp_mbox[0] = 0x4000u;
                     break;
                 case 0x0012u: {
@@ -1107,6 +1373,27 @@ val = vga_pci_io_rd (port, lnt, &hit);
 if (hit) return val;
 val = kbd_io_rd (port, lnt, &hit);
 if (hit) return val;
+/*
+ * Workaround/ISA parity with miata_io.c & clipper_io.c:
+ * Wire 82077AA FDC (0x3F0-0x3F7), 8237 DMA, and LPT1 (0x378-0x37A) into ISA I/O.
+ * Without FDC decoding, OpenVMS DVDRIVER reads MSR=0xFF (RQM=1|DIO=1) at 0x3F4
+ * during SYSMAN autoconfigure, drains >10 bogus FIFO bytes, and hits BUGCHK 0x19C
+ * (INCONSTATE) on both OpenVMS V7.3 and V8.4.
+ */
+if (port >= 0x378u && port <= 0x37Au) return (port == 0x379u) ? 0xDFu : lpt_ctrl;
+val = fdc_io_rd (port, lnt, &hit);
+if (hit) return val;
+/*
+ * Workaround for OpenVMS DVDRIVER on Alcor (KN20AA):
+ * When fd_dev is disabled by default (DEV_DIS), OpenVMS SYSMAN still probes
+ * the onboard 82077AA FDC at 0x3F0-0x3F7; reading 0xFF at MSR (0x3F4) sets
+ * RQM=1|DIO=1 and makes DVDRIVER drain >10 bogus FIFO bytes into BUGCHK 0x19C
+ * (INCONSTATE). Returning 0x00 reports no FDC present cleanly to both OpenVMS
+ * and Unix/BSD guests without enabling floppy hardware.
+ */
+if (port >= 0x3F0u && port <= 0x3F7u && port != 0x3F6u) return 0x00u;
+val = dma8237_io_rd (port, lnt, &hit);
+if (hit) return val;
 if (port >= 0x3F8u && port <= 0x3FFu) return uart_rd (&uart[0], port - 0x3F8u);
 if (port >= 0x2F8u && port <= 0x2FFu) return uart_rd (&uart[1], port - 0x2F8u);
 if (port == 0x20u || port == 0x21u)   return pic_rd (0u, port - 0x20u);
@@ -1139,6 +1426,11 @@ if (hit) return;
 vga_pci_io_wr (port, val, lnt, &hit);
 if (hit) return;
 kbd_io_wr (port, val, lnt, &hit);
+if (hit) return;
+if (port == 0x37Au) { lpt_ctrl = (uint8) val; return; }
+fdc_io_wr (port, val, lnt, &hit);
+if (hit) return;
+dma8237_io_wr (port, val, lnt, &hit);
 if (hit) return;
 if (port >= 0x3F8u && port <= 0x3FFu) { uart_wr (&uart[0], port - 0x3F8u, (uint8) val, 0u); return; }
 if (port >= 0x2F8u && port <= 0x2FFu) { uart_wr (&uart[1], port - 0x2F8u, (uint8) val, 1u); return; }
@@ -1454,16 +1746,33 @@ if (R[25] != 0x43434200ULL) return FALSE;
 ccb_op = (uint32) (R[16] & M32);
 
 if (ccb_op == 0x01u) {                                  /* CCB_GETC */
-    int32 c = sim_poll_kbd ();
-    if (c >= SCPE_KFLAG) R[0] = (t_uint64) (c & 0x7Fu);
-    else                 R[0] = 0x8000000000000000ULL;
+    /*
+     * Workaround/parity with clipper_io.c for OpenVMS OPDRIVER:
+     * Drain buffered COM1 RX bytes via uart_rd() first so tti_svc() keyboard
+     * input delivered via IRQ4 is visible to CCB_GETC and clears LSR.DR/IRQ4.
+     */
+    if (uart[0].lsr & 0x01u) {
+        R[0] = (t_uint64) uart_rd (&uart[0], 0u);
+        }
+    else {
+        int32 c = sim_poll_kbd ();
+        if (c >= SCPE_KFLAG) R[0] = (t_uint64) (c & 0xFFu);
+        else                 R[0] = 0x8000000000000000ULL;
+        }
     }
 else if (ccb_op == 0x02u) {                             /* CCB_PUTS */
+    /*
+     * Workaround/parity with clipper_io.c for OpenVMS OPDRIVER:
+     * Route CCB_PUTS through uart_wr() instead of calling sim_putchar() directly
+     * so deferred THRE interrupts (COM1 IRQ4 -> SCB 0x840) fire after each write.
+     * Without this, OpenVMS OPDRIVER prints the first newline and sleeps forever
+     * in SCH$IDLE waiting for the TX-complete interrupt.
+     */
     t_uint64 str_va = R[18];
     uint32 len = (uint32) (R[19] & 0xFFFFu), i;
     for (i = 0; i < len; i++) {
         t_uint64 pa = ccb_va_to_pa (str_va + i);
-        if (ADDR_IS_MEM (pa)) sim_putchar ((uint8) ReadPB (pa));
+        if (ADDR_IS_MEM (pa)) uart_wr (&uart[0], 0u, (uint8) ReadPB (pa), 0u);
         }
     R[0] = (t_uint64) len;
     }
@@ -1599,6 +1908,7 @@ isp_cfg[0x04] = 0x07u; isp_cfg[0x08] = 0x02u; isp_cfg[0x0A] = 0x00u; isp_cfg[0x0
 isp_cfg[0x3C] = 12u;
 isp_cfg0 = isp_cfg1 = isp_icr = isp_isr = isp_sema = 0;
 isp_hccr = 0x0020u; isp_asserted_irq = 64u; isp_fw_loaded = FALSE;
+memset (dka_blk_sz, 0, sizeof (dka_blk_sz));
 isp_mbox[0] = 0; isp_mbox[1] = 0x4953u; isp_mbox[2] = 0x5020u; isp_mbox[3] = 0x2020u; isp_mbox[4] = 0x0001u;
 memset (pic, 0, sizeof (pic));
 pic[0].imr = 0xFFu; pic[1].imr = 0xFFu;
@@ -1609,7 +1919,7 @@ return SCPE_OK;
 static UNIT cia_unit = { UDATA (NULL, 0, 0) };
 DEVICE cia_dev = {
     "CIA", &cia_unit, NULL, NULL, 1, 16, 8, 1, 16, 8,
-    NULL, NULL, &cia_reset, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+    NULL, NULL, &cia_reset, NULL, NULL, NULL, NULL, DEV_DEBUG, 0, cia_deb, NULL, NULL, NULL, NULL, NULL, NULL
     };
 
 static UNIT isa_unit = { UDATA (NULL, 0, 0) };

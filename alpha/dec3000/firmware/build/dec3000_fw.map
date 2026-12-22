@@ -413,7 +413,7 @@
 0000000000020D1C  vms_amovrr_handler
 0000000000020000  vms_chm_dispatch
 000000000001C910  vms_dflt_handler
-000000000001CB28  vms_dtbm_handler
+000000000001CB60  vms_dtbm_handler
 000000000001C8F8  vms_iaccv_handler
 0000000000020690  vms_insqhil_handler
 0000000000020864  vms_insqhiq_handler
@@ -426,7 +426,7 @@
 000000000002052C  vms_insqueq_handler
 0000000000020518  vms_insqueqd_handler
 000000000001C95C  vms_intr_handler
-000000000001CA2C  vms_itbm_handler
+000000000001CA64  vms_itbm_handler
 000000000002004C  vms_mtpr_asten_handler
 0000000000020070  vms_mtpr_astsr_handler
 00000000000200CC  vms_mtpr_datfx_handler
@@ -456,5 +456,7 @@
 000000000002062C  vms_remqueq_body
 0000000000020628  vms_remqueq_handler
 0000000000020614  vms_remqueqd_handler
+0000000000021328  vms_rscc_handler
+0000000000021368  vms_scc_state
 00000000000200FC  vms_swasten_handler
 0000000000020134  vms_swpctx_handler
