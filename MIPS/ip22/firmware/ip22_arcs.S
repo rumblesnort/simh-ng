@@ -459,6 +459,7 @@ ait_memdesc:
 #   FV 17 GetSystemId
 #   FV 18 GetMemoryDescriptor
 #   FV 21 GetRelativeTime
+#   FV 23 Open (serial/console fast-path)
 #   FV 25 Read (fd 0 serial console fast-path)
 #   FV 26 GetReadStatus
 #   FV 27 Write (fd 1/2 serial console)
@@ -483,6 +484,9 @@ arcs_fv_dispatch:
     nop
     li      $t9, 21
     beq     $t8, $t9, fv_get_rel_time
+    nop
+    li      $t9, 23
+    beq     $t8, $t9, fv_open_fast
     nop
     li      $t9, 25
     beq     $t8, $t9, fv_read_fast
@@ -2364,3 +2368,101 @@ fv_get_rel_time:
     addu    $v0, $v0, $t2
     jr      $ra
     nop
+
+# arcs_contains($a0=haystack, $a1=needle) -> $v0=1 if found, 0 otherwise
+arcs_contains:
+    move    $t0, $a0
+ac_outer:
+    lbu     $t2, 0($t0)
+    beqz    $t2, ac_no
+    nop
+    move    $t1, $t0
+    move    $t3, $a1
+ac_inner:
+    lbu     $t4, 0($t3)
+    beqz    $t4, ac_yes
+    nop
+    lbu     $t5, 0($t1)
+    bne     $t5, $t4, ac_next
+    nop
+    addiu   $t1, $t1, 1
+    addiu   $t3, $t3, 1
+    b       ac_inner
+    nop
+ac_next:
+    addiu   $t0, $t0, 1
+    b       ac_outer
+    nop
+ac_yes:
+    li      $v0, 1
+    jr      $ra
+    nop
+ac_no:
+    move    $v0, $zero
+    jr      $ra
+    nop
+
+# FV 23: Open($a0=path, $a1=mode, $a2=fd_out) -> $v0 = status
+# Handles "serial" and "console" paths directly in assembly (fd 0 for
+# OpenReadOnly, fd 1 otherwise); all disk/VH/EFS/XFS paths fall through
+# to host doorbell fv_retry.
+fv_open_fast:
+    addiu   $sp, $sp, -24
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    sw      $s1, 8($sp)
+    sw      $s2, 12($sp)
+    move    $s0, $a0                # path
+    move    $s1, $a1                # mode
+    move    $s2, $a2                # fd_out
+
+    la      $a1, str_serial
+    jal     arcs_contains
+    nop
+    bnez    $v0, fof_console
+    nop
+
+    move    $a0, $s0
+    la      $a1, str_console
+    jal     arcs_contains
+    nop
+    bnez    $v0, fof_console
+    nop
+
+    # Not a console device: restore args and delegate to host doorbell
+    move    $a0, $s0
+    move    $a1, $s1
+    move    $a2, $s2
+    lw      $ra, 0($sp)
+    lw      $s0, 4($sp)
+    lw      $s1, 8($sp)
+    lw      $s2, 12($sp)
+    addiu   $sp, $sp, 24
+    li      $t8, 23
+    b       fv_retry
+    nop
+
+fof_console:
+    beqz    $s2, fof_ok
+    nop
+    beqz    $s1, fof_fd0
+    nop
+    li      $t0, 1
+    b       fof_store
+    nop
+fof_fd0:
+    move    $t0, $zero
+fof_store:
+    sw      $t0, 0($s2)
+fof_ok:
+    move    $v0, $zero              # ARCS_ESUCCESS
+    lw      $ra, 0($sp)
+    lw      $s0, 4($sp)
+    lw      $s1, 8($sp)
+    lw      $s2, 12($sp)
+    addiu   $sp, $sp, 24
+    jr      $ra
+    nop
+
+str_serial:  .asciiz "serial"
+str_console: .asciiz "console"
