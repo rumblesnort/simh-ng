@@ -89,7 +89,7 @@ pal_board_vms_io_intr:
 ; OpenVMS Interval Clock Ack (Alcor KN20AA / CIA Sparse I/O MC146818 RTC Reg C)
 pal_board_vms_clock_ack:
     LI      r10, 0x0000008580000000 + (0x70 << 5)
-    LI      r11, (0x0C << 16)
+    LI      r11, 0x0C                   ; Port 0x70 (addr & 3 == 0) uses byte lane 0
     HW_ST/VQ r11, 0(r10)                ; ISA port 0x70 <- 0x0C (Reg C)
     HW_LD/VQ r11, (1 << 5)(r10)         ; ISA port 0x71 read clears PF/IRQF & int_req[2]
     MB

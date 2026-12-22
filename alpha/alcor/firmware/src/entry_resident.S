@@ -108,10 +108,11 @@ _resident_srom_entry:
     HW_ST/VQ r2, (1 << 5)(r1)
 
     ; Enable RTC 1024 Hz periodic IRQ (reg 0x0B = 0x46: PIE|DM|24h)
+    ; Port 0x70 is lane 0; port 0x71 is lane 1 (<< 8).
     LI      r1, CIA_SPARSE_IO_BASE + (0x70 << 5)
-    LI      r2, (0x0B << 16)
+    LI      r2, 0x0B
     HW_ST/VQ r2, 0(r1)
-    LI      r2, (0x46 << 24)
+    LI      r2, (0x46 << 8)
     HW_ST/VQ r2, (1 << 5)(r1)
 
     ; Unmask GRU_INT_MASK: bit 31 (ISA/PCEB) | bit 12 (ISP1020)
