@@ -7,7 +7,7 @@
     .equ SRM_RESIDENT_PA,    0x00010000
     .equ PAL_CONS_BASE,      0x00010000
     .equ PAL_OSF_BASE,       0x00014000
-    .equ PAL_VMS_BASE,       0x00018000
+    .equ PAL_VMS_BASE,       0x0001C000
     .equ HWRPB_PA,           0x00080000
     .equ L1PT_PA,            0x00084000
     .equ L2PT_PA,            0x00086000
