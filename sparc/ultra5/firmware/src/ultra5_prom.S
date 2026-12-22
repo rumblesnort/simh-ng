@@ -51,13 +51,11 @@ clean_win_vec:
 
     ! Vector 0x64: fast_instruction_access_MMU_miss (0x64 * 32 = 0xC80)
     .org 0x1FFF0000C80
-    hcall   3
-    retry
+    ba,a    immu_miss_common
 
     ! Vector 0x68: fast_data_access_MMU_miss (0x68 * 32 = 0xD00)
     .org 0x1FFF0000D00
-    hcall   4
-    retry
+    ba,a    dmmu_miss_common
 
     ! Vectors 0x80..0x9F: spill_0_normal .. spill_7_normal (0x1000..0x13E0)
     .org 0x1FFF0001000
@@ -112,15 +110,134 @@ cif_ramdisk_ph:
 cif_dirty_mask:
     .word   0
 
-    ! TL>1 Vector 0x64: fast_instruction_access_MMU_miss (0x4000 + 0xC80 = 0x4C80)
-    .org 0x1FFF0004C80
+    ! ==================== Native SPARC v9 IMMU / DMMU TLB Miss Handlers ====================
+    ! Runs with PSTATE.MG = 1 (dedicated MMU globals %g1..%g7) and PRIV = 1.
+    ! Reads OBP runtime scratch SRAM at PA 0x1FFF0070000 via ASI_PHYS_USE_EC (0x14):
+    !   +0x000 : of_mem_size        (uint64)
+    !   +0x010 : of_kmem64_base     (uint64)
+    !   +0x018 : of_kmem64_end      (uint64)
+    !   +0x020 : of_kmem64_pagemask (uint64)
+    !   +0x028 : of_kmem64_template (uint64)
+    !   +0x030 : of_map_count       (uint32)
+    !   +0x400 : of_maps[1024]      (32 B each: va, pa, size [0=free], mode)
+    ! Falls through to hcall 3/4 only on a truly unmapped fatal miss.
+    .org 0x1FFF0002100
+immu_miss_common:
+    mov     0x30, %g1
+    ldxa    [%g1] 0x50, %g2             ! %g2 = IMMU TAG_ACCESS
+    ba      tlb_miss_lookup
+    mov     1, %g7                      ! %g7 = 1 (IMMU)
+
+dmmu_miss_common:
+    mov     0x30, %g1
+    ldxa    [%g1] 0x58, %g2             ! %g2 = DMMU TAG_ACCESS
+    clr     %g7                         ! %g7 = 0 (DMMU)
+
+tlb_miss_lookup:
+    srlx    %g2, 13, %g2
+    sllx    %g2, 13, %g2                ! %g2 = page-aligned VA
+    sethi   %hi(0x1FFF0000), %g1
+    sllx    %g1, 12, %g1
+    sethi   %hi(0x70000), %g3
+    or      %g1, %g3, %g1               ! %g1 = 0x1FFF0070000 (OBP scratch SRAM PA)
+
+    ! 1. Solaris 10/11 kmem64 va>tte-data hook
+    mov     0x10, %g3
+    ldxa    [%g1 + %g3] 0x14, %g4       ! %g4 = kmem64_base
+    mov     0x18, %g3
+    ldxa    [%g1 + %g3] 0x14, %g5       ! %g5 = kmem64_end
+    cmp     %g5, %g4
+    bleu    %xcc, tlb_chk_maps
+    nop
+    cmp     %g2, %g4
+    blu     %xcc, tlb_chk_maps
+    nop
+    cmp     %g2, %g5
+    bgeu    %xcc, tlb_chk_maps
+    nop
+    mov     0x20, %g3
+    ldxa    [%g1 + %g3] 0x14, %g5       ! %g5 = kmem64_pagemask
+    and     %g2, %g5, %g6
+    sub     %g6, %g4, %g6
+    mov     0x28, %g3
+    ldxa    [%g1 + %g3] 0x14, %g5       ! %g5 = kmem64_template
+    ba      tlb_install_tte
+    add     %g6, %g5, %g6               ! %g6 = TTE
+
+    ! 2. Walk OBP translation map table (of_maps[0..of_map_count-1])
+tlb_chk_maps:
+    mov     0x30, %g3
+    lduwa   [%g1 + %g3] 0x14, %g4       ! %g4 = of_map_count
+    brz     %g4, tlb_chk_ram
+    nop
+    sllx    %g4, 5, %g4                 ! count * 32
+    add     %g1, 0x400, %g3             ! %g3 = &of_maps[0] PA
+    add     %g3, %g4, %g4               ! %g4 = end PA
+tlb_map_loop:
+    mov     16, %g5
+    ldxa    [%g3 + %g5] 0x14, %g6       ! %g6 = entry.size (0 = unused)
+    brz     %g6, tlb_map_next
+    nop
+    ldxa    [%g3] 0x14, %g5             ! %g5 = entry.va
+    cmp     %g2, %g5
+    blu     %xcc, tlb_map_next
+    nop
+    sub     %g2, %g5, %g5               ! %g5 = va - entry.va
+    cmp     %g5, %g6
+    bgeu    %xcc, tlb_map_next
+    nop
+    mov     8, %g6
+    ldxa    [%g3 + %g6] 0x14, %g6       ! %g6 = entry.pa
+    ba      tlb_build_tte
+    add     %g6, %g5, %g5               ! %g5 = pa = entry.pa + (va - entry.va)
+tlb_map_next:
+    add     %g3, 32, %g3
+    cmp     %g3, %g4
+    blu     %xcc, tlb_map_loop
+    nop
+
+    ! 3. Identity RAM fallback (va < of_mem_size)
+tlb_chk_ram:
+    ldxa    [%g1] 0x14, %g4             ! %g4 = of_mem_size
+    cmp     %g2, %g4
+    bgeu    %xcc, tlb_unmapped
+    mov     %g2, %g5                    ! %g5 = pa = va
+
+    ! Build 8 KB TTE: V=1 (bit 63) | (pa & 0x000001FFFFFFE000) | P|W (0x06)
+tlb_build_tte:
+    sllx    %g5, 23, %g6                ! clear bits [63:41]
+    srlx    %g6, 36, %g6                ! clear bits [12:0]
+    sllx    %g6, 13, %g6
+    mov     1, %g4
+    sllx    %g4, 63, %g4
+    or      %g6, %g4, %g6
+    or      %g6, 0x06, %g6
+
+tlb_install_tte:
+    brz     %g7, tlb_install_dmmu
+    nop
+    stxa    %g6, [%g0] 0x54             ! ASI_ITLB_DATA_IN
+    retry
+tlb_install_dmmu:
+    stxa    %g6, [%g0] 0x5C             ! ASI_DTLB_DATA_IN
+    retry
+
+tlb_unmapped:
+    brz     %g7, tlb_unmapped_d
+    nop
     hcall   3
     retry
+tlb_unmapped_d:
+    hcall   4
+    retry
+
+    ! TL>1 Vector 0x64: fast_instruction_access_MMU_miss (0x4000 + 0xC80 = 0x4C80)
+    .org 0x1FFF0004C80
+    ba,a    immu_miss_common
 
     ! TL>1 Vector 0x68: fast_data_access_MMU_miss (0x4000 + 0xD00 = 0x4D00)
     .org 0x1FFF0004D00
-    hcall   4
-    retry
+    ba,a    dmmu_miss_common
 
 spill_common:
     andcc   %sp, 1, %g0

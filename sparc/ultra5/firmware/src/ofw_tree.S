@@ -704,5 +704,16 @@ s_svc_millis:      .asciz "milliseconds"
 s_svc_set_tt:      .asciz "SUNW,set-trap-table"
 s_svc_itlb_load:   .asciz "SUNW,itlb-load"
 s_svc_dtlb_load:   .asciz "SUNW,dtlb-load"
+s_svc_inst2pkg:    .asciz "instance-to-package"
+s_svc_interpret:   .asciz "interpret"
+s_svc_call_method: .asciz "call-method"
+
+    ! Native interpret Forth words & call-method names handled in ofw_cif.S
+s_fw_myself:       .asciz "my-self"
+s_fw_to_myself:    .asciz "to my-self"
+s_fw_depth:        .asciz "depth"
+s_fw_my_unit_dep:  .asciz "my-unit depth"
+s_cm_block_size:   .asciz "block-size"
+s_cm_translate:    .asciz "translate"
 
     .align 4

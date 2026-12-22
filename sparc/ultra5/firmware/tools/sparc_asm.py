@@ -102,6 +102,11 @@ BR_COND = {
     "bcc": 13, "bgeu": 13, "bpos": 14, "bvc": 15,
 }
 
+BPR_COND = {
+    "brz": 1, "brlez": 2, "brlz": 3,
+    "brnz": 5, "brgz": 6, "brgez": 7,
+}
+
 MEM_OP3 = {
     "lduw": 0x00, "ld": 0x00, "ldub": 0x01, "lduh": 0x02, "ldd": 0x03,
     "stw": 0x04, "st": 0x04, "stb": 0x05, "sth": 0x06, "std": 0x07,
@@ -109,7 +114,7 @@ MEM_OP3 = {
     "ldstub": 0x0D, "stx": 0x0E, "swap": 0x0F,
     "lduwa": 0x10, "lda": 0x10, "lduba": 0x11, "lduha": 0x12,
     "stwa": 0x14, "sta": 0x14, "stba": 0x15, "stha": 0x16,
-    "ldxa": 0x1B, "stxa": 0x1E,
+    "ldswa": 0x18, "ldxa": 0x1B, "stxa": 0x1E,
     "ldf": 0x20, "lddf": 0x23, "stf": 0x24, "stdf": 0x27,
     "lddfa": 0x33, "stdfa": 0x37,
 }
@@ -342,12 +347,26 @@ def assemble(lines, base_addr, inc_dir=None):
                     word = enc_fmt3_i(2, 0, 0x14, REGS[args[0]], REGS[args[1]])
                 else:
                     word = enc_fmt3_imm(2, 0, 0x14, REGS[args[0]], parse_imm(args[1], syms))
-            elif op in BR_COND or op.endswith(",a") and op[:-2] in BR_COND:
+            elif op in BR_COND or (op.endswith(",a") and op[:-2] in BR_COND):
                 annul = 1 if op.endswith(",a") else 0
                 bname = op[:-2] if annul else op
                 cond = BR_COND[bname]
-                disp22 = (parse_imm(args[0], syms) - ipc) >> 2
-                word = (0 << 30) | (annul << 29) | (cond << 25) | (2 << 22) | (disp22 & 0x3FFFFF)
+                if len(args) == 2 and args[0] in ("%xcc", "%icc"):
+                    cc1 = 1 if args[0] == "%xcc" else 0
+                    disp19 = (parse_imm(args[1], syms) - ipc) >> 2
+                    word = (0 << 30) | (annul << 29) | (cond << 25) | (1 << 22) | (cc1 << 21) | (1 << 19) | (disp19 & 0x7FFFF)
+                else:
+                    disp22 = (parse_imm(args[0], syms) - ipc) >> 2
+                    word = (0 << 30) | (annul << 29) | (cond << 25) | (2 << 22) | (disp22 & 0x3FFFFF)
+            elif op in BPR_COND or (op.endswith(",a") and op[:-2] in BPR_COND):
+                annul = 1 if op.endswith(",a") else 0
+                bname = op[:-2] if annul else op
+                rcond = BPR_COND[bname]
+                rs1 = REGS[args[0]]
+                disp16 = (parse_imm(args[1], syms) - ipc) >> 2
+                d16hi = (disp16 >> 14) & 3
+                d16lo = disp16 & 0x3FFF
+                word = (0 << 30) | (annul << 29) | (rcond << 25) | (3 << 22) | (d16hi << 20) | (1 << 19) | (rs1 << 14) | d16lo
             elif op in ALU_OP3:
                 op3 = ALU_OP3[op]
                 xbit = (1 << 12) if op in ("sllx", "srlx", "srax") else 0

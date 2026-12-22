@@ -43,9 +43,13 @@
 !       * SUNW,set-trap-table(tba)
 !       * SUNW,itlb-load(idx, tte, va)
 !       * SUNW,dtlb-load(idx, tte, va)
+!       * instance-to-package(ihandle)
+!       * interpret(cmd, ...) [my-self, to my-self, depth, my-unit depth]
+!       * call-method(method, ih, ...) [nrets==0 guard, block-size, SUNW,itlb-load,
+!                                       SUNW,dtlb-load, translate]
 !   - Dynamic nodes (/memory, /virtual-memory, /chosen, /options) and stateful
-!     device/MMU/storage services (open/close/read/write/seek/claim/release/
-!     setprop/call-method/interpret/boot/exit) fall through cleanly to `hcall 1`.
+!     device/storage services (open/close/read/write/seek/claim/release/
+!     setprop/boot/exit) and unimplemented methods fall through cleanly to `hcall 1`.
 
 cif_dispatch:
 cif_pc_ref:
@@ -793,6 +797,562 @@ cif_do_dtlb_load:
     retl
     nop
 
+! ==================== instance-to-package(ihandle) ====================
+cif_do_inst2pkg:
+    ldx     [%o0 + 8], %o5           ! nargs >= 1
+    cmp     %o5, 1
+    bl      %xcc, cif_fallback
+    nop
+    ldx     [%o0 + 16], %o5          ! nrets >= 1
+    cmp     %o5, 1
+    bl      %xcc, cif_fallback
+    nop
+    ldx     [%o0 + 24], %o2          ! a[0] = ihandle
+    set     0xE0000000, %o5
+    sub     %o2, %o5, %o2            ! idx = ih - OF_IH_BASE
+    cmp     %o2, 32
+    bgeu    %xcc, cif_i2p_err
+    nop
+    sethi   %hi(0x1FFF0000), %o5
+    sllx    %o5, 12, %o5
+    sethi   %hi(0x70000), %o3
+    or      %o5, %o3, %o5
+    add     %o5, 0x100, %o5          ! OBP scratch SRAM ihandle table PA
+    sllx    %o2, 4, %o2              ! idx * 16
+    add     %o5, %o2, %o5
+    lduwa   [%o5] 0x14, %o3          ! used
+    brz     %o3, cif_i2p_err
+    nop
+    mov     4, %g1
+    lduwa   [%o5 + %g1] 0x14, %o3    ! phandle
+    ldx     [%o0 + 8], %o2           ! ret_va = args + 24 + nargs*8
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    stx     %o3, [%o0 + %o2]
+    clr     %o0
+    retl
+    nop
+cif_i2p_err:
+    mov     -1, %o3
+    ldx     [%o0 + 8], %o2
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    stx     %o3, [%o0 + %o2]
+    clr     %o0
+    retl
+    nop
+
+! ==================== interpret(cmd_str, ...) ====================
+! Natively handles IEEE 1275 Forth words used by NetBSD/sparc64 ofwboot:
+!   "my-self", "to my-self", "depth", "my-unit depth"
+! Always guards ret[0] (catch) against nrets == 0.
+cif_do_interpret:
+    ldx     [%o0 + 8], %o5           ! nargs >= 1
+    cmp     %o5, 1
+    bl      %xcc, cif_fallback
+    nop
+    ldx     [%o0 + 24], %o1          ! a[0] = cmd_str ptr
+    brz     %o1, cif_fallback
+    nop
+    set     cif_interp_table - cif_pc_ref, %o5
+    add     %o4, %o5, %o2
+cif_in_loop:
+    lduw    [%o2 + 0], %o5           ! cmd_name_off (0 = end -> fallback)
+    cmp     %o5, 0
+    be      cif_fallback
+    nop
+    set     ofw_tree_base - cif_pc_ref, %g1
+    add     %o4, %g1, %g1
+    add     %g1, %o5, %o5
+    mov     %o1, %o3
+cif_in_cmp:
+    ldub    [%o3], %g1
+    ldub    [%o5], %o1
+    cmp     %g1, %o1
+    bne     cif_in_next
+    nop
+    cmp     %g1, 0
+    be      cif_in_hit
+    nop
+    add     %o3, 1, %o3
+    ba      cif_in_cmp
+    add     %o5, 1, %o5
+cif_in_next:
+    ldx     [%o0 + 24], %o1
+    ba      cif_in_loop
+    add     %o2, 8, %o2
+cif_in_hit:
+    lduw    [%o2 + 4], %o5           ! handler_off (rel to cif_pc_ref)
+    jmpl    [%o4 + %o5], %g0
+    nop
+
+cif_interp_myself:
+    ldx     [%o0 + 8], %o2
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    add     %o0, %o2, %o2            ! %o2 = ret_va
+    ldx     [%o0 + 16], %o3          ! %o3 = nrets
+    cmp     %o3, 1
+    bl      %xcc, cif_in_done
+    nop
+    stx     %g0, [%o2 + 0]           ! catch = 0
+    cmp     %o3, 2
+    bl      %xcc, cif_in_done
+    nop
+    sethi   %hi(0x1FFF0000), %o5
+    sllx    %o5, 12, %o5
+    sethi   %hi(0x70000), %g1
+    or      %o5, %g1, %o5
+    mov     8, %g1
+    ldxa    [%o5 + %g1] 0x14, %o1    ! of_myself
+    stx     %o1, [%o2 + 8]
+cif_in_done:
+    clr     %o0
+    retl
+    nop
+
+cif_interp_to_myself:
+    ldx     [%o0 + 8], %o1           ! %o1 = nargs
+    sllx    %o1, 3, %o2
+    add     %o2, 24, %o2
+    add     %o0, %o2, %o2            ! %o2 = ret_va
+    ldx     [%o0 + 16], %o3          ! %o3 = nrets
+    cmp     %o3, 1
+    bl      %xcc, cif_in_tm_store
+    nop
+    stx     %g0, [%o2 + 0]           ! catch = 0
+cif_in_tm_store:
+    cmp     %o1, 2
+    bl      %xcc, cif_in_done
+    nop
+    ldx     [%o0 + 32], %o1          ! a[1] = new my-self ihandle
+    sethi   %hi(0x1FFF0000), %o5
+    sllx    %o5, 12, %o5
+    sethi   %hi(0x70000), %g1
+    or      %o5, %g1, %o5
+    mov     8, %g1
+    stxa    %o1, [%o5 + %g1] 0x14    ! store of_myself
+    clr     %o0
+    retl
+    nop
+
+cif_interp_depth:
+    ldx     [%o0 + 8], %o2
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    add     %o0, %o2, %o2            ! %o2 = ret_va
+    ldx     [%o0 + 16], %o3          ! %o3 = nrets
+    cmp     %o3, 1
+    bl      %xcc, cif_in_done
+    nop
+    stx     %g0, [%o2 + 0]           ! catch = 0
+    cmp     %o3, 2
+    bl      %xcc, cif_in_done
+    nop
+    stx     %g0, [%o2 + 8]           ! depth = 0
+    clr     %o0
+    retl
+    nop
+
+cif_interp_my_unit_depth:
+    ldx     [%o0 + 8], %o2
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    add     %o0, %o2, %o2            ! %o2 = ret_va
+    ldx     [%o0 + 16], %o3          ! %o3 = nrets
+    cmp     %o3, 1
+    bl      %xcc, cif_in_done
+    nop
+    stx     %g0, [%o2 + 0]           ! catch = 0
+    sethi   %hi(0x1FFF0000), %o5
+    sllx    %o5, 12, %o5
+    sethi   %hi(0x70000), %g1
+    or      %o5, %g1, %o5            ! %o5 = OBP scratch SRAM PA
+    mov     8, %g1
+    ldxa    [%o5 + %g1] 0x14, %o1    ! %o1 = of_myself
+    set     0xE0000000, %g1
+    sub     %o1, %g1, %o1            ! idx = of_myself - OF_IH_BASE
+    cmp     %o1, 32
+    bgeu    %xcc, cif_mud_zero
+    nop
+    add     %o5, 0x100, %o5          ! &of_ihandles[0]
+    sllx    %o1, 4, %o1
+    add     %o5, %o1, %o5
+    lduwa   [%o5] 0x14, %g1          ! used
+    brz     %g1, cif_mud_zero
+    nop
+    mov     8, %g1
+    ldswa   [%o5 + %g1] 0x14, %o1    ! ide_unit (signed int32)
+    brlz    %o1, cif_mud_zero
+    nop
+    ba,a    cif_mud_store
+cif_mud_zero:
+    clr     %o1                      ! target = 0
+cif_mud_store:
+    cmp     %o3, 2
+    bl      %xcc, cif_in_done
+    nop
+    mov     2, %g1
+    stx     %g1, [%o2 + 8]           ! depth = 2 (target, lun)
+    cmp     %o3, 3
+    bl      %xcc, cif_in_done
+    nop
+    stx     %o1, [%o2 + 16]          ! target = ide_unit
+    cmp     %o3, 4
+    bl      %xcc, cif_in_done
+    nop
+    stx     %g0, [%o2 + 24]          ! lun = 0
+    clr     %o0
+    retl
+    nop
+
+! ==================== call-method(method, ih, ...) ====================
+! Guards catch result (ret[0]) against nrets == 0 (OpenBSD 8.0 stack canary).
+! Natively handles: block-size, SUNW,itlb-load, SUNW,dtlb-load, translate.
+cif_do_call_method:
+    ldx     [%o0 + 8], %o5           ! nargs >= 2
+    cmp     %o5, 2
+    bl      %xcc, cif_fallback
+    nop
+    ldx     [%o0 + 24], %o1          ! a[0] = method name ptr
+    brz     %o1, cif_fallback
+    nop
+    set     cif_cm_table - cif_pc_ref, %o5
+    add     %o4, %o5, %o2
+cif_cm_loop:
+    lduw    [%o2 + 0], %o5
+    cmp     %o5, 0
+    be      cif_fallback
+    nop
+    set     ofw_tree_base - cif_pc_ref, %g1
+    add     %o4, %g1, %g1
+    add     %g1, %o5, %o5
+    mov     %o1, %o3
+cif_cm_cmp:
+    ldub    [%o3], %g1
+    ldub    [%o5], %o1
+    cmp     %g1, %o1
+    bne     cif_cm_next
+    nop
+    cmp     %g1, 0
+    be      cif_cm_hit
+    nop
+    add     %o3, 1, %o3
+    ba      cif_cm_cmp
+    add     %o5, 1, %o5
+cif_cm_next:
+    ldx     [%o0 + 24], %o1
+    ba      cif_cm_loop
+    add     %o2, 8, %o2
+cif_cm_hit:
+    lduw    [%o2 + 4], %o5
+    jmpl    [%o4 + %o5], %g0
+    nop
+
+cif_cm_block_size:
+    ldx     [%o0 + 8], %o2
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    add     %o0, %o2, %o2            ! %o2 = ret_va
+    ldx     [%o0 + 16], %o3          ! %o3 = nrets
+    cmp     %o3, 1
+    bl      %xcc, cif_cm_done
+    nop
+    stx     %g0, [%o2 + 0]           ! catch = 0
+    cmp     %o3, 2
+    bl      %xcc, cif_cm_done
+    nop
+    mov     512, %g1
+    stx     %g1, [%o2 + 8]           ! block-size = 512
+cif_cm_done:
+    clr     %o0
+    retl
+    nop
+
+! call-method("SUNW,itlb-load", mmu_ih, va=a[2], tte=a[3], slot=a[4])
+cif_cm_itlb_load:
+    ldx     [%o0 + 8], %o5
+    cmp     %o5, 5
+    bl      %xcc, cif_fallback
+    nop
+    ldx     [%o0 + 40], %o1          ! a[2] = va
+    ldx     [%o0 + 48], %o3          ! a[3] = tte
+    srlx    %o3, 61, %g1
+    and     %g1, 3, %g1              ! sz_bits
+    sllx    %g1, 1, %o5
+    add     %g1, %o5, %g1
+    add     %g1, 13, %g1             ! 13 + 3*sz_bits
+    mov     1, %o5
+    sllx    %o5, %g1, %o5
+    sub     %o5, 1, %o5              ! mask = (1 << (13 + 3*sz_bits)) - 1
+    andn    %o1, %o5, %o1            ! %o1 = base
+    add     %o1, %o5, %o2            ! %o2 = end
+    ! Demap overlapping iTLB entries (slots 0..63, skipping target slot)
+    clr     %o3                      ! %o3 = i << 3
+cif_cmi_scan:
+    ldx     [%o0 + 56], %o5          ! a[4] = target slot
+    and     %o5, 0x3F, %o5
+    sllx    %o5, 3, %o5
+    cmp     %o3, %o5
+    be      %xcc, cif_cmi_next
+    nop
+    ldxa    [%o3] 0x55, %o4          ! ASI_ITLB_DATA_ACCESS
+    brgez   %o4, cif_cmi_next        ! skip if V=0 (bit 63 clear)
+    nop
+    srlx    %o4, 61, %g1
+    and     %g1, 3, %g1
+    sllx    %g1, 1, %o5
+    add     %g1, %o5, %g1
+    add     %g1, 13, %g1
+    mov     1, %o5
+    sllx    %o5, %g1, %o5
+    sub     %o5, 1, %g1              ! %g1 = emask
+    ldxa    [%o3] 0x56, %o5          ! ASI_ITLB_TAG_READ
+    andn    %o5, %g1, %o5            ! %o5 = ebase
+    add     %o5, %g1, %g1            ! %g1 = eend
+    cmp     %g1, %o1
+    blu     %xcc, cif_cmi_next       ! eend < base
+    nop
+    cmp     %o5, %o2
+    bgu     %xcc, cif_cmi_next       ! ebase > end
+    nop
+    stxa    %g0, [%o3] 0x55          ! invalidate overlapping iTLB entry
+cif_cmi_next:
+    add     %o3, 8, %o3
+    cmp     %o3, 512
+    blu     %xcc, cif_cmi_scan
+    nop
+    ! Load target iTLB slot
+    ldx     [%o0 + 40], %o1          ! va
+    srlx    %o1, 13, %o1
+    sllx    %o1, 13, %o1
+    mov     0x30, %o5
+    stxa    %o1, [%o5] 0x50          ! ASI_IMMU TAG_ACCESS
+    ldx     [%o0 + 48], %o2          ! tte
+    ldx     [%o0 + 56], %o3          ! slot
+    and     %o3, 0x3F, %o3
+    sllx    %o3, 3, %o3
+    stxa    %o2, [%o3] 0x55          ! ASI_ITLB_DATA_ACCESS
+    ba,a    cif_cm_store_catch0
+
+! call-method("SUNW,dtlb-load", mmu_ih, va=a[2], tte=a[3], slot=a[4])
+cif_cm_dtlb_load:
+    ldx     [%o0 + 8], %o5
+    cmp     %o5, 5
+    bl      %xcc, cif_fallback
+    nop
+    ldx     [%o0 + 40], %o1          ! a[2] = va
+    ldx     [%o0 + 48], %o3          ! a[3] = tte
+    srlx    %o3, 61, %g1
+    and     %g1, 3, %g1
+    sllx    %g1, 1, %o5
+    add     %g1, %o5, %g1
+    add     %g1, 13, %g1
+    mov     1, %o5
+    sllx    %o5, %g1, %o5
+    sub     %o5, 1, %o5
+    andn    %o1, %o5, %o1            ! %o1 = base
+    add     %o1, %o5, %o2            ! %o2 = end
+    ! Demap overlapping dTLB entries (slots 0..63, skipping target slot)
+    clr     %o3
+cif_cmd_scan:
+    ldx     [%o0 + 56], %o5
+    and     %o5, 0x3F, %o5
+    sllx    %o5, 3, %o5
+    cmp     %o3, %o5
+    be      %xcc, cif_cmd_next
+    nop
+    ldxa    [%o3] 0x5D, %o4          ! ASI_DTLB_DATA_ACCESS
+    brgez   %o4, cif_cmd_next
+    nop
+    srlx    %o4, 61, %g1
+    and     %g1, 3, %g1
+    sllx    %g1, 1, %o5
+    add     %g1, %o5, %g1
+    add     %g1, 13, %g1
+    mov     1, %o5
+    sllx    %o5, %g1, %o5
+    sub     %o5, 1, %g1
+    ldxa    [%o3] 0x5E, %o5          ! ASI_DTLB_TAG_READ
+    andn    %o5, %g1, %o5
+    add     %o5, %g1, %g1
+    cmp     %g1, %o1
+    blu     %xcc, cif_cmd_next
+    nop
+    cmp     %o5, %o2
+    bgu     %xcc, cif_cmd_next
+    nop
+    stxa    %g0, [%o3] 0x5D          ! invalidate overlapping dTLB entry
+cif_cmd_next:
+    add     %o3, 8, %o3
+    cmp     %o3, 512
+    blu     %xcc, cif_cmd_scan
+    nop
+    ! Load target dTLB slot
+    ldx     [%o0 + 40], %o1
+    srlx    %o1, 13, %o1
+    sllx    %o1, 13, %o1
+    mov     0x30, %o5
+    stxa    %o1, [%o5] 0x58          ! ASI_DMMU TAG_ACCESS
+    ldx     [%o0 + 48], %o2
+    ldx     [%o0 + 56], %o3
+    and     %o3, 0x3F, %o3
+    sllx    %o3, 3, %o3
+    stxa    %o2, [%o3] 0x5D          ! ASI_DTLB_DATA_ACCESS
+cif_cm_store_catch0:
+    ldx     [%o0 + 16], %o3          ! nrets
+    cmp     %o3, 1
+    bl      %xcc, cif_cm_done
+    nop
+    ldx     [%o0 + 8], %o2           ! ret_va = args + 24 + nargs*8
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    stx     %g0, [%o0 + %o2]         ! catch = 0 (only when nrets >= 1)
+    clr     %o0
+    retl
+    nop
+
+! call-method("translate", mmu_ih, va=a[2]) -> catch, ok, tte_mode, pa_hi, pa_lo
+cif_cm_translate:
+    ldx     [%o0 + 8], %o5
+    cmp     %o5, 3
+    bl      %xcc, cif_fallback
+    nop
+    ldx     [%o0 + 16], %o5
+    cmp     %o5, 5
+    bl      %xcc, cif_fallback
+    nop
+    ldx     [%o0 + 40], %o1          ! %o1 = va
+    sethi   %hi(0x1FFF0000), %o4
+    sllx    %o4, 12, %o4
+    sethi   %hi(0x70000), %g1
+    or      %o4, %g1, %o4            ! %o4 = OBP scratch SRAM PA
+    mov     0x30, %g1
+    lduwa   [%o4 + %g1] 0x14, %o3    ! %o3 = of_map_count
+    brz     %o3, cif_cmt_kmem64
+    nop
+    sllx    %o3, 5, %o3
+    add     %o4, 0x400, %o2          ! %o2 = &of_maps[0]
+    add     %o2, %o3, %o3            ! %o3 = end
+cif_cmt_loop:
+    mov     16, %g1
+    ldxa    [%o2 + %g1] 0x14, %o5    ! %o5 = entry.size
+    brz     %o5, cif_cmt_next
+    nop
+    ldxa    [%o2] 0x14, %g1          ! %g1 = entry.va
+    cmp     %o1, %g1
+    blu     %xcc, cif_cmt_next
+    nop
+    sub     %o1, %g1, %g1            ! %g1 = va - entry.va
+    cmp     %g1, %o5
+    bgeu    %xcc, cif_cmt_next
+    nop
+    ! Matched of_maps entry at %o2! Compute pa, sz_bits, tte_mode.
+    mov     8, %o3
+    ldxa    [%o2 + %o3] 0x14, %o3    ! %o3 = entry.pa
+    add     %o3, %g1, %o1            ! %o1 = pa = entry.pa + (va - entry.va)
+    ! Determine sz_bits (0=8K, 1=64K, 2=512K, 3=4M) from entry.size (%o5) & (entry.va | entry.pa)
+    ldxa    [%o2] 0x14, %g1          ! entry.va
+    or      %g1, %o3, %o3            ! %o3 = entry.va | entry.pa
+    clr     %o4                      ! %o4 = sz_bits = 0
+    sethi   %hi(0x400000), %g1
+    cmp     %o5, %g1
+    blu     %xcc, cif_cmt_sz2
+    nop
+    sub     %g1, 1, %g1
+    andcc   %o3, %g1, %g0
+    bne     %xcc, cif_cmt_sz2
+    nop
+    ba      cif_cmt_sz_done
+    mov     3, %o4
+cif_cmt_sz2:
+    sethi   %hi(0x80000), %g1
+    cmp     %o5, %g1
+    blu     %xcc, cif_cmt_sz1
+    nop
+    sub     %g1, 1, %g1
+    andcc   %o3, %g1, %g0
+    bne     %xcc, cif_cmt_sz1
+    nop
+    ba      cif_cmt_sz_done
+    mov     2, %o4
+cif_cmt_sz1:
+    sethi   %hi(0x10000), %g1
+    cmp     %o5, %g1
+    blu     %xcc, cif_cmt_sz_done
+    nop
+    sub     %g1, 1, %g1
+    andcc   %o3, %g1, %g0
+    bne     %xcc, cif_cmt_sz_done
+    nop
+    mov     1, %o4
+cif_cmt_sz_done:
+    mov     24, %g1
+    ldxa    [%o2 + %g1] 0x14, %o5    ! %o5 = entry.mode
+    and     %o5, 0x3FF, %o5
+    ! tte_mode = (1<<63) | (sz_bits<<61) | (pa & 0x000001FFFFFFE000) | (mode & 0x3FF)
+    sllx    %o1, 23, %o3
+    srlx    %o3, 36, %o3
+    sllx    %o3, 13, %o3             ! pa & 0x000001FFFFFFE000
+    or      %o3, %o5, %o3
+    sllx    %o4, 61, %o4
+    or      %o3, %o4, %o3
+    mov     1, %g1
+    sllx    %g1, 63, %g1
+    ba      cif_cmt_ret_ok
+    or      %o3, %g1, %o3            ! %o3 = tte_mode
+cif_cmt_next:
+    add     %o2, 32, %o2
+    cmp     %o2, %o3
+    blu     %xcc, cif_cmt_loop
+    nop
+
+cif_cmt_kmem64:
+    ! Check Solaris kmem64 hook in scratch SRAM (%o4 = 0x1FFF0070000, %o1 = va)
+    mov     0x10, %g1
+    ldxa    [%o4 + %g1] 0x14, %o2    ! %o2 = kmem64_base
+    mov     0x18, %g1
+    ldxa    [%o4 + %g1] 0x14, %o3    ! %o3 = kmem64_end
+    cmp     %o3, %o2
+    bleu    %xcc, cif_fallback
+    nop
+    cmp     %o1, %o2
+    blu     %xcc, cif_fallback
+    nop
+    cmp     %o1, %o3
+    bgeu    %xcc, cif_fallback
+    nop
+    mov     0x20, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! %o5 = kmem64_pagemask
+    and     %o1, %o5, %o3
+    sub     %o3, %o2, %o3
+    mov     0x28, %g1
+    ldxa    [%o4 + %g1] 0x14, %o2    ! %o2 = kmem64_template
+    add     %o3, %o2, %o3            ! %o3 = tte (also valid tte_mode!)
+    andn    %o1, %o5, %o2            ! %o2 = va & ~pagemask
+    sllx    %o3, 23, %o1
+    srlx    %o1, 36, %o1
+    sllx    %o1, 13, %o1
+    or      %o1, %o2, %o1            ! %o1 = pa
+
+cif_cmt_ret_ok:
+    ! %o1 = pa, %o3 = tte_mode; store catch=0, ok=-1, tte_mode, pa_hi, pa_lo
+    ldx     [%o0 + 8], %o2
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    add     %o0, %o2, %o2            ! %o2 = ret_va
+    stx     %g0, [%o2 + 0]           ! catch = 0
+    mov     -1, %g1
+    stx     %g1, [%o2 + 8]           ! ok = -1 (true)
+    stx     %o3, [%o2 + 16]          ! tte_mode
+    srlx    %o1, 32, %o5
+    stx     %o5, [%o2 + 24]          ! pa_hi
+    srl     %o1, 0, %o5              ! zero-extend low 32 bits
+    stx     %o5, [%o2 + 32]          ! pa_lo
+    clr     %o0
+    retl
+    nop
+
 cif_fallback:
     hcall   1
     retl
@@ -817,4 +1377,21 @@ cif_svc_table:
     .word s_svc_set_tt - ofw_tree_base,      cif_do_set_tt - cif_pc_ref
     .word s_svc_itlb_load - ofw_tree_base,   cif_do_itlb_load - cif_pc_ref
     .word s_svc_dtlb_load - ofw_tree_base,   cif_do_dtlb_load - cif_pc_ref
+    .word s_svc_inst2pkg - ofw_tree_base,    cif_do_inst2pkg - cif_pc_ref
+    .word s_svc_interpret - ofw_tree_base,   cif_do_interpret - cif_pc_ref
+    .word s_svc_call_method - ofw_tree_base, cif_do_call_method - cif_pc_ref
+    .word 0, 0
+
+cif_interp_table:
+    .word s_fw_myself - ofw_tree_base,       cif_interp_myself - cif_pc_ref
+    .word s_fw_to_myself - ofw_tree_base,    cif_interp_to_myself - cif_pc_ref
+    .word s_fw_depth - ofw_tree_base,        cif_interp_depth - cif_pc_ref
+    .word s_fw_my_unit_dep - ofw_tree_base,  cif_interp_my_unit_depth - cif_pc_ref
+    .word 0, 0
+
+cif_cm_table:
+    .word s_cm_block_size - ofw_tree_base,   cif_cm_block_size - cif_pc_ref
+    .word s_svc_itlb_load - ofw_tree_base,   cif_cm_itlb_load - cif_pc_ref
+    .word s_svc_dtlb_load - ofw_tree_base,   cif_cm_dtlb_load - cif_pc_ref
+    .word s_cm_translate - ofw_tree_base,    cif_cm_translate - cif_pc_ref
     .word 0, 0

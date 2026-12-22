@@ -100,6 +100,30 @@ void ultra5_prom_patch_u32(uint32 off, uint32 val)
     prom_buf[off + 3u] = (uint8)(val & 0xFFu);
 }
 
+void ultra5_prom_patch_u64(uint32 off, t_uint64 val)
+{
+    if (off + 8u > U5_PROM_SIZE)
+        return;
+    ultra5_prom_patch_u32(off, (uint32)(val >> 32));
+    ultra5_prom_patch_u32(off + 4u, (uint32)(val & 0xFFFFFFFFULL));
+}
+
+t_uint64 ultra5_prom_read_u64(uint32 off)
+{
+    t_uint64 v = 0;
+    uint32 i;
+    if (off + 8u > U5_PROM_SIZE)
+        return 0;
+    for (i = 0; i < 8u; i++)
+        v = (v << 8) | prom_buf[off + i];
+    return v;
+}
+
+void ultra5_prom_zero_scratch(void)
+{
+    memset(prom_buf + U5_PROM_SCRATCH_OFF, 0, U5_PROM_SIZE - U5_PROM_SCRATCH_OFF);
+}
+
 static t_stat rom_reset(DEVICE *dptr)
 {
     t_stat st = SCPE_OK;
@@ -126,6 +150,10 @@ static t_stat rom_reset(DEVICE *dptr)
         ultra5_prom_patch_u32(0x2028u, 0u); /* cif_dirty_mask */
     }
 #endif
+    if (st == SCPE_OK) {
+        ultra5_prom_zero_scratch();
+        ultra5_prom_patch_u64(U5_PROM_SCRATCH_OFF + 0x00u, sparc_mem_size);
+    }
     return st;
 }
 
@@ -1989,8 +2017,16 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
         return TRUE;
     }
 
-    if (pa >= U5_PHYS_PROM && pa + size - 1ULL <= U5_PHYS_PROM_END)
+    if (pa >= U5_PHYS_PROM && pa + size - 1ULL <= U5_PHYS_PROM_END) {
+        t_uint64 off = pa - U5_PHYS_PROM;
+        if (off >= U5_PROM_SCRATCH_OFF) {
+            /* Writable 64 KB OBP runtime scratch SRAM (0x1FFF0070000..0x1FFF007FFFF) */
+            uint32 i;
+            for (i = 0; i < size; i++)
+                prom_buf[off + i] = (uint8)((val >> ((size - 1u - i) * 8u)) & 0xFFu);
+        }
         return TRUE;
+    }
 
     if (pa >= U5_PHYS_SABRE_PBM && pa <= U5_PHYS_SABRE_END) {
         t_uint64 off = pa - U5_PHYS_SABRE_PBM;
