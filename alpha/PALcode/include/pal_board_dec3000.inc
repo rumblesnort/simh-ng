@@ -16,3 +16,9 @@ pal_board_osf_io_intr:
     MOV     OSF_INT_IO, r16
     SUBQ    r12, 17, r13                ; Map HW IPL 20..23 -> OSF/1 IPL 3..6
     BR      r31, osf_intr_deliver
+
+; OpenVMS Hardware I/O Interrupt Dispatch (DEC 3000 KN15AA)
+; Entered from pal_vms.S vms_intr_handler with r9 = highest pending hardware IPL.
+pal_board_vms_io_intr:
+    LI      r8, 0x800                   ; KN15AA IO_INTERRUPT SCB vector
+    BR      r31, vms_post_scb_kernel

@@ -369,50 +369,8 @@ vms_intr_handler:
     BNE     r8, 11f                     ; Interval Clock
     CMPULT  r9, 16, r8
     BNE     r8, 12f                     ; Software interrupt (SISR 1..15)
-    ; Hardware I/O IRQ from 21174 Pyxis: decode PYXIS_INT_REQ & PYXIS_INT_MASK
-    LI      r10, PYXIS_INT_BASE
-    HW_LD/VQ r8, PYXIS_INT_REQ(r10)
-    HW_LD/VQ r11, PYXIS_INT_MASK(r10)
-    AND     r8, r11, r8
-    CMPEQ   r9, 20, r11
-    BNE     r11, 13f
-    BIC     r8, 1, r8
-    BR      r31, 14f
-13: AND     r8, 1, r8
-14: BEQ     r8, 19f
-    MOV     0, r10
-15: BLBS    r8, 16f
-    SRL     r8, 1, r8
-    ADDQ    r10, 1, r10
-    BNE     r8, 15b
-19: HW_REI
-16:
-    CMPEQ   r10, 7, r11
-    BNE     r11, 17f
-    CMPULT  r10, 8, r11
-    BNE     r11, 18f
-    ; INTENTIONAL QUIRK: Pyxis PCI IRQ bit (8..63) -> Miata SCB vector 0x900 + ((bit - 8) << 4).
-    ; Matches real Miata SRM V7.2-1 shifted PCI SCB vectoring expected by OpenVMS.
-    SUBQ    r10, 8, r11
-    SLL     r11, 4, r11
-    LDA     r8, 0x900(r11)
-    BR      r31, vms_post_scb_kernel
-17:
-    LI      r11, 0x0000008720000000
-    HW_LD/V r8, 0(r11)
-    AND     r8, 0xFF, r8
-    AND     r8, 7, r12
-    AND     r8, 0xF8, r11
-    CMPEQ   r11, 0x70, r11
-    SLL     r11, 3, r11
-    ADDQ    r12, r11, r12
-    SLL     r12, 4, r12
-    LDA     r8, 0x800(r12)
-    BR      r31, vms_post_scb_kernel
-18:
-    SLL     r10, 4, r11
-    LDA     r8, 0x800(r11)
-    BR      r31, vms_post_scb_kernel
+    ; Hardware I/O IRQ: dispatch to board-specific handler
+    BR      r31, pal_board_vms_io_intr
 10: ; Deliver AST for highest enabled pending mode -> SCB 0x240 + 0x10*mode
     HW_MFPR r13, EV5_ASTRR
     HW_MFPR r11, EV5_ASTEN

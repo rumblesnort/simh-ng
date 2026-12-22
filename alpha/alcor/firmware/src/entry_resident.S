@@ -192,14 +192,15 @@ _resident_srom_entry:
     HW_ST/VQ r2, 0x098(r11)             ; pal_mem_pa
     LI      r2, 0x11000
     HW_ST/VQ r2, 0x0A0(r11)             ; pal_scratch_pa
-    LI      r2, 0x0001000200020702
-    HW_ST/VQ r2, 0x0A8(r11)             ; pal_revision
+    LI      r2, 0x0001000100010702
+    HW_ST/VQ r2, 0x0A8(r11)             ; pal_revision (Console/VMS 7.2-1)
     HW_LD/VQ r2, 0x08(r12)              ; cpu_type (5=EV5, 7=EV56)
     HW_ST/VQ r2, 0x0B0(r11)             ; cpu_type
-    LI      r2, 5
-    HW_ST/VQ r2, 0x1D0(r11)             ; palcode_avail[0]
-    HW_ST/VQ r2, 0x1D8(r11)             ; palcode_avail[1]
-    HW_ST/VQ r2, 0x1E0(r11)             ; palcode_avail[2]
+    LI      r2, 0x0001000100010702
+    HW_ST/VQ r2, 0x1D0(r11)             ; palcode_avail[0] (Console 7.2-1)
+    HW_ST/VQ r2, 0x1D8(r11)             ; palcode_avail[1] (OpenVMS 7.2-1)
+    LI      r2, 0x0001000200020702
+    HW_ST/VQ r2, 0x1E0(r11)             ; palcode_avail[2] (OSF/1 7.2-2)
 
     ; CTB at +0x480: format 4 serial
     LDA     r11, 0x480(r10)
