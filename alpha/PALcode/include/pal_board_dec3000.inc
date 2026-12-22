@@ -22,3 +22,11 @@ pal_board_osf_io_intr:
 pal_board_vms_io_intr:
     LI      r8, 0x800                   ; KN15AA IO_INTERRUPT SCB vector
     BR      r31, vms_post_scb_kernel
+
+; OpenVMS Interval Clock Ack (DEC 3000 KN15AA / IOASIC TOY/RTC Reg C)
+pal_board_vms_clock_ack:
+    LI      r10, 0x00000001E0200030     ; IOASIC_DENSE_BASE + 0x200000 + (0x0C << 2)
+    HW_LD/VQ r11, 0(r10)                ; Read Reg C clears PF/IRQF & int_req[2]
+    MB
+    LDA     r8, SCB_CLOCK(r31)
+    BR      r31, vms_post_scb_kernel

@@ -397,17 +397,10 @@ vms_intr_handler:
     HW_MTPR r13, EV5_ASTRR
     LDA     r8, SCB_SAST(r31)
     BR      r31, vms_post_scb_kernel
-11: ; [AARM3] Part II-A Sec. 5.4 / [PYXIS]: Clear DS1287/MC146818 RTC periodic
-    ; interrupt (Reg C at ISA ports 0x70/0x71) via Pyxis Sparse I/O Region B
-    ; before dispatching SCB_CLOCK (0x600). OpenVMS EXE$HWCLKINT relies on
-    ; PALcode to acknowledge the interval clock interrupt.
-    LI      r10, PYXIS_RTC_SPARSE_BASE
-    MOV     RTC_REG_C, r11
-    HW_ST/V r11, 0(r10)                 ; ISA port 0x70 <- 0x0C (Reg C)
-    HW_LD/V r11, 0x20(r10)              ; ISA port 0x71 read clears PF/IRQF & IRQ_H<2>
-    MB
-    LDA     r8, SCB_CLOCK(r31)
-    BR      r31, vms_post_scb_kernel
+11: ; [AARM3] Part II-A Sec. 5.4: Clear board-specific interval clock interrupt
+    ; (RTC Reg C) before dispatching SCB_CLOCK (0x600). OpenVMS EXE$HWCLKINT
+    ; relies on PALcode to acknowledge the interval clock interrupt.
+    BR      r31, pal_board_vms_clock_ack
 12: ; Software interrupt vector = SCB_SISR0 (0x500) + ipl*16
     SLL     r9, 4, r8
     LDA     r10, SCB_SISR0(r31)

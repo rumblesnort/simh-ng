@@ -458,6 +458,7 @@
 0000000000014B5C  osf_wrent_handler
 0000000000014AD8  osf_wrfen_handler
 0000000000018000  pal_board_osf_io_intr
+0000000000018158  pal_board_vms_clock_ack
 00000000000180B0  pal_board_vms_io_intr
 00000000000236A8  srm_bb_buf
 0000000000023690  srm_boot_blksz
@@ -524,7 +525,7 @@
 0000000000020D1C  vms_amovrr_handler
 0000000000020000  vms_chm_dispatch
 000000000001C910  vms_dflt_handler
-000000000001CB4C  vms_dtbm_handler
+000000000001CB28  vms_dtbm_handler
 000000000001C8F8  vms_iaccv_handler
 0000000000020690  vms_insqhil_handler
 0000000000020864  vms_insqhiq_handler
@@ -537,7 +538,7 @@
 000000000002052C  vms_insqueq_handler
 0000000000020518  vms_insqueqd_handler
 000000000001C95C  vms_intr_handler
-000000000001CA50  vms_itbm_handler
+000000000001CA2C  vms_itbm_handler
 000000000002004C  vms_mtpr_asten_handler
 0000000000020070  vms_mtpr_astsr_handler
 00000000000200CC  vms_mtpr_datfx_handler

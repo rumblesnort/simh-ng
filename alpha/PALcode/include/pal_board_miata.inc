@@ -106,3 +106,13 @@ pal_board_vms_io_intr:
     SLL     r10, 4, r11
     LDA     r8, 0x800(r11)
     BR      r31, vms_post_scb_kernel
+
+; OpenVMS Interval Clock Ack (21174 Pyxis / DS1287 RTC Reg C)
+pal_board_vms_clock_ack:
+    LI      r10, PYXIS_RTC_SPARSE_BASE
+    MOV     RTC_REG_C, r11
+    HW_ST/V r11, 0(r10)                 ; ISA port 0x70 <- 0x0C (Reg C)
+    HW_LD/V r11, 0x20(r10)              ; ISA port 0x71 read clears PF/IRQF & IRQ_H<2>
+    MB
+    LDA     r8, SCB_CLOCK(r31)
+    BR      r31, vms_post_scb_kernel
