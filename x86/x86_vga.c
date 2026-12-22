@@ -469,9 +469,11 @@ t_stat x86_vga_set_window (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 #endif
 
 /* Periodic poll: console stdin + paced XT scancodes -> i8042 IRQ 1 + SDL refresh */
-void x86_vga_poll (void)
+t_stat x86_vga_poll (void)
 {
     int32 c = sim_poll_kbd ();
+    if (c == SCPE_STOP)
+        return SCPE_STOP;
     if (c >= SCPE_KFLAG) {
         uint8 ch = (uint8)(c & 0x7Fu);
         x86_kbd_inject_ascii (ch);
@@ -484,6 +486,7 @@ void x86_vga_poll (void)
 #if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
     x86_vga_refresh ();
 #endif
+    return SCPE_OK;
 }
 
 /* Render current 80x25 VGA text buffer (offset 0x18000 in VRAM = 0xB8000) to stream */

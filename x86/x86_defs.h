@@ -179,6 +179,7 @@ typedef struct x86_cpu_ctx {
     uint32 cr0, cr2, cr3, cr4;
     X86_DTR gdtr, idtr;
     uint16 ldtr, tr;
+    X86_SEG_CACHE ldtr_c, tr_c;
     X86_FPU fpu;
     t_uint64 msr_apic_base;
     t_uint64 msr_mtrr_def;
@@ -215,7 +216,7 @@ extern void   x86_register_periph (const X86_PERIPH_OPS *ops);
 /* Chipset / memory / I/O functions (x86_chipset.c) */
 extern t_stat x86_chipset_init (void);
 extern void   x86_chipset_reset (void);
-extern void   x86_chipset_tick (void);
+extern t_stat x86_chipset_tick (void);
 
 extern uint8  x86_phys_rd8  (uint32 paddr);
 extern uint16 x86_phys_rd16 (uint32 paddr);
@@ -252,7 +253,7 @@ extern t_stat x86_jit_set (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 extern void   x86_vga_kbd_register (void);
 extern void   x86_kbd_enqueue (uint8 scancode, t_bool aux);
 extern void   x86_kbd_inject_ascii (uint8 ch);
-extern void   x86_vga_poll (void);
+extern t_stat x86_vga_poll (void);
 extern t_stat x86_vga_show_text (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 extern t_stat x86_vga_set_type (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 extern t_stat x86_vga_set_window (UNIT *uptr, int32 val, CONST char *cptr, void *desc);

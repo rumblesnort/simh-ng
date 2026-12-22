@@ -2146,17 +2146,20 @@ void x86_chipset_reset (void)
     }
 }
 
-void x86_chipset_tick (void)
+t_stat x86_chipset_tick (void)
 {
     static uint32 div = 0;
     static uint32 kdiv = 0;
     if (++kdiv >= 4000u) {
         kdiv = 0;
-        x86_vga_poll ();
+        t_stat st = x86_vga_poll ();
+        if (st != SCPE_OK)
+            return st;
         x86_ne2000_poll ();
     }
     if (++div >= 50000u) {
         div = 0;
         x86_pic_set_irq (0, TRUE);  /* PIT IRQ 0 heartbeat (~18.2 Hz target) */
     }
+    return SCPE_OK;
 }
