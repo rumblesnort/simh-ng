@@ -124,6 +124,10 @@ osf_mchk:
 ; -----------------------------------------------------------------------------
     .org PAL_OSF1_BASE + PALO_RSVI
 osf_rsvi:
+    ; [AARM3] Part II-B Sec. 3.3: entIF(OPCDEC) delivers PC of instruction AFTER faulting instr.
+    HW_MFPR r8, EV5_EXC_ADDR
+    ADDQ    r8, 4, r8
+    HW_MTPR r8, EV5_EXC_ADDR
     MOV     OSF_IF_OPCDEC, r25
     BR      r31, osf_deliver_if
 

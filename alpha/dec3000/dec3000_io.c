@@ -1081,8 +1081,8 @@ static void asc_reg_wr (uint32 ch, uint32 reg, uint8 v)
 {
 ASC_CH *a = &asc[ch];
 switch (reg & 15u) {
-    case 0u: a->tc_cnt = (a->tc_cnt & 0xFF00u) | v; break;
-    case 1u: a->tc_cnt = (a->tc_cnt & 0x00FFu) | ((uint32) v << 8); break;
+    case 0u: a->tc_cnt = (a->tc_cnt & 0xFFFF00u) | v; break;
+    case 1u: a->tc_cnt = (a->tc_cnt & 0xFF00FFu) | ((uint32) v << 8); break;
     case 2u:
         if (a->fifo_len < sizeof (a->fifo)) a->fifo[a->fifo_len++] = v;
         break;
