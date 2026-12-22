@@ -60,6 +60,7 @@ static inline void set_r16 (int idx, uint16 val)
 }
 
 /* Forward declarations for protected-mode helpers */
+static t_bool x86_irq_shadow = FALSE; /* Intel SDM Vol. 3 §6.8.3: MOV SS / POP SS / STI shadow */
 static t_bool seg_load (int idx, uint16 sel);
 static void   seg_load_raw (int idx, uint16 sel);
 static void   x86_intr_ex (uint8 vec, uint32 err_code, t_bool has_err);
@@ -1221,6 +1222,7 @@ static uint8 shift8 (int op, uint8 v, uint8 cnt)
     cnt &= 0x1Fu;
     if (cnt == 0)
         return v;
+    uint8 orig = v;
     uint8 cf = (x86_cur.eflags & FL_CF) ? 1u : 0u;
     for (uint8 i = 0; i < cnt; i++) {
         switch (op) {
@@ -1235,6 +1237,13 @@ static uint8 shift8 (int op, uint8 v, uint8 cnt)
         }
     }
     if (cf) x86_cur.eflags |= FL_CF; else x86_cur.eflags &= ~FL_CF;
+    if (cnt == 1) {
+        t_bool of = FALSE;
+        if (op == 0 || op == 2 || op == 4 || op == 6) of = (((v >> 7) & 1u) ^ cf) != 0;
+        else if (op == 1 || op == 3)                  of = (((v >> 7) ^ (v >> 6)) & 1u) != 0;
+        else if (op == 5)                             of = (orig & 0x80u) != 0;
+        if (of) x86_cur.eflags |= FL_OF; else x86_cur.eflags &= ~FL_OF;
+    }
     if (op >= 4)
         set_szp8 (v);
     return v;
@@ -1245,6 +1254,7 @@ static uint32 shift32 (int op, uint32 v, uint8 cnt)
     cnt &= 0x1Fu;
     if (cnt == 0)
         return v;
+    uint32 orig = v;
     uint32 cf = (x86_cur.eflags & FL_CF) ? 1u : 0u;
     for (uint8 i = 0; i < cnt; i++) {
         switch (op) {
@@ -1259,6 +1269,13 @@ static uint32 shift32 (int op, uint32 v, uint8 cnt)
         }
     }
     if (cf) x86_cur.eflags |= FL_CF; else x86_cur.eflags &= ~FL_CF;
+    if (cnt == 1) {
+        t_bool of = FALSE;
+        if (op == 0 || op == 2 || op == 4 || op == 6) of = (((v >> 31) & 1u) ^ cf) != 0;
+        else if (op == 1 || op == 3)                  of = (((v >> 31) ^ (v >> 30)) & 1u) != 0;
+        else if (op == 5)                             of = (orig & 0x80000000u) != 0;
+        if (of) x86_cur.eflags |= FL_OF; else x86_cur.eflags &= ~FL_OF;
+    }
     if (op >= 4)
         set_szp32 (v);
     return v;
@@ -1269,6 +1286,7 @@ static uint16 shift16 (int op, uint16 v, uint8 cnt)
     cnt &= 0x1Fu;
     if (cnt == 0)
         return v;
+    uint16 orig = v;
     uint16 cf = (x86_cur.eflags & FL_CF) ? 1u : 0u;
     for (uint8 i = 0; i < cnt; i++) {
         switch (op) {
@@ -1283,6 +1301,13 @@ static uint16 shift16 (int op, uint16 v, uint8 cnt)
         }
     }
     if (cf) x86_cur.eflags |= FL_CF; else x86_cur.eflags &= ~FL_CF;
+    if (cnt == 1) {
+        t_bool of = FALSE;
+        if (op == 0 || op == 2 || op == 4 || op == 6) of = (((v >> 15) & 1u) ^ cf) != 0;
+        else if (op == 1 || op == 3)                  of = (((v >> 15) ^ (v >> 14)) & 1u) != 0;
+        else if (op == 5)                             of = (orig & 0x8000u) != 0;
+        if (of) x86_cur.eflags |= FL_OF; else x86_cur.eflags &= ~FL_OF;
+    }
     if (op >= 4)
         set_szp16 (v);
     return v;
@@ -1764,21 +1789,48 @@ static t_stat x86_exec_0f (void)
     case 0xBB: { /* BTC r/m, r */
         modrm = fetch_u8 ();
         int b_op = (op2 == 0xA3) ? 4 : (op2 == 0xAB) ? 5 : (op2 == 0xB3) ? 6 : 7;
-        uint32 ea = 0;
+        t_bool is_mem = ((modrm >> 6) != 3);
         if (x86_op32) {
-            uint32 bit = x86_cur.er[(modrm >> 3) & 7] & 31u;
-            uint32 v = rd_rm32 (modrm, &ea);
-            if ((v >> bit) & 1u) x86_cur.eflags |= FL_CF; else x86_cur.eflags &= ~FL_CF;
-            if (b_op == 5) wr_rm32 (modrm, v | (1u << bit), ea, TRUE);
-            else if (b_op == 6) wr_rm32 (modrm, v & ~(1u << bit), ea, TRUE);
-            else if (b_op == 7) wr_rm32 (modrm, v ^ (1u << bit), ea, TRUE);
+            int32 bidx = (int32)x86_cur.er[(modrm >> 3) & 7];
+            uint32 bit = (uint32)(bidx & 31);
+            if (!is_mem) {
+                uint32 v = x86_cur.er[modrm & 7];
+                if ((v >> bit) & 1u) x86_cur.eflags |= FL_CF; else x86_cur.eflags &= ~FL_CF;
+                if (b_op == 5) x86_cur.er[modrm & 7] = v | (1u << bit);
+                else if (b_op == 6) x86_cur.er[modrm & 7] = v & ~(1u << bit);
+                else if (b_op == 7) x86_cur.er[modrm & 7] = v ^ (1u << bit);
+            } else {
+                /* Intel SDM Vol. 2A: memory-operand BT/BTS/BTR/BTC with a register
+                 * bit offset indexes across memory at EA + floor(bidx/32)*4.
+                 * Required by Windows 95 Setup's FAT cluster crosslink bitmap. */
+                uint32 ea = ea_calc (modrm, NULL, NULL);
+                int32 dwords = (bidx - (int32)bit) / 32;
+                ea += (uint32)(dwords * 4);
+                uint32 v = x86_lin_rd32 (ea);
+                if ((v >> bit) & 1u) x86_cur.eflags |= FL_CF; else x86_cur.eflags &= ~FL_CF;
+                if (b_op == 5) x86_lin_wr32 (ea, v | (1u << bit));
+                else if (b_op == 6) x86_lin_wr32 (ea, v & ~(1u << bit));
+                else if (b_op == 7) x86_lin_wr32 (ea, v ^ (1u << bit));
+            }
         } else {
-            uint16 bit = get_r16 ((modrm >> 3) & 7) & 15u;
-            uint16 v = rd_rm16 (modrm, &ea);
-            if ((v >> bit) & 1u) x86_cur.eflags |= FL_CF; else x86_cur.eflags &= ~FL_CF;
-            if (b_op == 5) wr_rm16 (modrm, (uint16)(v | (1u << bit)), ea, TRUE);
-            else if (b_op == 6) wr_rm16 (modrm, (uint16)(v & ~(1u << bit)), ea, TRUE);
-            else if (b_op == 7) wr_rm16 (modrm, (uint16)(v ^ (1u << bit)), ea, TRUE);
+            int32 bidx = (int32)(int16)get_r16 ((modrm >> 3) & 7);
+            uint32 bit = (uint32)(bidx & 15);
+            if (!is_mem) {
+                uint16 v = get_r16 (modrm & 7);
+                if ((v >> bit) & 1u) x86_cur.eflags |= FL_CF; else x86_cur.eflags &= ~FL_CF;
+                if (b_op == 5) set_r16 (modrm & 7, (uint16)(v | (1u << bit)));
+                else if (b_op == 6) set_r16 (modrm & 7, (uint16)(v & ~(1u << bit)));
+                else if (b_op == 7) set_r16 (modrm & 7, (uint16)(v ^ (1u << bit)));
+            } else {
+                uint32 ea = ea_calc (modrm, NULL, NULL);
+                int32 words = (bidx - (int32)bit) / 16;
+                ea += (uint32)(words * 2);
+                uint16 v = x86_lin_rd16 (ea);
+                if ((v >> bit) & 1u) x86_cur.eflags |= FL_CF; else x86_cur.eflags &= ~FL_CF;
+                if (b_op == 5) x86_lin_wr16 (ea, (uint16)(v | (1u << bit)));
+                else if (b_op == 6) x86_lin_wr16 (ea, (uint16)(v & ~(1u << bit)));
+                else if (b_op == 7) x86_lin_wr16 (ea, (uint16)(v ^ (1u << bit)));
+            }
         }
         return SCPE_OK;
     }
@@ -2046,7 +2098,10 @@ static t_stat x86_step (void)
     case 0x07: seg_load (SEG_ES, (uint16)(x86_op32 ? pop32 () : pop16 ())); break;
     case 0x0E: if (x86_op32) push32 ((uint32)x86_cur.seg[SEG_CS]); else push16 (x86_cur.seg[SEG_CS]); break;
     case 0x16: if (x86_op32) push32 ((uint32)x86_cur.seg[SEG_SS]); else push16 (x86_cur.seg[SEG_SS]); break;
-    case 0x17: seg_load (SEG_SS, (uint16)(x86_op32 ? pop32 () : pop16 ())); break;
+    case 0x17:
+        if (seg_load (SEG_SS, (uint16)(x86_op32 ? pop32 () : pop16 ())))
+            x86_irq_shadow = TRUE;
+        break;
     case 0x1E: if (x86_op32) push32 ((uint32)x86_cur.seg[SEG_DS]); else push16 (x86_cur.seg[SEG_DS]); break;
     case 0x1F: seg_load (SEG_DS, (uint16)(x86_op32 ? pop32 () : pop16 ())); break;
 
@@ -2386,10 +2441,13 @@ static t_stat x86_step (void)
         modrm = fetch_u8 ();
         wr_rm16 (modrm, x86_cur.seg[(modrm >> 3) & 7], 0, FALSE);
         break;
-    case 0x8E:
+    case 0x8E: {
         modrm = fetch_u8 ();
-        seg_load ((modrm >> 3) & 7, rd_rm16 (modrm, NULL));
+        int sreg = (modrm >> 3) & 7;
+        if (seg_load (sreg, rd_rm16 (modrm, NULL)) && sreg == SEG_SS)
+            x86_irq_shadow = TRUE;
         break;
+    }
     case 0x8D: { /* LEA */
         uint16 seg;
         uint32 off;
@@ -2806,7 +2864,11 @@ static t_stat x86_step (void)
     case 0xF8: x86_cur.eflags &= ~FL_CF; break;
     case 0xF9: x86_cur.eflags |= FL_CF; break;
     case 0xFA: x86_cur.eflags &= ~FL_IF; break;
-    case 0xFB: x86_cur.eflags |= FL_IF; break;
+    case 0xFB:
+        if (!(x86_cur.eflags & FL_IF))
+            x86_irq_shadow = TRUE;
+        x86_cur.eflags |= FL_IF;
+        break;
     case 0xFC: x86_cur.eflags &= ~FL_DF; break;
     case 0xFD: x86_cur.eflags |= FL_DF; break;
 
@@ -3121,11 +3183,18 @@ t_stat sim_instr (void)
             if (!x86_cur.active)
                 continue;
 
-            /* External 8259 PIC interrupts route to BSP (CPU0) and wake HLT */
-            if (c == 0 && (x86_cur.eflags & FL_IF) && x86_pic_has_irq ()) {
-                uint8 vec = x86_pic_ack_irq ();
-                if (vec != 0xFFu)
-                    x86_intr (vec);
+            /* External 8259 PIC interrupts route to BSP (CPU0) and wake HLT.
+             * Honor Intel SDM Vol. 3 §6.8.3 1-instruction shadow after MOV SS,
+             * POP SS, and STI so DOS/Win16 stack switches (MOV SS; MOV SP) never
+             * take an IRQ with a mismatched SS:SP pair. */
+            if (c == 0) {
+                if (x86_irq_shadow) {
+                    x86_irq_shadow = FALSE;
+                } else if ((x86_cur.eflags & FL_IF) && x86_pic_has_irq ()) {
+                    uint8 vec = x86_pic_ack_irq ();
+                    if (vec != 0xFFu)
+                        x86_intr (vec);
+                }
             }
 
             if (x86_cur.halted) {
@@ -3173,6 +3242,7 @@ t_stat x86_cpu_reset (DEVICE *dptr)
     t_stat r = x86_chipset_init ();
     if (r != SCPE_OK)
         return r;
+    x86_irq_shadow = FALSE;
     memset (x86_cpus, 0, sizeof (x86_cpus));
     for (uint32 i = 0; i < X86_MAX_CPUS; i++) {
         x86_cpus[i].apic_id = i;

@@ -72,19 +72,31 @@ void x86_pic_set_irq (uint32 irq, t_bool level)
 
 t_bool x86_pic_has_irq (void)
 {
-    return (pic[0].irr & (uint8)~pic[0].imr & (uint8)~pic[0].isr) != 0;
+    uint8 pend = (uint8)(pic[0].irr & ~pic[0].imr);
+    for (int i = 0; i < 8; i++) {
+        uint8 bit = (uint8)(1u << i);
+        if (pic[0].isr & bit)
+            return FALSE;       /* Higher or equal priority IRQ still in service */
+        if (pend & bit)
+            return TRUE;
+    }
+    return FALSE;
 }
 
 uint8 x86_pic_ack_irq (void)
 {
-    uint8 pend = (uint8)(pic[0].irr & ~pic[0].imr & ~pic[0].isr);
+    uint8 pend = (uint8)(pic[0].irr & ~pic[0].imr);
     for (int i = 0; i < 8; i++) {
         uint8 bit = (uint8)(1u << i);
+        if (pic[0].isr & bit)
+            return 0xFFu;       /* Higher or equal priority IRQ still in service */
         if (pend & bit) {
             if (i == 2) {
-                uint8 spend = (uint8)(pic[1].irr & ~pic[1].imr & ~pic[1].isr);
+                uint8 spend = (uint8)(pic[1].irr & ~pic[1].imr);
                 for (int j = 0; j < 8; j++) {
                     uint8 sbit = (uint8)(1u << j);
+                    if (pic[1].isr & sbit)
+                        return 0xFFu;
                     if (spend & sbit) {
                         pic[1].irr &= (uint8)~sbit;
                         pic[1].isr |= sbit;
@@ -187,12 +199,21 @@ static void pit_reset (void)
     memset (&pit, 0, sizeof (pit));
 }
 
+static uint16 pit_current_count (int ch)
+{
+    uint32 reload = pit.reload[ch] ? (uint32)pit.reload[ch] : 65536u;
+    /* Advance ~1 PIT tick (1.193 MHz) per 8 guest instructions so hardware
+     * detection microsecond delay/timeout loops polling port 0x40/0x42 progress. */
+    uint32 elapsed = (uint32)((x86_cpus[0].insn_count >> 3) % reload);
+    return (uint16)((reload - elapsed) & 0xFFFFu);
+}
+
 static uint8 pit_rd (uint16 port)
 {
     int ch = port & 3;
     if (ch == 3)
         return 0xFFu;
-    uint16 v = pit.latched[ch] ? pit.latch[ch] : pit.count[ch];
+    uint16 v = pit.latched[ch] ? pit.latch[ch] : pit_current_count (ch);
     uint8 res = pit.rd_hi[ch] ? (uint8)(v >> 8) : (uint8)(v & 0xFFu);
     pit.rd_hi[ch] = !pit.rd_hi[ch];
     if (!pit.rd_hi[ch])
@@ -209,7 +230,7 @@ static void pit_wr (uint16 port, uint8 val)
         if (c == 3)
             return;
         if (rw == 0) {
-            pit.latch[c] = pit.count[c];
+            pit.latch[c] = pit_current_count (c);
             pit.latched[c] = TRUE;
             pit.rd_hi[c] = FALSE;
         } else {

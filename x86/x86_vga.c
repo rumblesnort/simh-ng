@@ -462,12 +462,14 @@ static t_bool vga_kbd_io_wr8 (uint16 port, uint8 b)
 
 static t_bool vga_kbd_io_rd (uint16 port, uint32 size, uint32 *val)
 {
-    /* Native 16-bit Bochs VBE Dispi ports (0x01CE / 0x01CF) */
-    if (port == 0x01CEu) {
+    /* Native 16-bit Bochs VBE Dispi ports (0x01CE / 0x01CF).
+     * Restrict to 16-bit accesses so Win95 DETECTMACH32 8-bit ATI probes
+     * on 0x01CE/0x01CF read 0xFF instead of misidentifying an ATI Mach32. */
+    if (size == 2u && port == 0x01CEu) {
         *val = vga.vbe_idx;
         return TRUE;
     }
-    if (port == 0x01CFu) {
+    if (size == 2u && port == 0x01CFu) {
         if (vga.vbe_idx == VBE_DISPI_INDEX_ID)
             *val = VBE_DISPI_ID5;
         else if (vga.vbe_idx < 16u)
@@ -495,11 +497,11 @@ static t_bool vga_kbd_io_rd (uint16 port, uint32 size, uint32 *val)
 static t_bool vga_kbd_io_wr (uint16 port, uint32 val, uint32 size)
 {
     /* Native 16-bit Bochs VBE Dispi ports (0x01CE / 0x01CF) */
-    if (port == 0x01CEu) {
+    if (size == 2u && port == 0x01CEu) {
         vga.vbe_idx = (uint16)(val & 0xFFFFu);
         return TRUE;
     }
-    if (port == 0x01CFu) {
+    if (size == 2u && port == 0x01CFu) {
         uint16 v16 = (uint16)(val & 0xFFFFu);
         if (vga.vbe_idx < 16u)
             vga.vbe_reg[vga.vbe_idx] = v16;
@@ -749,7 +751,7 @@ void x86_kbd_inject_ascii (uint8 ch)
     if (shift) kbd_pace_push (0xAAu);       /* Left Shift break */
 }
 
-/* SET VGA TYPE=<text> : inject keystrokes (supports \n \r \s \d \u \\ escapes) */
+/* SET VGA TYPE=<text> : inject keystrokes (\n \r \s \t \e \b \d \u \l \i \aX \\) */
 t_stat x86_vga_set_type (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 {
     (void)uptr;
@@ -764,12 +766,36 @@ t_stat x86_vga_set_type (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
         } else if (*p == '\\' && (p[1] == 's' || p[1] == 'S')) {
             x86_kbd_inject_ascii (' ');
             p++;
+        } else if (*p == '\\' && (p[1] == 't' || p[1] == 'T')) {
+            x86_kbd_inject_ascii ('\t');
+            p++;
+        } else if (*p == '\\' && (p[1] == 'e' || p[1] == 'E')) {
+            x86_kbd_inject_ascii (0x1Bu);
+            p++;
+        } else if (*p == '\\' && (p[1] == 'b' || p[1] == 'B')) {
+            x86_kbd_inject_ascii ('\b');
+            p++;
         } else if (*p == '\\' && (p[1] == 'd' || p[1] == 'D')) {
             kbd_pace_push (0x50u); kbd_pace_push (0xD0u);   /* Down arrow */
             p++;
         } else if (*p == '\\' && (p[1] == 'u' || p[1] == 'U')) {
             kbd_pace_push (0x48u); kbd_pace_push (0xC8u);   /* Up arrow */
             p++;
+        } else if (*p == '\\' && (p[1] == 'l' || p[1] == 'L')) {
+            kbd_pace_push (0x4Bu); kbd_pace_push (0xCBu);   /* Left arrow */
+            p++;
+        } else if (*p == '\\' && (p[1] == 'i' || p[1] == 'I')) {
+            kbd_pace_push (0x4Du); kbd_pace_push (0xCDu);   /* Right arrow */
+            p++;
+        } else if (*p == '\\' && (p[1] == 'a' || p[1] == 'A') && p[2]) {
+            uint8 sc = ascii_to_xt ((uint8)p[2]) & 0x7Fu;
+            if (sc) {
+                kbd_pace_push (0x38u);                      /* Left Alt make */
+                kbd_pace_push (sc);
+                kbd_pace_push ((uint8)(sc | 0x80u));
+                kbd_pace_push (0xB8u);                      /* Left Alt break */
+            }
+            p += 2;
         } else if (*p == '\\' && p[1] == '\\') {
             x86_kbd_inject_ascii ('\\');
             p++;

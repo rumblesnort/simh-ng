@@ -160,6 +160,15 @@ erase_ints2:
 	mov word [0x1D * 4], video_init_table
 	mov word [0x1E * 4], int1e
 	mov word [0x41 * 4], int41
+	; Slave PIC hardware IRQs (IRQ 8-15 -> INT 70h-77h) must EOI both PICs
+	mov word [0x70 * 4], empty_slave_hw_int
+	mov word [0x71 * 4], empty_slave_hw_int
+	mov word [0x72 * 4], empty_slave_hw_int
+	mov word [0x73 * 4], empty_slave_hw_int
+	mov word [0x74 * 4], empty_slave_hw_int
+	mov word [0x75 * 4], empty_slave_hw_int
+	mov word [0x76 * 4], empty_slave_hw_int
+	mov word [0x77 * 4], empty_slave_hw_int
 
 	; Set CGA glyph table address
 	mov word [0x43 * 4 + 2], 0xF000
@@ -573,6 +582,14 @@ iret_zero_off1:
 empty_hw_int:
 	push ax
 	mov al, 0x20
+	out 0x20, al
+	pop ax
+	iret
+
+empty_slave_hw_int:
+	push ax
+	mov al, 0x20
+	out 0xA0, al
 	out 0x20, al
 	pop ax
 	iret
