@@ -1738,8 +1738,10 @@ void x86_phys_wr8 (uint32 paddr, uint8 val)
     /* BIOS ROM is read-only */
     if (x86_sys.rom_size && paddr >= x86_sys.rom_base && paddr < X86_ROM_TOP)
         return;
-    if (paddr < x86_sys.mem_size)
+    if (paddr < x86_sys.mem_size) {
         x86_sys.mem[paddr] = val;
+        x86_jit_invalidate_phys (paddr);
+    }
 }
 
 void x86_phys_wr16 (uint32 paddr, uint16 val)

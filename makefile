@@ -2248,7 +2248,7 @@ CDC1700_OPT = -I ${CDC1700D}
 # NETWORK_OPT (PCAP/VDE/NAT/UDP), VIDEO_CCDEFS/LDFLAGS, plus AIO_CCDEFS (async disk/console I/O) for UNIX/VMS guests.
 ALPHAD = ${SIMHD}/alpha
 X86D = ${SIMHD}/x86
-X86 = ${X86D}/x86_cpu.c ${X86D}/x86_chipset.c ${X86D}/x86_ne2000.c ${X86D}/x86_vga.c ${X86D}/x86_sys.c
+X86 = ${X86D}/x86_cpu.c ${X86D}/x86_jit.c ${X86D}/x86_chipset.c ${X86D}/x86_ne2000.c ${X86D}/x86_vga.c ${X86D}/x86_sys.c
 X86_OPT = -I ${X86D} -DUSE_INT64 ${NETWORK_OPT} ${VIDEO_CCDEFS} ${VIDEO_LDFLAGS} ${AIO_CCDEFS}
 ALPHA_CORE = ${ALPHAD}/alpha_cpu.c ${ALPHAD}/alpha_fpi.c ${ALPHAD}/alpha_fpv.c \
     ${ALPHAD}/alpha_mmu.c ${ALPHAD}/alpha_sys.c ${ALPHAD}/alpha_jit.c

@@ -2286,6 +2286,15 @@ t_stat sim_instr (void)
                 break;
             }
 
+            if (!sim_brk_summ && x86_jit_enabled) {
+                uint32 jn = x86_jit_try_exec (&x86_cur);
+                if (jn > 0) {
+                    x86_cur.insn_count += jn;
+                    x86_cur.tsc += jn;
+                    continue;
+                }
+            }
+
             t_stat st = x86_step ();
             x86_cur.insn_count++;
             x86_cur.tsc++;
@@ -2331,6 +2340,7 @@ t_stat x86_cpu_reset (DEVICE *dptr)
     }
     x86_cur_cpu = 0;
     x86_sys.a20_enabled = FALSE;
+    x86_jit_flush ();
     x86_chipset_reset ();
     sim_brk_types = sim_brk_dflt = SWMASK ('E');
     return SCPE_OK;
@@ -2396,8 +2406,14 @@ static t_stat cpu_dep (t_value val, t_addr addr, UNIT *uptr, int32 sw)
     return SCPE_OK;
 }
 
+static MTAB cpu_mod[] = {
+    { MTAB_XTD | MTAB_VDV, 1, "JIT",   "JIT",   &x86_jit_set, &x86_jit_show, NULL, "Enable ARM64 basic-block JIT" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL,    "NOJIT", &x86_jit_set, NULL,          NULL, "Disable ARM64 basic-block JIT" },
+    { 0 }
+};
+
 DEVICE cpu_dev = {
-    "CPU", &cpu_unit, cpu_reg, NULL,
+    "CPU", &cpu_unit, cpu_reg, cpu_mod,
     1, 16, 32, 1, 16, 8,
     &cpu_ex, &cpu_dep, &x86_cpu_reset,
     &x86_cpu_boot, NULL, NULL,

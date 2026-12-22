@@ -243,6 +243,12 @@ extern void   x86_ap_init (uint32 apic_id);
 
 extern void   x86_ne2000_register (void);
 extern void   x86_ne2000_poll (void);
+extern t_bool x86_jit_enabled;
+extern void   x86_jit_invalidate_phys (uint32 paddr);
+extern void   x86_jit_flush (void);
+extern uint32 x86_jit_try_exec (X86_CPU_CTX *ctx);
+extern t_stat x86_jit_show (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+extern t_stat x86_jit_set (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 extern void   x86_vga_kbd_register (void);
 extern void   x86_kbd_enqueue (uint8 scancode, t_bool aux);
 extern void   x86_kbd_inject_ascii (uint8 ch);
