@@ -565,6 +565,8 @@ static uint8 se_regs[2][64];
 
 static struct {
     uint8 ier, iir, fcr, lcr, mcr, lsr, msr, scr, dll, dlm;
+    uint8 lb_fifo[16];
+    uint8 lb_head, lb_tail, lb_cnt;
 } su_uart, su1_uart;
 
 /*
@@ -674,6 +676,8 @@ static t_stat se_reset(DEVICE *dptr)
     se_rx_seen = FALSE;
     memset(&su_uart, 0, sizeof(su_uart));
     su_uart.lsr = 0x60u;
+    memset(&su1_uart, 0, sizeof(su1_uart));
+    su1_uart.lsr = 0x60u;
     sim_activate(&se_unit, se_unit.wait);
     return SCPE_OK;
 }
@@ -788,6 +792,17 @@ static void se_write(uint32 off, uint8 val)
     }
 }
 
+static uint8 su_lb_pop(uint8 *fifo, uint8 *head, uint8 *cnt)
+{
+    uint8 ch = 0;
+    if (*cnt > 0u) {
+        ch = fifo[*head];
+        *head = (uint8)((*head + 1u) & 15u);
+        (*cnt)--;
+    }
+    return ch;
+}
+
 static uint8 su_read_port(uint32 port_idx, uint32 r)
 {
     uint8 is_primary = (port_idx == 0u);
@@ -811,32 +826,58 @@ static uint8 su_read_port(uint32 port_idx, uint32 r)
         msr = is_primary ? su_uart.msr : su1_uart.msr;
     }
     if (is_primary) {
+        uint8 rx_ready = (mcr & 0x10u) ? (su_uart.lb_cnt > 0u) : (se_rx_cnt > 0u);
         switch (r) {
-        case 0: return se_pop_rx();
+        case 0: return (mcr & 0x10u) ? su_lb_pop(su_uart.lb_fifo, &su_uart.lb_head, &su_uart.lb_cnt) : se_pop_rx();
         case 1: return su_uart.ier;
-        case 2: return (uint8)(iir_fifo | ((se_rx_cnt > 0u) ? 0x04u : 0x01u));
+        case 2: return (uint8)(iir_fifo | (rx_ready ? 0x04u : 0x01u));
         case 3: return su_uart.lcr;
         case 4: return su_uart.mcr;
-        case 5: return (uint8)(0x60u | (se_rx_cnt > 0u ? 1u : 0u));
+        case 5: return (uint8)(0x60u | (rx_ready ? 1u : 0u));
         case 6: return msr;
         case 7: return su_uart.scr;
         default: return 0;
         }
     }
-    switch (r) {
-    case 0: return 0;
-    case 1: return su1_uart.ier;
-    case 2: return (uint8)(iir_fifo | 0x01u); /* no interrupt pending */
-    case 3: return su1_uart.lcr;
-    case 4: return su1_uart.mcr;
-    case 5: return 0x60u; /* THRE | TEMT */
-    case 6: return msr;
-    case 7: return su1_uart.scr;
-    default: return 0;
+    {
+        uint8 rx_ready = (mcr & 0x10u) ? (su1_uart.lb_cnt > 0u) : 0u;
+        switch (r) {
+        case 0: return (mcr & 0x10u) ? su_lb_pop(su1_uart.lb_fifo, &su1_uart.lb_head, &su1_uart.lb_cnt) : 0u;
+        case 1: return su1_uart.ier;
+        case 2: return (uint8)(iir_fifo | (rx_ready ? 0x04u : 0x01u));
+        case 3: return su1_uart.lcr;
+        case 4: return su1_uart.mcr;
+        case 5: return (uint8)(0x60u | (rx_ready ? 1u : 0u));
+        case 6: return msr;
+        case 7: return su1_uart.scr;
+        default: return 0;
+        }
     }
 }
 
 static uint8 su_read(uint32 r) { return su_read_port(0u, r); }
+
+static void su_lb_push(uint8 *fifo, uint8 *head, uint8 *tail, uint8 *cnt, uint8 fcr, uint8 val)
+{
+    /*
+     * NS16550A loopback RX FIFO (MCR[4]=1): OpenBSD 8.0 com_probe_fifo() writes
+     * 256 bytes (0x00..0xFF) in loopback mode with FCR[0]=1 and counts RBR reads
+     * to determine FIFO depth. Without a 16-byte loopback FIFO, all 256 bytes
+     * leak onto console output and com0 reports "probed fifo depth: 0 bytes".
+     */
+    if (fcr & 0x01u) {
+        if (*cnt < 16u) {
+            fifo[*tail] = val;
+            *tail = (uint8)((*tail + 1u) & 15u);
+            (*cnt)++;
+        }
+    } else {
+        fifo[0] = val;
+        *head = 0u;
+        *tail = 1u;
+        *cnt = 1u;
+    }
+}
 
 static void su_write_port(uint32 port_idx, uint32 r, uint8 val)
 {
@@ -848,9 +889,18 @@ static void su_write_port(uint32 port_idx, uint32 r, uint8 val)
             return;
         }
         switch (r) {
-        case 0: sim_putchar(val); break;
+        case 0:
+            if (su_uart.mcr & 0x10u)
+                su_lb_push(su_uart.lb_fifo, &su_uart.lb_head, &su_uart.lb_tail, &su_uart.lb_cnt, su_uart.fcr, val);
+            else
+                sim_putchar(val);
+            break;
         case 1: su_uart.ier = val; break;
-        case 2: su_uart.fcr = val; break;
+        case 2:
+            if ((val & 0x02u) || ((val ^ su_uart.fcr) & 0x01u))
+                su_uart.lb_head = su_uart.lb_tail = su_uart.lb_cnt = 0u;
+            su_uart.fcr = val;
+            break;
         case 3: su_uart.lcr = val; break;
         case 4: su_uart.mcr = val; break;
         case 7: su_uart.scr = val; break;
@@ -864,9 +914,16 @@ static void su_write_port(uint32 port_idx, uint32 r, uint8 val)
         return;
     }
     switch (r) {
-    case 0: break; /* secondary UART (ttyb) sink when unattached */
+    case 0:
+        if (su1_uart.mcr & 0x10u)
+            su_lb_push(su1_uart.lb_fifo, &su1_uart.lb_head, &su1_uart.lb_tail, &su1_uart.lb_cnt, su1_uart.fcr, val);
+        break; /* secondary UART (ttyb) sink when unattached */
     case 1: su1_uart.ier = val; break;
-    case 2: su1_uart.fcr = val; break;
+    case 2:
+        if ((val & 0x02u) || ((val ^ su1_uart.fcr) & 0x01u))
+            su1_uart.lb_head = su1_uart.lb_tail = su1_uart.lb_cnt = 0u;
+        su1_uart.fcr = val;
+        break;
     case 3: su1_uart.lcr = val; break;
     case 4: su1_uart.mcr = val; break;
     case 7: su1_uart.scr = val; break;
@@ -1551,15 +1608,24 @@ static void ide_exec_cmd(int ch, uint8 cmd)
 {
     int drv = (ide_ch.dev[ch] >> 4) & 1;
     int unit = ch * 2 + drv;
+    if (!ultra5_ide_is_attached(unit)) {
+        /*
+         * OS QUIRK (OpenBSD 8.0 wdcprobe): probes absent slave (0xB0) with
+         * CHECK POWER MODE (0xE5) and then reselects master (0xA0). Do NOT
+         * overwrite the shared channel status/error with 0x7F when the master
+         * drive is present, or master reselection sees DRQ|ERR|DF and disables
+         * channel 0 ("pciide0: channel 0 disabled (no drives)").
+         */
+        if (!ultra5_ide_is_attached(ch * 2)) {
+            ide_ch.error[ch] = 0x04;
+            ide_ch.status[ch] = 0x7Fu;
+        }
+        return;
+    }
     ide_ch.error[ch] = 0;
     ide_ch.pio_write[ch] = FALSE;
     ide_ch.atapi_data[ch] = FALSE;
     ide_ch.atapi_dma[ch] = FALSE;
-    if (!ultra5_ide_is_attached(unit)) {
-        ide_ch.error[ch] = 0x04;
-        ide_ch.status[ch] = 0x7Fu;
-        return;
-    }
 
     switch (cmd) {
     case 0x08: /* ATAPI DEVICE RESET */
