@@ -1480,9 +1480,11 @@ DEVICE tti_dev = {
 
 static MTAB vga_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, "TEXT", NULL, NULL, &x86_vga_show_text, NULL, "Display 80x25 VGA text buffer" },
+    { MTAB_XTD | MTAB_VDV, 0, "MODE", NULL, NULL, &x86_vga_show_mode, NULL, "Display active VGA/SVGA resolution & mode" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, "TYPE", "TYPE", &x86_vga_set_type, NULL, NULL, "Inject ASCII keystrokes into i8042" },
-    { MTAB_XTD | MTAB_VDV, 1, NULL, "WINDOW", &x86_vga_set_window, NULL, NULL, "Open SDL2 VGA display window" },
-    { MTAB_XTD | MTAB_VDV, 0, NULL, "NOWINDOW", &x86_vga_set_window, NULL, NULL, "Close SDL2 VGA display window" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, "SCREENSHOT", "SCREENSHOT", &x86_vga_set_screenshot, NULL, NULL, "Dump rendered VGA/SVGA frame to PPM" },
+    { MTAB_XTD | MTAB_VDV, 1, NULL, "WINDOW", &x86_vga_set_window, NULL, NULL, "Open SDL2 VGA/SVGA display window" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NOWINDOW", &x86_vga_set_window, NULL, NULL, "Close SDL2 VGA/SVGA display window" },
     { 0 }
 };
 
@@ -1725,6 +1727,13 @@ uint32 x86_phys_rd32 (uint32 paddr)
         return lapic_rd32 (paddr - X86_LAPIC_BASE);
     if (paddr >= X86_IOAPIC_BASE && paddr < (X86_IOAPIC_BASE + X86_IOAPIC_SIZE))
         return ioapic_rd32 (paddr - X86_IOAPIC_BASE);
+    if (paddr >= 0xC0000u) {
+        for (int i = 0; i < x86_periph_count; i++) {
+            uint32 v = 0;
+            if (x86_periphs[i]->mem_rd && x86_periphs[i]->mem_rd (paddr, 4, &v))
+                return v;
+        }
+    }
     return (uint32)x86_phys_rd16 (paddr) | ((uint32)x86_phys_rd16 (paddr + 2u) << 16);
 }
 
@@ -1760,6 +1769,12 @@ void x86_phys_wr32 (uint32 paddr, uint32 val)
     if (paddr >= X86_IOAPIC_BASE && paddr < (X86_IOAPIC_BASE + X86_IOAPIC_SIZE)) {
         ioapic_wr32 (paddr - X86_IOAPIC_BASE, val);
         return;
+    }
+    if (paddr >= 0xC0000u) {
+        for (int i = 0; i < x86_periph_count; i++) {
+            if (x86_periphs[i]->mem_wr && x86_periphs[i]->mem_wr (paddr, val, 4))
+                return;
+        }
     }
     x86_phys_wr16 (paddr, (uint16)(val & 0xFFFFu));
     x86_phys_wr16 (paddr + 2u, (uint16)(val >> 16));
@@ -1860,6 +1875,9 @@ uint16 x86_io_rd16 (uint16 port)
  *   00:02.0  S3 Trio64V+ VGA Adapter          (5333:8811, class 030000)
  * ========================================================================= */
 static uint32 pci_cfg_addr = 0;
+static uint32 pci_vga_bar0 = X86_VGA_LFB_BASE | 0x08u; /* 16 MB prefetchable LFB */
+static t_bool pci_vga_bar0_probe = FALSE;
+static uint16 pci_vga_cmd  = 0x0003u;                  /* I/O + Memory space enabled */
 
 static uint32 pci_cfg_rd32 (uint32 addr)
 {
@@ -1890,10 +1908,35 @@ static uint32 pci_cfg_rd32 (uint32 addr)
     }
     if (dev == 2 && fn == 0) {          /* S3 Trio64V+ VGA */
         if (reg == 0x00) return 0x88115333u;
+        if (reg == 0x04) return (uint32)pci_vga_cmd;
         if (reg == 0x08) return 0x03000000u;
+        if (reg == 0x10) return pci_vga_bar0_probe ? 0xFF000008u : pci_vga_bar0;
         return 0x00000000u;
     }
     return 0xFFFFFFFFu;
+}
+
+static void pci_cfg_wr32 (uint32 addr, uint32 val)
+{
+    if (!(addr & 0x80000000u))
+        return;
+    uint32 bus = (addr >> 16) & 0xFFu;
+    uint32 dev = (addr >> 11) & 0x1Fu;
+    uint32 fn  = (addr >> 8)  & 0x07u;
+    uint32 reg = addr & 0xFCu;
+    if (bus == 0 && dev == 2 && fn == 0) {
+        if (reg == 0x04) {
+            pci_vga_cmd = (uint16)(val & 0xFFFFu);
+        } else if (reg == 0x10) {
+            if (val == 0xFFFFFFFFu) {
+                pci_vga_bar0_probe = TRUE;
+            } else {
+                pci_vga_bar0_probe = FALSE;
+                pci_vga_bar0 = (val & 0xFF000000u) | 0x08u;
+                x86_vga_set_lfb_base (val & 0xFF000000u);
+            }
+        }
+    }
 }
 
 static uint32 x86_io_rd32_impl (uint16 port)
@@ -1912,6 +1955,7 @@ static void x86_io_wr32_impl (uint16 port, uint32 val)
         return;
     }
     if (port >= 0xCFCu && port <= 0xCFFu) {
+        pci_cfg_wr32 (pci_cfg_addr, val);
         return;
     }
     x86_io_wr16 (port, (uint16)(val & 0xFFFFu));

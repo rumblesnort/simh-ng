@@ -41,6 +41,10 @@
 #define X86_MP_FP_ADDR      0x0009FC00u /* _MP_ floating pointer in EBDA */
 #define X86_MP_CT_ADDR      0x0009FC20u /* PCMP configuration table */
 
+/* SVGA / S3 Trio64V+ & VBE 2.0 Linear Framebuffer (PCI BAR0, 16 MB) */
+#define X86_VGA_LFB_BASE    0xE0000000u
+#define X86_VGA_VRAM_SIZE   (16u * 1024u * 1024u)
+
 /* Pentium Pro CPUID identity & feature flags (SDM Vol. 2 / Pentium Pro DM) */
 #define PPRO_CPUID_MAX_LEAF 2u
 #define PPRO_CPUID_SIG      0x00000619u /* Family 6, Model 1, Stepping 9 */
@@ -255,8 +259,12 @@ extern void   x86_kbd_enqueue (uint8 scancode, t_bool aux);
 extern void   x86_kbd_inject_ascii (uint8 ch);
 extern t_stat x86_vga_poll (void);
 extern t_stat x86_vga_show_text (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+extern t_stat x86_vga_show_mode (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 extern t_stat x86_vga_set_type (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 extern t_stat x86_vga_set_window (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+extern t_stat x86_vga_set_screenshot (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+extern uint32 x86_vga_get_lfb_base (void);
+extern void   x86_vga_set_lfb_base (uint32 base);
 
 /* SIMH devices */
 extern DEVICE cpu_dev;

@@ -257,13 +257,44 @@ set_video_mode:
 	mov [video_mode], al
 	and al, 0x7F
 
+	; Disable VBE SVGA Dispi when switching to a standard VGA mode
+	mov dx, 0x01CE
+	mov ax, 4
+	out dx, ax
+	inc dx
+	xor ax, ax
+	out dx, ax
+
 	; FPGA or emulator video mode register
+	mov al, [video_mode]
+	and al, 0x7F
 	out PORT_VMODE, al
 
+	; Mode 0x6A = VESA 800x600x16 planar (use Mode 12h base + 800x600 CRTC)
+	cmp al, 0x6A
+	jne .std_mode
+	mov al, 0x12
+.std_mode:
 	call calc_video_table_column
 
 	; Configure graphics controller
 	call init_vga_regs
+
+	; If Mode 0x6A (800x600x16 planar), patch CRTC to 800x600
+	mov al, [video_mode]
+	and al, 0x7F
+	cmp al, 0x6A
+	jne .not_6a
+	mov dx, 0x03D4
+	mov ax, 0x6301		; HDEND = 99 -> 800 px
+	out dx, ax
+	mov ax, 0xF007		; OVERFLOW: VDE bit 8=0, bit 9=1 (512)
+	out dx, ax
+	mov ax, 0x5712		; VDEND = 0x57 -> 512 + 87 + 1 = 600 px
+	out dx, ax
+	mov ax, 0x3213		; OFFSET = 50 -> 100 bytes/line
+	out dx, ax
+.not_6a:
 
 	; Write default BIOS values
 	mov byte [video_attr], 7
@@ -288,7 +319,8 @@ set_video_mode:
 	xor ah, ah
 	mov [chars_per_line], ax
 
-	; Set default palette
+	; Set default 64-entry EGA-compatible 6-bit DAC palette (0x00..0x3F)
+	; Covers standard 0..7, brown 0x14, and bright 0x38..0x3F used by Mode 12h/6Ah
 	mov dx, 0x3c6
 	mov al, 0xFF
 	out dx, al
@@ -296,13 +328,44 @@ set_video_mode:
 	xor al, al
 	out dx, al
 	inc dx
-	mov cx, 48
-	mov si, colors
+	xor bl, bl
 defaultpalette:
-	mov al, [cs:si]
-	inc si
+	; R = ((bl & 4) ? 42 : 0) + ((bl & 0x20) ? 21 : 0)
+	xor al, al
+	test bl, 0x04
+	jz .r1
+	add al, 42
+.r1:
+	test bl, 0x20
+	jz .r2
+	add al, 21
+.r2:
 	out dx, al
-	loop defaultpalette
+	; G = ((bl & 2) ? 42 : 0) + ((bl & 0x10) ? 21 : 0)
+	xor al, al
+	test bl, 0x02
+	jz .g1
+	add al, 42
+.g1:
+	test bl, 0x10
+	jz .g2
+	add al, 21
+.g2:
+	out dx, al
+	; B = ((bl & 1) ? 42 : 0) + ((bl & 0x08) ? 21 : 0)
+	xor al, al
+	test bl, 0x01
+	jz .b1
+	add al, 42
+.b1:
+	test bl, 0x08
+	jz .b2
+	add al, 21
+.b2:
+	out dx, al
+	inc bl
+	cmp bl, 64
+	jb defaultpalette
 
 	call clear_framebuffer
 

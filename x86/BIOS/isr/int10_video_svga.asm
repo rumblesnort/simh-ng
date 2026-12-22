@@ -1,60 +1,97 @@
+; Copyright (c) 2026 Richard Fogle
+; SPDX-License-Identifier: BSD-3-Clause
+;
+; Clean-room VESA VBE 2.0 BIOS Extension (INT 10h AH=4Fh)
+; Supports 640x480, 800x600, 1024x768, and 1920x1080 (4/8/16/32 bpp)
+; backed by Bochs VBE Dispi (0x01CE/0x01CF) and 16 MB PCI LFB at 0xE0000000.
+; Reference: VESA BIOS Extension (VBE) Core Functions Standard v2.0.
+
 svga_modes:
-	dw 0x101, 0xFFFF
+	dw 0x0102		; 800x600   x 4bpp (16-color planar)
+	dw 0x0101		; 640x480   x 8bpp
+	dw 0x0103		; 800x600   x 8bpp
+	dw 0x0105		; 1024x768  x 8bpp
+	dw 0x0111		; 640x480   x 16bpp (RGB565)
+	dw 0x0112		; 640x480   x 32bpp (XRGB8888)
+	dw 0x0114		; 800x600   x 16bpp (RGB565)
+	dw 0x0115		; 800x600   x 32bpp (XRGB8888)
+	dw 0x0117		; 1024x768  x 16bpp (RGB565)
+	dw 0x0118		; 1024x768  x 32bpp (XRGB8888)
+	dw 0x0140		; 1920x1080 x 8bpp
+	dw 0x0141		; 1920x1080 x 16bpp (RGB565)
+	dw 0x0142		; 1920x1080 x 32bpp (XRGB8888)
+	dw 0xFFFF
+
+; Mode descriptor table: 10 bytes per entry
+;   +0: mode (dw), +2: width (dw), +4: height (dw), +6: pitch (dw), +8: bpp (db), +9: model (db)
+;   model: 3 = 4-plane planar, 4 = packed 8bpp, 6 = direct color (16/32bpp)
+svga_mode_table:
+	dw 0x0102,  800,  600,  100
+	db 4,  3
+	dw 0x0101,  640,  480,  640
+	db 8,  4
+	dw 0x0103,  800,  600,  800
+	db 8,  4
+	dw 0x0105, 1024,  768, 1024
+	db 8,  4
+	dw 0x0111,  640,  480, 1280
+	db 16, 6
+	dw 0x0112,  640,  480, 2560
+	db 32, 6
+	dw 0x0114,  800,  600, 1600
+	db 16, 6
+	dw 0x0115,  800,  600, 3200
+	db 32, 6
+	dw 0x0117, 1024,  768, 2048
+	db 16, 6
+	dw 0x0118, 1024,  768, 4096
+	db 32, 6
+	dw 0x0140, 1920, 1080, 1920
+	db 8,  4
+	dw 0x0141, 1920, 1080, 3840
+	db 16, 6
+	dw 0x0142, 1920, 1080, 7680
+	db 32, 6
+	dw 0xFFFF		; terminator
 
 svga_oem_str:
-	db "svga?", 0
+	db "SIMH-NG S3 Trio64V+ / VBE 2.0", 0
 
 svga_info:
 	db "VESA"
-	; Version
-	dw 1
-	; OEM string
+	dw 0x0200		; VBE 2.0
 	dw svga_oem_str
 	dw 0xF000
-	; Capabilities: 6 bit DAC (0), VGA (1)
-	dd 0
-	; Video modes list
+	dd 0			; Capabilities (6-bit DAC, VGA compatible)
 	dw svga_modes
 	dw 0xF000
-	; Number of 64KB blocks
-	dw 8
-	; VBE2 revision
-	dw 0
-	; Manufacturer name
+	dw 256			; TotalMemory: 256 x 64 KB = 16 MB
+	dw 0x0100		; OemSoftwareRev
 	dw svga_oem_str
 	dw 0xF000
-	; Device name
 	dw svga_oem_str
 	dw 0xF000
-	; Version name
 	dw svga_oem_str
 	dw 0xF000
 svga_info_end:
 
-; ES:DI = buffer
-int10_svga_query_support:
-	push cx
-	push di
-	xor ax, ax
-	mov cx, 128
-	rep stosw
-	pop di
-	push di
-	push si
-	mov si, svga_info
-	mov cx, svga_info_end - svga_info + 1
-int10_svga_query_support_copy:
-	mov al, [cs:si]
-	mov [es:di], al
-	inc si
-	inc di
-	loop int10_svga_query_support_copy
-	pop si
-	pop di
-	pop cx
-
-	mov ax, 0x004F
-	jmp int10_done_no_update
+; Lookup mode AX (masked with 0x0FFF) in svga_mode_table -> CS:SI, CF=0 if found
+svga_find_mode:
+	and ax, 0x0FFF
+	mov si, svga_mode_table
+.loop:
+	cmp word [cs:si], 0xFFFF
+	je .not_found
+	cmp word [cs:si], ax
+	je .found
+	add si, 10
+	jmp .loop
+.found:
+	clc
+	ret
+.not_found:
+	stc
+	ret
 
 int10_svga:
 	cmp ax, 0x4F05
@@ -65,90 +102,279 @@ int10_svga:
 	je int10_svga_get_mode_info
 	cmp ax, 0x4F02
 	je int10_svga_set_mode
+	cmp ax, 0x4F03
+	je int10_svga_get_mode
 
+	mov ax, 0x014F
 	jmp int10_done_no_update
 
-int10_svga_get_mode_info:
-	push di
+; AX=4F00h: Return VBE Controller Information to ES:DI
+; Per VBE 2.0 spec §4.3: buffer is 512 bytes ONLY if caller pre-filled "VBE2",
+; otherwise buffer is 256 bytes (do not smash caller stack/heap!).
+int10_svga_query_support:
 	push cx
+	push di
+	mov cx, 128		; Default VBE 1.x buffer size: 256 bytes
+	cmp word [es:di], 'VB'
+	jne .clear_buf
+	cmp word [es:di + 2], 'E2'
+	jne .clear_buf
+	mov cx, 256		; Caller requested VBE 2.0 (512-byte buffer)
+.clear_buf:
+	xor ax, ax
+	rep stosw
+	pop di
+	push di
+	push si
+	mov si, svga_info
+	mov cx, svga_info_end - svga_info
+.copy:
+	mov al, [cs:si]
+	mov [es:di], al
+	inc si
+	inc di
+	loop .copy
+	pop si
+	pop di
+	pop cx
+	mov ax, 0x004F
+	jmp int10_done_no_update
+
+; AX=4F01h: Return VBE Mode Information for CX to ES:DI
+int10_svga_get_mode_info:
+	push cx
+	push dx
+	push di
+	push si
+
+	mov ax, cx
+	call svga_find_mode
+	jc .fail
+
+	push di
 	xor ax, ax
 	mov cx, 128
 	rep stosw
-	pop cx
 	pop di
 
-	mov al, 'i'
-	out DEBUG_UART, al
-
-	; Set 640x480x256 video mode here because some games
-	; for some reason don't use 0x4F02 function
-	;mov al, 0x14
-	;out PORT_VMODE, al
-
-	; Mode supported (0), TTY not supported (2), color (3)
-	; Graphic (4), VGA-compatible (5), windowed mode only (6-7)
-	mov word [es:di + 0x00], 0x1b
-	; Window A movable, read allowed, write allowed
-	mov byte [es:di + 0x02], 0x1
-	; Window B movable, read allowed, write allowed
-	mov byte [es:di + 0x02], 0x1
-	; Window move size in KB
-	mov word [es:di + 0x04], 64
-	; Window size in KB
-	mov word [es:di + 0x06], 64
-	; Segment A
-	mov word [es:di + 0x08], 0xA000
-	; Segment B
-	mov word [es:di + 0x08], 0xA000
-	; Select window function pointer
+	; ModeAttributes: supported + color + graphics (+ LFB bit 7 for packed/direct)
+	mov ax, 0x009B
+	cmp byte [cs:si + 9], 3
+	jne .attr_ok
+	mov ax, 0x001B		; 4bpp planar: windowed only
+.attr_ok:
+	mov word [es:di + 0x00], ax
+	mov byte [es:di + 0x02], 0x07	; WinAAttributes: relocatable + R/W
+	mov byte [es:di + 0x03], 0x00	; WinBAttributes
+	mov word [es:di + 0x04], 64	; WinGranularity (64 KB)
+	mov word [es:di + 0x06], 64	; WinSize (64 KB)
+	mov word [es:di + 0x08], 0xA000	; WinASegment
+	mov word [es:di + 0x0A], 0x0000	; WinBSegment
 	mov word [es:di + 0x0C], int10_svga_select_window_func
 	mov word [es:di + 0x0E], 0xF000
-	; Bytes per line
-	mov word [es:di + 0x10], 640
-	; Resolution
-	mov word [es:di + 0x12], 640
-	mov word [es:di + 0x14], 480
-	; Char size
-	mov byte [es:di + 0x16], 8
-	mov byte [es:di + 0x17], 16
-	; Number of bit planes
-	mov byte [es:di + 0x18], 1
-	; BPP
-	mov byte [es:di + 0x19], 8
-	; Memory banks
-	mov byte [es:di + 0x1A], 8
-	; Memory model: packed pixels
-	mov byte [es:di + 0x1B], 4
-	; KB in memory bank
-	mov byte [es:di + 0x1C], 64
-	; Number of pages minus 1
-	mov byte [es:di + 0x1D], 4
-	; Reserved
-	mov byte [es:di + 0x1D], 1
 
-	push dx
-	mov dx, 0x3D4
-	mov al, 0x6A
-	out dx, al
-	inc dx
-	xor al, al
-	out dx, al
+	mov ax, [cs:si + 6]		; BytesPerScanLine
+	mov word [es:di + 0x10], ax
+	mov ax, [cs:si + 2]		; XResolution
+	mov word [es:di + 0x12], ax
+	mov ax, [cs:si + 4]		; YResolution
+	mov word [es:di + 0x14], ax
+	mov byte [es:di + 0x16], 8	; XCharSize
+	mov byte [es:di + 0x17], 16	; YCharSize
+	mov al, 1
+	cmp byte [cs:si + 9], 3
+	jne .planes_ok
+	mov al, 4
+.planes_ok:
+	mov byte [es:di + 0x18], al	; NumberOfPlanes
+	mov al, [cs:si + 8]		; BitsPerPixel
+	mov byte [es:di + 0x19], al
+	mov byte [es:di + 0x1A], 1	; NumberOfBanks
+	mov al, [cs:si + 9]		; MemoryModel
+	mov byte [es:di + 0x1B], al
+	mov byte [es:di + 0x1C], 0	; BankSize
+	mov byte [es:di + 0x1D], 1	; NumberOfImagePages
+	mov byte [es:di + 0x1E], 1	; Reserved
+
+	; Direct-color RGB masks/positions for 16bpp (RGB565) and 32bpp (XRGB8888)
+	cmp byte [cs:si + 8], 16
+	je .rgb16
+	cmp byte [cs:si + 8], 32
+	je .rgb32
+	jmp .lfb
+.rgb16:
+	mov byte [es:di + 0x1F], 5	; RedMaskSize
+	mov byte [es:di + 0x20], 11	; RedFieldPosition
+	mov byte [es:di + 0x21], 6	; GreenMaskSize
+	mov byte [es:di + 0x22], 5	; GreenFieldPosition
+	mov byte [es:di + 0x23], 5	; BlueMaskSize
+	mov byte [es:di + 0x24], 0	; BlueFieldPosition
+	mov byte [es:di + 0x25], 0	; RsvdMaskSize
+	mov byte [es:di + 0x26], 0	; RsvdFieldPosition
+	jmp .lfb
+.rgb32:
+	mov byte [es:di + 0x1F], 8	; RedMaskSize
+	mov byte [es:di + 0x20], 16	; RedFieldPosition
+	mov byte [es:di + 0x21], 8	; GreenMaskSize
+	mov byte [es:di + 0x22], 8	; GreenFieldPosition
+	mov byte [es:di + 0x23], 8	; BlueMaskSize
+	mov byte [es:di + 0x24], 0	; BlueFieldPosition
+	mov byte [es:di + 0x25], 8	; RsvdMaskSize
+	mov byte [es:di + 0x26], 24	; RsvdFieldPosition
+.lfb:
+	; PhysBasePtr = 0xE0000000 (for packed/direct modes)
+	cmp byte [cs:si + 9], 3
+	je .ok
+	mov word [es:di + 0x28], 0x0000
+	mov word [es:di + 0x2A], 0xE000
+.ok:
+	pop si
+	pop di
 	pop dx
-
-	mov ax, 0x4F
-
+	pop cx
+	mov ax, 0x004F
+	jmp int10_done_no_update
+.fail:
+	pop si
+	pop di
+	pop dx
+	pop cx
+	mov ax, 0x014F
 	jmp int10_done_no_update
 
+; AX=4F02h: Set VBE Mode (BX = mode | bit 14 LFB | bit 15 NoClear)
 int10_svga_set_mode:
-	mov al, 0x14
-	out PORT_VMODE, al
-	mov ax, 0x4F
+	push bx
+	push cx
+	push dx
+	push si
+
+	; Standard VGA mode (< 0x100) via VBE 4F02h
+	mov ax, bx
+	and ax, 0x0FFF
+	cmp ax, 0x0100
+	jb .vga_fallback
+
+	call svga_find_mode
+	jc .fail
+
+	; Remember active VBE mode in BDA bios_temp (0x40:0xAE)
+	mov word [bios_temp], bx
+
+	; If 0x102 (800x600x4bpp planar), set VGA planar Mode 0x6A regs first
+	cmp word [cs:si], 0x0102
+	jne .program_dispi
+	push ax
+	mov al, 0x6A
+	test bx, 0x8000
+	jz .do_6a
+	or al, 0x80
+.do_6a:
+	xor ah, ah
+	int 0x10
+	pop ax
+
+.program_dispi:
+	; Disable VBE Dispi before reprogramming
+	mov dx, 0x01CE
+	mov ax, 4
+	out dx, ax
+	inc dx
+	xor ax, ax
+	out dx, ax
+
+	; XRES
+	dec dx
+	mov ax, 1
+	out dx, ax
+	inc dx
+	mov ax, [cs:si + 2]
+	out dx, ax
+
+	; YRES
+	dec dx
+	mov ax, 2
+	out dx, ax
+	inc dx
+	mov ax, [cs:si + 4]
+	out dx, ax
+
+	; BPP
+	dec dx
+	mov ax, 3
+	out dx, ax
+	inc dx
+	xor ah, ah
+	mov al, [cs:si + 8]
+	out dx, ax
+
+	; BANK = 0
+	dec dx
+	mov ax, 5
+	out dx, ax
+	inc dx
+	xor ax, ax
+	out dx, ax
+
+	; ENABLE (bit 0 = enable, bit 6 = LFB, bit 7 = NoClear if BX bit 15 set)
+	dec dx
+	mov ax, 4
+	out dx, ax
+	inc dx
+	mov ax, 0x0041		; ENABLED | LFB_ENABLED
+	test bx, 0x8000
+	jz .do_enable
+	or ax, 0x0080		; NOCLEARMEM
+.do_enable:
+	out dx, ax
+
+	pop si
+	pop dx
+	pop cx
+	pop bx
+	mov ax, 0x004F
+	jmp int10_done_no_update
+
+.vga_fallback:
+	mov word [bios_temp], bx
+	test bx, 0x8000
+	jz .vga_go
+	or al, 0x80
+.vga_go:
+	xor ah, ah
+	int 0x10
+	pop si
+	pop dx
+	pop cx
+	pop bx
+	mov ax, 0x004F
+	jmp int10_done_no_update
+
+.fail:
+	pop si
+	pop dx
+	pop cx
+	pop bx
+	mov ax, 0x014F
+	jmp int10_done_no_update
+
+; AX=4F03h: Return Current VBE Mode in BX
+int10_svga_get_mode:
+	mov bx, [bios_temp]
+	mov ax, 0x004F
 	jmp int10_done_no_update
 
 int10_svga_select_window_func:
 	push dx
 	push ax
-	mov al, dl
+	mov ax, dx
+	mov dx, 0x01CE
+	push ax
+	mov ax, 5		; VBE_DISPI_INDEX_BANK
+	out dx, ax
+	inc dx
+	pop ax
+	out dx, ax
 	mov dx, 0x3DC
 	out dx, al
 	pop ax
@@ -156,11 +382,19 @@ int10_svga_select_window_func:
 	retf
 
 int10_svga_select_window:
-	; SVGA games will use this function frequently
-	; to select 64K video RAM window on 0xA0000
-	mov al, dl
+	push dx
+	push ax
+	mov ax, dx
+	mov dx, 0x01CE
+	push ax
+	mov ax, 5
+	out dx, ax
+	inc dx
+	pop ax
+	out dx, ax
 	mov dx, 0x3DC
 	out dx, al
-	mov ax, 0x4F
-	mov dx, 0
+	pop ax
+	pop dx
+	mov ax, 0x004F
 	jmp int10_done_no_update

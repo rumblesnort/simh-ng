@@ -25,10 +25,18 @@ int10:
 
 	cmp ax, 0x1000
 	je int10_ega_set_palette
+	cmp ax, 0x1001
+	je int10_ega_set_border
 	cmp ax, 0x1002
 	je int10_ega_set_all_palette
+	cmp ax, 0x1010
+	je int10_vga_set_dac_reg
 	cmp ax, 0x1012
 	je int10_vga_set_all_palette
+	cmp ax, 0x1015
+	je int10_vga_get_dac_reg
+	cmp ax, 0x1017
+	je int10_vga_get_all_palette
 
 	push dx
 	mov dx, 0xB800
@@ -133,13 +141,30 @@ int10_ega_set_palette:
 	push dx
 	mov dx, 0x3DA
 	in al, dx
-	xor ax, ax
 	mov dx, 0x3C0
 	mov al, bl
 	out dx, al
 	mov al, bh
 	out dx, al
+	mov al, 0x20
+	out dx, al
 int10_ega_set_palette_done:
+	pop dx
+	pop ax
+	jmp int10_done_no_update
+
+int10_ega_set_border:
+	push ax
+	push dx
+	mov dx, 0x3DA
+	in al, dx
+	mov dx, 0x3C0
+	mov al, 0x11
+	out dx, al
+	mov al, bh
+	out dx, al
+	mov al, 0x20
+	out dx, al
 	pop dx
 	pop ax
 	jmp int10_done_no_update
@@ -153,7 +178,6 @@ int10_ega_set_all_palette:
 	mov si, dx
 	mov dx, 0x3DA
 	in al, dx
-	xor al, al
 	mov dx, 0x3C0
 	xor ax, ax
 	mov cx, 17
@@ -165,9 +189,48 @@ int10_ega_set_all_palette_1:
 	out dx, al
 	inc si
 	loop int10_ega_set_all_palette_1
+	mov al, 0x20
+	out dx, al
 	pop si
 	pop dx
 	pop cx
+	pop ax
+	jmp int10_done_no_update
+
+; BX = DAC reg, DH = R, CH = G, CL = B
+int10_vga_set_dac_reg:
+	push ax
+	push dx
+	mov al, bl
+	mov dx, 0x3C8
+	out dx, al
+	inc dx
+	pop ax			; AH = original DH (R)
+	push ax
+	mov al, ah
+	out dx, al
+	mov al, ch
+	out dx, al
+	mov al, cl
+	out dx, al
+	pop dx
+	pop ax
+	jmp int10_done_no_update
+
+; BX = DAC reg -> DH = R, CH = G, CL = B
+int10_vga_get_dac_reg:
+	push ax
+	mov dx, 0x3C7
+	mov al, bl
+	out dx, al
+	mov dx, 0x3C9
+	in al, dx
+	mov ah, al		; save R
+	in al, dx
+	mov ch, al		; G
+	in al, dx
+	mov cl, al		; B
+	mov dh, ah		; R
 	pop ax
 	jmp int10_done_no_update
 
@@ -175,16 +238,19 @@ int10_ega_set_all_palette_1:
 ; cx = num regs
 ; es:dx = table address
 int10_vga_set_all_palette:
+	push ax
 	push bx
 	push cx
 	push dx
 	push si
+	test cx, cx
+	jz .done
 	mov si, dx
 	mov dx, 0x3C8
 	mov al, bl
 	out dx, al
 	inc dx
-int10_vga_set_all_palette_loop:
+.loop:
 	mov al, [es:si]
 	out dx, al
 	inc si
@@ -194,10 +260,45 @@ int10_vga_set_all_palette_loop:
 	mov al, [es:si]
 	out dx, al
 	inc si
-	loop int10_vga_set_all_palette_loop
+	loop .loop
+.done:
 	pop si
 	pop dx
 	pop cx
+	pop bx
+	pop ax
+	jmp int10_done_no_update
+
+; bx = first reg, cx = num regs, es:dx = dest buffer
+int10_vga_get_all_palette:
+	push ax
+	push bx
+	push cx
+	push dx
+	push di
+	test cx, cx
+	jz .done
+	mov di, dx
+	mov dx, 0x3C7
+	mov al, bl
+	out dx, al
+	mov dx, 0x3C9
+.loop:
+	in al, dx
+	mov [es:di], al
+	inc di
+	in al, dx
+	mov [es:di], al
+	inc di
+	in al, dx
+	mov [es:di], al
+	inc di
+	loop .loop
+.done:
+	pop di
+	pop dx
+	pop cx
+	pop bx
 	pop ax
 	jmp int10_done_no_update
 
