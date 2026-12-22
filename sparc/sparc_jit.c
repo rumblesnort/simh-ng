@@ -932,7 +932,8 @@ static void emit_branch_or_call(JIT_CTX *j, uint32 insn, uint32 delay_insn, t_bo
         } else { /* BPr */
             t_int64 disp16 = (t_int64)SEXT16((((insn >> 20) & 3u) << 14) | (insn & 0x3FFFu));
             uint32 xa = guest_read(j, SPARC_RS1(insn), A64_X9);
-            uint32 rcond = (insn >> 10) & 0x7u;
+            /* [SPARCV9] A.3: BPr rcond field is bits [27:25], not [12:10] (which is MOVr). */
+            uint32 rcond = (insn >> 25) & 0x7u;
             uint32 a64c = A64_COND_EQ;
             target = pc + ((t_uint64)disp16 << 2);
             switch (rcond) {

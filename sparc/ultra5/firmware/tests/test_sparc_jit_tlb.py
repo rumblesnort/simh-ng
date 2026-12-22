@@ -170,6 +170,59 @@ ram_fn:
     assert parse_reg(out, "G1") == 307, f"G1={parse_reg(out, 'G1')}"
     print("[PASS] jit_hot_loop_and_smc")
 
+    # 3b. Hot RAM loop exercising BPr rcond decoding ([27:25], not [12:10])
+    bpr_src = """
+    .org 0x1FFF0000020
+    wrpr    %g0, 0x14, %pstate
+    set     0x00100000, %g5
+    sethi   %hi(0x1FFF0000), %g6
+    sllx    %g6, 12, %g6
+    set     bpr_fn, %g7
+    or      %g7, %g6, %g7
+    mov     0, %g4
+bpr_copy:
+    lduw    [%g7 + %g4], %o0
+    stw     %o0, [%g5 + %g4]
+    add     %g4, 4, %g4
+    cmp     %g4, 64
+    bl      bpr_copy
+    nop
+
+    mov     30, %g2
+    mov     0, %g1
+bpr_lp:
+    mov     5, %o1
+    jmpl    [%g5], %o7
+    nop
+    add     %g1, %o0, %g1
+    subcc   %g2, 1, %g2
+    bne     bpr_lp
+    nop
+    hcall   2
+
+bpr_fn:
+    mov     0, %o0
+    brz     %o1, bpr_zero
+    nop
+    add     %o0, 1, %o0
+bpr_zero:
+    brnz    %o1, bpr_nz
+    nop
+    add     %o0, 16, %o0
+bpr_nz:
+    mov     -3, %o2
+    brlz    %o2, bpr_lz
+    nop
+    add     %o0, 32, %o0
+bpr_lz:
+    add     %o0, 2, %o0
+    retl
+    nop
+"""
+    out = run_asm(args.simh, bpr_src)
+    assert parse_reg(out, "G1") == 90, f"G1={parse_reg(out, 'G1')}"
+    print("[PASS] jit_bpr_rcond")
+
     # 4. Locked TTE preservation + ASI_DMMU_DEMAP
     tlb_src = """
     .org 0x1FFF0000020
