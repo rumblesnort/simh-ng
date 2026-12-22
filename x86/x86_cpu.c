@@ -1478,10 +1478,17 @@ static t_stat x86_step (void)
     case 0x87: {
         modrm = fetch_u8 ();
         int reg = (modrm >> 3) & 7;
-        uint16 a = rd_rm16 (modrm, &ea);
-        uint16 b = get_r16 (reg);
-        wr_rm16 (modrm, b, ea, TRUE);
-        set_r16 (reg, a);
+        if (x86_op32) {
+            uint32 a = rd_rm32 (modrm, &ea);
+            uint32 b = x86_cur.er[reg];
+            wr_rm32 (modrm, b, ea, TRUE);
+            x86_cur.er[reg] = a;
+        } else {
+            uint16 a = rd_rm16 (modrm, &ea);
+            uint16 b = get_r16 (reg);
+            wr_rm16 (modrm, b, ea, TRUE);
+            set_r16 (reg, a);
+        }
         break;
     }
     case 0x90: break; /* NOP */
@@ -1544,7 +1551,8 @@ static t_stat x86_step (void)
     case 0xA1: {
         uint16 off = fetch_u16 ();
         int si = (x86_seg_ovr >= 0) ? x86_seg_ovr : SEG_DS;
-        set_r16 (REG_AX, x86_lin_rd16 (seg_addr (si, off)));
+        if (x86_op32) x86_cur.er[REG_AX] = x86_lin_rd32 (seg_addr (si, off));
+        else set_r16 (REG_AX, x86_lin_rd16 (seg_addr (si, off)));
         break;
     }
     case 0xA2: {
@@ -1556,7 +1564,8 @@ static t_stat x86_step (void)
     case 0xA3: {
         uint16 off = fetch_u16 ();
         int si = (x86_seg_ovr >= 0) ? x86_seg_ovr : SEG_DS;
-        x86_lin_wr16 (seg_addr (si, off), get_r16 (REG_AX));
+        if (x86_op32) x86_lin_wr32 (seg_addr (si, off), x86_cur.er[REG_AX]);
+        else x86_lin_wr16 (seg_addr (si, off), get_r16 (REG_AX));
         break;
     }
     case 0xB0: case 0xB1: case 0xB2: case 0xB3:
@@ -1625,22 +1634,39 @@ static t_stat x86_step (void)
                 set_r16 (REG_SI, (uint16)(get_r16 (REG_SI) + delta));
                 set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta));
             } else if (op == 0xA5) {
-                x86_lin_wr16 (seg_addr (SEG_ES, get_r16 (REG_DI)),
-                              x86_lin_rd16 (seg_addr (src_si, get_r16 (REG_SI))));
-                set_r16 (REG_SI, (uint16)(get_r16 (REG_SI) + delta * 2));
-                set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta * 2));
+                if (x86_op32) {
+                    x86_lin_wr32 (seg_addr (SEG_ES, get_r16 (REG_DI)),
+                                  x86_lin_rd32 (seg_addr (src_si, get_r16 (REG_SI))));
+                    set_r16 (REG_SI, (uint16)(get_r16 (REG_SI) + delta * 4));
+                    set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta * 4));
+                } else {
+                    x86_lin_wr16 (seg_addr (SEG_ES, get_r16 (REG_DI)),
+                                  x86_lin_rd16 (seg_addr (src_si, get_r16 (REG_SI))));
+                    set_r16 (REG_SI, (uint16)(get_r16 (REG_SI) + delta * 2));
+                    set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta * 2));
+                }
             } else if (op == 0xAA) {
                 x86_lin_wr8 (seg_addr (SEG_ES, get_r16 (REG_DI)), get_r8 (REG_AX));
                 set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta));
             } else if (op == 0xAB) {
-                x86_lin_wr16 (seg_addr (SEG_ES, get_r16 (REG_DI)), get_r16 (REG_AX));
-                set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta * 2));
+                if (x86_op32) {
+                    x86_lin_wr32 (seg_addr (SEG_ES, get_r16 (REG_DI)), x86_cur.er[REG_AX]);
+                    set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta * 4));
+                } else {
+                    x86_lin_wr16 (seg_addr (SEG_ES, get_r16 (REG_DI)), get_r16 (REG_AX));
+                    set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta * 2));
+                }
             } else if (op == 0xAC) {
                 set_r8 (REG_AX, x86_lin_rd8 (seg_addr (src_si, get_r16 (REG_SI))));
                 set_r16 (REG_SI, (uint16)(get_r16 (REG_SI) + delta));
             } else if (op == 0xAD) {
-                set_r16 (REG_AX, x86_lin_rd16 (seg_addr (src_si, get_r16 (REG_SI))));
-                set_r16 (REG_SI, (uint16)(get_r16 (REG_SI) + delta * 2));
+                if (x86_op32) {
+                    x86_cur.er[REG_AX] = x86_lin_rd32 (seg_addr (src_si, get_r16 (REG_SI)));
+                    set_r16 (REG_SI, (uint16)(get_r16 (REG_SI) + delta * 4));
+                } else {
+                    set_r16 (REG_AX, x86_lin_rd16 (seg_addr (src_si, get_r16 (REG_SI))));
+                    set_r16 (REG_SI, (uint16)(get_r16 (REG_SI) + delta * 2));
+                }
             }
             if (x86_rep)
                 set_r16 (REG_CX, (uint16)(get_r16 (REG_CX) - 1u));
@@ -1662,19 +1688,33 @@ static t_stat x86_step (void)
                 set_r16 (REG_SI, (uint16)(get_r16 (REG_SI) + delta));
                 set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta));
             } else if (op == 0xA7) {
-                uint16 a = x86_lin_rd16 (seg_addr (src_si, get_r16 (REG_SI)));
-                uint16 b = x86_lin_rd16 (seg_addr (SEG_ES, get_r16 (REG_DI)));
-                (void)alu16 (7, a, b);
-                set_r16 (REG_SI, (uint16)(get_r16 (REG_SI) + delta * 2));
-                set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta * 2));
+                if (x86_op32) {
+                    uint32 a = x86_lin_rd32 (seg_addr (src_si, get_r16 (REG_SI)));
+                    uint32 b = x86_lin_rd32 (seg_addr (SEG_ES, get_r16 (REG_DI)));
+                    (void)alu32 (7, a, b);
+                    set_r16 (REG_SI, (uint16)(get_r16 (REG_SI) + delta * 4));
+                    set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta * 4));
+                } else {
+                    uint16 a = x86_lin_rd16 (seg_addr (src_si, get_r16 (REG_SI)));
+                    uint16 b = x86_lin_rd16 (seg_addr (SEG_ES, get_r16 (REG_DI)));
+                    (void)alu16 (7, a, b);
+                    set_r16 (REG_SI, (uint16)(get_r16 (REG_SI) + delta * 2));
+                    set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta * 2));
+                }
             } else if (op == 0xAE) {
                 uint8 b = x86_lin_rd8 (seg_addr (SEG_ES, get_r16 (REG_DI)));
                 (void)alu8 (7, get_r8 (REG_AX), b);
                 set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta));
             } else {
-                uint16 b = x86_lin_rd16 (seg_addr (SEG_ES, get_r16 (REG_DI)));
-                (void)alu16 (7, get_r16 (REG_AX), b);
-                set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta * 2));
+                if (x86_op32) {
+                    uint32 b = x86_lin_rd32 (seg_addr (SEG_ES, get_r16 (REG_DI)));
+                    (void)alu32 (7, x86_cur.er[REG_AX], b);
+                    set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta * 4));
+                } else {
+                    uint16 b = x86_lin_rd16 (seg_addr (SEG_ES, get_r16 (REG_DI)));
+                    (void)alu16 (7, get_r16 (REG_AX), b);
+                    set_r16 (REG_DI, (uint16)(get_r16 (REG_DI) + delta * 2));
+                }
             }
             if (x86_rep) {
                 set_r16 (REG_CX, (uint16)(get_r16 (REG_CX) - 1u));
