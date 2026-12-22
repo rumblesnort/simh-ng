@@ -1697,6 +1697,7 @@ return ((pte3 >> 32) << 13) | (va & 0x1FFFULL);
 }
 
 static uint32 ccb_boot_unit = 4u;
+static t_bool ccb_boot_single = FALSE;
 
 t_bool srm_try_ccb (void)
 {
@@ -1743,6 +1744,8 @@ switch (func) {
         dev[i] = 0;
         if (strstr (dev, "400") || strstr (dev, " 4 ")) ccb_boot_unit = 4u;
         else                                            ccb_boot_unit = 0u;
+        if (strstr (dev, " S") != NULL) ccb_boot_single = TRUE;
+        else if (strncmp (dev, "DKA", 3) == 0) ccb_boot_single = FALSE;
         ret = 1ULL;
         break;
         }
@@ -1785,7 +1788,7 @@ switch (func) {
         if (var == 0x01u) val = "B";
         else if (var == 0x02u || var == 0x03u) val = (ccb_boot_unit == 4u) ? "DKA400" : "DKA0";
         else if (var == 0x04u) val = (ccb_boot_unit == 4u) ? "SCSI 0 6 0 4 400 0 0" : "SCSI 0 6 0 0 0 0 0";
-        else if (var == 0x07u || var == 0x08u) val = (ccb_boot_unit == 4u) ? "" : "A";
+        else if (var == 0x07u || var == 0x08u) val = (ccb_boot_unit == 4u) ? "" : (ccb_boot_single ? "S" : "A");
         else if (var == 0x09u) val = "ON";
         else if (var == 0x0Fu) val = "0";
         else if (var == 0x12u) val = "serial";
@@ -1826,6 +1829,7 @@ memset (kn15aa_sgmap, 0, sizeof (kn15aa_sgmap));
 ioasic_ssr = ioasic_sir = ioasic_simr = 0;
 comm1_xdma_ptr = comm1_rdma_ptr = comm2_xdma_ptr = comm2_rdma_ptr = 0;
 lance_dmaptr = 0;
+ccb_boot_single = FALSE;
 tcds_cir = tcds_imer = 0;
 memset (asc, 0, sizeof (asc));
 asc[0].regs[8] = 0x07u; asc[1].regs[8] = 0x07u;

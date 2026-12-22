@@ -67,21 +67,34 @@ dec3000_srm_main:
     AND     r1, 0xDF, r1
     CMPEQ   r1, 0x42, r1
     BEQ     r1, 1b
-    ; Scan for "400" or "4" in command line to distinguish DKA400 vs DKA0
+    ; Scan command line for "4" (DKA400 vs DKA0) and "-s"/"-S" (single-user flag)
     MOV     0, r9
+    MOV     0, r11
 2:  LDQ_U   r2, 0(r17)
     EXTBL   r2, r17, r2
     BEQ     r2, 3f
     CMPEQ   r2, 0x34, r3
     BNE     r3, 4f
-    ADDQ    r17, 1, r17
-    BR      r31, 2b
+    CMPEQ   r2, 0x2D, r3                ; '-'
+    BEQ     r3, 22f
+    LDQ_U   r3, 1(r17)
+    LDA     r4, 1(r17)
+    EXTBL   r3, r4, r3
+    AND     r3, 0xDF, r3
+    CMPEQ   r3, 0x53, r3                ; 'S' / 's'
+    BEQ     r3, 22f
+    MOV     1, r11
+    BR      r31, 22f
 4:  MOV     1, r9                       ; unit 4 (CD-ROM)
+22: ADDQ    r17, 1, r17
+    BR      r31, 2b
 3:  ; Open boot device via CCB_OPEN (0x10)
     MOV     0x10, r16
     LI      r17, dev_dka400
     LI      r18, dev_dka0
     CMOVEQ  r9, r18, r17
+    LI      r18, dev_dka0_s
+    CMOVNE  r11, r18, r17
     LI      r1, 0xFFFFFC0000000000
     BIS     r17, r1, r17
     MOV     6, r18
@@ -198,4 +211,6 @@ dev_dka400:
     .asciz  "DKA400"
 dev_dka0:
     .asciz  "DKA0  "
+dev_dka0_s:
+    .asciz  "DKA0 S"
     .align  3
