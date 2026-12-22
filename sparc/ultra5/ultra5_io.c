@@ -216,7 +216,13 @@ static void init_pci_cfg(void)
         c[0x1C] = 0x75; c[0x1D] = 0x03; /* BAR3: 0x374 */
         c[0x20] = 0x01; c[0x21] = 0xC0; /* BAR4: 0xC000 BMDMA */
         c[0x3D] = 0x01;
-        c[0x51] = 0x48; /* CNTRL: primary + secondary channels enabled */
+        /*
+         * CMD646 CNTRL (0x51): bit 2 (0x04) = primary channel enable (CNTRL_CH0),
+         * bit 3 (0x08) = secondary channel enable (CNTRL_CH1), bit 6 (0x40) =
+         * primary enable on rev >= 3. Linux pata_cmd64x disables primary port
+         * ("Primary port is disabled") if bit 2 is clear.
+         */
+        c[0x51] = 0x4C; /* CNTRL: primary + secondary channels enabled */
     }
 #elif SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
     /* 0:0.0 Hummingbird (108e:a001) */
@@ -1545,7 +1551,7 @@ static void ide_exec_cmd(int ch, uint8 cmd)
         }
         break;
     case 0x90: /* EXECUTE DEVICE DIAGNOSTIC */
-        ide_ch.error[ch] = 0x01;
+        ide_ch.error[ch] = ultra5_ide_is_attached(ch * 2 + 1) ? 0x01u : 0x81u;
         ide_ch.nsect[ch] = 0x01;
         ide_ch.lba0[ch] = 0x01;
         if (unit == 2) {
@@ -1680,8 +1686,10 @@ static uint32 ide_io_read(int ch, uint32 reg, uint32 size)
         int unit = ch * 2 + ((ide_ch.dev[ch] >> 4) & 1);
         const char *it = getenv("SPARC_IDE_TRACE");
         uint32 res = 0;
-        if (reg >= 1u && reg <= 6u && !ultra5_ide_is_attached(unit)) {
-            res = 0x00u;
+        if (reg >= 1u && reg <= 5u && !ultra5_ide_is_attached(unit)) {
+            res = 0xFFu;
+        } else if (reg == 6u && !ultra5_ide_is_attached(unit)) {
+            res = ultra5_ide_is_attached(ch * 2) ? ide_ch.dev[ch] : 0xFFu;
         } else {
             switch (reg) {
             case 1: res = ide_ch.error[ch]; break;
@@ -1691,9 +1699,14 @@ static uint32 ide_io_read(int ch, uint32 reg, uint32 size)
             case 5: res = ide_ch.lba2[ch]; break;
             case 6: res = ide_ch.dev[ch]; break;
             case 7:
-                if (!ultra5_ide_is_attached(unit))
-                    res = 0xFFu;
-                else {
+                if (!ultra5_ide_is_attached(unit)) {
+                    /*
+                     * On a real IDE bus, an empty channel floats to 0xFF, while
+                     * selecting an absent slave when a master is present returns
+                     * 0x00 (BSY=0, DRDY=0) so Linux libata does not wait on BSY=1.
+                     */
+                    res = ultra5_ide_is_attached(ch * 2) ? 0x00u : 0xFFu;
+                } else {
                     ultra5_set_irq(U5_INO_IDE, FALSE);
                     res = ide_ch.status[ch];
                 }
@@ -1846,12 +1859,12 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
         if (port >= 0x1F0 && port <= 0x1F7) { res = ide_io_read(0, port - 0x1F0, size); }
         else if (port == 0x3F6) {
             int unit = (ide_ch.dev[0] >> 4) & 1;
-            res = ultra5_ide_is_attached(unit) ? ide_ch.status[0] : 0xFFu;
+            res = ultra5_ide_is_attached(unit) ? ide_ch.status[0] : (ultra5_ide_is_attached(0) ? 0x00u : 0xFFu);
         }
         else if (port >= 0x170 && port <= 0x177) { res = ide_io_read(1, port - 0x170, size); }
         else if (port == 0x376) {
             int unit = 2 + ((ide_ch.dev[1] >> 4) & 1);
-            res = ultra5_ide_is_attached(unit) ? ide_ch.status[1] : 0xFFu;
+            res = ultra5_ide_is_attached(unit) ? ide_ch.status[1] : (ultra5_ide_is_attached(2) ? 0x00u : 0xFFu);
         }
         else if (port >= 0xC000 && port <= 0xC00F) {
             int ch = (port >= 0xC008) ? 1 : 0;
@@ -2136,7 +2149,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                 ide_ch.dev[ch] = 0xA0;
                 ide_ch.nsect[ch] = 0x01;
                 ide_ch.lba0[ch] = 0x01;
-                ide_ch.error[ch] = 0x01;
+                ide_ch.error[ch] = ultra5_ide_is_attached(ch * 2 + 1) ? 0x01u : 0x81u;
                 if (ch == 1 && ultra5_ide_is_attached(2)) {
                     ide_ch.lba1[1] = 0x14;
                     ide_ch.lba2[1] = 0xEB;

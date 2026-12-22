@@ -299,17 +299,23 @@ void sparc_trap(SPARC_CPU *cpu, uint32 tt)
     }
 
     if (cpu->tl >= SPARC_MAXTL) {
-        /* RED_state */
-        {
-            uint32 bad_insn = 0;
-            sparc_ifetch_fast(cpu, cpu->tpc[1], &bad_insn);
-            fprintf(stderr, "[SPARC] RED_state: PC=0x%016llx NPC=0x%016llx new_tt=0x%x (tpc1=0x%llx insn=0x%08x tt1=0x%x sfar=0x%llx o7=0x%llx i7=0x%llx sp=0x%llx)\n",
-                    (unsigned long long)cpu->pc, (unsigned long long)cpu->npc, tt,
-                    (unsigned long long)cpu->tpc[1], bad_insn, cpu->tt[1], (unsigned long long)cpu->dmmu.sfar,
-                    (unsigned long long)sparc_get_reg(cpu, 15),
-                    (unsigned long long)sparc_get_reg(cpu, 31),
-                    (unsigned long long)sparc_get_reg(cpu, 14));
-        }
+        /*
+         * RED_state: never call trapping sparc_ifetch_fast() here because if
+         * tpc[1] is unmapped in the iTLB, sparc_immu_translate() re-enters
+         * sparc_trap() at tl >= SPARC_MAXTL and causes infinite host recursion.
+         */
+        fprintf(stderr, "[SPARC] RED_state: PC=0x%016llx NPC=0x%016llx new_tt=0x%x (tpc1=0x%llx insn=0x%08x tt1=0x%x sfar=0x%llx o7=0x%llx i7=0x%llx sp=0x%llx)\n",
+                (unsigned long long)cpu->pc, (unsigned long long)cpu->npc, tt,
+                (unsigned long long)cpu->tpc[1], last_insn, cpu->tt[1], (unsigned long long)cpu->dmmu.sfar,
+                (unsigned long long)sparc_get_reg(cpu, 15),
+                (unsigned long long)sparc_get_reg(cpu, 31),
+                (unsigned long long)sparc_get_reg(cpu, 14));
+        fprintf(stderr, "[SPARC]   trap stack: [1] tt=0x%x tpc=0x%llx [2] tt=0x%x tpc=0x%llx [3] tt=0x%x tpc=0x%llx [4] tt=0x%x tpc=0x%llx [5] tt=0x%x tpc=0x%llx\n",
+                cpu->tt[1], (unsigned long long)cpu->tpc[1],
+                cpu->tt[2], (unsigned long long)cpu->tpc[2],
+                cpu->tt[3], (unsigned long long)cpu->tpc[3],
+                cpu->tt[4], (unsigned long long)cpu->tpc[4],
+                cpu->tt[5], (unsigned long long)cpu->tpc[5]);
         cpu->pstate |= PSTATE_RED | PSTATE_PRIV;
         cpu->pstate &= ~(PSTATE_IE | PSTATE_AM);
         cpu->tl = SPARC_MAXTL;
@@ -331,8 +337,15 @@ void sparc_trap(SPARC_CPU *cpu, uint32 tt)
     cpu->tstate[tl] = tstate;
     cpu->tt[tl] = tt;
 
+    /*
+     * Per [SPARCV9] Sec. 7.5.1 (Trap Processing), taking a trap sets
+     * PSTATE.PRIV = 1 and PSTATE.PEF = 1 (FPU present). Leaving PEF clear
+     * breaks Linux sparc64's TT_FP_DIS trap handler, which disables user FP
+     * via PSTATE.PEF = 0 and then executes VIS fzero inside the trap handler
+     * after setting FPRS.FEF = 1, causing nested TT_FP_DIS traps into RED_state.
+     */
     cpu->pstate &= ~(PSTATE_IE | PSTATE_AM | PSTATE_AG | PSTATE_MG | PSTATE_IG);
-    cpu->pstate |= PSTATE_PRIV;
+    cpu->pstate |= PSTATE_PRIV | PSTATE_PEF;
     if (cpu->pstate & PSTATE_TLE)
         cpu->pstate |= PSTATE_CLE;
     else

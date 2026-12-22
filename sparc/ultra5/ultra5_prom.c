@@ -113,6 +113,7 @@ static uint32  of_disk_ph = 0;
 static uint32  of_rd_ph = 0;
 static t_uint64 of_rd_pa = 0;
 static t_uint64 of_rd_size = 0;
+static t_uint64 of_myself = 0;
 static t_uint64 of_kmem64_base = 0;
 static t_uint64 of_kmem64_end = 0;
 static t_uint64 of_kmem64_pagemask = 0;
@@ -534,6 +535,7 @@ static void of_build_tree(void)
     of_rd_ph = 0;
     of_rd_pa = 0;
     of_rd_size = 0;
+    of_myself = 0;
     of_dirty_mask = 0;
     ultra5_prom_patch_u32(0x2024u, 0u);
     ultra5_prom_patch_u32(0x2028u, 0u);
@@ -2281,15 +2283,23 @@ t_stat ultra5_prom_boot_device(int ide_unit)
                      *   +0x0c root_dev (u16), +0x0e ram_flags (u16),
                      *   +0x10 sparc_ramdisk_image (u32), +0x14 sparc_ramdisk_size (u32),
                      *   +0x28 sparc_ramdisk_image64 (u64, checked by modern sparc64 kernels).
+                     *
+                     * OS QUIRK (Linux sparc64 arch/sparc/mm/init_64.c): Linux expects SILO-style
+                     * HdrS ramdisk addresses normalized to KERNBASE (0x400000) and converts them
+                     * back via `ramdisk_image = hdr_img - KERNBASE + phys_base`, where phys_base
+                     * is the start of /memory 'available' (of_phys_next). Passing raw rd_pa makes
+                     * Linux read from rd_pa + (phys_base - 0x400000) (all zeros), so initramfs
+                     * unpacks nothing and panics with "Unable to mount root fs".
                      * Keep initrd inside /memory 'available' so Linux memblock reserves it
                      * via pfn_valid() rather than ignoring it as a memory hole.
                      */
                     if (0x404038ULL <= sparc_mem_size &&
                         memcmp(sparc_mem + 0x404008ULL, "HdrS", 4) == 0) {
                         uint8 *hdr = sparc_mem + 0x404008ULL;
-                        uint32 img32 = (uint32)rd_pa;
+                        t_uint64 hdr_img = rd_pa - of_phys_next + 0x00400000ULL;
+                        uint32 img32 = (uint32)hdr_img;
                         uint32 sz32 = rd_sz;
-                        t_uint64 img64 = rd_pa;
+                        t_uint64 img64 = hdr_img;
                         int k;
                         hdr[0x10] = (uint8)(img32 >> 24); hdr[0x11] = (uint8)(img32 >> 16);
                         hdr[0x12] = (uint8)(img32 >> 8);  hdr[0x13] = (uint8)img32;
@@ -2312,8 +2322,13 @@ t_stat ultra5_prom_boot_device(int ide_unit)
                             (0x40400CULL <= sparc_mem_size) ? (const char *)(sparc_mem + 0x404008ULL) : "?");
             }
             {
+                /*
+                 * Linux sparc64 probes sunsu (su@14,3062f8) as ttyS0 before
+                 * sunsab (se@14,400000, the OFW stdout console) as ttyS1, so
+                 * default to console=ttyS1,9600 for clean serial I/O and IRQs.
+                 */
                 const char *ba = getenv("SPARC_BOOTARGS");
-                of_set_str(of_chosen_id, "bootargs", ba ? ba : "console=ttyS0,9600 ---");
+                of_set_str(of_chosen_id, "bootargs", ba ? ba : "console=ttyS1,9600 ---");
             }
             return SCPE_OK;
         }
@@ -2940,9 +2955,12 @@ static void handle_cif(SPARC_CPU *cpu)
         }
     } else if (strcmp(svc, "interpret") == 0) {
         char cmd[1024];
+        if (nrets >= 1)
+            sparc_asi_store(cpu, ret_va, ASI_P, 8, 0);
         if (read_guest_str(a[0], cmd, sizeof(cmd))) {
             if (of_trace_enabled())
-                fprintf(stderr, "[OFW] interpret('%s')\n", cmd);
+                fprintf(stderr, "[OFW] interpret('%s', nargs=%llu, nrets=%llu, a1=0x%llx)\n",
+                        cmd, (unsigned long long)nargs, (unsigned long long)nrets, (unsigned long long)a[1]);
             /*
              * OS QUIRK (Solaris 10/11 sun4u): kmem64_init() uses OFW CIF interpret to install
              * a Forth va>tte-data hook mapping [kmem64-base, kmem64-end) via kmem64-pagemask
@@ -2963,9 +2981,33 @@ static void handle_cif(SPARC_CPU *cpu)
                         fprintf(stderr, "[OFW] kmem64 hook installed: [0x%llx..0x%llx) mask=0x%llx tmpl=0x%llx\n",
                                 kbase, kend, kmask, ktmpl);
                 }
+            } else if (strcmp(cmd, "my-self") == 0) {
+                /*
+                 * IEEE 1275 Forth words used by NetBSD/sparc64 ofwboot to query
+                 * the opened boot device's unit address (target, lun) for
+                 * BTINFO_BOOTDEV_UNIT; without these, NetBSD fails to match
+                 * booted_device and prompts "root device:".
+                 */
+                if (nrets >= 2)
+                    sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, of_myself);
+            } else if (strcmp(cmd, "to my-self") == 0) {
+                if (nargs >= 2)
+                    of_myself = a[1];
+            } else if (strcmp(cmd, "depth") == 0) {
+                if (nrets >= 2)
+                    sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, 0ULL);
+            } else if (strcmp(cmd, "my-unit depth") == 0) {
+                uint32 idx = (uint32)(of_myself - OF_IH_BASE);
+                t_uint64 target = 0ULL, lun = 0ULL;
+                if (of_myself >= OF_IH_BASE && idx < OF_MAX_IHANDLES &&
+                    of_ihandles[idx].used && of_ihandles[idx].ide_unit >= 0) {
+                    target = (t_uint64)of_ihandles[idx].ide_unit;
+                }
+                if (nrets >= 2) sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, 2ULL);
+                if (nrets >= 3) sparc_asi_store(cpu, ret_va + 16, ASI_P, 8, target);
+                if (nrets >= 4) sparc_asi_store(cpu, ret_va + 24, ASI_P, 8, lun);
             }
         }
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, 0);
     } else if (strcmp(svc, "SUNW,set-trap-table") == 0) {
         if (of_trace_enabled())
             fprintf(stderr, "[OFW] SUNW,set-trap-table(0x%llx) tl=%u tt1=0x%x tpc1=0x%llx\n",

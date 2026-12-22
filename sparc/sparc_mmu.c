@@ -307,8 +307,14 @@ t_bool sparc_dmmu_translate(SPARC_CPU *cpu, t_uint64 va, uint32 asi, t_bool writ
 
     idx = tlb_lookup(cpu->dtlb, va, ctx & 0x1FFFu);
     if (idx < 0) {
-        if (*nofault)
-            return FALSE;
+        /*
+         * Per [US2I] Ch. 6, non-faulting loads (ASI_PNF/PNFL/SNF/SNFL) still
+         * take TT_FAST_DMMU_MISS on a DTLB miss so the OS can refill the TLB
+         * for valid mapped pages (e.g. glibc sparc64 strcmp/strlen using
+         * ldxa [%o0] ASI_PNF on .dynstr). Clear *nofault so sparc_asi_load()
+         * does not overwrite rd before the trap handler retries the load.
+         */
+        *nofault = FALSE;
         record_mmu_fault(&cpu->dmmu, va, ctx, ct, asi, 0u, write, eff_priv);
         sparc_trap(cpu, TT_FAST_DMMU_MISS);
         return FALSE;
