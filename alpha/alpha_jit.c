@@ -636,7 +636,11 @@ if (rc == 31u) return;
                               (fnc == 0x46) ? A64_COND_GE :
                               (fnc == 0x64) ? A64_COND_LE : A64_COND_GT;
                 uint32 cur = guest_read (j, rc, A64_X12);
-                emit32 (j, 0xF100001Fu | (s1 << 5));
+                /* ARM64 invariant: use SUBS (shifted register) XZR, Xn, XZR rather than
+                 * SUBS (immediate) XZR, Xn, #0, because Rn=31 encodes SP in immediate form.
+                 * OpenBSD/alpha memcpy/memmove uses `cmoveq zero, ...` (s1=XZR=31), which
+                 * otherwise compared SP against 0 and skipped swapping src/dst. */
+                emit32 (j, 0xEB1F001Fu | (s1 << 5));
                 emit32 (j, 0x9A800000u | (cur << 16) | (cond << 12) | (s2 << 5) | d);
                 break;
                 }
@@ -862,7 +866,9 @@ else {
             cond = (op == OP_BLBC) ? A64_COND_EQ : A64_COND_NE;
             }
         else {
-            emit32 (&j, 0xF100001Fu | (s1 << 5));
+            /* ARM64 invariant: use SUBS (shifted register) XZR, Xn, XZR so Rn=31
+             * reads XZR rather than SP (e.g., BEQ/BNE r31, target). */
+            emit32 (&j, 0xEB1F001Fu | (s1 << 5));
             cond = (op == OP_BEQ) ? A64_COND_EQ :
                    (op == OP_BNE) ? A64_COND_NE :
                    (op == OP_BLT) ? A64_COND_LT :

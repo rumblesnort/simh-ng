@@ -11,7 +11,48 @@ _srm_cserve_dispatch:
 _srm_console_trap_halt:
     CALL_PAL 0x00
 _srm_halt_to_prompt:
+    ; Warm reset from CALL_PAL HALT (PALmode): mask interrupts, clear OS PALcode
+    ; state/vectors/PCB/ASNs, preserve PT_MEMSIZE in r17, and re-enter _srm_entry
+    ; to restore Console PALcode, HWRPB, CRB, and bootstrap page tables before
+    ; returning to the >>> prompt so subsequent `boot` commands run cleanly.
+    LI      r1, 31
+    HW_MTPR r1, EV5_IPL
+    HW_MTPR r31, EV5_ICM
+    HW_MTPR r31, EV5_DTB_CM
+    HW_MTPR r31, EV5_ITB_ASN
+    HW_MTPR r31, EV5_DTB_ASN
+    HW_MTPR r31, EV5_SIRR
+    HW_MTPR r31, PT_PS
+    HW_MTPR r31, PT_PCBB
+    HW_MTPR r31, PT_ENT_INT
+    HW_MTPR r31, PT_ENT_ARITH
+    HW_MTPR r31, PT_ENT_MM
+    HW_MTPR r31, PT_ENT_IF
+    HW_MTPR r31, PT_ENT_UNA
+    HW_MTPR r31, PT_ENT_SYS
+    HW_MFPR r17, PT_MEMSIZE
+    BR      r31, _srm_entry
+
 dec3000_srm_main:
+    ; Reset IOASIC DMA/IRQ masks, stop LANCE, and mask KN15AA slots on warm reboot
+    ; so stale OS device state does not disrupt SRM console I/O or the next boot.
+    LI      r1, 0xFFFFFC01E0040000
+    STL     r31, 0x020(r1)              ; LANCE_DMAPTR = 0
+    STL     r31, 0x030(r1)              ; COMM1_XDMA_PTR = 0
+    STL     r31, 0x040(r1)              ; COMM1_RDMA_PTR = 0
+    STL     r31, 0x050(r1)              ; COMM2_XDMA_PTR = 0
+    STL     r31, 0x060(r1)              ; COMM2_RDMA_PTR = 0
+    STL     r31, 0x100(r1)              ; IOASIC_SSR = 0
+    STL     r31, 0x120(r1)              ; IOASIC_SIMR = 0
+    LI      r1, 0xFFFFFC01E00C0000
+    STL     r31, 4(r1)                  ; LANCE RAP = 0 (CSR0)
+    LI      r2, 4
+    STL     r2, 0(r1)                   ; LANCE CSR0 = STOP
+    LI      r1, 0xFFFFFC01C2000000
+    STL     r31, 0(r1)                  ; KN15AA_IOSLOT = 0
+    LI      r1, 0xFFFFFC01C281FFFC
+    LI      r2, 0x3F
+    STL     r2, 0(r1)                   ; KN15AA_IMR = 0x3F (all slots masked)
     LI      r16, dec3000_banner
     BSR     r26, srm_puts
 1:  LI      r16, srm_prompt

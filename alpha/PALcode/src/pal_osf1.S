@@ -168,9 +168,12 @@ osf_push_frame:
     AND     r8, 0xF, r8                 ; r8 = current PS<3:0> (bit 3=CM, 2:0=IPL)
     AND     r8, 8, r11                  ; Came from User mode (bit 3 != 0)?
     BEQ     r11, 1f
-    ; User -> Kernel transition: save USP, switch to KSP, switch ICM/DTB_CM to K
+    ; User -> Kernel transition: save USP (to PT_USP and HWPCB), switch to KSP, switch ICM/DTB_CM to K
     HW_MTPR sp, PT_USP
-    HW_MFPR sp, PT_KSP
+    HW_MFPR r11, PT_PCBB
+    BEQ     r11, 2f
+    HW_ST/VQ sp, OSF_PCB_USP(r11)
+2:  HW_MFPR sp, PT_KSP
     HW_MTPR r31, EV5_ICM
     HW_MTPR r31, EV5_DTB_CM
 1:
@@ -473,10 +476,6 @@ osf_swpctx_handler:
     MOV     r8, v0                      ; Return old PCBB in v0 ([AARM3] Part II-B Sec. 3.2)
     BEQ     r8, 1f
     HW_ST/VQ sp, OSF_PCB_KSP(r8)
-    HW_MFPR r9, PT_USP
-    HW_ST/VQ r9, OSF_PCB_USP(r8)
-    HW_MFPR r9, PT_UNIQUE
-    HW_ST/VQ r9, OSF_PCB_UNIQUE(r8)
     RPCC    r9
     SRL     r9, 32, r10
     ADDL    r9, r10, r9
@@ -654,13 +653,18 @@ osf_rti_handler:
     AND     r8, 0xF, r8
     AND     r8, 8, r10                  ; Returning to User Mode (PS<3>==1)?
     BEQ     r10, 1f
-    ; Kernel -> User transition: IPL becomes 0, save KSP, load USP, set CM=User(3=MODE_U)
+    ; Kernel -> User transition: IPL becomes 0, save KSP, load USP from HWPCB, set CM=User(3=MODE_U)
     MOV     8, r8                       ; PS = User (bit 3=1), IPL=0
     HW_MTPR r8, PT_PS
     HW_MTPR r31, EV5_IPL
     HW_MTPR sp, PT_KSP
-    HW_MFPR sp, PT_USP
-    MOV     HW_MODE_U, r11              ; OSF/1 User checks URE/UWE via EV5 User (mode 3)
+    HW_MFPR r11, PT_PCBB
+    BEQ     r11, 5f
+    HW_ST/VQ sp, OSF_PCB_KSP(r11)
+    HW_LD/VQ sp, OSF_PCB_USP(r11)
+    BR      r31, 6f
+5:  HW_MFPR sp, PT_USP
+6:  MOV     HW_MODE_U, r11              ; OSF/1 User checks URE/UWE via EV5 User (mode 3)
     HW_MTPR r11, EV5_ICM
     HW_MTPR r11, EV5_DTB_CM
     BIC     r9, 3, r9
@@ -692,8 +696,13 @@ osf_retsys_handler:
     HW_MTPR r8, PT_PS
     HW_MTPR r31, EV5_IPL
     HW_MTPR sp, PT_KSP
-    HW_MFPR sp, PT_USP
-    MOV     HW_MODE_U, r11
+    HW_MFPR r11, PT_PCBB
+    BEQ     r11, 1f
+    HW_ST/VQ sp, OSF_PCB_KSP(r11)
+    HW_LD/VQ sp, OSF_PCB_USP(r11)
+    BR      r31, 2f
+1:  HW_MFPR sp, PT_USP
+2:  MOV     HW_MODE_U, r11
     HW_MTPR r11, EV5_ICM
     HW_MTPR r11, EV5_DTB_CM
     BIC     r9, 3, r9
@@ -816,9 +825,12 @@ osf_syscall_handler:
     HW_REI
 
     .org PAL_OSF1_BASE + PALO_CALLPR + (0x38 << 6)
-    ; 0x38: wrusp
+    ; 0x38: wrusp (update both PT_USP and in-memory HWPCB so fork/exec see live USP)
     HW_MTPR a0, PT_USP
-    HW_REI
+    HW_MFPR r8, PT_PCBB
+    BEQ     r8, 1f
+    HW_ST/VQ a0, OSF_PCB_USP(r8)
+1:  HW_REI
 
     .org PAL_OSF1_BASE + PALO_CALLPR + (0x39 << 6)
     ; 0x39: wrperfmon
@@ -826,8 +838,12 @@ osf_syscall_handler:
     HW_REI
 
     .org PAL_OSF1_BASE + PALO_CALLPR + (0x3A << 6)
-    ; 0x3A: rdusp
-    HW_MFPR v0, PT_USP
+    ; 0x3A: rdusp (read live HWPCB USP when PCBB is set)
+    HW_MFPR r8, PT_PCBB
+    BEQ     r8, 1f
+    HW_LD/VQ v0, OSF_PCB_USP(r8)
+    HW_REI
+1:  HW_MFPR v0, PT_USP
     HW_REI
 
     .org PAL_OSF1_BASE + PALO_CALLPR + (0x3C << 6)
@@ -876,14 +892,21 @@ osf_syscall_handler:
     BR      r31, osf_rti_handler
 
     .org PAL_OSF1_BASE + PALO_CALLUNPR + (0x1E << 6)
-    ; 0x9E: rdunique
-    HW_MFPR v0, PT_UNIQUE
+    ; 0x9E: rdunique (read live HWPCB UNIQUE when PCBB is set)
+    HW_MFPR r8, PT_PCBB
+    BEQ     r8, 1f
+    HW_LD/VQ v0, OSF_PCB_UNIQUE(r8)
+    HW_REI
+1:  HW_MFPR v0, PT_UNIQUE
     HW_REI
 
     .org PAL_OSF1_BASE + PALO_CALLUNPR + (0x1F << 6)
-    ; 0x9F: wrunique
+    ; 0x9F: wrunique (update both PT_UNIQUE and in-memory HWPCB)
     HW_MTPR a0, PT_UNIQUE
-    HW_REI
+    HW_MFPR r8, PT_PCBB
+    BEQ     r8, 1f
+    HW_ST/VQ a0, OSF_PCB_UNIQUE(r8)
+1:  HW_REI
 
     .org PAL_OSF1_BASE + PALO_CALLUNPR + (0x2A << 6)
     ; 0xAA: gentrap -> entIF(a0=2, a1=caller_a0)

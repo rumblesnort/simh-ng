@@ -349,11 +349,39 @@ static ETH_DEV ln_eth;
 static ETH_PACK ln_rx_pkt;
 static t_bool ln_attached = FALSE;
 
+static t_uint64 lance_dma_base (void)
+{
+/*
+ * IOASIC LANCE_DMAPTR (0x40020) packs physical/TC DMA address bits <28:2> in
+ * <31:5> and bits <33:29> in <4:0> (IOASIC_DMA_ADDR in DEC 3000 KN15AA).
+ */
+return (((t_uint64) (lance_dmaptr & ~0x1Fu)) >> 3) |
+       (((t_uint64) (lance_dmaptr & 0x1Fu)) << 29);
+}
+
+static t_uint64 lance_dma_to_pa (t_uint64 dma_addr)
+{
+/*
+ * Translate IOASIC (TC slot 7) LANCE DMA addresses through the KN15AA TC S/G
+ * map when slot 7 S/G is enabled in KN15AA_IOSLOT (bit 21 = slot 7 * 3), as
+ * configured by OpenBSD/alpha and NetBSD/alpha tc_3000_500_get_dma_tag().
+ * Fall back to direct physical DMA when the S/G PTE is empty (matching
+ * tcds_dma_rw() and Digital UNIX direct-mapped DMA).
+ */
+if ((kn15aa_ioslot >> 21) & 1u) {
+    uint32 pte_idx = (uint32) ((dma_addr >> 13) & 0x7FFFu);
+    uint32 pte = kn15aa_sgmap[pte_idx];
+    if ((pte & 0x001FFFFFu) != 0u)
+        return (((t_uint64) (pte & 0x001FFFFFu)) << 13) | (dma_addr & 0x1FFFu);
+    }
+return dma_addr & PA_MASK;
+}
+
 static t_uint64 lance_host_pa (uint32 laddr)
 {
-/* IOASIC maps 16-bit LANCE register/descriptor words into the low 16 bits of 32-bit host words. */
-t_uint64 base = ((t_uint64) (lance_dmaptr >> 3)) & PA_MASK;
-return base + (((t_uint64) (laddr & ~1u)) << 1);
+/* IOASIC maps 16-bit LANCE init/descriptor words via GAP2 (low 16 bits of 32-bit host words). */
+t_uint64 dma_addr = lance_dma_base () + (((t_uint64) (laddr & ~1u)) << 1);
+return lance_dma_to_pa (dma_addr);
 }
 
 static uint16 lance_rd16 (uint32 laddr)
@@ -375,20 +403,22 @@ M[pa >> 3] = (M[pa >> 3] & ~(0xFFFFFFFFULL << shift)) | ((t_uint64) val << shift
 static uint8 lance_data_rdb (uint32 baddr, uint32 i)
 {
 /*
- * DEC 3000 (KN15AA) IOASIC LANCE DMA uses GAP16 layout: 16 bytes of packet
- * data followed by a 16-byte gap in host physical memory (starting at
- * base + (baddr << 1)). Matches NetBSD dev/tc/if_le_ioasic.c gap16 helpers.
+ * DEC 3000 (KN15AA) IOASIC LANCE packet buffers use GAP16 layout: 16 bytes of
+ * packet data followed by a 16-byte gap in host DMA space. Computing the GAP16
+ * offset on (baddr + i) handles both unaligned buffers and 8KB S/G page crossings.
  */
-uint32 host_off = ((i & ~15u) << 1) | (i & 15u);
-t_uint64 pa = lance_host_pa (baddr) + (t_uint64) host_off;
+uint32 la = baddr + i;
+t_uint64 dma_addr = lance_dma_base () + (t_uint64) (((la & ~15u) << 1) | (la & 15u));
+t_uint64 pa = lance_dma_to_pa (dma_addr);
 if (!ADDR_IS_MEM (pa)) return 0u;
 return (uint8) ((M[pa >> 3] >> ((pa & 7u) * 8u)) & 0xFFu);
 }
 
 static void lance_data_wrb (uint32 baddr, uint32 i, uint8 val)
 {
-uint32 host_off = ((i & ~15u) << 1) | (i & 15u);
-t_uint64 pa = lance_host_pa (baddr) + (t_uint64) host_off;
+uint32 la = baddr + i;
+t_uint64 dma_addr = lance_dma_base () + (t_uint64) (((la & ~15u) << 1) | (la & 15u));
+t_uint64 pa = lance_dma_to_pa (dma_addr);
 if (!ADDR_IS_MEM (pa)) return;
 WritePB (pa, val);
 }
@@ -780,6 +810,18 @@ static t_stat cfb_reset (DEVICE *dptr)
 uint32 i;
 memset (cfb_vram, 0, sizeof (cfb_vram));
 memset (sfb_regs, 0, sizeof (sfb_regs));
+/*
+ * Initialize PMAGB-BA (HX / SFB) default 1280x1024x8 ASIC timing registers
+ * (DEC PMAGB-BA / SFB specification; NetBSD dev/tc/sfb.c sfb_getdevconfig()
+ * reads HSETUP<8:0>*4 and VSETUP<10:0> and divides by them during attach).
+ */
+sfb_regs[0x0Au] = 0xFFFFFFFFu;                          /* +0x28: SFB_ASIC_PLANEMASK */
+sfb_regs[0x0Bu] = 0xFFFFFFFFu;                          /* +0x2C: SFB_ASIC_PIXELMASK */
+sfb_regs[0x12u] = 0x00000000u;                          /* +0x48: SFB_ASIC_DEEP (8-bpp) */
+sfb_regs[0x19u] = (56u << 21) | (32u << 14) | (8u << 9) | (CFB_WIDTH / 4u);  /* +0x64: HSETUP (1280) */
+sfb_regs[0x1Au] = (33u << 22) | (3u << 16)  | (3u << 11) | CFB_HEIGHT;       /* +0x68: VSETUP (1024) */
+sfb_regs[0x1Bu] = 0x00000000u;                          /* +0x6C: VIDEO_BASE */
+sfb_regs[0x1Cu] = 0x00000001u;                          /* +0x70: VIDEO_VALID */
 memset (bt459_regs, 0, sizeof (bt459_regs));
 for (i = 0; i < 256u; i++) {
     bt459_cmap[i][0] = (uint8) i;
@@ -1486,7 +1528,11 @@ if (cfb_enabled && pa >= CFB_DENSE_BASE && pa < CFB_DENSE_END) {
     if (off >= 0x1C0000u && off < 0x1C0010u) { *val = bt459_rd ((off >> 2) & 3u); return TRUE; }
     if (off >= 0x100000u && off < 0x100100u) { *val = sfb_regs[(off >> 2) & 63u]; return TRUE; }
     if (off == 0x080000u) { cfb_irq = FALSE; kn15aa_eval_irq (); return TRUE; }
-    *val = cfb_rom_rd (off);
+    /* EV4 has no BWX (LDBU): NetBSD/OpenBSD tc_checkslot() reads TC option ROM bytes via
+     * 64-bit LDQ_U + EXTBL in dense space, so pack both 32-bit words on L_QUAD reads. */
+    *val = (lnt == L_QUAD) ?
+        (((t_uint64) cfb_rom_rd (off)) | (((t_uint64) cfb_rom_rd (off + 4u)) << 32)) :
+        ((t_uint64) cfb_rom_rd (off));
     return TRUE;
     }
 if (cfb_enabled && pa >= CFB_SPARSE_BASE && pa < CFB_SPARSE_END) {
@@ -1514,7 +1560,21 @@ if (pa >= TCDS_DENSE_BASE && pa < TCDS_DENSE_END) {
     return TRUE;
     }
 if (pa >= IOASIC_DENSE_BASE && pa < IOASIC_DENSE_END) {
-    ioasic_reg_rd ((uint32) (pa - IOASIC_DENSE_BASE), val);
+    uint32 off = (uint32) (pa - IOASIC_DENSE_BASE);
+    ioasic_reg_rd (off, val);
+    /*
+     * EV4 has no BWX (LDBU): NetBSD/OpenBSD le_ioasic_attach() (ESAR at
+     * +0x80000..+0x8001F) and mcclock_ioasic_read() (MC146818 TOY/RTC at
+     * +0x200000..+0x2003FF) read stride-4 byte registers via 64-bit LDQ_U +
+     * EXTBL in dense space, expecting odd registers in bits <63:32>.
+     */
+    if (lnt == L_QUAD &&
+        ((off >= 0x80000u && off < 0x80020u) ||
+         (off >= 0x200000u && off < 0x200400u))) {
+        t_uint64 hi = 0;
+        ioasic_reg_rd (off + 4u, &hi);
+        *val = (*val & 0xFFFFFFFFULL) | (hi << 32);
+        }
     return TRUE;
     }
 if (pa >= IOASIC_SPARSE_BASE && pa < IOASIC_SPARSE_END) {
@@ -1580,7 +1640,19 @@ if (pa >= TCDS_DENSE_BASE && pa < TCDS_DENSE_END) {
     return TRUE;
     }
 if (pa >= IOASIC_DENSE_BASE && pa < IOASIC_DENSE_END) {
-    ioasic_reg_wr ((uint32) (pa - IOASIC_DENSE_BASE), dat);
+    uint32 off = (uint32) (pa - IOASIC_DENSE_BASE);
+    /*
+     * EV4 has no BWX (STB): OpenBSD/NetBSD mcclock_ioasic_write() modifies
+     * stride-4 MC146818 registers in dense space via LDQ_U + INSBL + STQ_U,
+     * placing odd registers in bits <63:32> of the 64-bit store.
+     */
+    if (lnt == L_QUAD && off >= 0x200000u && off < 0x200400u) {
+        ioasic_reg_wr (off, dat & 0xFFFFFFFFULL);
+        ioasic_reg_wr (off + 4u, dat >> 32);
+        }
+    else {
+        ioasic_reg_wr (off, dat);
+        }
     return TRUE;
     }
 if (pa >= IOASIC_SPARSE_BASE && pa < IOASIC_SPARSE_END) {
