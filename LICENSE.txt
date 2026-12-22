@@ -1,5 +1,5 @@
 ================================================================================
-ARM64 / DEC Alpha / DEC MIPS (DECstation & DECsystem) / Sun SPARC (Ultra 1/1E/2/5, Sun Blade 100/150) Additions and Modifications
+ARM64 / DEC Alpha / DEC MIPS (DECstation & DECsystem) / Sun SPARC (Ultra 1/1E/2/5, Sun Blade 100/150) / x86 (Dual Intel Pentium Pro 200 / 440FX) Additions and Modifications
 Copyright (c) 2026 Richard Fogle
 All rights reserved.
 
@@ -69,3 +69,13 @@ Inc.
 No proprietary Sun/Oracle OpenBoot PROM (OBP) firmware binaries or GPL-licensed
 code (such as OpenBIOS, Linux, or QEMU source) are included or redistributed
 in this repository.
+
+================================================================================
+Vendored Clean-Room x86 BIOS (x86/BIOS/)
+MIT License — Copyright (c) 2025 b-dmitry1
+
+The x86 BIOS assembly sources under x86/BIOS/ are derived from the MIT-licensed
+b-dmitry1/BIOS project (see x86/BIOS/LICENSE for the full MIT notice), with
+local clean-room extensions for SIMH-NG (VBE 2.0, PS/2 mouse INT 15h AH=C2h,
+extended LBA/ATAPI INT 13h, and PCI BIOS) licensed under BSD 3-Clause / MIT.
+No proprietary PC BIOS binaries are included or redistributed.

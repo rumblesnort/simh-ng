@@ -24,12 +24,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
-#define X86_HAS_ARM64_JIT 1
-#else
-#define X86_HAS_ARM64_JIT 0
-#endif
-
 /* Disabled by default until memory/branch/32-bit PM coverage is expanded;
  * enable at runtime with SET CPU JIT (inspect with SHOW CPU JIT). */
 t_bool x86_jit_enabled = FALSE;
@@ -664,16 +658,12 @@ t_stat x86_jit_show (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
     return SCPE_OK;
 }
 
-#else /* Portable C fallback on non-ARM64 hosts */
-
-void x86_jit_invalidate_phys (uint32 paddr) { (void)paddr; }
-void x86_jit_flush (void) {}
-uint32 x86_jit_try_exec (X86_CPU_CTX *ctx) { (void)ctx; return 0; }
+#else /* Portable C fallback on non-ARM64 hosts or -DX86_JIT_ENABLE=0 */
 
 t_stat x86_jit_show (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
     (void)uptr; (void)val; (void)desc;
-    fprintf (st, "JIT: unavailable on this host architecture (using portable C interpreter)\n");
+    fprintf (st, "JIT: unavailable (X86_HAS_ARM64_JIT=0; using portable C interpreter)\n");
     return SCPE_OK;
 }
 

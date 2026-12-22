@@ -1,0 +1,81 @@
+# Dual Intel Pentium Pro 200 / 440FX (`x86`) Clean-Room Sources
+
+All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_jit.h`, `x86_jit.c`, `x86_cpu.c`, `x86_chipset.c`, `x86_vga.c`, `x86_ne2000.c`, `x86_sys.c`) are authored clean-room under the **BSD 3-Clause** license (`Copyright (c) 2026 Richard Fogle`) from published Intel, IBM, S3, VESA, National Semiconductor, and ATA/ATAPI hardware manuals and specifications. No proprietary BIOS binaries or GPL/LGPL source code (such as QEMU, Bochs, SeaBIOS, or Linux kernel sources) were copied or translated into this repository.
+
+## 1. Primary Vendor Manuals & Standards Cited in Source Comments
+
+1. **`[INTEL-SDM]` — _Intel 64 and IA-32 Architectures Software Developer's Manual_ (Vols. 1, 2A–2C, 3A–3C)**
+   - Intel Corporation (Order Nos. `253665`, `253666`, `253667`, `253668`)
+   - Used for: IA-32 instruction decoding, idempotent `0x66`/`0x67` prefixes, ALU/flag semantics, `BT`/`BTS`/`BTR`/`BTC` memory bit-index addressing, `CMPXCHG`/`CMPXCHG8B`/`XADD`/`MOVZX`/`MOVSX`/`SHLD`/`SHRD`/`BSF`/`BSR`, `MOV r32, Sreg`/`SLDT`/`STR`/`SMSW` P6 zero-extension, x87 FPU (`0xD8`–`0xDF`), 32-bit paging (`#PF` error codes, A/D bits, 4 MB PSE, `CR0.WP`), implicit supervisor privilege for IDT/GDT/LDT/TSS/Ring-0 stack delivery (Vol. 3 §4.6), protected-mode segmentation, expand-down descriptors, call/interrupt/trap gates, `#NP`/`#GP`/`#UD`/`#NM`/`#DE`/`#BR` exception delivery, `MOV SS`/`POP SS`/`STI` 1-instruction IRQ shadow (Vol. 3 §6.8.3), and Virtual-8086 mode with TSS I/O Permission Bitmap (Vol. 3 Ch. 20).
+
+2. **`[PPRO-DM]` — _Pentium Pro Family Developer's Manual_ (Vols. 1–3)**
+   - Intel Corporation (Order Nos. `242690`, `242691`, `242692`, 1996)
+   - Used for: P6 Family 6 / Model 1 / Stepping 9 (`0x00000619`) CPUID leaves 0–2 (`"GenuineIntel"`, 1 MB unified L2 cache descriptor `0x44`), `RDTSC`, `CMOVcc`, `RDMSR`/`WRMSR` (`IA32_TSC`, `IA32_APIC_BASE`, `MTRRCAP`, `MTRR_DEF_TYPE`), and local APIC (`0xFEE00000`) INIT/SIPI startup protocol.
+
+3. **`[MP14]` — _Intel MultiProcessor Specification, Version 1.4_**
+   - Intel Corporation (Order No. `242016-006`, May 1997)
+   - Used for: Local APIC / IOAPIC (`0xFEC00000`) register layout and Dual Pentium Pro BSP/AP startup handoff.
+
+4. **`[440FX]` — _Intel 440FX PCIset: 82441FX PMC and 82442FX DBX Datasheet_**
+   - Intel Corporation (Order No. `290549-001`, May 1996)
+   - Used for: PCI Configuration Space Mechanism #1 (`0x0CF8`/`0x0CFC`), Host Bridge (`8086:1237`) config layout, and PAM/SMRAM register semantics.
+
+5. **`[PIIX3]` — _Intel 82371SB PCI ISA IDE Xcelerator (PIIX3) Datasheet_**
+   - Intel Corporation (Order No. `290550-002`, April 1997)
+   - Used for: PCI-to-ISA bridge (`8086:7000`), dual-channel PCI IDE (`8086:7010`), PIRQ route registers (`0x60`–`0x63`), ELCR (`0x4D0`/`0x4D1`), and ISA reset control (`0x0CF9`).
+
+6. **`[IBM-PCAT]` — _IBM Personal Computer AT Technical Reference_**
+   - IBM Corporation (Part No. `1502494` / `6280070`, 1984–1986)
+   - Used for: Cascaded Intel 8259A PIC (`0x20`/`0x21`, `0xA0`/`0xA1`, strict ISR priority and non-specific/specific EOI), Intel 8254 PIT (`0x40`–`0x43`, live counter latching), Motorola MC146818 RTC/CMOS (`0x70`/`0x71`, BCD/binary time, extended RAM bytes `0x15`–`0x18`, `0x30`–`0x35`), Port 92h Fast A20, and 16-bit AT BIOS `INT 13h`/`INT 15h`/`INT 16h`/`INT 1Ah` data conventions.
+
+7. **`[8237A]` — _Intel 8237A High Performance Programmable DMA Controller Datasheet_**
+   - Intel Corporation (Order No. `231466`)
+   - Used for: Dual cascaded 8237A DMA channels (`0x00`–`0x0F`, `0xC0`–`0xDF`) and DMA page registers (`0x80`–`0x8F`).
+
+8. **`[82077AA]` — _Intel 82077AA CHMOS Single-Chip Floppy Disk Controller Datasheet_**
+   - Intel Corporation (Order No. `290166-007`)
+   - Used for: FDC registers (`0x3F2`–`0x3F7`), MSR/DOR/DIR, 4-drive reset `SENSE INTERRUPT` queue (`0xC0`–`0xC3`), `DUMPREG` (`0x0E`), `PERPENDICULAR` (`0x12`), `LOCK`/`UNLOCK` (`0x14`), `VERSION` (`0x10`), and `READ ID` (`0x0A`) status reporting required by Windows 95 `HSFLOP.PDR`.
+
+9. **`[IBM-VGA]` & `[IBM-PS2]` — _IBM Personal System/2 and Personal Computer BIOS Interface Technical Reference_ & _VGA Technical Reference_**
+   - IBM Corporation (Part Nos. `68X2341`, `S68X-2270`)
+   - Used for: VGA CRTC/Sequencer/Graphics Controller/Attribute Controller/DAC registers (`0x3C0`–`0x3DF`), 4-plane Read/Write modes 0–3, 80×25 text mode (`0xB8000`), Mode 12h/13h/6Ah, i8042 PS/2 keyboard/auxiliary controller (`0x60`/`0x64`, IRQ 1 / IRQ 12), and `INT 15h AH=C2h` PS/2 pointing-device BIOS interface (`x86/BIOS/isr/int15_at.asm`).
+
+10. **`[S3-TRIO64V]` — _S3 Trio64V+ Integrated Graphics/Video Accelerator Databook_**
+    - S3 Incorporated (Document `DB014-B`, 1995)
+    - Used for: PCI Vendor/Device ID (`5333:8811`), BAR0 linear framebuffer (`0xE0000000`), S3 identification and extended CRTC registers (`CR2D`–`CR30`, `CR31`, `CR35`, `CR36`, `CR51`, `CR58`, `CR5D`, `CR5E`, `CR67`, `CR6A`).
+
+11. **`[VBE20]` — _VESA BIOS Extension (VBE) Core Functions Standard, Version 2.0_**
+    - Video Electronics Standards Association (VESA), November 1994
+    - Used for: `INT 10h AX=4F00h`–`4F05h` controller/mode info structures and mode switching (`x86/BIOS/isr/int10_video_svga.asm`) supporting `640×480`, `800×600`, `1024×768`, and `1920×1080` at 4/8/16/32 bpp.
+    - **Clean-room note on VBE Dispi ports (`0x01CE`/`0x01CF`)**: The 16-bit index/data register numbers (`0x01CE`/`0x01CF`, indices `0..9`, ID `0xB0C5`) in `x86/x86_vga.c` and `x86/BIOS/isr/int10_video_svga.asm` are clean-room hardware-interface constants only (no LGPL Bochs/QEMU source code was copied or adapted). Standard VGA Mode `6Ah` (`800×600×4bpp` planar) and S3 Trio64V+ CRTC geometry registers operate independently of `0x01CE`/`0x01CF`; the 16-bit-only Dispi interface provides a clean virtual mode-set backplane for VBE 2.0 `INT 10h AX=4F02h` high-resolution linear framebuffer modes (`1024×768`, `1920×1080`) without colliding with 8-bit ATI Mach32 probes.
+
+12. **`[ATA2]` & `[SFF8020I]` — _ANSI X3.279-1996 (ATA-2)_ & _SFF-8020i ATAPI CD-ROM Specification (Rev. 2.6)_**
+    - ANSI / Small Form Factor Committee
+    - Used for: Primary/Secondary IDE PIO taskfile (`0x1F0`–`0x1F7`, `0x3F6`, `0x170`–`0x177`, `0x376`), `IDENTIFY DEVICE` (`0xEC`), `IDENTIFY PACKET DEVICE` (`0xA1`), `PACKET` (`0xA0`) SCSI/MMC CD-ROM commands, and El Torito bootable CD-ROM loading.
+
+13. **`[DP8390]` — _National Semiconductor DP8390D/NS32490D NIC Network Interface Controller Datasheet_**
+    - National Semiconductor Corporation (Novell NE2000 ISA/PCI Ethernet at `0x300`, IRQ 10)
+    - Used for: DP8390 ring buffer, remote DMA (`0x310`), page 0–2 registers, and `sim_ether` SLiRP `nat:` packet TX/RX (`x86/x86_ne2000.c`).
+
+14. **`[NS16550]` — _National Semiconductor PC16550D Universal Asynchronous Receiver/Transmitter Datasheet_**
+    - National Semiconductor Corporation
+    - Used for: 4× COM1–COM4 UARTs (`0x3F8`, `0x2F8`, `0x3E8`, `0x2E8`) and Hayes/USRobotics AT modem emulation (`x86/x86_chipset.c`).
+
+## 2. Vendored Permissive BIOS (`x86/BIOS/`, MIT License)
+
+- **Origin**: Vendored from MIT-licensed `b-dmitry1/BIOS` (`Copyright (c) 2025 b-dmitry1`, license preserved verbatim in `x86/BIOS/LICENSE`).
+- **Local clean-room additions under `x86/BIOS/`** (BSD-3-Clause / MIT compatible):
+  - `bios.asm`: SIMH build flags (`SIMH_BUILD`), `empty_slave_hw_int` PIC EOI for IRQ 8–15, IDE/ATAPI/El Torito boot integration.
+  - `isr/int10_video_setmode.asm` & `isr/int10_video_svga.asm`: VGA Mode `6Ah` (`800×600×4bpp`), 64-entry EGA/VGA DAC palette initialization, and clean-room VBE 2.0 (`INT 10h AH=4Fh`) up to `1920×1080`.
+  - `isr/int13_disk.asm`: Extended LBA `INT 13h` (`AH=41h`–`48h`) and ATAPI/El Torito CD-ROM boot support.
+  - `isr/int15_at.asm`: Extended memory queries (`AH=88h`, `AX=E801h`, `AX=E820h`), System Configuration table (`AH=C0h`, feature byte `0xE4` indicating PS/2 pointing device), and IBM PS/2 mouse BIOS (`AH=C2h`, subfunctions `00h`–`07h`).
+  - `isr/int1a_rtc.asm`: RTC date/time read/write (`AH=02h`–`05h`) and PCI BIOS (`AX=B101h`–`B10Dh`).
+
+## 3. Permissive BSD/MIT Hardware Cross-References (Factual Verification Only — No Code Copied)
+
+- **FreeBSD / NetBSD `i386` drivers** (BSD-2-Clause / BSD-3-Clause): factual verification of PIIX3/440FX PCI config offsets, DP8390/NE2000 ring-buffer edge cases, and 82077AA FDC reset sequences; no code copied.
+
+## 4. Black-Box Guest OS Test Targets
+
+- **IBM PC-DOS 2000** (boot, `FOO.EXE`, real-mode & ARM64 JIT verification)
+- **Microsoft Windows 95 OSR 2.5 (`win95c_osr25.iso`, Version 4.00.1111)** (end-to-end Phase 1 + Phase 2 clean install, 800×600 Super VGA desktop, PS/2 mouse, NE2000 SLiRP `nat:` TCP/IP `ping`, clean reboot & shutdown)

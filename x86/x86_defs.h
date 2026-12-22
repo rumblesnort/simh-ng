@@ -25,6 +25,7 @@
 
 #include "sim_defs.h"
 #include "sim_disk.h"
+#include "x86_caps.h"
 
 #define X86_MAX_CPUS        2u                     /* Dual Pentium Pro SMP */
 #define X86_MEM_DEFAULT     (64u * 1024u * 1024u)  /* 64 MB physical RAM */
@@ -62,7 +63,7 @@
 #define PPRO_FEAT_PGE       (1u << 13)
 #define PPRO_FEAT_MCA       (1u << 14)
 #define PPRO_FEAT_CMOV      (1u << 15)
-#define PPRO_CPUID_EDX      (PPRO_FEAT_FPU | PPRO_FEAT_VME | PPRO_FEAT_DE  | \
+#define PPRO_CPUID_EDX      (PPRO_FEAT_FPU | PPRO_FEAT_DE  | \
                              PPRO_FEAT_PSE | PPRO_FEAT_TSC | PPRO_FEAT_MSR | \
                              PPRO_FEAT_PAE | PPRO_FEAT_MCE | PPRO_FEAT_CX8 | \
                              PPRO_FEAT_APIC | PPRO_FEAT_MTRR | PPRO_FEAT_PGE | \
@@ -108,8 +109,12 @@
 #define FL_IF               (1u << 9)
 #define FL_DF               (1u << 10)
 #define FL_OF               (1u << 11)
+#define FL_IOPL_MASK        (3u << 12)
+#define FL_NT               (1u << 14)
+#define FL_RF               (1u << 16)
+#define FL_VM               (1u << 17)
 #define FL_ID               (1u << 21)
-#define FL_MASK             0x00240FD5u
+#define FL_MASK             0x00277FD5u
 
 /*
  * Thin bus/device callback interface.
@@ -164,7 +169,11 @@ typedef struct x86_fpu_state {
 
 /* CR0 / CR4 control bits */
 #define CR0_PE              (1u << 0)
+#define CR0_MP              (1u << 1)
+#define CR0_EM              (1u << 2)
+#define CR0_TS              (1u << 3)
 #define CR0_ET              (1u << 4)
+#define CR0_WP              (1u << 16)
 #define CR0_NW              (1u << 29)
 #define CR0_CD              (1u << 30)
 #define CR0_PG              (1u << 31)
@@ -181,6 +190,7 @@ typedef struct x86_cpu_ctx {
     uint32 eip;
     uint32 eflags;
     uint32 cr0, cr2, cr3, cr4;
+    uint32 dr[8];
     X86_DTR gdtr, idtr;
     uint16 ldtr, tr;
     X86_SEG_CACHE ldtr_c, tr_c;
@@ -248,12 +258,7 @@ extern void   x86_ap_init (uint32 apic_id);
 
 extern void   x86_ne2000_register (void);
 extern void   x86_ne2000_poll (void);
-extern t_bool x86_jit_enabled;
-extern void   x86_jit_invalidate_phys (uint32 paddr);
-extern void   x86_jit_flush (void);
-extern uint32 x86_jit_try_exec (X86_CPU_CTX *ctx);
-extern t_stat x86_jit_show (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
-extern t_stat x86_jit_set (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+#include "x86_jit.h"
 extern void   x86_vga_kbd_register (void);
 extern void   x86_kbd_enqueue (uint8 scancode, t_bool aux);
 extern void   x86_kbd_inject_ascii (uint8 ch);

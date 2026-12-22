@@ -1165,10 +1165,15 @@ static struct {
     uint8  ccr;
     uint8  pcn;
     uint8  st0;
+    uint8  srt_hut;
+    uint8  hlt_nd;
+    uint8  cfg;
+    uint8  reset_sense;         /* 4 pending reset-complete SENSE INTERRUPTs (drives 0..3) */
+    t_bool locked;
     uint8  cmd_buf[10];
     uint32 cmd_pos;
     uint32 cmd_len;
-    uint8  res_buf[8];
+    uint8  res_buf[16];
     uint32 res_pos;
     uint32 res_len;
     t_bool irq_pend;
@@ -1208,9 +1213,12 @@ static uint32 fdc_cmd_expected_len (uint8 cmd)
     case 0x08u: return 1u;      /* SENSE INTERRUPT STATUS */
     case 0x0Au: return 2u;      /* READ ID */
     case 0x0Du: return 6u;      /* FORMAT TRACK */
+    case 0x0Eu: return 1u;      /* DUMPREG */
     case 0x0Fu: return 3u;      /* SEEK */
     case 0x10u: return 1u;      /* VERSION */
+    case 0x12u: return 2u;      /* PERPENDICULAR MODE */
     case 0x13u: return 4u;      /* CONFIGURE */
+    case 0x14u: return 1u;      /* LOCK / UNLOCK */
     default:    return 1u;
     }
 }
@@ -1233,7 +1241,35 @@ static void fdc_exec_cmd (void)
 
     switch (cmd) {
     case 0x03u:                 /* SPECIFY */
+        fdc.srt_hut = fdc.cmd_buf[1];
+        fdc.hlt_nd  = fdc.cmd_buf[2];
+        break;
+
+    case 0x12u:                 /* PERPENDICULAR MODE */
+        break;
+
     case 0x13u:                 /* CONFIGURE */
+        fdc.cfg = fdc.cmd_buf[2];
+        break;
+
+    case 0x14u:                 /* LOCK / UNLOCK (82077AA) */
+        fdc.locked = (fdc.cmd_buf[0] & 0x80u) != 0;
+        fdc.res_buf[0] = fdc.locked ? 0x10u : 0x00u;
+        fdc.res_len = 1;
+        break;
+
+    case 0x0Eu:                 /* DUMPREG (82077AA: 10 result bytes) */
+        fdc.res_buf[0] = fdc.pcn;
+        fdc.res_buf[1] = 0;
+        fdc.res_buf[2] = 0;
+        fdc.res_buf[3] = 0;
+        fdc.res_buf[4] = fdc.srt_hut;
+        fdc.res_buf[5] = fdc.hlt_nd;
+        fdc.res_buf[6] = (uint8)spt;
+        fdc.res_buf[7] = fdc.locked ? 0x80u : 0x00u;
+        fdc.res_buf[8] = fdc.cfg;
+        fdc.res_buf[9] = 0;
+        fdc.res_len = 10;
         break;
 
     case 0x04u: {               /* SENSE DRIVE STATUS */
@@ -1246,14 +1282,26 @@ static void fdc_exec_cmd (void)
         break;
     }
 
-    case 0x07u:                 /* RECALIBRATE */
+    case 0x07u: {               /* RECALIBRATE */
+        uint8 drv = fdc.cmd_buf[1] & 3u;
         fdc.pcn = 0;
-        fdc.st0 = (uint8)(0x20u | (fdc.cmd_buf[1] & 3u));
+        fdc.st0 = (drv == 0) ? 0x20u : (uint8)(0x70u | drv);
         fdc_raise_irq ();
         break;
+    }
 
     case 0x08u:                 /* SENSE INTERRUPT STATUS */
-        if (fdc.irq_pend) {
+        if (fdc.reset_sense > 0) {
+            uint8 drv = (uint8)(4u - fdc.reset_sense);
+            fdc.reset_sense--;
+            fdc.res_buf[0] = (uint8)(0xC0u | drv);
+            fdc.res_buf[1] = (drv == 0) ? fdc.pcn : 0u;
+            fdc.res_len = 2;
+            if (fdc.reset_sense == 0) {
+                fdc.irq_pend = FALSE;
+                x86_pic_set_irq (6u, FALSE);
+            }
+        } else if (fdc.irq_pend) {
             fdc.res_buf[0] = fdc.st0;
             fdc.res_buf[1] = fdc.pcn;
             fdc.res_len = 2;
@@ -1276,17 +1324,26 @@ static void fdc_exec_cmd (void)
         fdc.res_len = 1;
         break;
 
-    case 0x0Au:                 /* READ ID */
-        fdc.res_buf[0] = (uint8)(fdc.cmd_buf[1] & 7u);
-        fdc.res_buf[1] = 0;
-        fdc.res_buf[2] = 0;
+    case 0x0Au: {               /* READ ID */
+        uint8 drv = fdc.cmd_buf[1] & 3u;
+        uint8 hd  = (fdc.cmd_buf[1] >> 2) & 1u;
+        if (drv != 0 || !(u->flags & UNIT_ATT)) {
+            fdc.res_buf[0] = (uint8)(0x48u | (hd << 2) | drv); /* abnormal + not ready */
+            fdc.res_buf[1] = 0x04u; /* no data */
+            fdc.res_buf[2] = 0x00u;
+        } else {
+            fdc.res_buf[0] = (uint8)(fdc.cmd_buf[1] & 7u);
+            fdc.res_buf[1] = 0;
+            fdc.res_buf[2] = 0;
+        }
         fdc.res_buf[3] = fdc.pcn;
-        fdc.res_buf[4] = (fdc.cmd_buf[1] >> 2) & 1u;
+        fdc.res_buf[4] = hd;
         fdc.res_buf[5] = 1;
         fdc.res_buf[6] = 2;
         fdc.res_len = 7;
         fdc_raise_irq ();
         break;
+    }
 
     case 0x06u:                 /* READ DATA */
     case 0x05u: {               /* WRITE DATA */
@@ -1369,6 +1426,8 @@ static uint8 fdc_rd (uint16 port)
     case 0x3F2u:
         return fdc.dor;
     case 0x3F4u: {              /* Main Status Register (MSR) */
+        if (!(fdc.dor & 0x04u))
+            return 0x00u;       /* controller held in reset */
         uint8 msr = 0x80u;      /* RQM=1 (ready for CPU transfer) */
         if (fdc.res_pos < fdc.res_len)
             msr |= 0x50u;       /* DIO=1 (FDC->CPU) | CB=1 */
@@ -1405,9 +1464,12 @@ static void fdc_wr (uint16 port, uint8 val)
             fdc.cmd_len = 0;
             fdc.res_pos = 0;
             fdc.res_len = 0;
+            fdc.reset_sense = 0;
             fdc.pcn = 0;
+            x86_pic_set_irq (6u, FALSE);
         } else if (was_reset) {
-            fdc.st0 = 0xC0u;    /* reset polling status */
+            fdc.reset_sense = 4u; /* 82077AA: 4 polling interrupts (drives 0..3) */
+            fdc.st0 = 0xC0u;
             fdc_raise_irq ();
         }
         break;
