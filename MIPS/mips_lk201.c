@@ -152,14 +152,36 @@ static uint8 lk201_key_div(uint8 code)
 }
 
 #ifdef USE_SIM_VIDEO
-static void lk_reassert_updown_keys(void)
+static t_bool lk_any_nonmod_down(void)
 {
     uint32 c;
-    lk_push(LK_KEY_UP);
     for (c = 0x56u; c <= 0xFBu; c++) {
-        if (down_keys[c] && div_mode[lk201_key_div((uint8)c)] == LK_MODE_UPDOWN)
-            lk_push((uint8)c);
+        if (!down_keys[c])
+            continue;
+        if (c == LK_KEY_SHIFT || c == LK_KEY_CTRL || c == LK_KEY_COMPOSE || c == LK_KEY_LOCK)
+            continue;
+        return TRUE;
     }
+    return FALSE;
+}
+
+static void lk_reassert_updown_keys(void)
+{
+    /* Workaround: NetBSD/pmax lkkbd sets division 1 (alphanumeric keys) to
+       LK_MODE_UPDOWN and treats every scancode following LK_KEY_UP (0xB3) as
+       a fresh key-down event. Re-asserting still-held alphanumeric keys during
+       fast typing rollover causes doubled characters (e.g. "cd" -> "cdd").
+       Only emit LK_KEY_UP once no non-modifier key remains down, and only
+       re-assert held modifiers (Shift/Ctrl/Compose). */
+    if (lk_any_nonmod_down())
+        return;
+    lk_push(LK_KEY_UP);
+    if (down_keys[LK_KEY_SHIFT] && div_mode[lk201_key_div(LK_KEY_SHIFT)] == LK_MODE_UPDOWN)
+        lk_push(LK_KEY_SHIFT);
+    if (down_keys[LK_KEY_CTRL] && div_mode[lk201_key_div(LK_KEY_CTRL)] == LK_MODE_UPDOWN)
+        lk_push(LK_KEY_CTRL);
+    if (down_keys[LK_KEY_COMPOSE] && div_mode[lk201_key_div(LK_KEY_COMPOSE)] == LK_MODE_UPDOWN)
+        lk_push(LK_KEY_COMPOSE);
 }
 #endif
 

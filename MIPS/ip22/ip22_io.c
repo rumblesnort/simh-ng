@@ -1757,12 +1757,23 @@ static t_bool arcs_boot_buf(uint32 unit_id, uint32 part_num, const char *fname,
         uint32 ei;
 
         const char *dev_type = (unit_id == 4u || unit_id == 6u) ? "cdrom" : "disk";
-        snprintf(part, sizeof(part), "scsi(0)%s(%u)rdisk(0)partition(%u)", dev_type, unit_id, part_num);
+        uint32 load_part = part_num;
+        const char *load_fname = (strcmp(fname, "sashARCS") == 0) ? "/unix" : fname;
+        if (strcmp(fname, "ip2xboot") == 0 && unit_id != 4u && unit_id != 6u) {
+            /* Workaround: when NetBSD/sgimips ip2xboot is loaded from a disk's
+               volume header (partition 8), setting OSLoadPartition to part 8
+               causes ip2xboot to read the volume header instead of the FFS root
+               partition 0 and fail/crash looking up the kernel. Default to part 0
+               and /netbsd unless explicit boot argv overrides them below. */
+            load_part = 0u;
+            load_fname = "/netbsd";
+        }
+        snprintf(part, sizeof(part), "scsi(0)%s(%u)rdisk(0)partition(%u)", dev_type, unit_id, load_part);
         snprintf(default_arg0, sizeof(default_arg0), "scsi(0)%s(%u)rdisk(0)partition(%u)%s", dev_type, unit_id, part_num, fname);
         arcs_setenv_c("OSLoadPartition", part);
-        arcs_setenv_c("OSLoadFilename", (strcmp(fname, "sashARCS") == 0) ? "/unix" : fname);
+        arcs_setenv_c("OSLoadFilename", load_fname);
         if (strcmp(fname, "sashARCS") != 0)
-            arcs_setenv_c("Kernname", fname);
+            arcs_setenv_c("Kernname", load_fname);
 
         if (argc <= 0 || argv == NULL) {
             size_t len = strlen(default_arg0) + 1u;
@@ -1823,14 +1834,13 @@ static t_bool arcs_boot_buf(uint32 unit_id, uint32 part_num, const char *fname,
     return TRUE;
 }
 
-static t_bool arcs_boot_vh(uint32 unit_id, const char *fname, const char *arg1)
+static t_bool arcs_boot_vh(uint32 unit_id, const char *fname, int argc, char **argv)
 {
     uint32 fd = 0;
     UNIT *u;
     uint8 *buf;
     uint32 sz;
     t_bool ok;
-    (void)arg1;
 
     if (!arcs_open_vh_file(unit_id, fname, &fd))
         return FALSE;
@@ -1851,7 +1861,7 @@ static t_bool arcs_boot_vh(uint32 unit_id, const char *fname, const char *arg1)
     }
     arcs_fds[fd].open = FALSE;
     arcs_fd_sync_to_ram(fd);
-    ok = arcs_boot_buf(unit_id, 8u, fname, buf, sz, 0, NULL);
+    ok = arcs_boot_buf(unit_id, 8u, fname, buf, sz, argc, argv);
     free(buf);
     return ok;
 }
@@ -1878,9 +1888,9 @@ static void arcs_exec_cmd(uint32 line_va)
                 char *av[2] = { a0, a1 };
                 arcs_boot_buf(1u, 0u, "/unix", ebuf, esz, 2, av);
                 free(ebuf);
-            } else if (!arcs_boot_vh(4, "ip2xboot", NULL) &&
-                !arcs_boot_vh(1, "ip2xboot", NULL) &&
-                !arcs_boot_vh(4, "sashARCS", NULL)) {
+            } else if (!arcs_boot_vh(4, "ip2xboot", 0, NULL) &&
+                !arcs_boot_vh(1, "ip2xboot", 0, NULL) &&
+                !arcs_boot_vh(4, "sashARCS", 0, NULL)) {
                 arcs_puts("Unable to boot: no ip2xboot or sashARCS found in volume header\n");
             }
         } else {
@@ -1936,7 +1946,7 @@ static void arcs_exec_cmd(uint32 line_va)
                 uint8 *ebuf = NULL;
                 uint32 esz = 0;
                 const char *vh_name = (fname[0] == '/') ? fname + 1 : fname;
-                if (part_num == 8u && arcs_boot_vh(unit_id, vh_name, NULL)) {
+                if (part_num == 8u && arcs_boot_vh(unit_id, vh_name, ntok, toks)) {
                     booted = TRUE;
                 } else if (arcs_read_efs_file(unit_id, part_num, fname, &ebuf, &esz) ||
                            arcs_read_xfs_file(unit_id, part_num, fname, &ebuf, &esz)) {
