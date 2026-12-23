@@ -43,22 +43,27 @@ void mips_jit_init(void);
 void mips_jit_invalidate_all(void);
 void mips_jit_invalidate_gen(void);
 void mips_jit_invalidate_phys(t_uint64 pa, t_uint64 len);
-uint32 mips_jit_exec(MIPS_CPU *c, uint16 ctx);
+t_bool mips_jit_page_has_code(const MIPS_CPU *c, t_uint64 phys_page);
+uint32 mips_jit_exec(MIPS_CPU *c, uint16 mode_ctx);
 void mips_jit_stats(t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
-                    t_uint64 *insns_exec, t_uint64 *invals);
+                    t_uint64 *insns_exec, t_uint64 *invals,
+                    t_uint64 *arena_resets);
 #else
 static inline void mips_jit_init(void) {}
 static inline void mips_jit_invalidate_all(void) {}
 static inline void mips_jit_invalidate_gen(void) {}
 static inline void mips_jit_invalidate_phys(t_uint64 pa, t_uint64 len) { (void)pa; (void)len; }
-static inline uint32 mips_jit_exec(MIPS_CPU *c, uint16 ctx) { (void)c; (void)ctx; return 0u; }
+static inline t_bool mips_jit_page_has_code(const MIPS_CPU *c, t_uint64 phys_page) { (void)c; (void)phys_page; return FALSE; }
+static inline uint32 mips_jit_exec(MIPS_CPU *c, uint16 mode_ctx) { (void)c; (void)mode_ctx; return 0u; }
 static inline void mips_jit_stats(t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
-                                  t_uint64 *insns_exec, t_uint64 *invals)
+                                  t_uint64 *insns_exec, t_uint64 *invals,
+                                  t_uint64 *arena_resets)
 {
     if (blocks_compiled) *blocks_compiled = 0;
     if (blocks_exec) *blocks_exec = 0;
     if (insns_exec) *insns_exec = 0;
     if (invals) *invals = 0;
+    if (arena_resets) *arena_resets = 0;
 }
 #endif
 

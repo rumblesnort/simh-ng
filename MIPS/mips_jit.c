@@ -97,6 +97,7 @@ typedef struct {
 static uint8 *jit_arena = NULL;
 static uint32 jit_arena_used = 0;
 static uint32 jit_gen = 1u;
+static t_uint64 jit_ram_phys_base = MIPS_MACH_RAM_BASE;
 static MIPS_JIT_SLOT jit_cache[MIPS_JIT_CACHE_SIZE];
 static t_uint64 jit_code_bitmap[JIT_BITMAP_WORDS];
 
@@ -104,6 +105,7 @@ static t_uint64 jit_stat_compiled = 0;
 static t_uint64 jit_stat_exec = 0;
 static t_uint64 jit_stat_insns = 0;
 static t_uint64 jit_stat_invals = 0;
+static t_uint64 jit_stat_arena_resets = 0;
 
 /* --- Host OS W^X & I-Cache Isolation --- */
 
@@ -175,17 +177,30 @@ void mips_jit_invalidate_gen(void)
         mips_jit_invalidate_all();
 }
 
+t_bool mips_jit_page_has_code(const MIPS_CPU *c, t_uint64 phys_page)
+{
+    t_uint64 base = (c != NULL && c->ram_host_base != NULL) ? c->ram_phys_base : jit_ram_phys_base;
+    t_uint64 pg;
+    if (phys_page < base)
+        return FALSE;
+    pg = (phys_page - base) >> 12;
+    if (pg >= JIT_BITMAP_PAGES)
+        return FALSE;
+    return (jit_code_bitmap[pg >> 6] & (1ULL << (pg & 63u))) != 0ULL;
+}
+
 void mips_jit_invalidate_phys(t_uint64 pa, t_uint64 len)
 {
+    t_uint64 base = jit_ram_phys_base;
     t_uint64 end, start_off, end_off, p0, p1, p;
     t_bool hit = FALSE;
     if (len == 0)
         return;
     end = pa + len - 1ULL;
-    if (end < MIPS_MACH_RAM_BASE)
+    if (end < base)
         return;
-    start_off = (pa < MIPS_MACH_RAM_BASE) ? 0ULL : (pa - MIPS_MACH_RAM_BASE);
-    end_off = end - MIPS_MACH_RAM_BASE;
+    start_off = (pa < base) ? 0ULL : (pa - base);
+    end_off = end - base;
     p0 = start_off >> 12;
     p1 = end_off >> 12;
     if (p0 >= JIT_BITMAP_PAGES)
@@ -202,8 +217,8 @@ void mips_jit_invalidate_phys(t_uint64 pa, t_uint64 len)
         return;
     jit_stat_invals++;
     for (uint32 i = 0; i < MIPS_JIT_CACHE_SIZE; i++) {
-        if (jit_cache[i].fn != NULL && jit_cache[i].ppage >= MIPS_MACH_RAM_BASE) {
-            t_uint64 cp = (jit_cache[i].ppage - MIPS_MACH_RAM_BASE) >> 12;
+        if (jit_cache[i].fn != NULL && jit_cache[i].ppage >= base) {
+            t_uint64 cp = (jit_cache[i].ppage - base) >> 12;
             if (cp >= p0 && cp <= p1) {
                 jit_cache[i].fn = NULL;
                 jit_cache[i].hits = 0;
@@ -215,12 +230,14 @@ void mips_jit_invalidate_phys(t_uint64 pa, t_uint64 len)
 }
 
 void mips_jit_stats(t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
-                    t_uint64 *insns_exec, t_uint64 *invals)
+                    t_uint64 *insns_exec, t_uint64 *invals,
+                    t_uint64 *arena_resets)
 {
     if (blocks_compiled) *blocks_compiled = jit_stat_compiled;
     if (blocks_exec)     *blocks_exec     = jit_stat_exec;
     if (insns_exec)      *insns_exec      = jit_stat_insns;
     if (invals)          *invals          = jit_stat_invals;
+    if (arena_resets)    *arena_resets    = jit_stat_arena_resets;
 }
 
 /* --- ARM64 Code Emitter --- */
@@ -539,19 +556,19 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
             {
                 uint32 tbl_off = is_store ? (uint32)offsetof(MIPS_CPU, utlb_write)
                                           : (uint32)offsetof(MIPS_CPU, utlb_read);
-                /* idx = (va >> 12) & 0xFF */
+                /* idx = (va >> 12) & (MIPS_UTLB_SIZE - 1) */
                 emit_add_imm(j, A64_X15, A64_X19, tbl_off);
                 emit32(j, 0xD34C4C00u | (x_va << 5) | A64_X14); /* UBFM x14, x_va, #12, #19 */
                 emit32(j, 0xD37BE800u | (A64_X14 << 5) | A64_X14); /* LSL x14, x14, #5 (* 32) */
                 emit32(j, 0x8B000000u | (A64_X14 << 16) | (A64_X15 << 5) | A64_X15);
-                /* Check gen == c->utlb_gen */
+                /* Check gen == c->utlb_dgen */
                 emit_ldr32_off(j, A64_X13, A64_X15, (uint32)offsetof(MIPS_UTLB_ENTRY, gen));
-                emit_ldr32_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, utlb_gen));
+                emit_ldr32_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, utlb_dgen));
                 emit32(j, 0x6B000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
                 emit_bail_bcond(j, A64_COND_NE, pc, executed);
-                /* Check asid_ctx == block_ctx */
+                /* Check asid_ctx == c->cur_ctx (live load so block shares across ASIDs) */
                 emit32(j, 0x79400000u | (((uint32)offsetof(MIPS_UTLB_ENTRY, asid_ctx) >> 1) << 10) | (A64_X15 << 5) | A64_X13);
-                emit_mov_imm64(j, A64_X14, (t_uint64)block_ctx);
+                emit32(j, 0x79400000u | (((uint32)offsetof(MIPS_CPU, cur_ctx) >> 1) << 10) | (A64_X19 << 5) | A64_X14);
                 emit32(j, 0x6B000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
                 emit_bail_bcond(j, A64_COND_NE, pc, executed);
                 /* Check vpn_tag == vpage */
@@ -565,8 +582,6 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
                 emit_bail_bcond(j, A64_COND_NE, pc, executed);
                 /* Load host_page; bail if NULL */
                 emit_ldr64_off(j, A64_X13, A64_X15, (uint32)offsetof(MIPS_UTLB_ENTRY, host_page));
-                emit32(j, 0xB4000000u | A64_X13); /* CBZ -> patch below? Use CMP x13, #0 */
-                j->len--;
                 emit32(j, 0xF100001Fu | (A64_X13 << 5)); /* CMP x13, #0 */
                 emit_bail_bcond(j, A64_COND_EQ, pc, executed);
                 /* x_pa = phys_page + (va & 0xFFF); x_hp = host_page + (va & 0xFFF) */
@@ -578,7 +593,7 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
             j->buf[patch_done] |= ((j->len - patch_done) & 0x3FFFFFFu);
         }
     } else {
-        /* User/Supervisor mode: uTLB lookup */
+        /* User/Supervisor mode: uTLB lookup (mapped writes exclude code pages) */
         uint32 tbl_off = is_store ? (uint32)offsetof(MIPS_CPU, utlb_write)
                                   : (uint32)offsetof(MIPS_CPU, utlb_read);
         emit_add_imm(j, A64_X15, A64_X19, tbl_off);
@@ -586,11 +601,11 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
         emit32(j, 0xD37BE800u | (A64_X14 << 5) | A64_X14); /* LSL x14, x14, #5 */
         emit32(j, 0x8B000000u | (A64_X14 << 16) | (A64_X15 << 5) | A64_X15);
         emit_ldr32_off(j, A64_X13, A64_X15, (uint32)offsetof(MIPS_UTLB_ENTRY, gen));
-        emit_ldr32_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, utlb_gen));
+        emit_ldr32_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, utlb_dgen));
         emit32(j, 0x6B000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
         emit_bail_bcond(j, A64_COND_NE, pc, executed);
         emit32(j, 0x79400000u | (((uint32)offsetof(MIPS_UTLB_ENTRY, asid_ctx) >> 1) << 10) | (A64_X15 << 5) | A64_X13);
-        emit_mov_imm64(j, A64_X14, (t_uint64)block_ctx);
+        emit32(j, 0x79400000u | (((uint32)offsetof(MIPS_CPU, cur_ctx) >> 1) << 10) | (A64_X19 << 5) | A64_X14);
         emit32(j, 0x6B000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
         emit_bail_bcond(j, A64_COND_NE, pc, executed);
         emit_mov_imm64(j, A64_X14, c->is_r3000 ? 0xFFFFF000ULL : ~0xFFFULL);
@@ -616,23 +631,31 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
         emit32(j, 0x7100001Fu | (A64_X14 << 5)); /* CMP w14, #0 */
         emit_bail_bcond(j, A64_COND_NE, pc, executed);
 
-        /* Bail if jit_code_bitmap has bit set for ((x_pa - ram_phys_base) >> 12) */
-        emit_ldr64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ram_phys_base));
-        emit32(j, 0xEB000000u | (A64_X14 << 16) | (x_pa << 5) | A64_X13); /* SUBS x13, x_pa, x14 */
-        {
-            uint32 skip_bmp = j->len;
-            emit32(j, 0x54000000u | A64_COND_CC); /* B.CC skip_bmp (non-RAM) */
-            emit32(j, 0xD34CFC00u | (A64_X13 << 5) | A64_X13); /* LSR x13, x13, #12 */
-            emit_mov_imm64(j, A64_X14, (t_uint64)JIT_BITMAP_PAGES);
-            emit32(j, 0xEB000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
-            emit_bail_bcond(j, A64_COND_CS, pc, executed);
-            emit_mov_imm64(j, A64_X14, (t_uint64)(uintptr_t)jit_code_bitmap);
-            emit32(j, 0xD346FC00u | (A64_X13 << 5) | A64_X15); /* LSR x15, x13, #6 */
-            emit32(j, 0xF8607800u | (A64_X15 << 16) | (A64_X14 << 5) | A64_X14); /* LDR x14, [x14, x15, LSL #3] */
-            emit32(j, 0x9AC02400u | (A64_X13 << 16) | (A64_X14 << 5) | A64_X14); /* LSR x14, x14, x13 */
-            emit32(j, 0xF240001Fu | (A64_X14 << 5)); /* TST x14, #1 */
-            emit_bail_bcond(j, A64_COND_NE, pc, executed);
-            j->buf[skip_bmp] |= ((j->len - skip_bmp) & 0x7FFFFu) << 5;
+        /*
+         * Safe SMC check:
+         * - Mapped utlb_write stores EXCLUDE pages present in jit_code_bitmap,
+         *   so no bitmap check is needed on the user/supervisor/KSEG2 path.
+         * - Unmapped KSEG0/KSEG1 kernel stores bypass utlb_write, so keep the
+         *   jit_code_bitmap check when is_kseg_kern is TRUE.
+         */
+        if (is_kseg_kern) {
+            emit_ldr64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ram_phys_base));
+            emit32(j, 0xEB000000u | (A64_X14 << 16) | (x_pa << 5) | A64_X13); /* SUBS x13, x_pa, x14 */
+            {
+                uint32 skip_bmp = j->len;
+                emit32(j, 0x54000000u | A64_COND_CC); /* B.CC skip_bmp (non-RAM) */
+                emit32(j, 0xD34CFC00u | (A64_X13 << 5) | A64_X13); /* LSR x13, x13, #12 */
+                emit_mov_imm64(j, A64_X14, (t_uint64)JIT_BITMAP_PAGES);
+                emit32(j, 0xEB000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
+                emit_bail_bcond(j, A64_COND_CS, pc, executed);
+                emit_mov_imm64(j, A64_X14, (t_uint64)(uintptr_t)jit_code_bitmap);
+                emit32(j, 0xD346FC00u | (A64_X13 << 5) | A64_X15); /* LSR x15, x13, #6 */
+                emit32(j, 0xF8607800u | (A64_X15 << 16) | (A64_X14 << 5) | A64_X14); /* LDR x14, [x14, x15, LSL #3] */
+                emit32(j, 0x9AC02400u | (A64_X13 << 16) | (A64_X14 << 5) | A64_X14); /* LSR x14, x14, x13 */
+                emit32(j, 0xF240001Fu | (A64_X14 << 5)); /* TST x14, #1 */
+                emit_bail_bcond(j, A64_COND_NE, pc, executed);
+                j->buf[skip_bmp] |= ((j->len - skip_bmp) & 0x7FFFFu) << 5;
+            }
         }
 
         /* Invalidate c->ifetch_page if ppage_base == (x_pa & ~0xFFF) */
@@ -1053,7 +1076,7 @@ static inline uint32 read_guest_inst(const uint8 *hpage, uint32 off)
 #endif
 }
 
-static jit_block_fn compile_block(const MIPS_CPU *c, uint16 block_ctx, t_uint64 start_pc,
+static jit_block_fn compile_block(MIPS_CPU *c, uint16 block_ctx, t_uint64 start_pc,
                                   const uint8 *hpage, t_uint64 ppage)
 {
     uint32 insns[MIPS_JIT_MAX_INSNS];
@@ -1068,7 +1091,9 @@ static jit_block_fn compile_block(const MIPS_CPU *c, uint16 block_ctx, t_uint64 
 
     if (jit_arena == NULL)
         return NULL;
+    jit_ram_phys_base = c->ram_phys_base;
     if (jit_arena_used + 8192u > MIPS_JIT_CODE_SIZE) {
+        jit_stat_arena_resets++;
         mips_jit_invalidate_all();
         if (jit_arena_used + 8192u > MIPS_JIT_CODE_SIZE)
             return NULL;
@@ -1284,26 +1309,84 @@ static jit_block_fn compile_block(const MIPS_CPU *c, uint16 block_ctx, t_uint64 
         jit_arena_used += bytes;
         if (ppage >= c->ram_phys_base) {
             t_uint64 pg = (ppage - c->ram_phys_base) >> 12;
-            if (pg < JIT_BITMAP_PAGES)
-                jit_code_bitmap[pg >> 6] |= (1ULL << (pg & 63u));
+            if (pg < JIT_BITMAP_PAGES) {
+                t_uint64 mask = 1ULL << (pg & 63u);
+                if ((jit_code_bitmap[pg >> 6] & mask) == 0ULL) {
+                    jit_code_bitmap[pg >> 6] |= mask;
+                    /* Exclude newly compiled code page from mapped utlb_write */
+                    mips_utlb_evict_phys_write(c, ppage);
+                }
+            }
         }
         jit_stat_compiled++;
         return (jit_block_fn)(void *)j.buf;
     }
 }
 
-uint32 mips_jit_exec(MIPS_CPU *c, uint16 ctx)
+static t_bool resolve_ifetch_ppage(const MIPS_CPU *c, t_uint64 pc, t_uint64 vpage,
+                                   t_uint64 *ppage_out, const uint8 **hpage_out)
+{
+    uint32 st = (uint32)c->cp0[CP0_STATUS];
+    if (c->is_r3000) {
+        uint32 va32 = (uint32)pc;
+        if ((st & ST_R3K_KUC) == 0 && va32 >= 0x80000000u && va32 < 0xC0000000u) {
+            t_uint64 pp = (t_uint64)(va32 & 0x1FFFF000u);
+            if (c->ram_host_base != NULL && pp >= c->ram_phys_base &&
+                (pp - c->ram_phys_base) + 0x1000ULL <= (t_uint64)c->ram_size_bytes) {
+                *ppage_out = pp;
+                *hpage_out = c->ram_host_base + (pp - c->ram_phys_base);
+                return TRUE;
+            }
+            return FALSE;
+        }
+    } else if (((st & (ST_EXL | ST_ERL)) || ((st & ST_KSU_MASK) == 0)) &&
+               ((pc >> 30) == 0x3FFFFFFFEULL)) {
+        t_uint64 pp = (pc & 0x1FFFFFFFULL) & ~0xFFFULL;
+        if (c->ram_host_base != NULL && pp >= c->ram_phys_base &&
+            (pp - c->ram_phys_base) + 0x1000ULL <= (t_uint64)c->ram_size_bytes) {
+            *ppage_out = pp;
+            *hpage_out = c->ram_host_base + (pp - c->ram_phys_base);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    if (c->ifetch_page.valid && c->ifetch_page.gen == c->utlb_igen &&
+        c->ifetch_page.asid_ctx == c->cur_ctx && c->ifetch_page.vpage_base == vpage) {
+        *ppage_out = c->ifetch_page.ppage_base;
+        *hpage_out = c->ifetch_page.host_page;
+        return TRUE;
+    }
+    {
+        uint32 uidx = (uint32)((vpage >> 12) & MIPS_UTLB_MASK);
+        const MIPS_UTLB_ENTRY *e = &c->utlb_ifetch[uidx];
+        if (e->gen == c->utlb_igen && e->vpn_tag == vpage &&
+            e->asid_ctx == c->cur_ctx && e->host_page != NULL) {
+            *ppage_out = e->phys_page;
+            *hpage_out = e->host_page;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+uint32 mips_jit_exec(MIPS_CPU *c, uint16 mode_ctx)
 {
     t_uint64 pc = c->pc;
     t_uint64 vpage = c->is_r3000 ? (t_uint64)((uint32)pc & 0xFFFFF000u) : (pc & ~0xFFFULL);
+    t_uint64 ppage = 0;
+    const uint8 *hpage = NULL;
     uint32 idx = (uint32)((pc >> 2) & (MIPS_JIT_CACHE_SIZE - 1u));
     MIPS_JIT_SLOT *slot = &jit_cache[idx];
 
     if (pc & 3ULL)
         return 0u;
 
+    if (!resolve_ifetch_ppage(c, pc, vpage, &ppage, &hpage))
+        return 0u;
+
+    /* Physical-page + mode_ctx lookup (ASID-independent: shares KSEG & libs) */
     if (slot->fn != NULL && slot->gen == jit_gen &&
-        slot->start_pc == pc && slot->asid_ctx == ctx) {
+        slot->start_pc == pc && slot->ppage == ppage && slot->asid_ctx == mode_ctx) {
         uint32 n = slot->fn(c);
         if (n > 0u) {
             jit_stat_exec++;
@@ -1312,7 +1395,8 @@ uint32 mips_jit_exec(MIPS_CPU *c, uint16 ctx)
         return n;
     }
 
-    if (slot->start_pc == pc && slot->asid_ctx == ctx && slot->gen == jit_gen) {
+    if (slot->start_pc == pc && slot->ppage == ppage &&
+        slot->asid_ctx == mode_ctx && slot->gen == jit_gen) {
         if (slot->hits < MIPS_JIT_HOT_THRESH) {
             slot->hits++;
             return 0u;
@@ -1320,41 +1404,29 @@ uint32 mips_jit_exec(MIPS_CPU *c, uint16 ctx)
     } else {
         slot->start_pc = pc;
         slot->vpage = vpage;
-        slot->asid_ctx = ctx;
+        slot->ppage = ppage;
+        slot->asid_ctx = mode_ctx;
         slot->gen = jit_gen;
         slot->hits = 1u;
         slot->fn = NULL;
         return 0u;
     }
 
-    /* Hot threshold reached: resolve physical 4 KB RAM page */
-    {
-        t_uint64 ppage = 0;
-        const uint8 *hpage = NULL;
-        if (c->ifetch_page.valid && c->ifetch_page.gen == c->utlb_gen &&
-            c->ifetch_page.vpage_base == vpage) {
-            ppage = c->ifetch_page.ppage_base;
-            hpage = c->ifetch_page.host_page;
-        } else {
-            return 0u;
-        }
-        if (c->ram_host_base == NULL || ppage < c->ram_phys_base ||
-            (ppage - c->ram_phys_base) + 0x1000ULL > (t_uint64)c->ram_size_bytes) {
-            return 0u;
-        }
-        slot->ppage = ppage;
-        slot->fn = compile_block(c, ctx, pc, hpage, ppage);
-        if (slot->fn != NULL) {
-            uint32 n = slot->fn(c);
-            if (n > 0u) {
-                jit_stat_exec++;
-                jit_stat_insns += n;
-            }
-            return n;
-        }
-        slot->hits = 0u;
+    if (c->ram_host_base == NULL || ppage < c->ram_phys_base ||
+        (ppage - c->ram_phys_base) + 0x1000ULL > (t_uint64)c->ram_size_bytes) {
         return 0u;
     }
+    slot->fn = compile_block(c, mode_ctx, pc, hpage, ppage);
+    if (slot->fn != NULL) {
+        uint32 n = slot->fn(c);
+        if (n > 0u) {
+            jit_stat_exec++;
+            jit_stat_insns += n;
+        }
+        return n;
+    }
+    slot->hits = 0u;
+    return 0u;
 }
 
 #else /* !MIPS_HAS_ARM64_JIT */

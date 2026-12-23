@@ -65,16 +65,132 @@ DEVICE tlb_dev = {
     NULL, NULL, NULL, NULL, NULL, &tlb_description
 };
 
-void mips_utlb_invalidate(MIPS_CPU *c)
+void mips_utlb_invalidate_i(MIPS_CPU *c)
 {
     c->ifetch_page.valid = FALSE;
-    mips_jit_invalidate_gen();
-    c->utlb_gen++;
-    if (c->utlb_gen == 0u) {
+    c->utlb_igen++;
+    if (c->utlb_igen == 0u) {
         memset(c->utlb_ifetch, 0, sizeof(c->utlb_ifetch));
+        c->utlb_igen = 1u;
+    }
+}
+
+void mips_utlb_invalidate_d(MIPS_CPU *c)
+{
+    c->utlb_dgen++;
+    if (c->utlb_dgen == 0u) {
         memset(c->utlb_read, 0, sizeof(c->utlb_read));
         memset(c->utlb_write, 0, sizeof(c->utlb_write));
-        c->utlb_gen = 1u;
+        c->utlb_dgen = 1u;
+    }
+}
+
+void mips_utlb_invalidate(MIPS_CPU *c)
+{
+    mips_utlb_invalidate_i(c);
+    mips_utlb_invalidate_d(c);
+}
+
+void mips_utlb_evict_phys_write(MIPS_CPU *c, t_uint64 ppage)
+{
+    uint32 i;
+    t_uint64 pp = ppage & ~0xFFFULL;
+    for (i = 0; i < MIPS_UTLB_SIZE; i++) {
+        MIPS_UTLB_ENTRY *e = &c->utlb_write[i];
+        if (e->gen == c->utlb_dgen && e->phys_page == pp) {
+            e->gen = 0u;
+            e->host_page = NULL;
+        }
+    }
+}
+
+/*
+ * Evict only the uTLB slices covered by an overwritten TLB entry.
+ * Invalid/reset sentinel entries cause zero flush; entries larger than
+ * MIPS_UTLB_SIZE * 4KB fall back to generation bump (still no JIT wipe).
+ * [R4400UM] Ch. 4: 4KB-16MB paired pages (PageMask).
+ */
+static void mips_utlb_evict_tlb_entry(MIPS_CPU *c, const MIPS_TLB_ENTRY *old)
+{
+    if (c->is_r3000) {
+        uint32 lo = (uint32)old->entrylo0;
+        t_uint64 vpn;
+        uint32 idx, pid;
+        if (!(lo & 0x200u)) /* V == 0: invalid/empty slot */
+            return;
+        vpn = (t_uint64)((uint32)old->entryhi & 0xFFFFF000u);
+        pid = ((uint32)old->entryhi >> 6) & 0x3Fu;
+        idx = (uint32)((vpn >> 12) & MIPS_UTLB_MASK);
+        if (c->ifetch_page.valid && c->ifetch_page.vpage_base == vpn &&
+            (old->global || (c->ifetch_page.asid_ctx & 0x3Fu) == pid))
+            c->ifetch_page.valid = FALSE;
+        if (c->utlb_ifetch[idx].gen == c->utlb_igen &&
+            c->utlb_ifetch[idx].vpn_tag == vpn &&
+            (old->global || (c->utlb_ifetch[idx].asid_ctx & 0x3Fu) == pid)) {
+            c->utlb_ifetch[idx].gen = 0u;
+            c->utlb_ifetch[idx].host_page = NULL;
+        }
+        if (c->utlb_read[idx].gen == c->utlb_dgen &&
+            c->utlb_read[idx].vpn_tag == vpn &&
+            (old->global || (c->utlb_read[idx].asid_ctx & 0x3Fu) == pid)) {
+            c->utlb_read[idx].gen = 0u;
+            c->utlb_read[idx].host_page = NULL;
+        }
+        if (c->utlb_write[idx].gen == c->utlb_dgen &&
+            c->utlb_write[idx].vpn_tag == vpn &&
+            (old->global || (c->utlb_write[idx].asid_ctx & 0x3Fu) == pid)) {
+            c->utlb_write[idx].gen = 0u;
+            c->utlb_write[idx].host_page = NULL;
+        }
+        return;
+    }
+
+    if (!(old->entrylo0 & 2ULL) && !(old->entrylo1 & 2ULL))
+        return; /* Both even/odd pages invalid: zero flush */
+
+    {
+        t_uint64 mask = ((t_uint64)(old->pagemask & 0x01FFE000u)) | 0x1FFFULL;
+        t_uint64 vpn_mask = ~mask & 0xC00000FFFFFFE000ULL;
+        t_uint64 vpn_base = old->entryhi & vpn_mask;
+        uint32 asid = (uint32)(old->entryhi & 0xFFu);
+        t_uint64 npages = (mask + 1ULL) >> 12;
+        t_uint64 k;
+
+        if (c->ifetch_page.valid &&
+            (c->ifetch_page.vpage_base & vpn_mask) == vpn_base &&
+            (old->global || (c->ifetch_page.asid_ctx & 0xFFu) == asid)) {
+            c->ifetch_page.valid = FALSE;
+        }
+
+        if (npages > (t_uint64)MIPS_UTLB_SIZE) {
+            mips_utlb_invalidate(c);
+            return;
+        }
+
+        for (k = 0; k < npages; k++) {
+            t_uint64 vpage = vpn_base + (k << 12);
+            uint32 idx = (uint32)((vpage >> 12) & MIPS_UTLB_MASK);
+            /* Match using vpn_mask (0xC00000FFFFFFE000) so sign-extended 32-bit
+             * KSEG2/KSEG3 vpn_tags (0xFFFFFFFFCxxxxxxx) match EntryHi R+VPN2. */
+            if (c->utlb_ifetch[idx].gen == c->utlb_igen &&
+                ((c->utlb_ifetch[idx].vpn_tag & 0xC00000FFFFFFF000ULL) == vpage) &&
+                (old->global || (c->utlb_ifetch[idx].asid_ctx & 0xFFu) == asid)) {
+                c->utlb_ifetch[idx].gen = 0u;
+                c->utlb_ifetch[idx].host_page = NULL;
+            }
+            if (c->utlb_read[idx].gen == c->utlb_dgen &&
+                ((c->utlb_read[idx].vpn_tag & 0xC00000FFFFFFF000ULL) == vpage) &&
+                (old->global || (c->utlb_read[idx].asid_ctx & 0xFFu) == asid)) {
+                c->utlb_read[idx].gen = 0u;
+                c->utlb_read[idx].host_page = NULL;
+            }
+            if (c->utlb_write[idx].gen == c->utlb_dgen &&
+                ((c->utlb_write[idx].vpn_tag & 0xC00000FFFFFFF000ULL) == vpage) &&
+                (old->global || (c->utlb_write[idx].asid_ctx & 0xFFu) == asid)) {
+                c->utlb_write[idx].gen = 0u;
+                c->utlb_write[idx].host_page = NULL;
+            }
+        }
     }
 }
 
@@ -109,7 +225,6 @@ void mips_tlbr(MIPS_CPU *c)
         MIPS_TLB_ENTRY *e = &c->tlb[idx];
         c->cp0[CP0_ENTRYHI] = e->entryhi;
         c->cp0[CP0_ENTRYLO0] = e->entrylo0;
-        mips_utlb_invalidate(c);
         return;
     }
     uint32 idx = (uint32)(c->cp0[CP0_INDEX] & 0x3Fu);
@@ -120,7 +235,6 @@ void mips_tlbr(MIPS_CPU *c)
     c->cp0[CP0_ENTRYHI] = e->entryhi;
     c->cp0[CP0_ENTRYLO0] = (e->entrylo0 & ~1ULL) | (e->global ? 1ULL : 0ULL);
     c->cp0[CP0_ENTRYLO1] = (e->entrylo1 & ~1ULL) | (e->global ? 1ULL : 0ULL);
-    mips_utlb_invalidate(c);
 }
 
 static void tlb_write_idx(MIPS_CPU *c, uint32 idx)
@@ -129,24 +243,24 @@ static void tlb_write_idx(MIPS_CPU *c, uint32 idx)
         if (idx >= MIPS_R3000_TLB_ENTRIES)
             return;
         MIPS_TLB_ENTRY *e = &c->tlb[idx];
+        mips_utlb_evict_tlb_entry(c, e);
         e->pagemask = 0;
         e->entryhi = c->cp0[CP0_ENTRYHI] & 0xFFFFFFC0ULL;
         e->entrylo0 = c->cp0[CP0_ENTRYLO0] & 0xFFFFFF00ULL;
         e->entrylo1 = 0;
         e->global = (uint8)((e->entrylo0 & 0x100u) != 0);
-        mips_utlb_invalidate(c);
         return;
     }
     if (idx >= MIPS_R4400_TLB_ENTRIES)
         return;
     MIPS_TLB_ENTRY *e = &c->tlb[idx];
+    mips_utlb_evict_tlb_entry(c, e);
     uint32 mask = (uint32)(c->cp0[CP0_PAGEMASK] & 0x01FFE000u);
     e->pagemask = mask;
     e->entryhi = c->cp0[CP0_ENTRYHI] & ~((t_uint64)mask | 0x1F00ULL);
     e->entrylo0 = c->cp0[CP0_ENTRYLO0] & 0x3FFFFFFFULL;
     e->entrylo1 = c->cp0[CP0_ENTRYLO1] & 0x3FFFFFFFULL;
     e->global = (uint8)((c->cp0[CP0_ENTRYLO0] & c->cp0[CP0_ENTRYLO1]) & 1u);
-    mips_utlb_invalidate(c);
 }
 
 void mips_tlbwi(MIPS_CPU *c)

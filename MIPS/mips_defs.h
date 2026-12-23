@@ -218,6 +218,7 @@ typedef struct {
     t_uint64 ppage_base;
     const uint8 *host_page;
     uint32 gen;
+    uint16 asid_ctx;
     t_bool valid;
 } MIPS_IFETCH_PAGE;
 
@@ -244,7 +245,9 @@ typedef struct {
     uint8 *ram_host_base;
     t_uint64 ram_phys_base;
     t_addr ram_size_bytes;
-    uint32 utlb_gen;
+    uint32 utlb_igen;
+    uint32 utlb_dgen;
+    uint16 cur_ctx;
     MIPS_IFETCH_PAGE ifetch_page;
     MIPS_UTLB_ENTRY utlb_ifetch[MIPS_UTLB_SIZE];
     MIPS_UTLB_ENTRY utlb_read[MIPS_UTLB_SIZE];
@@ -284,6 +287,9 @@ t_bool mips_vtop(MIPS_CPU *c, t_uint64 va, uint32 access, t_uint64 *pa,
                  uint32 *exc_code, t_bool *is_tlb_refill, t_bool *is_xtlb);
 void mips_tlb_reset(MIPS_CPU *c);
 void mips_utlb_invalidate(MIPS_CPU *c);
+void mips_utlb_invalidate_i(MIPS_CPU *c);
+void mips_utlb_invalidate_d(MIPS_CPU *c);
+void mips_utlb_evict_phys_write(MIPS_CPU *c, t_uint64 ppage);
 void mips_tlbr(MIPS_CPU *c);
 void mips_tlbwi(MIPS_CPU *c);
 void mips_tlbwr(MIPS_CPU *c);
