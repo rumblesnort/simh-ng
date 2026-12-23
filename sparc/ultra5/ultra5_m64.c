@@ -82,12 +82,17 @@ static struct {
     t_bool  geom_dirty;
     t_bool  window_en;
     t_bool  vid_open;
+    t_bool  screen_cons;
+    t_bool  kbd_shift;
+    t_bool  kbd_ctrl;
 } m64;
 
 static t_stat m64_svc(UNIT *uptr);
 static t_stat m64_reset(DEVICE *dptr);
 static t_stat m64_set_display(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat m64_show_display(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+static t_stat m64_set_console(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat m64_show_console(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat m64_set_snapshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
 static const char *m64_description(DEVICE *dptr)
@@ -99,9 +104,19 @@ static const char *m64_description(DEVICE *dptr)
 static MTAB m64_mod[] = {
     { MTAB_XTD | MTAB_VDV, 1, "DISPLAY", "WINDOW", &m64_set_display, &m64_show_display, NULL, "Enable SDL2 display window" },
     { MTAB_XTD | MTAB_VDV, 0, NULL,      "HEADLESS", &m64_set_display, NULL, NULL, "Disable display window (headless)" },
+    { MTAB_XTD | MTAB_VDV, 1, "CONSOLE", "SCREENCONS", &m64_set_console, &m64_show_console, NULL, "Set OpenBoot output-device=screen" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL,      "SERIALCONS", &m64_set_console, NULL, NULL, "Set OpenBoot output-device=ttya" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, NULL, "SNAPSHOT", &m64_set_snapshot, NULL, NULL, "Write PPM framebuffer snapshot" },
     { 0 }
 };
+
+t_bool ultra5_m64_screen_console(void)
+{
+    const char *env = getenv("SPARC_CONSOLE");
+    if (env && (strcmp(env, "screen") == 0 || strcmp(env, "SCREEN") == 0))
+        return TRUE;
+    return m64.screen_cons;
+}
 
 UNIT m64_unit = { UDATA(&m64_svc, 0, 0), M64_REFRESH_TICKS };
 DEVICE m64_dev = {
@@ -456,6 +471,69 @@ void ultra5_m64_write(uint32 off, uint32 size, t_uint64 val)
     }
 }
 
+#ifdef USE_SIM_VIDEO
+static uint8 m64_key_to_ascii(uint32 key, t_bool shift, t_bool ctrl)
+{
+    static const char digits_s[10] = ")!@#$%^&*(";
+    if (key >= SIM_KEY_A && key <= SIM_KEY_Z) {
+        uint8 base = (uint8)(key - SIM_KEY_A);
+        if (ctrl) return (uint8)(1u + base);
+        return (uint8)((shift ? 'A' : 'a') + base);
+    }
+    if (key >= SIM_KEY_0 && key <= SIM_KEY_9) {
+        uint32 d = key - SIM_KEY_0;
+        return (uint8)(shift ? digits_s[d] : ('0' + d));
+    }
+    switch (key) {
+    case SIM_KEY_SPACE:         return ' ';
+    case SIM_KEY_ENTER:
+    case SIM_KEY_KP_ENTER:      return '\r';
+    case SIM_KEY_BACKSPACE:     return '\b';
+    case SIM_KEY_TAB:           return '\t';
+    case SIM_KEY_ESC:           return 0x1Bu;
+    case SIM_KEY_BACKQUOTE:     return shift ? '~' : '`';
+    case SIM_KEY_MINUS:         return shift ? '_' : '-';
+    case SIM_KEY_EQUALS:        return shift ? '+' : '=';
+    case SIM_KEY_LEFT_BRACKET:  return shift ? '{' : '[';
+    case SIM_KEY_RIGHT_BRACKET: return shift ? '}' : ']';
+    case SIM_KEY_SEMICOLON:     return shift ? ':' : ';';
+    case SIM_KEY_SINGLE_QUOTE:  return shift ? '"' : '\'';
+    case SIM_KEY_BACKSLASH:
+    case SIM_KEY_LEFT_BACKSLASH:return shift ? '|' : '\\';
+    case SIM_KEY_COMMA:         return shift ? '<' : ',';
+    case SIM_KEY_PERIOD:        return shift ? '>' : '.';
+    case SIM_KEY_SLASH:         return shift ? '?' : '/';
+    default:                    return 0u;
+    }
+}
+
+static void m64_poll_input(void)
+{
+    SIM_KEY_EVENT kev;
+    SIM_MOUSE_EVENT mev;
+    while (vid_poll_kb(&kev) == SCPE_OK) {
+        t_bool down = (kev.state == SIM_KEYPRESS_DOWN || kev.state == SIM_KEYPRESS_REPEAT);
+        if (kev.key == SIM_KEY_SHIFT_L || kev.key == SIM_KEY_SHIFT_R) {
+            m64.kbd_shift = down;
+            continue;
+        }
+        if (kev.key == SIM_KEY_CTRL_L || kev.key == SIM_KEY_CTRL_R) {
+            m64.kbd_ctrl = down;
+            continue;
+        }
+        if (down) {
+            uint8 ch = m64_key_to_ascii(kev.key, m64.kbd_shift, m64.kbd_ctrl);
+            if (ch != 0u)
+                ultra5_se_inject_rx(ch);
+        }
+    }
+    /* Drain SDL2 mouse queue cleanly until Sun Type 5/Mouse Systems su protocol is wired. */
+    while (vid_poll_mouse(&mev) == SCPE_OK) {
+        (void)mev;
+    }
+}
+#endif
+
 static t_stat m64_svc(UNIT *uptr)
 {
 #ifdef USE_SIM_VIDEO
@@ -467,6 +545,8 @@ static t_stat m64_svc(UNIT *uptr)
         m64.geom_dirty = FALSE;
         m64.dirty = TRUE;
     }
+    if (m64.vid_open)
+        m64_poll_input();
     if (m64.vid_open && m64.dirty && m64.vram && m64.fb_rgb) {
         uint32 y, x;
         uint32 stride = (m64.pitch >= m64.width) ? m64.pitch : m64.width;
@@ -555,6 +635,20 @@ static t_stat m64_show_display(FILE *st, UNIT *uptr, int32 val, CONST void *desc
     (void)uptr; (void)val; (void)desc;
     fprintf(st, "%s (%s)", m64.window_en ? "WINDOW" : "HEADLESS",
             m64.vid_open ? "open" : "closed");
+    return SCPE_OK;
+}
+
+static t_stat m64_set_console(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr; (void)cptr; (void)desc;
+    m64.screen_cons = (val != 0);
+    return SCPE_OK;
+}
+
+static t_stat m64_show_console(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr; (void)val; (void)desc;
+    fprintf(st, "%s", ultra5_m64_screen_console() ? "SCREENCONS (output-device=screen)" : "SERIALCONS (output-device=ttya)");
     return SCPE_OK;
 }
 

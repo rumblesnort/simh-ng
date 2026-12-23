@@ -703,6 +703,11 @@ static uint8 se_pop_rx(void)
     return c;
 }
 
+void ultra5_se_inject_rx(uint8 c)
+{
+    se_push_rx(c);
+}
+
 static t_stat se_svc(UNIT *uptr)
 {
     int32 c = sim_poll_kbd();

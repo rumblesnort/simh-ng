@@ -745,8 +745,10 @@ static void of_build_tree(void)
 
     opts_n = of_add_node(root, "options", "/options");
     of_set_str(opts_n, "name", "options");
+    /* Keep input-device on ttya until full Sun Type 5 kbd/mouse su protocol is wired;
+       SDL2 window keystrokes are forwarded to ttya RX via ultra5_se_inject_rx(). */
     of_set_str(opts_n, "input-device", "ttya");
-    of_set_str(opts_n, "output-device", "ttya");
+    of_set_str(opts_n, "output-device", ultra5_m64_screen_console() ? "screen" : "ttya");
     of_set_str(opts_n, "boot-device", "disk net");
     of_set_str(opts_n, "ttya-ignore-cd", "true");
     of_set_str(opts_n, "ttyb-ignore-cd", "true");
