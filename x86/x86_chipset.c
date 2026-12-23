@@ -12,6 +12,9 @@
  */
 
 #include "x86_defs.h"
+#if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
+#include "sim_video.h"
+#endif
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -179,6 +182,19 @@ uint8 x86_pic_ack_irq (X86_CPU_CTX *ctx)
 done_ack:
     x86_io_lock_release ();
     return out_vec;
+}
+
+void x86_pic_get_debug (uint8 *imr0, uint8 *irr0, uint8 *isr0,
+                        uint8 *imr1, uint8 *irr1, uint8 *isr1)
+{
+    x86_io_lock_acquire ();
+    if (imr0) *imr0 = pic[0].imr;
+    if (irr0) *irr0 = pic[0].irr;
+    if (isr0) *isr0 = pic[0].isr;
+    if (imr1) *imr1 = pic[1].imr;
+    if (irr1) *irr1 = pic[1].irr;
+    if (isr1) *isr1 = pic[1].isr;
+    x86_io_lock_release ();
 }
 
 static uint8 pic_rd (int idx, uint16 off)
@@ -1816,17 +1832,33 @@ static MTAB vga_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, "TEXT", NULL, NULL, &x86_vga_show_text, NULL, "Display 80x25 VGA text buffer" },
     { MTAB_XTD | MTAB_VDV, 0, "MODE", NULL, NULL, &x86_vga_show_mode, NULL, "Display active VGA/SVGA resolution & mode" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, "TYPE", "TYPE", &x86_vga_set_type, NULL, NULL, "Inject ASCII keystrokes into i8042" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, "MOUSE", "MOUSE", &x86_vga_set_mouse, NULL, NULL, "Inject PS/2 mouse packet (dx,dy,btn)" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, "SCREENSHOT", "SCREENSHOT", &x86_vga_set_screenshot, NULL, NULL, "Dump rendered VGA/SVGA frame to PPM" },
     { MTAB_XTD | MTAB_VDV, 1, NULL, "WINDOW", &x86_vga_set_window, NULL, NULL, "Open SDL2 VGA/SVGA display window" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOWINDOW", &x86_vga_set_window, NULL, NULL, "Close SDL2 VGA/SVGA display window" },
     { 0 }
 };
 
+#if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
+static DEBTAB vga_deb[] = {
+    { "KEY",    SIM_VID_DBG_KEY,    "SDL2 keyboard events" },
+    { "MOUSE",  SIM_VID_DBG_MOUSE,  "SDL2 mouse events" },
+    { "CURSOR", SIM_VID_DBG_CURSOR, "SDL2 cursor events" },
+    { "VIDEO",  SIM_VID_DBG_VIDEO,  "SDL2 video window events" },
+    { NULL, 0 }
+};
+#endif
+
 static UNIT vga_unit = { UDATA (NULL, 0, 0) };
 DEVICE vga_dev = {
     "VGA", &vga_unit, NULL, vga_mod,
     1, 16, 20, 1, 16, 8,
-    NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+#if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
+    DEV_DEBUG, 0, vga_deb
+#else
+    0
+#endif
 };
 
 /* =========================================================================

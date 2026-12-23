@@ -287,6 +287,8 @@ extern void   x86_io_wr32 (uint16 port, uint32 val);
 extern void   x86_pic_set_irq (uint32 irq, t_bool level);
 extern t_bool x86_pic_has_irq (X86_CPU_CTX *ctx);
 extern uint8  x86_pic_ack_irq (X86_CPU_CTX *ctx);
+extern void   x86_pic_get_debug (uint8 *imr0, uint8 *irr0, uint8 *isr0,
+                                 uint8 *imr1, uint8 *irr1, uint8 *isr1);
 
 extern t_stat x86_load_bios_file (const char *path);
 extern void   x86_mp_build_tables (void);
@@ -349,6 +351,7 @@ extern t_stat x86_vga_poll (void);
 extern t_stat x86_vga_show_text (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 extern t_stat x86_vga_show_mode (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 extern t_stat x86_vga_set_type (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+extern t_stat x86_vga_set_mouse (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 extern t_stat x86_vga_set_window (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 extern t_stat x86_vga_set_screenshot (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 extern uint32 x86_vga_get_lfb_base (void);

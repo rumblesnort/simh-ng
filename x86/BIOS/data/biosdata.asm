@@ -184,4 +184,13 @@ video_attr:
 bios_temp:
 	dw 0, 0			; temporary data buffer
 
+ps2_cb_off:
+	dw 0			; INT 15h AX=C207h PS/2 mouse callback offset
+ps2_cb_seg:
+	dw 0			; INT 15h AX=C207h PS/2 mouse callback segment
+ps2_pkt_idx:
+	db 0			; PS/2 3-byte packet accumulator index (0..2)
+ps2_pkt:
+	db 0, 0, 0		; PS/2 3-byte packet buffer (status, dx, dy)
+
 bios_data_end:

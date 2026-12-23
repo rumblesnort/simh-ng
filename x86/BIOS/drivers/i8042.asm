@@ -3,7 +3,7 @@ i8042_init:
 	mov al, 0x60    ; i8042: write next byte to Command Byte
 	out 0x64, al
 	call i8042_wait
-	mov al, 0x41    ; Bit 6: select scancode set 1, bit 0: enable IRQ1
+	mov al, 0x45    ; Bit 6: scancode set 1 xlat, bit 2: SYS, bit 0: enable IRQ1
 	out 0x60, al
 	ret
 

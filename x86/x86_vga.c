@@ -1886,6 +1886,12 @@ static uint8 vga_sim_key_to_xt (uint32 k, t_bool *is_ext)
     case SIM_KEY_PAGE_DOWN:  *is_ext = TRUE; return 0x51u;
     case SIM_KEY_INSERT:     *is_ext = TRUE; return 0x52u;
     case SIM_KEY_DELETE:     *is_ext = TRUE; return 0x53u;
+    case SIM_KEY_CAPS_LOCK:  return 0x3Au;
+    case SIM_KEY_NUM_LOCK:   return 0x45u;
+    case SIM_KEY_SCRL_LOCK:  return 0x46u;
+    case SIM_KEY_KP_ENTER:   *is_ext = TRUE; return 0x1Cu;
+    case SIM_KEY_WIN_L:      *is_ext = TRUE; return 0x5Bu;
+    case SIM_KEY_WIN_R:      *is_ext = TRUE; return 0x5Cu;
     default:                 return 0;
     }
 }
@@ -1901,7 +1907,10 @@ t_stat x86_vga_open_window (DEVICE *dptr)
         vid_close ();
         vga_vid_open = FALSE;
     }
-    t_stat r = vid_open (dptr, "SIMH-NG Dual Pentium Pro 200 SVGA", w, h, SIM_VID_RESIZABLE);
+    /* SIM_VID_INPUTCAPTURED is required by sim_video.c so vid_cursor_visible is set
+     * and left-click captures relative mouse motion for PS/2 mouse reporting. */
+    t_stat r = vid_open (dptr, "SIMH-NG Dual Pentium Pro 200 SVGA", w, h,
+                         SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED);
     if (r == SCPE_OK) {
         vga_vid_open = TRUE;
         vga_win_w = w;
@@ -1920,6 +1929,9 @@ static void vga_poll_sdl_input (void)
         t_bool ext = FALSE;
         uint8 sc = vga_sim_key_to_xt (kev.key, &ext);
         if (sc) {
+            sim_debug (SIM_VID_DBG_KEY, &vga_dev, "SDL key=%u state=%d -> xt=%s%02X\n",
+                       kev.key, (int)kev.state, ext ? "E0 " : "",
+                       (kev.state == SIM_KEYPRESS_UP) ? (sc | 0x80u) : sc);
             if (ext) kbd_pace_push (0xE0u);
             if (kev.state == SIM_KEYPRESS_UP)
                 sc |= 0x80u;
@@ -1932,13 +1944,20 @@ static void vga_poll_sdl_input (void)
                              (mev.b3_state ? 2u : 0u) |
                              (mev.b2_state ? 4u : 0u));
         kbd.mouse_buttons = btns;
-        if (!kbd.mouse_enabled)
+        uint8 imr1 = 0xFFu;
+        x86_pic_get_debug (NULL, NULL, NULL, &imr1, NULL, NULL);
+        if (!kbd.mouse_enabled || (kbd.cmd_byte & 0x20u) || !(kbd.cmd_byte & 0x02u) || (imr1 & 0x10u)) {
+            sim_debug (SIM_VID_DBG_MOUSE, &vga_dev, "SDL mouse dropped (en=%d cmd=%02X imr1=%02X) rel=(%d,%d) btn=%u\n",
+                       (int)kbd.mouse_enabled, kbd.cmd_byte, imr1, mev.x_rel, mev.y_rel, btns);
             continue;
+        }
         int32 dx = mev.x_rel;
         int32 dy = -mev.y_rel;      /* PS/2 +Y is upward, SDL +Y is downward */
         if (dx > 127) dx = 127; else if (dx < -127) dx = -127;
         if (dy > 127) dy = 127; else if (dy < -127) dy = -127;
         uint8 hdr = (uint8)(0x08u | btns | ((dx < 0) ? 0x10u : 0u) | ((dy < 0) ? 0x20u : 0u));
+        sim_debug (SIM_VID_DBG_MOUSE, &vga_dev, "SDL mouse pkt=%02X %02X %02X (dx=%d dy=%d btn=%u)\n",
+                   hdr, dx & 0xFF, dy & 0xFF, dx, dy, btns);
         kbd_q_push (hdr, TRUE);
         kbd_q_push ((uint8)(dx & 0xFF), TRUE);
         kbd_q_push ((uint8)(dy & 0xFF), TRUE);
@@ -1964,7 +1983,8 @@ void x86_vga_refresh (void)
     if (w != vga_win_w || h != vga_win_h) {
         vid_close ();
         vga_vid_open = FALSE;
-        if (vid_open (&vga_dev, "SIMH-NG Dual Pentium Pro 200 SVGA", w, h, SIM_VID_RESIZABLE) != SCPE_OK)
+        if (vid_open (&vga_dev, "SIMH-NG Dual Pentium Pro 200 SVGA", w, h,
+                      SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED) != SCPE_OK)
             return;
         vga_vid_open = TRUE;
         vga_win_w = w;
@@ -2020,6 +2040,29 @@ t_stat x86_vga_poll (void)
     return SCPE_OK;
 }
 
+/* SET VGA MOUSE=<dx>:<dy>:<btn>: inject one 3-byte PS/2 mouse packet */
+t_stat x86_vga_set_mouse (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr;
+    (void)val;
+    (void)desc;
+    if (!cptr || !*cptr)
+        return SCPE_ARG;
+    int dx = 0, dy = 0, btn = 0;
+    if (sscanf (cptr, "%d:%d:%d", &dx, &dy, &btn) < 2 &&
+        sscanf (cptr, "%d,%d,%d", &dx, &dy, &btn) < 2)
+        return SCPE_ARG;
+    if (dx > 127) dx = 127; else if (dx < -127) dx = -127;
+    if (dy > 127) dy = 127; else if (dy < -127) dy = -127;
+    uint8 btns = (uint8)(btn & 7);
+    kbd.mouse_buttons = btns;
+    uint8 hdr = (uint8)(0x08u | btns | ((dx < 0) ? 0x10u : 0u) | ((dy < 0) ? 0x20u : 0u));
+    kbd_q_push (hdr, TRUE);
+    kbd_q_push ((uint8)(dx & 0xFF), TRUE);
+    kbd_q_push ((uint8)(dy & 0xFF), TRUE);
+    return SCPE_OK;
+}
+
 /* SHOW VGA TEXT: render current 80x25 VGA text buffer (0xB8000) to stream */
 t_stat x86_vga_show_text (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
@@ -2063,11 +2106,17 @@ t_stat x86_vga_show_mode (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
             if ((fb[i] & 0x00FFFFFFu) != 0)
                 nonblack++;
     }
-    fprintf (st, "VGA Mode: %s | %ux%u | %u bpp | stride=%u | VBE=%s | LFB=%08X | bank=%u | a000_wr=%u | s3_ge=%u | s3(%02X/%02X/%02X/%02X/%02X/%04X) | nonblack=%u/%u\n",
+    uint8 imr0 = 0, irr0 = 0, isr0 = 0, imr1 = 0, irr1 = 0, isr1 = 0;
+    x86_pic_get_debug (&imr0, &irr0, &isr0, &imr1, &irr1, &isr1);
+    fprintf (st, "VGA Mode: %s | %ux%u | %u bpp | stride=%u | VBE=%s | LFB=%08X | bank=%u | a000_wr=%u | s3_ge=%u | s3(%02X/%02X/%02X/%02X/%02X/%04X) | kbd(cmd=%02X q=%u/%u pace=%u/%u mouse=%d) | pic(%02X/%02X/%02X %02X/%02X/%02X) | nonblack=%u/%u\n",
              mdesc, w, h, bpp, stride, vga.vbe_enabled ? "ON" : "OFF",
              x86_vga_get_lfb_base (), vga.svga_bank, vga.a000_wr_cnt, vga.s3_ge_ops,
              vga.crtc[0x31], vga.crtc[0x50], vga.crtc[0x53], vga.crtc[0x58],
-             vga.crtc[0x67], vga.s3_advfunc, nonblack, rw * rh);
+             vga.crtc[0x67], vga.s3_advfunc,
+             kbd.cmd_byte, kbd.q_head, kbd.q_tail, kbd.pace_head, kbd.pace_tail,
+             (int)kbd.mouse_enabled,
+             imr0, irr0, isr0, imr1, irr1, isr1,
+             nonblack, rw * rh);
     return SCPE_OK;
 }
 

@@ -37,16 +37,74 @@ int15_ps2_mouse:
 	cmp al, 0x04			; Read device type (ID = 0x00 standard PS/2)
 	je .c2_id
 	cmp al, 0x05			; Initialize pointing device interface
-	je .c2_ok
+	je .c2_init
 	cmp al, 0x06			; Extended commands (BH=0 status, BH=1/2 scaling)
 	je .c2_ext
 	cmp al, 0x07			; Set pointing device handler address (ES:BX)
-	je .c2_ok
+	je .c2_set_handler
 	mov ah, 0x01			; Invalid function
 	jmp iret_carry_on
 
+.c2_init:
+	push ax
+	push ds
+	mov ax, 0x40
+	mov ds, ax
+	mov byte [ps2_pkt_idx], 0
+	pop ds
+	pop ax
+	jmp .c2_ok
+
+.c2_set_handler:
+	push ax
+	push ds
+	mov ax, 0x40
+	mov ds, ax
+	mov word [ps2_cb_off], bx
+	mov word [ps2_cb_seg], es
+	mov byte [ps2_pkt_idx], 0
+	pop ds
+	pop ax
+	jmp .c2_ok
+
 .c2_enable:
 	push ax
+	push ds
+	mov ax, 0x40
+	mov ds, ax
+	mov byte [ps2_pkt_idx], 0
+	pop ds
+	mov al, 0x20			; i8042: read command byte
+	out 0x64, al
+	in al, 0x60
+	or bh, bh
+	jz .c2_cmd_dis
+	or al, 0x02			; Enable IRQ12 (PS/2 aux interrupt)
+	and al, 0xDF			; Clear AUX clock disable
+	jmp .c2_cmd_wr
+.c2_cmd_dis:
+	and al, 0xFD			; Disable IRQ12
+	or al, 0x20			; Set AUX clock disable
+.c2_cmd_wr:
+	push ax
+	mov al, 0x60			; i8042: write command byte
+	out 0x64, al
+	pop ax
+	out 0x60, al
+	or bh, bh
+	jz .c2_pic_dis
+	in al, 0x21			; Unmask master PIC cascade IRQ 2
+	and al, 0xFB
+	out 0x21, al
+	in al, 0xA1			; Unmask slave PIC IRQ 12 (PS/2 mouse)
+	and al, 0xEF
+	out 0xA1, al
+	jmp .c2_pic_done
+.c2_pic_dis:
+	in al, 0xA1			; Mask slave PIC IRQ 12
+	or al, 0x10
+	out 0xA1, al
+.c2_pic_done:
 	mov al, 0xA8			; i8042: enable AUX interface
 	out 0x64, al
 	mov al, 0xD4			; i8042: write next byte to AUX
@@ -63,6 +121,11 @@ int15_ps2_mouse:
 
 .c2_reset:
 	push ax
+	push ds
+	mov ax, 0x40
+	mov ds, ax
+	mov byte [ps2_pkt_idx], 0
+	pop ds
 	mov al, 0xA8			; i8042: enable AUX interface
 	out 0x64, al
 	mov al, 0xD4
@@ -92,6 +155,77 @@ int15_ps2_mouse:
 	xor ah, ah
 	clc
 	jmp iret_carry
+
+; Hardware IRQ 12 (INT 74h): IBM PS/2 Auxiliary Pointing Device Interrupt
+; Reads 1 byte from i8042 port 0x60, accumulates 3-byte packet, and invokes
+; the INT 15h AX=C207h far callback (if registered) with (Status, X, Y, 0).
+int74_mouse:
+	push ax
+	push bx
+	push cx
+	push dx
+	push si
+	push di
+	push bp
+	push ds
+	push es
+
+	mov ax, 0x40
+	mov ds, ax
+
+	in al, 0x64
+	and al, 0x21			; OBF (0x01) | AUXB (0x20)
+	cmp al, 0x21
+	jne .int74_eoi
+
+	in al, 0x60			; Drain AUX byte from i8042
+	xor bx, bx
+	mov bl, [ps2_pkt_idx]
+	cmp bl, 3
+	jb .int74_store
+	xor bl, bl
+.int74_store:
+	mov [ps2_pkt + bx], al
+	inc bl
+	cmp bl, 3
+	jb .int74_save_idx
+	mov byte [ps2_pkt_idx], 0
+
+	mov ax, [ps2_cb_off]
+	or ax, [ps2_cb_seg]
+	jz .int74_eoi
+
+	xor ah, ah
+	mov al, [ps2_pkt + 0]		; Status byte
+	push ax
+	mov al, [ps2_pkt + 1]		; X movement
+	push ax
+	mov al, [ps2_pkt + 2]		; Y movement
+	push ax
+	xor ax, ax			; Z / reserved (0)
+	push ax
+	call far [ps2_cb_off]
+	add sp, 8
+	jmp .int74_eoi
+
+.int74_save_idx:
+	mov [ps2_pkt_idx], bl
+
+.int74_eoi:
+	mov al, 0x20
+	out 0xA0, al
+	out 0x20, al
+
+	pop es
+	pop ds
+	pop bp
+	pop di
+	pop si
+	pop dx
+	pop cx
+	pop bx
+	pop ax
+	iret
 
 int15_a20:
 	cmp al, 0

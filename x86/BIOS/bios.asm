@@ -165,7 +165,7 @@ erase_ints2:
 	mov word [0x71 * 4], empty_slave_hw_int
 	mov word [0x72 * 4], empty_slave_hw_int
 	mov word [0x73 * 4], empty_slave_hw_int
-	mov word [0x74 * 4], empty_slave_hw_int
+	mov word [0x74 * 4], int74_mouse
 	mov word [0x75 * 4], empty_slave_hw_int
 	mov word [0x76 * 4], empty_slave_hw_int
 	mov word [0x77 * 4], empty_slave_hw_int
