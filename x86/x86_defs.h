@@ -283,6 +283,11 @@ extern void   x86_jit_mem_wr32 (uint32 lin, uint32 val);
 
 extern void   x86_ne2000_register (void);
 extern void   x86_ne2000_poll (void);
+extern void   x86_sb16_register (void);
+extern void   x86_sb16_poll (void);
+extern t_bool x86_dma_ch_enabled (int ch);
+extern uint32 x86_dma_read_ch (int ch, uint8 *buf, uint32 max_bytes, t_bool *hit_tc);
+extern uint32 x86_dma_write_ch (int ch, const uint8 *buf, uint32 len);
 #include "x86_jit.h"
 extern void   x86_vga_kbd_register (void);
 extern void   x86_kbd_enqueue (uint8 scancode, t_bool aux);
@@ -304,5 +309,6 @@ extern DEVICE fd_dev;
 extern DEVICE ne_dev;
 extern DEVICE tti_dev;
 extern DEVICE vga_dev;
+extern DEVICE sb16_dev;
 
 #endif /* X86_DEFS_H_ */

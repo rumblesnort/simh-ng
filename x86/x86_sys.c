@@ -19,6 +19,7 @@ DEVICE *sim_devices[] = {
     &ne_dev,
     &tti_dev,
     &vga_dev,
+    &sb16_dev,
     NULL
 };
 

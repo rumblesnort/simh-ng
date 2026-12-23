@@ -747,7 +747,8 @@ static void s3_pix_trans_wr (uint32 val, uint32 size)
     if (bus == 0u && xbytes > 1u) xbytes = 1u;
     else if (bus == 1u && xbytes > 2u) xbytes = 2u;
 
-    t_bool mono = ((vga.s3_pix_cntl & 0x00C0u) == 0x0080u) || ((vga.s3_xfer_cmd & 0x0002u) != 0);
+    /* [S3-TRIO64VP] §19.10: PIX_CNTL[7:6] = 10b selects CPU-data monochrome mix */
+    t_bool mono = ((vga.s3_pix_cntl & 0x00C0u) == 0x0080u);
     if (mono) {
         t_bool bswap = (vga.s3_xfer_cmd & 0x1000u) != 0;
         uint8 bytes[4];
@@ -894,7 +895,8 @@ static void s3_exec_cmd (uint16 cmd)
     }
 
     if (type == 6u) { /* Screen-to-Screen BitBlt */
-        t_bool vram_mono = ((vga.s3_pix_cntl & 0x00C0u) == 0x00C0u) || ((cmd & 0x0002u) != 0);
+        /* [S3-TRIO64VP] §19.10: PIX_CNTL[7:6] = 11b selects VRAM-data monochrome mix */
+        t_bool vram_mono = ((vga.s3_pix_cntl & 0x00C0u) == 0x00C0u);
         for (uint32 r = 0; r < h; r++) {
             int32 sy = vga.s3_cur_y + (int32)r * dy;
             int32 ty = vga.s3_dest_y + (int32)r * dy;
@@ -917,7 +919,7 @@ static void s3_exec_cmd (uint16 cmd)
     if (type == 7u) { /* Pattern Fill (8x8 VRAM pattern tile at CUR_X, CUR_Y -> DESTX, DESTY) */
         int32 pat_x0 = vga.s3_cur_x & ~7;
         int32 pat_y0 = vga.s3_cur_y & ~7;
-        t_bool vram_mono = ((vga.s3_pix_cntl & 0x00C0u) == 0x00C0u) || ((cmd & 0x0002u) != 0);
+        t_bool vram_mono = ((vga.s3_pix_cntl & 0x00C0u) == 0x00C0u);
         for (uint32 r = 0; r < h; r++) {
             int32 ty = vga.s3_dest_y + (int32)r * dy;
             int32 py = pat_y0 + (ty & 7);

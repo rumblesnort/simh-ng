@@ -1064,75 +1064,224 @@ DEVICE ide_dev = {
 };
 
 /* =========================================================================
- * Intel 8237A ISA DMA1 Controller (0x00-0x0F, page 0x81-0x83/0x87)
- * Used by the 82077AA Floppy Disk Controller (DMA Channel 2, page 0x81).
- * Reference: Intel 8237A High Performance Programmable DMA Controller &
- * IBM PC/AT Technical Reference.
+ * Dual Cascaded Intel 8237A ISA DMA Controllers [8237A]
+ *   DMA1 (8-bit,  Ch 0-3): ports 0x00-0x0F, pages 0x87, 0x83, 0x81, 0x82
+ *   DMA2 (16-bit, Ch 4-7): ports 0xC0-0xDF, pages 0x8F, 0x8B, 0x89, 0x8A
+ * Used by 82077AA FDC (Ch 2) and Sound Blaster 16 (Ch 1 8-bit, Ch 5 16-bit).
  * ========================================================================= */
-static struct {
+typedef struct {
     uint16 addr[4];
+    uint16 base_addr[4];
     uint16 count[4];
+    uint16 base_count[4];
     uint8  page[4];
     uint8  mode[4];
     uint8  mask;
+    uint8  tc_status;
     t_bool flipflop;
-} dma1;
+} X86_DMA_CTRL;
+
+static X86_DMA_CTRL dma1;
+static X86_DMA_CTRL dma2;
+
+static void dma_ctrl_reset (X86_DMA_CTRL *d)
+{
+    memset (d, 0, sizeof (*d));
+    d->mask = 0x0Fu;
+}
 
 static void dma1_reset (void)
 {
-    memset (&dma1, 0, sizeof (dma1));
-    dma1.mask = 0x0Fu;
+    dma_ctrl_reset (&dma1);
+    dma_ctrl_reset (&dma2);
 }
 
-static uint8 dma1_rd (uint16 port)
+static uint8 dma_ctrl_rd (X86_DMA_CTRL *d, uint8 reg)
 {
-    if (port < 0x08u) {
-        int ch = port >> 1;
-        uint16 v = (port & 1u) ? dma1.count[ch] : dma1.addr[ch];
-        uint8 res = dma1.flipflop ? (uint8)(v >> 8) : (uint8)(v & 0xFFu);
-        dma1.flipflop = !dma1.flipflop;
+    if (reg < 0x08u) {
+        int ch = reg >> 1;
+        uint16 v = (reg & 1u) ? d->count[ch] : d->addr[ch];
+        uint8 res = d->flipflop ? (uint8)(v >> 8) : (uint8)(v & 0xFFu);
+        d->flipflop = !d->flipflop;
         return res;
     }
-    if (port == 0x08u)
-        return 0x00u;
+    if (reg == 0x08u) {
+        uint8 st = d->tc_status;
+        d->tc_status = 0;
+        return st;
+    }
     return 0xFFu;
 }
 
-static void dma1_wr (uint16 port, uint8 val)
+static void dma_ctrl_wr (X86_DMA_CTRL *d, uint8 reg, uint8 val)
 {
-    if (port < 0x08u) {
-        int ch = port >> 1;
-        uint16 *dst = (port & 1u) ? &dma1.count[ch] : &dma1.addr[ch];
-        if (!dma1.flipflop)
-            *dst = (uint16)((*dst & 0xFF00u) | val);
-        else
-            *dst = (uint16)((*dst & 0x00FFu) | ((uint16)val << 8));
-        dma1.flipflop = !dma1.flipflop;
+    if (reg < 0x08u) {
+        int ch = reg >> 1;
+        uint16 *cur  = (reg & 1u) ? &d->count[ch]      : &d->addr[ch];
+        uint16 *base = (reg & 1u) ? &d->base_count[ch] : &d->base_addr[ch];
+        if (!d->flipflop) {
+            *cur  = (uint16)((*cur  & 0xFF00u) | val);
+            *base = *cur;
+        } else {
+            *cur  = (uint16)((*cur  & 0x00FFu) | ((uint16)val << 8));
+            *base = *cur;
+        }
+        d->flipflop = !d->flipflop;
         return;
     }
-    switch (port) {
+    switch (reg) {
     case 0x0Au:
-        if (val & 0x04u) dma1.mask |= (uint8)(1u << (val & 3u));
-        else             dma1.mask &= (uint8)~(1u << (val & 3u));
+        if (val & 0x04u) d->mask |= (uint8)(1u << (val & 3u));
+        else             d->mask &= (uint8)~(1u << (val & 3u));
         break;
     case 0x0Bu:
-        dma1.mode[val & 3u] = val;
+        d->mode[val & 3u] = val;
         break;
     case 0x0Cu:
-        dma1.flipflop = FALSE;
+        d->flipflop = FALSE;
         break;
     case 0x0Du:
-        dma1_reset ();
+        dma_ctrl_reset (d);
         break;
     case 0x0Eu:
-        dma1.mask = 0;
+        d->mask = 0;
         break;
     case 0x0Fu:
-        dma1.mask = val & 0x0Fu;
+        d->mask = val & 0x0Fu;
         break;
     default:
         break;
     }
+}
+
+static uint8 dma1_rd (uint16 port) { return dma_ctrl_rd (&dma1, (uint8)(port & 0x0Fu)); }
+static void  dma1_wr (uint16 port, uint8 val) { dma_ctrl_wr (&dma1, (uint8)(port & 0x0Fu), val); }
+static uint8 dma2_rd (uint16 port) { return dma_ctrl_rd (&dma2, (uint8)((port - 0xC0u) >> 1)); }
+static void  dma2_wr (uint16 port, uint8 val) { dma_ctrl_wr (&dma2, (uint8)((port - 0xC0u) >> 1), val); }
+
+t_bool x86_dma_ch_enabled (int ch)
+{
+    if (ch >= 0 && ch < 4)
+        return (dma1.mask & (1u << ch)) == 0;
+    if (ch >= 4 && ch < 8)
+        return (dma2.mask & (1u << (ch - 4))) == 0;
+    return FALSE;
+}
+
+uint32 x86_dma_read_ch (int ch, uint8 *buf, uint32 max_bytes, t_bool *hit_tc)
+{
+    if (hit_tc)
+        *hit_tc = FALSE;
+    if (ch >= 0 && ch < 4) {
+        if (dma1.mask & (1u << ch))
+            return 0;
+        int32 step = (dma1.mode[ch] & 0x20u) ? -1 : 1;
+        uint32 base = (uint32)dma1.page[ch] << 16;
+        uint32 done = 0;
+        while (done < max_bytes) {
+            buf[done++] = x86_phys_rd8 (base | dma1.addr[ch]);
+            dma1.addr[ch] = (uint16)(dma1.addr[ch] + step);
+            if (dma1.count[ch] == 0) {
+                dma1.tc_status |= (uint8)(1u << ch);
+                if (hit_tc) *hit_tc = TRUE;
+                if (dma1.mode[ch] & 0x10u) {    /* Auto-init reload */
+                    dma1.addr[ch]  = dma1.base_addr[ch];
+                    dma1.count[ch] = dma1.base_count[ch];
+                } else {
+                    dma1.count[ch] = 0xFFFFu;
+                    break;
+                }
+            } else {
+                dma1.count[ch]--;
+            }
+        }
+        return done;
+    }
+    if (ch >= 4 && ch < 8) {
+        int lch = ch - 4;
+        if (dma2.mask & (1u << lch))
+            return 0;
+        int32 step = (dma2.mode[lch] & 0x20u) ? -1 : 1;
+        uint32 base = ((uint32)(dma2.page[lch] & 0xFEu)) << 16;
+        uint32 max_words = max_bytes >> 1;
+        uint32 done = 0;
+        while (done < max_words) {
+            uint32 paddr = base | ((uint32)dma2.addr[lch] << 1);
+            buf[done * 2u + 0u] = x86_phys_rd8 (paddr);
+            buf[done * 2u + 1u] = x86_phys_rd8 (paddr + 1u);
+            done++;
+            dma2.addr[lch] = (uint16)(dma2.addr[lch] + step);
+            if (dma2.count[lch] == 0) {
+                dma2.tc_status |= (uint8)(1u << lch);
+                if (hit_tc) *hit_tc = TRUE;
+                if (dma2.mode[lch] & 0x10u) {   /* Auto-init reload */
+                    dma2.addr[lch]  = dma2.base_addr[lch];
+                    dma2.count[lch] = dma2.base_count[lch];
+                } else {
+                    dma2.count[lch] = 0xFFFFu;
+                    break;
+                }
+            } else {
+                dma2.count[lch]--;
+            }
+        }
+        return done * 2u;
+    }
+    return 0;
+}
+
+uint32 x86_dma_write_ch (int ch, const uint8 *buf, uint32 len)
+{
+    if (ch >= 0 && ch < 4) {
+        int32 step = (dma1.mode[ch] & 0x20u) ? -1 : 1;
+        uint32 base = (uint32)dma1.page[ch] << 16;
+        uint32 done = 0;
+        while (done < len) {
+            x86_phys_wr8 (base | dma1.addr[ch], buf[done++]);
+            dma1.addr[ch] = (uint16)(dma1.addr[ch] + step);
+            if (dma1.count[ch] == 0) {
+                dma1.tc_status |= (uint8)(1u << ch);
+                if (dma1.mode[ch] & 0x10u) {
+                    dma1.addr[ch]  = dma1.base_addr[ch];
+                    dma1.count[ch] = dma1.base_count[ch];
+                } else {
+                    dma1.count[ch] = 0xFFFFu;
+                    break;
+                }
+            } else {
+                dma1.count[ch]--;
+            }
+        }
+        return done;
+    }
+    if (ch >= 4 && ch < 8) {
+        int lch = ch - 4;
+        int32 step = (dma2.mode[lch] & 0x20u) ? -1 : 1;
+        uint32 base = ((uint32)(dma2.page[lch] & 0xFEu)) << 16;
+        uint32 words = len >> 1;
+        uint32 done = 0;
+        while (done < words) {
+            uint32 paddr = base | ((uint32)dma2.addr[lch] << 1);
+            x86_phys_wr8 (paddr,      buf[done * 2u + 0u]);
+            x86_phys_wr8 (paddr + 1u, buf[done * 2u + 1u]);
+            done++;
+            dma2.addr[lch] = (uint16)(dma2.addr[lch] + step);
+            if (dma2.count[lch] == 0) {
+                dma2.tc_status |= (uint8)(1u << lch);
+                if (dma2.mode[lch] & 0x10u) {
+                    dma2.addr[lch]  = dma2.base_addr[lch];
+                    dma2.count[lch] = dma2.base_count[lch];
+                } else {
+                    dma2.count[lch] = 0xFFFFu;
+                    break;
+                }
+            } else {
+                dma2.count[lch]--;
+            }
+        }
+        return done * 2u;
+    }
+    return 0;
 }
 
 static void dma1_xfer (int ch, uint8 *buf, uint32 len, t_bool to_mem)
@@ -1945,10 +2094,16 @@ uint8 x86_io_rd8 (uint16 port)
     }
     if (port <= 0x0Fu)
         return dma1_rd (port);
+    if (port >= 0xC0u && port <= 0xDFu)
+        return dma2_rd (port);
     if (port == 0x81u) return dma1.page[2];
     if (port == 0x82u) return dma1.page[3];
     if (port == 0x83u) return dma1.page[1];
     if (port == 0x87u) return dma1.page[0];
+    if (port == 0x89u) return dma2.page[2];
+    if (port == 0x8Au) return dma2.page[3];
+    if (port == 0x8Bu) return dma2.page[1];
+    if (port == 0x8Fu) return dma2.page[0];
     if (port == 0x20 || port == 0x21)
         return pic_rd (0, port - 0x20);
     if (port == 0xA0 || port == 0xA1)
@@ -2142,10 +2297,18 @@ void x86_io_wr8 (uint16 port, uint8 val)
         dma1_wr (port, val);
         return;
     }
+    if (port >= 0xC0u && port <= 0xDFu) {
+        dma2_wr (port, val);
+        return;
+    }
     if (port == 0x81u) { dma1.page[2] = val; return; }
     if (port == 0x82u) { dma1.page[3] = val; return; }
     if (port == 0x83u) { dma1.page[1] = val; return; }
     if (port == 0x87u) { dma1.page[0] = val; return; }
+    if (port == 0x89u) { dma2.page[2] = val; return; }
+    if (port == 0x8Au) { dma2.page[3] = val; return; }
+    if (port == 0x8Bu) { dma2.page[1] = val; return; }
+    if (port == 0x8Fu) { dma2.page[0] = val; return; }
     if (port == 0x20 || port == 0x21) {
         pic_wr (0, port - 0x20, val);
         return;
@@ -2329,6 +2492,7 @@ t_stat x86_chipset_init (void)
             return SCPE_MEM;
         x86_vga_kbd_register ();
         x86_ne2000_register ();
+        x86_sb16_register ();
     }
     return SCPE_OK;
 }
@@ -2374,6 +2538,7 @@ t_stat x86_chipset_tick (uint32 steps)
         if (st != SCPE_OK)
             return st;
         x86_ne2000_poll ();
+        x86_sb16_poll ();
     }
     div += steps;
     if (div >= 50000u) {

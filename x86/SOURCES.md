@@ -61,6 +61,10 @@ All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_ji
     - National Semiconductor Corporation
     - Used for: 4× COM1–COM4 UARTs (`0x3F8`, `0x2F8`, `0x3E8`, `0x2E8`) and Hayes/USRobotics AT modem emulation (`x86/x86_chipset.c`).
 
+15. **`[SB16-HW]` — _Sound Blaster Series Hardware Programming Guide_**
+    - Creative Technology Ltd. (1996)
+    - Used for: Sound Blaster 16 ISA I/O registers (`0x220`–`0x22F`, OPL3 stub `0x388`–`0x38B`), CT1745 Mixer (`0x224`/`0x225`, IRQ/DMA setup `0x80`/`0x81`, IRQ status `0x82`), DSP v4.05 commands (`0x14`/`0x1C`/`0x40`–`0x42`/`0x48`/`0xB0`–`0xCF`/`0xD0`–`0xDA`/`0xE0`–`0xE8`/`0xF2`/`0xF3`), 8-bit/16-bit DMA playback on ISA DMA1 Ch 1 / DMA2 Ch 5, and IRQ 5 acknowledgement (`0x22E`/`0x22F`) (`x86/x86_sb16.c`).
+
 ## 2. Vendored Permissive BIOS (`x86/BIOS/`, MIT License)
 
 - **Origin**: Vendored from MIT-licensed `b-dmitry1/BIOS` (`Copyright (c) 2025 b-dmitry1`, license preserved verbatim in `x86/BIOS/LICENSE`).
