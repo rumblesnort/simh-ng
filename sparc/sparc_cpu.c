@@ -36,10 +36,14 @@
 #include "sparc_jit.h"
 #include <stdlib.h>
 #include <string.h>
+#if SPARC_HAS_PTHREAD
+#include <unistd.h>
+#endif
 
 SPARC_CPU sparc_cpu;
 volatile t_bool sparc_halt_req = FALSE;
 volatile uint32 sparc_irq_dirty = 1u;
+volatile t_bool sparc_idle_default = FALSE;
 uint8 *sparc_mem = NULL;
 t_uint64 sparc_mem_size = SPARC_INITMEMSIZE;
 
@@ -89,6 +93,18 @@ REG cpu_reg[] = {
     { NULL }
 };
 
+static t_stat cpu_set_idle(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr;
+    (void)cptr;
+    (void)desc;
+    sparc_idle_default = (val != 0);
+    sparc_cpu.idle_enabled = sparc_idle_default;
+    sparc_cpu.idle_pc_streak = 0u;
+    sparc_cpu.idle_uart_poll = FALSE;
+    return SCPE_OK;
+}
+
 static t_stat cpu_show_jit(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
     (void)uptr;
@@ -98,15 +114,17 @@ static t_stat cpu_show_jit(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
     {
         t_uint64 compiled, execs, insns, invals, arena_resets;
         uint32 arena_used;
-        sparc_jit_stats(&compiled, &execs, &insns, &invals, &arena_resets, &arena_used);
-        fprintf(st, "jit=on (compiled=%llu, exec=%llu, insns=%llu, invals=%llu, arena_used=%u/%u, arena_resets=%llu)",
+        sparc_jit_drain_smc(&sparc_cpu);
+        sparc_jit_stats(&sparc_cpu, &compiled, &execs, &insns, &invals, &arena_resets, &arena_used);
+        fprintf(st, "jit=on idle=%s (compiled=%llu, exec=%llu, insns=%llu, invals=%llu, arena_used=%u/%u, arena_resets=%llu)",
+                sparc_cpu.idle_enabled ? "on" : "off",
                 (unsigned long long)compiled, (unsigned long long)execs,
                 (unsigned long long)insns, (unsigned long long)invals,
                 arena_used, SPARC_JIT_CODE_SIZE,
                 (unsigned long long)arena_resets);
     }
 #else
-    fprintf(st, "jit=off");
+    fprintf(st, "jit=off idle=%s", sparc_cpu.idle_enabled ? "on" : "off");
 #endif
     return SCPE_OK;
 }
@@ -114,6 +132,8 @@ static t_stat cpu_show_jit(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 MTAB cpu_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, SPARC_MACH_CPU_DESC, NULL, NULL, NULL, NULL, "Display CPU configuration" },
     { MTAB_XTD | MTAB_VDV, 0, "JIT", NULL, NULL, &cpu_show_jit, NULL, "Display ARM64 JIT statistics" },
+    { MTAB_XTD | MTAB_VDV, 1, NULL, "IDLE",   &cpu_set_idle, NULL, NULL, "Enable host CPU idle yielding" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NOIDLE", &cpu_set_idle, NULL, NULL, "Disable host CPU idle yielding" },
     { MTAB_XTD | MTAB_VDV, 64u * 1024u * 1024u,  NULL, "64M",  &cpu_set_size },
     { MTAB_XTD | MTAB_VDV, 128u * 1024u * 1024u, NULL, "128M", &cpu_set_size },
     { MTAB_XTD | MTAB_VDV, 256u * 1024u * 1024u, NULL, "256M", &cpu_set_size },
@@ -172,7 +192,7 @@ static t_stat cpu_set_size(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
     sparc_cpu.ram_host_base = sparc_mem;
     sparc_cpu.ram_size_bytes = sparc_mem_size;
     sparc_utlb_invalidate(&sparc_cpu);
-    sparc_jit_invalidate_all();
+    sparc_jit_invalidate_all(&sparc_cpu);
     return SCPE_OK;
 }
 
@@ -224,6 +244,8 @@ static uint32 sparc_pc_trace_interval(void)
 
 static t_stat cpu_reset(DEVICE *dptr)
 {
+    struct SPARC_JIT_STATE *saved_jit = sparc_cpu.jit;
+    t_bool saved_idle = sparc_idle_default;
     memset(trap_hist, 0, sizeof(trap_hist));
     if (!sparc_mem) {
         sparc_mem = (uint8 *)calloc(1, (size_t)sparc_mem_size);
@@ -231,6 +253,8 @@ static t_stat cpu_reset(DEVICE *dptr)
             return SCPE_MEM;
     }
     memset(&sparc_cpu, 0, sizeof(sparc_cpu));
+    sparc_cpu.jit = saved_jit;
+    sparc_cpu.idle_enabled = saved_idle;
     sparc_cpu.ram_host_base = sparc_mem;
     sparc_cpu.ram_size_bytes = sparc_mem_size;
     sparc_cpu.utlb_igen = 1u;
@@ -243,7 +267,7 @@ static t_stat cpu_reset(DEVICE *dptr)
     sparc_cpu.cansave = SPARC_MAXWIN - 1;
     sparc_cpu.tick_cmpr = (1ULL << 63); /* disabled */
     sparc_irq_dirty = 1u;
-    sparc_jit_init();
+    sparc_jit_init(&sparc_cpu);
     mmu_reset(&mmu_dev);
     sim_brk_types = sim_brk_dflt = SWMASK('E');
     return SCPE_OK;
@@ -1229,6 +1253,15 @@ static void exec_format3_mem(SPARC_CPU *cpu, uint32 insn)
     }
 }
 
+static void sparc_cpu_idle_wait(SPARC_CPU *cpu)
+{
+    (void)cpu;
+#if SPARC_HAS_PTHREAD
+    /* Commit 3A yield; upgraded to pthread_cond_timedwait in Commit 3B. */
+    usleep(1000u);
+#endif
+}
+
 t_stat sim_instr(void)
 {
     t_stat reason = SCPE_OK;
@@ -1298,6 +1331,7 @@ t_stat sim_instr(void)
                     max_budget = (int32)delta;
             }
             if (max_budget >= (int32)SPARC_JIT_MAX_INSNS) {
+                t_uint64 pre_pc = sparc_cpu.pc;
                 t_uint64 pre_delta = (sparc_cpu.tick_cmpr - sparc_cpu.tick) & 0x7FFFFFFFFFFFFFFFULL;
                 uint32 n = sparc_jit_exec(&sparc_cpu, max_budget);
                 if (n > 0u) {
@@ -1307,11 +1341,38 @@ t_stat sim_instr(void)
                         sparc_irq_dirty = 1u;
                     }
                     sim_interval -= (int32)n;
+                    if (sparc_cpu.idle_enabled) {
+                        if (sparc_cpu.idle_uart_poll) {
+                            sparc_cpu.idle_uart_poll = FALSE;
+                            sparc_cpu_idle_wait(&sparc_cpu);
+                        } else if (sparc_cpu.last_jit_pure_poll &&
+                                   sparc_cpu.pc == pre_pc &&
+                                   (sparc_cpu.pstate & PSTATE_IE) &&
+                                   sparc_cpu.pil == 0u && sparc_cpu.tl <= 1u &&
+                                   !sparc_irq_dirty) {
+                            if (sparc_cpu.idle_last_pc == pre_pc) {
+                                if (++sparc_cpu.idle_pc_streak >= 64u) {
+                                    sparc_cpu.idle_pc_streak = 0u;
+                                    sparc_cpu_idle_wait(&sparc_cpu);
+                                }
+                            } else {
+                                sparc_cpu.idle_last_pc = pre_pc;
+                                sparc_cpu.idle_pc_streak = 1u;
+                            }
+                        } else {
+                            sparc_cpu.idle_pc_streak = 0u;
+                        }
+                    }
                     continue;
                 }
             }
         }
 #endif
+
+        if (sparc_cpu.idle_enabled && sparc_cpu.idle_uart_poll) {
+            sparc_cpu.idle_uart_poll = FALSE;
+            sparc_cpu_idle_wait(&sparc_cpu);
+        }
 
         if (!sparc_ifetch_fast(&sparc_cpu, sparc_cpu.pc, &insn)) {
             trap_taken = FALSE;

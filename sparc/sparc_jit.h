@@ -41,26 +41,29 @@
 #define SPARC_JIT_CODE_SIZE   (32u * 1024u * 1024u)
 
 #if SPARC_HAS_ARM64_JIT
-void sparc_jit_init(void);
-void sparc_jit_invalidate_all(void);
-void sparc_jit_invalidate_gen(void);
+void sparc_jit_init(SPARC_CPU *cpu);
+void sparc_jit_invalidate_all(SPARC_CPU *cpu);
+void sparc_jit_invalidate_gen(SPARC_CPU *cpu);
 void sparc_jit_invalidate_phys(t_uint64 pa, t_uint64 len);
+void sparc_jit_drain_smc(SPARC_CPU *cpu);
 t_bool sparc_jit_is_code_page(t_uint64 ppage);
 uint32 sparc_jit_exec(SPARC_CPU *cpu, int32 max_budget);
-void sparc_jit_stats(t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
+void sparc_jit_stats(const SPARC_CPU *cpu, t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
                      t_uint64 *insns_exec, t_uint64 *invals,
                      t_uint64 *arena_resets, uint32 *arena_used);
 #else
-static SIM_INLINE void sparc_jit_init(void) {}
-static SIM_INLINE void sparc_jit_invalidate_all(void) {}
-static SIM_INLINE void sparc_jit_invalidate_gen(void) {}
+static SIM_INLINE void sparc_jit_init(SPARC_CPU *cpu) { (void)cpu; }
+static SIM_INLINE void sparc_jit_invalidate_all(SPARC_CPU *cpu) { (void)cpu; }
+static SIM_INLINE void sparc_jit_invalidate_gen(SPARC_CPU *cpu) { (void)cpu; }
 static SIM_INLINE void sparc_jit_invalidate_phys(t_uint64 pa, t_uint64 len) { (void)pa; (void)len; }
+static SIM_INLINE void sparc_jit_drain_smc(SPARC_CPU *cpu) { (void)cpu; }
 static SIM_INLINE t_bool sparc_jit_is_code_page(t_uint64 ppage) { (void)ppage; return FALSE; }
 static SIM_INLINE uint32 sparc_jit_exec(SPARC_CPU *cpu, int32 max_budget) { (void)cpu; (void)max_budget; return 0u; }
-static SIM_INLINE void sparc_jit_stats(t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
+static SIM_INLINE void sparc_jit_stats(const SPARC_CPU *cpu, t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
                                        t_uint64 *insns_exec, t_uint64 *invals,
                                        t_uint64 *arena_resets, uint32 *arena_used)
 {
+    (void)cpu;
     if (blocks_compiled) *blocks_compiled = 0;
     if (blocks_exec) *blocks_exec = 0;
     if (insns_exec) *insns_exec = 0;

@@ -708,6 +708,7 @@ static t_stat se_svc(UNIT *uptr)
 }
 
 static uint32 se_trace_cnt = 0;
+static uint32 se_empty_poll_streak = 0;
 
 static t_stat se_reset(DEVICE *dptr)
 {
@@ -719,6 +720,7 @@ static t_stat se_reset(DEVICE *dptr)
     memset(se_regs, 0, sizeof(se_regs));
     se_imr0[0] = se_imr0[1] = se_imr1[0] = se_imr1[1] = 0xFFu;
     se_trace_cnt = 0;
+    se_empty_poll_streak = 0;
     se_rx_seen = FALSE;
     memset(&su_uart, 0, sizeof(su_uart));
     su_uart.lsr = 0x60u;
@@ -756,7 +758,18 @@ static uint8 se_read(uint32 off)
         }
     } else {
         switch (reg) {
-        case 0x20: res = (uint8)(0x42u | ((ch == 0 && (se_rx_cnt > 0u || se_rx_status_phase)) ? 0x20u : 0x00u)); break; /* STAR: XFW | CTS | RFNE */
+        case 0x20:
+            if (ch == 0 && se_rx_cnt == 0u && !se_rx_status_phase) {
+                if (sparc_cpu.idle_enabled && ++se_empty_poll_streak >= 256u) {
+                    se_empty_poll_streak = 0u;
+                    if (sim_poll_kbd() == SCPE_OK)
+                        sparc_cpu.idle_uart_poll = TRUE;
+                }
+            } else if (ch == 0) {
+                se_empty_poll_streak = 0u;
+            }
+            res = (uint8)(0x42u | ((ch == 0 && (se_rx_cnt > 0u || se_rx_status_phase)) ? 0x20u : 0x00u));
+            break; /* STAR: XFW | CTS | RFNE */
         case 0x21: res = 0u; break; /* RSTA */
         case 0x2A:
             if (ch == 0) {

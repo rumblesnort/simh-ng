@@ -297,6 +297,17 @@ typedef struct {
     uint8        pad;
 } SPARC_IFETCH_PAGE;
 
+/* Lock-free per-vCPU SMC invalidation ring */
+#define SPARC_SMC_RING_SIZE 64u
+#define SPARC_SMC_RING_MASK (SPARC_SMC_RING_SIZE - 1u)
+
+typedef struct {
+    t_uint64 pa;
+    t_uint64 len;
+} SPARC_SMC_INVAL_ENTRY;
+
+struct SPARC_JIT_STATE;
+
 /* MMU Register Bank */
 typedef struct {
     t_uint64 tag_target;
@@ -374,11 +385,26 @@ typedef struct {
     SPARC_UTLB_ENTRY  utlb_ifetch[SPARC_UTLB_I_SIZE];
     SPARC_UTLB_ENTRY  utlb_read[SPARC_UTLB_D_SIZE];
     SPARC_UTLB_ENTRY  utlb_write[SPARC_UTLB_D_SIZE];
+
+    /* Per-vCPU JIT state & SMC invalidation ring */
+    struct SPARC_JIT_STATE *jit;
+    SPARC_SMC_INVAL_ENTRY smc_ring[SPARC_SMC_RING_SIZE];
+    volatile uint32 smc_head;
+    volatile uint32 smc_tail;
+    volatile uint32 smc_overflow;
+
+    /* Per-vCPU idle detection state */
+    t_bool   idle_enabled;
+    t_bool   idle_uart_poll;
+    uint8    last_jit_pure_poll;
+    t_uint64 idle_last_pc;
+    uint32   idle_pc_streak;
 } SPARC_CPU;
 
 extern SPARC_CPU sparc_cpu;
 extern volatile t_bool sparc_halt_req;
 extern volatile uint32 sparc_irq_dirty;
+extern volatile t_bool sparc_idle_default;
 extern uint8 *sparc_mem;
 extern t_uint64 sparc_mem_size;
 extern DEVICE cpu_dev;
