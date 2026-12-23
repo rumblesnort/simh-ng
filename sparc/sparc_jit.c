@@ -100,7 +100,7 @@ typedef char sparc_utlb_dbits_check[(SPARC_UTLB_D_BITS >= 1u && SPARC_UTLB_D_BIT
 
 typedef uint32 (*sparc_jit_fn)(SPARC_CPU *cpu);
 
-typedef struct {
+typedef struct SPARC_JIT_SLOT {
     t_uint64     vpage;
     t_uint64     ppage;
     t_uint64     start_pc;
@@ -111,6 +111,8 @@ typedef struct {
     uint16       hits;
     uint16       pad2;
     sparc_jit_fn fn;
+    t_uint64     chain_pc;
+    struct SPARC_JIT_SLOT *chain_slot;
 } SPARC_JIT_SLOT;
 
 static uint8 *jit_arena = NULL;
@@ -450,14 +452,19 @@ static void emit_store_guest_reg(JIT_CTX *j, uint32 rs, uint32 greg)
     }
 }
 
-static void emit_recompute_win_ptrs(JIT_CTX *j, uint32 w_cwp)
+static void emit_recompute_win_ptrs(JIT_CTX *j, uint32 w_cwp, t_bool need_il, t_bool need_o)
 {
+    if (!need_il && !need_o)
+        return;
     /* x10 = &cpu->regwin[0][0]; x28 = &regwin[cwp][0]; x27 = &regwin[(cwp+1)&7][0] */
     emit_add_imm(j, A64_X10, A64_X19, (uint32)offsetof(SPARC_CPU, regwin[0][0]));
-    emit32(j, 0x8B001C00u | (w_cwp << 16) | (A64_X10 << 5) | A64_X28); /* add x28, x10, x_cwp, lsl #7 */
-    emit32(j, 0x11000400u | (w_cwp << 5) | w_cwp);                     /* add w_cwp, w_cwp, #1 */
-    emit32(j, 0x12000800u | (w_cwp << 5) | w_cwp);                     /* and w_cwp, w_cwp, #7 */
-    emit32(j, 0x8B001C00u | (w_cwp << 16) | (A64_X10 << 5) | A64_X27); /* add x27, x10, x_cwp, lsl #7 */
+    if (need_il)
+        emit32(j, 0x8B001C00u | (w_cwp << 16) | (A64_X10 << 5) | A64_X28); /* add x28, x10, x_cwp, lsl #7 */
+    if (need_o) {
+        emit32(j, 0x11000400u | (w_cwp << 5) | w_cwp);                     /* add w_cwp, w_cwp, #1 */
+        emit32(j, 0x12000800u | (w_cwp << 5) | w_cwp);                     /* and w_cwp, w_cwp, #7 */
+        emit32(j, 0x8B001C00u | (w_cwp << 16) | (A64_X10 << 5) | A64_X27); /* add x27, x10, x_cwp, lsl #7 */
+    }
 }
 
 static uint32 guest_read(JIT_CTX *j, uint32 greg, uint32 scratch)
@@ -618,8 +625,12 @@ static t_bool is_supported_branch_or_call(uint32 insn)
 static void count_gpr_uses(uint32 insn, uint32 counts[32])
 {
     uint32 op = SPARC_OP(insn);
-    if (op == 0u && SPARC_OP2(insn) == 4u) {
-        counts[SPARC_RD(insn)]++;
+    if (op == 0u) {
+        uint32 op2 = SPARC_OP2(insn);
+        if (op2 == 4u)
+            counts[SPARC_RD(insn)]++;
+        else if (op2 == 3u)
+            counts[SPARC_RS1(insn)]++; /* BPr reads rs1 */
     } else if (op == 2u || op == 3u) {
         counts[SPARC_RS1(insn)]++;
         counts[SPARC_RD(insn)]++;
@@ -1084,7 +1095,7 @@ static void emit_save_restore(JIT_CTX *j, uint32 insn, t_uint64 bail_pc,
         emit_str32_off(j, A64_X9, A64_X19, (uint32)offsetof(SPARC_CPU, cwp));
     }
 
-    emit_recompute_win_ptrs(j, A64_X9);
+    emit_recompute_win_ptrs(j, A64_X9, TRUE, TRUE);
 
     if (rd != 0u) {
         if (j->gpr_map[rd] >= 0) {
@@ -1229,6 +1240,7 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
                         has_win_op = TRUE;
                     insns[n] = insn;
                     is_br[n] = TRUE;
+                    count_gpr_uses(insn, counts);
                     count_gpr_uses(dinsn, counts);
                     n++;
                     insns[n] = dinsn;
@@ -1288,10 +1300,24 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
     emit32(&j, 0xA90573FBu); /* stp x27, x28, [sp, #80] */
     emit32(&j, 0xAA0003F3u); /* mov x19, x0 */
 
-    /* Load live CWP and initialize window pointers x28 (cur) and x27 (next) */
-    emit_ldr32_off(&j, A64_X9, A64_X19, (uint32)offsetof(SPARC_CPU, cwp));
-    emit32(&j, 0x12000929u); /* and w9, w9, #7 */
-    emit_recompute_win_ptrs(&j, A64_X9);
+    /* Load live CWP and initialize only the window base pointers actually used. */
+    {
+        t_bool need_o = has_win_op;
+        t_bool need_il = has_win_op;
+        for (r = 8u; r < 16u; r++)
+            if (counts[r] > 0u) need_o = TRUE;
+        for (r = 16u; r < 32u; r++)
+            if (counts[r] > 0u) need_il = TRUE;
+        for (i = 0; i < n; i++) {
+            if (is_br[i] && SPARC_OP(insns[i]) == 1u)
+                need_o = TRUE; /* CALL writes %o7 (r15) */
+        }
+        if (need_o || need_il) {
+            emit_ldr32_off(&j, A64_X9, A64_X19, (uint32)offsetof(SPARC_CPU, cwp));
+            emit32(&j, 0x12000929u); /* and w9, w9, #7 */
+            emit_recompute_win_ptrs(&j, A64_X9, need_il, need_o);
+        }
+    }
 
     for (r = 1u; r < 32u; r++) {
         if (j.gpr_map[r] >= 0)
@@ -1362,113 +1388,149 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
     return (sparc_jit_fn)(uintptr_t)code_dst_rx;
 }
 
-uint32 sparc_jit_exec(SPARC_CPU *cpu)
+uint32 sparc_jit_exec(SPARC_CPU *cpu, int32 max_budget)
 {
     static int no_jit = -1;
+    uint32 total_insns = 0u;
+    uint32 entry_pstate;
+    uint16 ctx_key;
+    uint8 gbank, win_key;
+    t_uint64 vpage = 0ULL;
+    t_uint64 ppage = 0ULL;
+    const uint8 *hp = NULL;
+    SPARC_JIT_SLOT *prev = NULL;
+
     if (no_jit < 0) {
         const char *env = getenv("SPARC_NO_JIT");
         no_jit = (env && env[0] && env[0] != '0') ? 1 : 0;
     }
-    if (no_jit)
-        return 0u;
-    t_uint64 pc = cpu->pc;
-    t_uint64 vpage = pc & ~SPARC_PAGE_MASK;
-    /*
-     * ctx_key preserves priv (bit 13) and bypass (LSU_IM/LSU_DM/PSTATE.RED, bit 14).
-     * sparc_cpu.c gates JIT entry on PSTATE.CLE == 0, matching D-side bit 15.
-     */
-    uint16 ctx_key = sparc_immu_ctx_key(cpu);
-    t_uint64 ppage;
-    const uint8 *hp;
-    if (cpu->ifetch_page.valid &&
-        cpu->ifetch_page.gen == cpu->utlb_igen &&
-        cpu->ifetch_page.ctx_key == ctx_key &&
-        cpu->ifetch_page.vpage_base == vpage) {
-        ppage = cpu->ifetch_page.ppage_base;
-        hp = cpu->ifetch_page.host_page;
-    } else {
-        uint32 insn_dummy = 0;
-        if (!sparc_ifetch_fast(cpu, pc, &insn_dummy))
-            return 0u;
-        if (!cpu->ifetch_page.valid || cpu->ifetch_page.vpage_base != vpage)
-            return 0u;
-        ppage = cpu->ifetch_page.ppage_base;
-        hp = cpu->ifetch_page.host_page;
-    }
-    if (ppage >= cpu->ram_size_bytes || hp == NULL)
+    if (no_jit || max_budget <= 0)
         return 0u;
 
-    uint8 gbank = (uint8)((cpu->pstate & PSTATE_IG) ? 3u :
-                          (cpu->pstate & PSTATE_MG) ? 2u :
-                          (cpu->pstate & PSTATE_AG) ? 1u : 0u);
+    entry_pstate = cpu->pstate;
+    ctx_key = sparc_immu_ctx_key(cpu);
+    gbank = (uint8)((entry_pstate & PSTATE_IG) ? 3u :
+                    (entry_pstate & PSTATE_MG) ? 2u :
+                    (entry_pstate & PSTATE_AG) ? 1u : 0u);
     /* CWP-independent: window registers are addressed via live x27/x28 base pointers. */
-    uint8 win_key = gbank;
-    uint32 set = (uint32)(((pc >> 2) ^ (pc >> 13)) & (SPARC_JIT_CACHE_SETS - 1u));
-    SPARC_JIT_SLOT *bucket = &jit_cache[set * SPARC_JIT_CACHE_WAYS];
-    SPARC_JIT_SLOT *s = NULL;
-    uint32 w;
+    win_key = gbank;
 
-    /* 2-way set-associative physical-page-keyed lookup. */
-    for (w = 0u; w < SPARC_JIT_CACHE_WAYS; w++) {
-        SPARC_JIT_SLOT *cand = &bucket[w];
-        if (cand->gen == jit_gen && cand->start_pc == pc &&
-            cand->ppage == ppage && cand->ctx_key == ctx_key && cand->win_key == win_key) {
-            s = cand;
-            break;
+    /*
+     * Bounded block-to-block chaining loop: follows cached MRU chain edges
+     * directly without returning to sim_instr() or hashing jit_cache between
+     * blocks, while honoring max_budget so tick_cmpr and events stay crisp.
+     */
+    while ((int32)total_insns + (int32)SPARC_JIT_MAX_INSNS <= max_budget) {
+        t_uint64 pc = cpu->pc;
+        t_uint64 cur_vpage = pc & ~SPARC_PAGE_MASK;
+        SPARC_JIT_SLOT *s = NULL;
+
+        if (cur_vpage != vpage || hp == NULL) {
+            if (cpu->ifetch_page.valid &&
+                cpu->ifetch_page.gen == cpu->utlb_igen &&
+                cpu->ifetch_page.ctx_key == ctx_key &&
+                cpu->ifetch_page.vpage_base == cur_vpage) {
+                ppage = cpu->ifetch_page.ppage_base;
+                hp = cpu->ifetch_page.host_page;
+            } else {
+                uint32 insn_dummy = 0;
+                if (!sparc_ifetch_fast(cpu, pc, &insn_dummy))
+                    break;
+                if (!cpu->ifetch_page.valid || cpu->ifetch_page.vpage_base != cur_vpage)
+                    break;
+                ppage = cpu->ifetch_page.ppage_base;
+                hp = cpu->ifetch_page.host_page;
+            }
+            if (ppage >= cpu->ram_size_bytes || hp == NULL)
+                break;
+            vpage = cur_vpage;
         }
-    }
 
-    if (s != NULL) {
-        if (s->fn != NULL) {
+        /* Fast path: follow validated MRU chain edge without hashing jit_cache. */
+        if (prev != NULL && prev->chain_pc == pc && prev->chain_slot != NULL) {
+            SPARC_JIT_SLOT *cand = prev->chain_slot;
+            if (cand->gen == jit_gen && cand->start_pc == pc &&
+                cand->ppage == ppage && cand->ctx_key == ctx_key &&
+                cand->win_key == win_key && cand->fn != NULL) {
+                s = cand;
+            }
+        }
+
+        if (s == NULL) {
+            uint32 set = (uint32)(((pc >> 2) ^ (pc >> 13)) & (SPARC_JIT_CACHE_SETS - 1u));
+            SPARC_JIT_SLOT *bucket = &jit_cache[set * SPARC_JIT_CACHE_WAYS];
+            uint32 w;
+            for (w = 0u; w < SPARC_JIT_CACHE_WAYS; w++) {
+                SPARC_JIT_SLOT *cand = &bucket[w];
+                if (cand->gen == jit_gen && cand->start_pc == pc &&
+                    cand->ppage == ppage && cand->ctx_key == ctx_key && cand->win_key == win_key) {
+                    s = cand;
+                    break;
+                }
+            }
+            if (s != NULL && s->fn == NULL) {
+                if (s->hits < SPARC_JIT_HOT_THRESH) {
+                    s->hits++;
+                    break;
+                }
+                {
+                    uint8 code_bytes = 0u;
+                    sparc_jit_fn fn = compile_block(cpu, pc, vpage, ppage, ctx_key, hp, &code_bytes);
+                    if (fn == NULL)
+                        break;
+                    s->fn = fn;
+                    s->code_bytes = code_bytes;
+                    prev = NULL; /* compile_block may reset jit_arena / jit_gen */
+                }
+            } else if (s == NULL) {
+                /* Miss: pick empty/stale way first, otherwise coldest way (lowest hits). */
+                s = &bucket[0];
+                for (w = 0u; w < SPARC_JIT_CACHE_WAYS; w++) {
+                    if (bucket[w].gen != jit_gen || (bucket[w].fn == NULL && bucket[w].hits == 0u)) {
+                        s = &bucket[w];
+                        break;
+                    }
+                    if (bucket[w].hits < s->hits)
+                        s = &bucket[w];
+                }
+                s->start_pc = pc;
+                s->vpage = vpage;
+                s->ppage = ppage;
+                s->gen = jit_gen;
+                s->ctx_key = ctx_key;
+                s->win_key = win_key;
+                s->hits = 1u;
+                s->code_bytes = 0u;
+                s->fn = NULL;
+                s->chain_pc = 0ULL;
+                s->chain_slot = NULL;
+                break;
+            }
+        }
+
+        if (prev != NULL && prev->gen == jit_gen) {
+            prev->chain_pc = pc;
+            prev->chain_slot = s;
+        }
+
+        {
             uint32 n = s->fn(cpu);
             if (n > 0u) {
                 jit_stat_exec++;
                 jit_stat_insns += n;
+                total_insns += n;
             }
             if (s->hits < 65535u)
                 s->hits++;
-            return n;
-        }
-        if (s->hits < SPARC_JIT_HOT_THRESH) {
-            s->hits++;
-            return 0u;
-        }
-        {
-            uint8 code_bytes = 0u;
-            s->fn = compile_block(cpu, pc, vpage, ppage, ctx_key, hp, &code_bytes);
-            if (s->fn != NULL) {
-                s->code_bytes = code_bytes;
-                uint32 n = s->fn(cpu);
-                if (n > 0u) {
-                    jit_stat_exec++;
-                    jit_stat_insns += n;
-                }
-                return n;
+            if (n == 0u || cpu->npc != cpu->pc + 4ULL ||
+                cpu->pstate != entry_pstate || sparc_irq_dirty) {
+                break;
             }
         }
-        return 0u;
+        prev = s;
     }
 
-    /* Miss: pick empty/stale way first, otherwise coldest way (lowest hits). */
-    s = &bucket[0];
-    for (w = 0u; w < SPARC_JIT_CACHE_WAYS; w++) {
-        if (bucket[w].gen != jit_gen || (bucket[w].fn == NULL && bucket[w].hits == 0u)) {
-            s = &bucket[w];
-            break;
-        }
-        if (bucket[w].hits < s->hits)
-            s = &bucket[w];
-    }
-    s->start_pc = pc;
-    s->vpage = vpage;
-    s->ppage = ppage;
-    s->gen = jit_gen;
-    s->ctx_key = ctx_key;
-    s->win_key = win_key;
-    s->hits = 1u;
-    s->code_bytes = 0u;
-    s->fn = NULL;
-    return 0u;
+    return total_insns;
 }
 
 #else

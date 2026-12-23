@@ -33,6 +33,9 @@
 
 #include "sparc_defs.h"
 #include "sparc_jit.h"
+#if SPARC_HOST_ARM64
+#include <arm_neon.h>
+#endif
 
 #define TTE_VALID       (1ULL << 63)
 #define TTE_SIZE_SHIFT  61
@@ -874,5 +877,122 @@ t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_u
         u->flags = le ? 1u : 0u;
     }
 #endif
+    return TRUE;
+}
+
+/*
+ * Fast 64-byte VIS block load (ASI_BLK_*) [US2I Ch. 13].
+ * Performs a single MMU translation for 64-byte-aligned big-endian RAM hits
+ * and transfers all 16 FP words via NEON (ARM64) or portable C fallback.
+ */
+t_bool sparc_asi_blk_load(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 base_freg)
+{
+    t_bool le = FALSE, nofault = FALSE;
+    t_uint64 pa = 0;
+
+    if ((va & 0x3FULL) == 0ULL && base_freg <= 48u) {
+        if (!sparc_dmmu_translate(cpu, va, asi, FALSE, &le, &nofault, &pa))
+            return FALSE; /* Trap already raised; do NOT fall through! */
+        if (!le && pa + 64ULL <= sparc_mem_size) {
+            const uint8 *src = sparc_mem + pa;
+#if SPARC_HOST_ARM64 && SPARC_HOST_LITTLE_ENDIAN
+            /* ARM64 NEON: byte-swap 4x16-byte chunks directly from big-endian RAM into f[] */
+            uint32 i;
+            for (i = 0; i < 4u; i++) {
+                uint8x16_t v = vrev32q_u8(vld1q_u8(src + i * 16u));
+                vst1q_u32(&cpu->f[base_freg + i * 4u], vreinterpretq_u32_u8(v));
+            }
+#else
+            uint32 i;
+            for (i = 0; i < 16u; i++)
+                cpu->f[base_freg + i] = (uint32)sparc_ram_load_be(src + i * 4u, 4);
+#endif
+            return TRUE;
+        }
+        {
+            uint32 i;
+            for (i = 0; i < 8u; i++) {
+                t_uint64 val = 0;
+                if (!sparc_phys_read(pa + i * 8ULL, 8, &val)) {
+                    sparc_trap(cpu, TT_DAEX);
+                    return FALSE;
+                }
+                if (le)
+                    val = bswap_val(val, 8);
+                cpu->f[(base_freg + i * 2u) & 63u] = (uint32)(val >> 32);
+                cpu->f[(base_freg + i * 2u + 1u) & 63u] = (uint32)val;
+            }
+            return TRUE;
+        }
+    }
+
+    {
+        uint32 i;
+        for (i = 0; i < 8u; i++) {
+            t_uint64 val = 0;
+            if (!sparc_asi_load(cpu, va + i * 8ULL, asi, 8, &val))
+                return FALSE;
+            cpu->f[(base_freg + i * 2u) & 63u] = (uint32)(val >> 32);
+            cpu->f[(base_freg + i * 2u + 1u) & 63u] = (uint32)val;
+        }
+    }
+    return TRUE;
+}
+
+/*
+ * Fast 64-byte VIS block store (ASI_BLK_* / ASI_BLK_COMMIT_*) [US2I Ch. 13].
+ * Performs a single MMU translation and a single sparc_jit_invalidate_phys(pa, 64)
+ * for 64-byte-aligned big-endian RAM hits.
+ */
+t_bool sparc_asi_blk_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 base_freg)
+{
+    t_bool le = FALSE, nofault = FALSE;
+    t_uint64 pa = 0;
+
+    if ((va & 0x3FULL) == 0ULL && base_freg <= 48u) {
+        if (!sparc_dmmu_translate(cpu, va, asi, TRUE, &le, &nofault, &pa))
+            return FALSE; /* Trap already raised; do NOT fall through! */
+        if (!le && pa + 64ULL <= sparc_mem_size) {
+            uint8 *dst = sparc_mem + pa;
+#if SPARC_HOST_ARM64 && SPARC_HOST_LITTLE_ENDIAN
+            uint32 i;
+            for (i = 0; i < 4u; i++) {
+                uint8x16_t v = vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(&cpu->f[base_freg + i * 4u])));
+                vst1q_u8(dst + i * 16u, v);
+            }
+#else
+            uint32 i;
+            for (i = 0; i < 16u; i++)
+                sparc_ram_store_be(dst + i * 4u, 4, cpu->f[base_freg + i]);
+#endif
+            sparc_jit_invalidate_phys(pa, 64ULL);
+            return TRUE;
+        }
+        {
+            uint32 i;
+            for (i = 0; i < 8u; i++) {
+                t_uint64 val = ((t_uint64)cpu->f[(base_freg + i * 2u) & 63u] << 32) |
+                               (t_uint64)cpu->f[(base_freg + i * 2u + 1u) & 63u];
+                if (le)
+                    val = bswap_val(val, 8);
+                if (!sparc_phys_write(pa + i * 8ULL, 8, val)) {
+                    sparc_trap(cpu, TT_DAEX);
+                    return FALSE;
+                }
+            }
+            sparc_jit_invalidate_phys(pa, 64ULL);
+            return TRUE;
+        }
+    }
+
+    {
+        uint32 i;
+        for (i = 0; i < 8u; i++) {
+            t_uint64 val = ((t_uint64)cpu->f[(base_freg + i * 2u) & 63u] << 32) |
+                           (t_uint64)cpu->f[(base_freg + i * 2u + 1u) & 63u];
+            if (!sparc_asi_store(cpu, va + i * 8ULL, asi, 8, val))
+                return FALSE;
+        }
+    }
     return TRUE;
 }

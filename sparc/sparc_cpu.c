@@ -1135,14 +1135,8 @@ static void exec_format3_mem(SPARC_CPU *cpu, uint32 insn)
         if (use_asi && (asi == ASI_BLK_P || asi == ASI_BLK_S || asi == ASI_BLK_AIUP || asi == ASI_BLK_AIUS ||
                         asi == ASI_BLK_PL || asi == ASI_BLK_SL || asi == ASI_BLK_AIUP_L || asi == ASI_BLK_AIUS_L)) {
             uint32 base_idx = SPARC_DFREG(rd);
-            uint32 i;
-            for (i = 0; i < 8; i++) {
-                if (!sparc_asi_load(cpu, addr + i * 8u, asi, 8, &val))
-                    break;
-                cpu->f[(base_idx + i * 2u) & 63u] = (uint32)(val >> 32);
-                cpu->f[(base_idx + i * 2u + 1u) & 63u] = (uint32)val;
-            }
-            cpu->fprs |= (base_idx < 32) ? FPRS_DL : FPRS_DU;
+            if (sparc_asi_blk_load(cpu, addr, asi, base_idx))
+                cpu->fprs |= (base_idx < 32) ? FPRS_DL : FPRS_DU;
         } else if (sparc_asi_load(cpu, addr, asi, 8, &val)) {
             uint32 idx = SPARC_DFREG(rd);
             cpu->f[idx] = (uint32)(val >> 32);
@@ -1198,13 +1192,7 @@ static void exec_format3_mem(SPARC_CPU *cpu, uint32 insn)
                         asi == ASI_BLK_PL || asi == ASI_BLK_SL || asi == ASI_BLK_AIUP_L || asi == ASI_BLK_AIUS_L ||
                         asi == ASI_BLK_COMMIT_P || asi == ASI_BLK_COMMIT_S)) {
             uint32 base_idx = SPARC_DFREG(rd);
-            uint32 i;
-            for (i = 0; i < 8; i++) {
-                val = ((t_uint64)cpu->f[(base_idx + i * 2u) & 63u] << 32) |
-                      (t_uint64)cpu->f[(base_idx + i * 2u + 1u) & 63u];
-                if (!sparc_asi_store(cpu, addr + i * 8u, asi, 8, val))
-                    break;
-            }
+            sparc_asi_blk_store(cpu, addr, asi, base_idx);
         } else {
             uint32 idx = SPARC_DFREG(rd);
             val = ((t_uint64)cpu->f[idx] << 32) | (t_uint64)cpu->f[idx + 1];
@@ -1298,14 +1286,29 @@ t_stat sim_instr(void)
         if (sparc_cpu.npc == sparc_cpu.pc + 4 && !sim_brk_summ &&
             !(sparc_cpu.pstate & (PSTATE_AM | PSTATE_RED | PSTATE_CLE)) &&
             (((sparc_cpu.lsu_ctrl & LSU_IM) != 0) == ((sparc_cpu.lsu_ctrl & LSU_DM) != 0)) &&
-            sim_interval >= (int32)SPARC_JIT_MAX_INSNS &&
-            ((sparc_cpu.tick_cmpr & (1ULL << 63)) ||
-             (((sparc_cpu.tick_cmpr - sparc_cpu.tick) & 0x7FFFFFFFFFFFFFFFULL) > SPARC_JIT_MAX_INSNS))) {
-            uint32 n = sparc_jit_exec(&sparc_cpu);
-            if (n > 0u) {
-                sparc_cpu.tick += n;
-                sim_interval -= (int32)n;
-                continue;
+            sim_interval >= (int32)SPARC_JIT_MAX_INSNS) {
+            int32 max_budget = sim_interval;
+            if (max_budget > 1024)
+                max_budget = 1024;
+            if (!(sparc_cpu.tick_cmpr & (1ULL << 63))) {
+                t_uint64 delta = (sparc_cpu.tick_cmpr - sparc_cpu.tick) & 0x7FFFFFFFFFFFFFFFULL;
+                if (delta <= (t_uint64)SPARC_JIT_MAX_INSNS)
+                    max_budget = 0;
+                else if (delta < (t_uint64)max_budget)
+                    max_budget = (int32)delta;
+            }
+            if (max_budget >= (int32)SPARC_JIT_MAX_INSNS) {
+                t_uint64 pre_delta = (sparc_cpu.tick_cmpr - sparc_cpu.tick) & 0x7FFFFFFFFFFFFFFFULL;
+                uint32 n = sparc_jit_exec(&sparc_cpu, max_budget);
+                if (n > 0u) {
+                    sparc_cpu.tick += n;
+                    if (!(sparc_cpu.tick_cmpr & (1ULL << 63)) && pre_delta <= (t_uint64)n) {
+                        sparc_cpu.softint |= 1u; /* TICK_INT */
+                        sparc_irq_dirty = 1u;
+                    }
+                    sim_interval -= (int32)n;
+                    continue;
+                }
             }
         }
 #endif

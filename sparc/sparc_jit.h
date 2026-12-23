@@ -46,7 +46,7 @@ void sparc_jit_invalidate_all(void);
 void sparc_jit_invalidate_gen(void);
 void sparc_jit_invalidate_phys(t_uint64 pa, t_uint64 len);
 t_bool sparc_jit_is_code_page(t_uint64 ppage);
-uint32 sparc_jit_exec(SPARC_CPU *cpu);
+uint32 sparc_jit_exec(SPARC_CPU *cpu, int32 max_budget);
 void sparc_jit_stats(t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
                      t_uint64 *insns_exec, t_uint64 *invals,
                      t_uint64 *arena_resets, uint32 *arena_used);
@@ -56,7 +56,7 @@ static SIM_INLINE void sparc_jit_invalidate_all(void) {}
 static SIM_INLINE void sparc_jit_invalidate_gen(void) {}
 static SIM_INLINE void sparc_jit_invalidate_phys(t_uint64 pa, t_uint64 len) { (void)pa; (void)len; }
 static SIM_INLINE t_bool sparc_jit_is_code_page(t_uint64 ppage) { (void)ppage; return FALSE; }
-static SIM_INLINE uint32 sparc_jit_exec(SPARC_CPU *cpu) { (void)cpu; return 0u; }
+static SIM_INLINE uint32 sparc_jit_exec(SPARC_CPU *cpu, int32 max_budget) { (void)cpu; (void)max_budget; return 0u; }
 static SIM_INLINE void sparc_jit_stats(t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
                                        t_uint64 *insns_exec, t_uint64 *invals,
                                        t_uint64 *arena_resets, uint32 *arena_used)

@@ -468,6 +468,8 @@ t_bool sparc_immu_translate(SPARC_CPU *cpu, t_uint64 va, t_uint64 *pa);
 t_bool sparc_dmmu_translate(SPARC_CPU *cpu, t_uint64 va, uint32 asi, t_bool write, t_bool *le, t_bool *nofault, t_uint64 *pa);
 t_bool sparc_asi_load(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_uint64 *val);
 t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_uint64 val);
+t_bool sparc_asi_blk_load(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 base_freg);
+t_bool sparc_asi_blk_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 base_freg);
 void sparc_utlb_invalidate(SPARC_CPU *cpu);
 void sparc_utlb_invalidate_i(SPARC_CPU *cpu);
 void sparc_utlb_invalidate_d(SPARC_CPU *cpu);

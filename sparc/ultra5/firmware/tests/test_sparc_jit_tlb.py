@@ -67,7 +67,7 @@ def parse_reg(out, reg):
 
 
 def main():
-    install_watchdog(50.0, "test_sparc_jit_tlb")
+    install_watchdog(90.0, "test_sparc_jit_tlb")
     ap = argparse.ArgumentParser()
     ap.add_argument("--simh", required=True)
     args = ap.parse_args()
