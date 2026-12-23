@@ -57,6 +57,11 @@ t_bool x86_jit_enabled = FALSE;
 #define A64_W1   1u
 #define A64_W2   2u
 #define A64_W3   3u
+#define A64_W4   4u
+#define A64_W5   5u
+#define A64_W6   6u
+#define A64_W7   7u
+#define A64_W8   8u
 #define A64_W9   9u
 #define A64_X9   9u
 #define A64_W10  10u
@@ -76,8 +81,20 @@ t_bool x86_jit_enabled = FALSE;
 #define A64_X21  21u    /* ctx->tlb_rd */
 #define A64_X22  22u    /* ctx->tlb_wr */
 #define A64_W23  23u    /* (cpl3 ? 2 : 0) | 1 */
+#define A64_W24  24u    /* pinned EAX */
+#define A64_W25  25u    /* pinned ECX */
+#define A64_W26  26u    /* pinned EDX */
+#define A64_W27  27u    /* pinned EBX */
+#define A64_W28  28u    /* pinned ESP */
 #define A64_WZR  31u
 #define A64_XZR  31u
+
+/* Pinned 32-bit x86 GPR mapping in 32-bit PM blocks:
+ *   EAX..ESP (0..4) -> W24..W28 (callee-saved across C helper calls)
+ *   EBP..EDI (5..7) -> W6..W8   (caller-saved; spilled/reloaded around C calls) */
+static const uint32 pin_gpr[8] = {
+    A64_W24, A64_W25, A64_W26, A64_W27, A64_W28, A64_W6, A64_W7, A64_W8
+};
 
 /* ARM64 condition codes */
 #define A64_EQ   0u
@@ -539,6 +556,112 @@ static inline void em_patch_cbz (EMIT *e, uint32 idx, uint32 target)
     }
 }
 
+static inline void em_bfi_w (EMIT *e, uint32 rd, uint32 rn, uint32 lsb, uint32 width)
+{
+    uint32 immr = (32u - lsb) & 31u;
+    uint32 imms = width - 1u;
+    em (e, 0x33000000u | (immr << 16) | (imms << 10) | (rn << 5) | rd);
+}
+
+static inline void em_csel_w (EMIT *e, uint32 rd, uint32 rn, uint32 rm, uint32 cond)
+{
+    em (e, 0x1A800000u | (rm << 16) | ((cond & 0xFu) << 12) | (rn << 5) | rd);
+}
+
+static inline void em_stp_w (EMIT *e, uint32 wt1, uint32 wt2, uint32 xn, uint32 off)
+{
+    em (e, 0x29000000u | (((off >> 2) & 0x7Fu) << 15) | (wt2 << 10) | (xn << 5) | wt1);
+}
+
+static inline void em_ldp_w (EMIT *e, uint32 wt1, uint32 wt2, uint32 xn, uint32 off)
+{
+    em (e, 0x29400000u | (((off >> 2) & 0x7Fu) << 15) | (wt2 << 10) | (xn << 5) | wt1);
+}
+
+static inline void em_pin_rd8 (EMIT *e, uint32 dst_w, int r8)
+{
+    uint32 lsb = (r8 >= 4) ? 8u : 0u;
+    em (e, 0x53000000u | (lsb << 16) | ((lsb + 7u) << 10) | (pin_gpr[r8 & 3] << 5) | dst_w);
+}
+
+static inline void em_pin_wr8 (EMIT *e, int r8, uint32 src_w)
+{
+    uint32 lsb = (r8 >= 4) ? 8u : 0u;
+    em_bfi_w (e, pin_gpr[r8 & 3], src_w, lsb, 8u);
+}
+
+static inline void em_pin_rd16 (EMIT *e, uint32 dst_w, int r)
+{
+    em (e, 0x53003C00u | (pin_gpr[r & 7] << 5) | dst_w);
+}
+
+static inline void em_pin_wr16 (EMIT *e, int r, uint32 src_w)
+{
+    em_bfi_w (e, pin_gpr[r & 7], src_w, 0u, 16u);
+}
+
+static inline void em_pin_spill_all (EMIT *e)
+{
+    uint32 er0 = (uint32)offsetof (X86_CPU_CTX, er);
+    em_stp_w (e, A64_W24, A64_W25, A64_X19, er0);
+    em_stp_w (e, A64_W26, A64_W27, A64_X19, er0 + 8u);
+    em_stp_w (e, A64_W28, A64_W6,  A64_X19, er0 + 16u);
+    em_stp_w (e, A64_W7,  A64_W8,  A64_X19, er0 + 24u);
+}
+
+static inline void em_pin_reload_all (EMIT *e)
+{
+    uint32 er0 = (uint32)offsetof (X86_CPU_CTX, er);
+    em_ldp_w (e, A64_W24, A64_W25, A64_X19, er0);
+    em_ldp_w (e, A64_W26, A64_W27, A64_X19, er0 + 8u);
+    em_ldp_w (e, A64_W28, A64_W6,  A64_X19, er0 + 16u);
+    em_ldp_w (e, A64_W7,  A64_W8,  A64_X19, er0 + 24u);
+}
+
+static inline void em_pin_spill_caller (EMIT *e)
+{
+    uint32 er0 = (uint32)offsetof (X86_CPU_CTX, er);
+    em_stp_w (e, A64_W6, A64_W7, A64_X19, er0 + 20u);
+    em_str_w (e, A64_W8, A64_X19, er0 + 28u);
+}
+
+static inline void em_pin_reload_caller (EMIT *e)
+{
+    uint32 er0 = (uint32)offsetof (X86_CPU_CTX, er);
+    em_ldp_w (e, A64_W6, A64_W7, A64_X19, er0 + 20u);
+    em_ldr_w (e, A64_W8, A64_X19, er0 + 28u);
+}
+
+/* 112-byte frame prologue/epilogue for 32-bit PM with all 8 x86 GPRs pinned ([SP, #96] scratch) */
+static inline void em_enter_pm32 (EMIT *e, uint32 uflag_valid)
+{
+    em (e, 0xA9B97BFDu);            /* STP X29, X30, [SP, #-112]! */
+    em (e, 0xA90153F3u);            /* STP X19, X20, [SP, #16]   */
+    em (e, 0xA9025BF5u);            /* STP X21, X22, [SP, #32]   */
+    em (e, 0xA90363F7u);            /* STP X23, X24, [SP, #48]   */
+    em (e, 0xA9046BF9u);            /* STP X25, X26, [SP, #64]   */
+    em (e, 0xA90573FBu);            /* STP X27, X28, [SP, #80]   */
+    em_mov_x (e, A64_X19, A64_X0);  /* X19 = ctx */
+    em_movz_w (e, A64_W20, 0, 0);   /* W20 = insn_count */
+    em_ldr_x (e, A64_X21, A64_X19, (uint32)offsetof (X86_CPU_CTX, tlb_rd));
+    em_ldr_x (e, A64_X22, A64_X19, (uint32)offsetof (X86_CPU_CTX, tlb_wr));
+    em_movz_w (e, A64_W23, uflag_valid, 0);
+    em_pin_reload_all (e);
+}
+
+static inline void em_leave_pm32 (EMIT *e)
+{
+    em_pin_spill_all (e);
+    em_mov_w (e, A64_W0, A64_W20);  /* return W20 */
+    em (e, 0xA94573FBu);            /* LDP X27, X28, [SP, #80]   */
+    em (e, 0xA9446BF9u);            /* LDP X25, X26, [SP, #64]   */
+    em (e, 0xA94363F7u);            /* LDP X23, X24, [SP, #48]   */
+    em (e, 0xA9425BF5u);            /* LDP X21, X22, [SP, #32]   */
+    em (e, 0xA94153F3u);            /* LDP X19, X20, [SP, #16]   */
+    em (e, 0xA8C77BFDu);            /* LDP X29, X30, [SP], #112  */
+    em (e, 0xD65F03C0u);            /* RET */
+}
+
 /* 64-byte frame prologue/epilogue saving X29, X30, X19, X20, X21, X22, X23 */
 static inline void em_enter (EMIT *e, uint32 uflag_valid)
 {
@@ -937,7 +1060,7 @@ static void jit_rep_str32_helper (X86_CPU_CTX *ctx, uint32 op, uint32 insn_eip)
 
 /* Emit inline Software TLB memory load: linear addr in W9 -> value in dst_w.
  * Preserves W9 (if dst_w != W9). Clobbers W0-W3, W11-W15, X11-X15. */
-static void em_tlb_load (EMIT *e, uint32 dst_w, uint32 size, uint32 insn_eip)
+static void em_tlb_load_ex (EMIT *e, uint32 dst_w, uint32 size, uint32 insn_eip, t_bool pinned)
 {
     uint32 b_cross = 0;
     if (size > 1u) {
@@ -968,30 +1091,46 @@ static void em_tlb_load (EMIT *e, uint32 dst_w, uint32 size, uint32 insn_eip)
         em_patch_bcond (e, b_cross, slow_lbl);
     em_patch_bcond (e, b_miss, slow_lbl);
 
+    if (pinned)
+        em_pin_spill_all (e);
     em_mov_imm32 (e, A64_W11, insn_eip);
     em_str_w (e, A64_W11, A64_X19, (uint32)offsetof (X86_CPU_CTX, step_eip));
     em_str_w (e, A64_W11, A64_X19, (uint32)offsetof (X86_CPU_CTX, eip));
-    em_ldr_w (e, A64_W11, A64_X19, reg_off32 (REG_SP));
-    em_str_w (e, A64_W11, A64_X19, (uint32)offsetof (X86_CPU_CTX, step_esp));
+    if (pinned) {
+        em_str_w (e, A64_W28, A64_X19, (uint32)offsetof (X86_CPU_CTX, step_esp));
+    } else {
+        em_ldr_w (e, A64_W11, A64_X19, reg_off32 (REG_SP));
+        em_str_w (e, A64_W11, A64_X19, (uint32)offsetof (X86_CPU_CTX, step_esp));
+    }
 
-    /* Save W9 across helper if dst_w != W9? Caller reloads EA if needed, or preserve in W1?
-     * Move W9 -> W0 for helper call; if caller needs EA again (RMW), we pass W9 saved in ctx or re-use. */
     em_mov_w (e, A64_W0, A64_W9);
     t_uint64 fn = (size == 1u) ? (t_uint64)(uintptr_t)x86_jit_mem_rd8 :
                   (size == 2u) ? (t_uint64)(uintptr_t)x86_jit_mem_rd16 :
                                  (t_uint64)(uintptr_t)x86_jit_mem_rd32;
     em_mov_x_imm64 (e, A64_X11, fn);
     em_blr (e, A64_X11);
+    if (pinned)
+        em_pin_reload_caller (e);
     if (dst_w != A64_W0)
         em_mov_w (e, dst_w, A64_W0);
 
     em_patch_b (e, b_done, e->n);
 }
 
+static inline void em_tlb_load (EMIT *e, uint32 dst_w, uint32 size, uint32 insn_eip)
+{
+    em_tlb_load_ex (e, dst_w, size, insn_eip, FALSE);
+}
+
+static inline void em_tlb_load_pin (EMIT *e, uint32 dst_w, uint32 size, uint32 insn_eip)
+{
+    em_tlb_load_ex (e, dst_w, size, insn_eip, TRUE);
+}
+
 /* Emit inline Software TLB memory store: linear addr in W9, value in val_w.
  * Preserves val_w by staging into W10 before touching W11-W15.
  * Clobbers W0-W3, W10-W15, X11-X15. */
-static void em_tlb_store (EMIT *e, uint32 val_w, uint32 size, uint32 insn_eip)
+static void em_tlb_store_ex (EMIT *e, uint32 val_w, uint32 size, uint32 insn_eip, t_bool pinned)
 {
     if (val_w != A64_W10) {
         em_mov_w (e, A64_W10, val_w);
@@ -1026,11 +1165,17 @@ static void em_tlb_store (EMIT *e, uint32 val_w, uint32 size, uint32 insn_eip)
         em_patch_bcond (e, b_cross, slow_lbl);
     em_patch_bcond (e, b_miss, slow_lbl);
 
+    if (pinned)
+        em_pin_spill_all (e);
     em_mov_imm32 (e, A64_W11, insn_eip);
     em_str_w (e, A64_W11, A64_X19, (uint32)offsetof (X86_CPU_CTX, step_eip));
     em_str_w (e, A64_W11, A64_X19, (uint32)offsetof (X86_CPU_CTX, eip));
-    em_ldr_w (e, A64_W11, A64_X19, reg_off32 (REG_SP));
-    em_str_w (e, A64_W11, A64_X19, (uint32)offsetof (X86_CPU_CTX, step_esp));
+    if (pinned) {
+        em_str_w (e, A64_W28, A64_X19, (uint32)offsetof (X86_CPU_CTX, step_esp));
+    } else {
+        em_ldr_w (e, A64_W11, A64_X19, reg_off32 (REG_SP));
+        em_str_w (e, A64_W11, A64_X19, (uint32)offsetof (X86_CPU_CTX, step_esp));
+    }
 
     em_mov_w (e, A64_W0, A64_W9);
     em_mov_w (e, A64_W1, val_w);
@@ -1039,8 +1184,20 @@ static void em_tlb_store (EMIT *e, uint32 val_w, uint32 size, uint32 insn_eip)
                                  (t_uint64)(uintptr_t)x86_jit_mem_wr32;
     em_mov_x_imm64 (e, A64_X11, fn);
     em_blr (e, A64_X11);
+    if (pinned)
+        em_pin_reload_caller (e);
 
     em_patch_b (e, b_done, e->n);
+}
+
+static inline void em_tlb_store (EMIT *e, uint32 val_w, uint32 size, uint32 insn_eip)
+{
+    em_tlb_store_ex (e, val_w, size, insn_eip, FALSE);
+}
+
+static inline void em_tlb_store_pin (EMIT *e, uint32 val_w, uint32 size, uint32 insn_eip)
+{
+    em_tlb_store_ex (e, val_w, size, insn_eip, TRUE);
 }
 
 /* Inline 32-bit EFLAGS update for logical ops (AND/OR/XOR/TEST):
@@ -1132,8 +1289,18 @@ static void em_alu32_arith (EMIT *e, int op, uint32 res_w, uint32 a_w, uint32 b_
 
 /* Dispatch any 32-bit ALU op (0..7: ADD,OR,ADC,SBB,AND,SUB,XOR,CMP):
  * inputs in W10 (a) and W11 (b), result in W12 (distinct from W10, W11). */
-static void em_alu32_op (EMIT *e, int op)
+static void em_alu32_op_ex (EMIT *e, int op, t_bool pinned, t_bool dead_flags)
 {
+    if (dead_flags) {
+        switch (op) {
+        case 0: em_add_w (e, A64_W12, A64_W10, A64_W11); return;
+        case 1: em_orr_w (e, A64_W12, A64_W10, A64_W11); return;
+        case 4: em_and_w (e, A64_W12, A64_W10, A64_W11); return;
+        case 5: em_sub_w (e, A64_W12, A64_W10, A64_W11); return;
+        case 6: em_eor_w (e, A64_W12, A64_W10, A64_W11); return;
+        default: break;
+        }
+    }
     switch (op) {
     case 0: case 5: case 7:
         em_alu32_arith (e, op, A64_W12, A64_W10, A64_W11);
@@ -1151,12 +1318,16 @@ static void em_alu32_op (EMIT *e, int op)
         em_flags_logic32 (e, A64_W12);
         break;
     default: /* ADC (2) / SBB (3) */
+        if (pinned)
+            em_pin_spill_caller (e);
         em_mov_x (e, A64_X0, A64_X19);
         em_mov_imm32 (e, A64_W1, (uint32)op);
         em_mov_w (e, A64_W2, A64_W10);
         em_mov_w (e, A64_W3, A64_W11);
         em_mov_x_imm64 (e, A64_X11, (t_uint64)(uintptr_t)jit_alu32_helper);
         em_blr (e, A64_X11);
+        if (pinned)
+            em_pin_reload_caller (e);
         em_mov_w (e, A64_W12, A64_W0);
         break;
     }
@@ -1280,11 +1451,100 @@ static void emit_seg_add (EMIT *e, int seg)
     }
 }
 
-static void emit_ea32_seg (EMIT *e, const MODRM32 *m, int seg_ovr)
+static void emit_ea32_pin (EMIT *e, const MODRM32 *m)
 {
-    emit_ea32 (e, m);
+    t_bool have_base = FALSE;
+    if (!m->has_sib) {
+        if (m->mod == 0 && m->rm == 5) {
+            em_mov_imm32 (e, A64_W9, m->disp);
+            return;
+        }
+        em_mov_w (e, A64_W9, pin_gpr[m->rm]);
+        have_base = TRUE;
+    } else {
+        int scale = (m->sib >> 6) & 3;
+        int index = (m->sib >> 3) & 7;
+        int base  = m->sib & 7;
+        if (!(m->mod == 0 && base == 5)) {
+            em_mov_w (e, A64_W9, pin_gpr[base]);
+            have_base = TRUE;
+        }
+        if (index != 4) {
+            uint32 idx_w = pin_gpr[index];
+            if (have_base) {
+                em_add_w_lsl (e, A64_W9, A64_W9, idx_w, (uint32)scale);
+            } else {
+                if (scale > 0)
+                    em_lsl_w_imm (e, A64_W9, idx_w, (uint32)scale);
+                else
+                    em_mov_w (e, A64_W9, idx_w);
+                have_base = TRUE;
+            }
+        }
+    }
+    if (!have_base) {
+        em_mov_imm32 (e, A64_W9, m->disp);
+    } else if (m->has_disp && m->disp != 0) {
+        if (m->disp < 4096u) {
+            em_add_w_imm (e, A64_W9, A64_W9, m->disp);
+        } else if ((uint32)(0u - m->disp) < 4096u) {
+            em_sub_w_imm (e, A64_W9, A64_W9, (uint32)(0u - m->disp));
+        } else {
+            em_mov_imm32 (e, A64_W14, m->disp);
+            em_add_w (e, A64_W9, A64_W9, A64_W14);
+        }
+    }
+}
+
+static void emit_ea32_pin_seg (EMIT *e, const MODRM32 *m, int seg_ovr)
+{
+    emit_ea32_pin (e, m);
     if (seg_ovr == SEG_FS || seg_ovr == SEG_GS)
         emit_seg_add (e, seg_ovr);
+}
+
+/* Intra-block dead-flag lookahead: peek past up to 3 flag-transparent instructions
+ * and return TRUE if the next instruction overwrites all 6 arithmetic flags
+ * (CF, PF, AF, ZF, SF, OF) without reading any of them. */
+static t_bool next_insn_kills_flags (const uint8 *page_ptr, uint32 noff)
+{
+    for (int step = 0; step < 4 && noff < 0x1000u; step++) {
+        uint8 op = page_ptr[noff];
+        if (op == 0x26u || op == 0x2Eu || op == 0x36u || op == 0x3Eu || op == 0x64u || op == 0x65u)
+            return FALSE;
+        /* Flag-transparent instructions */
+        if (op == 0x90u || (op >= 0x50u && op <= 0x5Fu)) {
+            noff += 1u;
+            continue;
+        }
+        if (op >= 0xB0u && op <= 0xB7u) { noff += 2u; continue; }
+        if (op >= 0xB8u && op <= 0xBFu) { noff += 5u; continue; }
+        if (op == 0x68u) { noff += 5u; continue; }
+        if (op == 0x6Au) { noff += 2u; continue; }
+        if (op == 0x88u || op == 0x89u || op == 0x8Au || op == 0x8Bu || op == 0x8Du) {
+            uint32 t = noff + 1u;
+            MODRM32 m;
+            if (!decode_modrm32 (page_ptr, &t, &m))
+                return FALSE;
+            noff = t;
+            continue;
+        }
+        /* Full-6-flag writers that do NOT read CF: ADD(0), OR(1), AND(4), SUB(5), XOR(6), CMP(7) */
+        if ((op & 0xC0u) == 0 && (op & 7u) <= 5u) {
+            int aop = (op >> 3) & 7;
+            return (aop != 2 && aop != 3); /* ADC/SBB read CF! */
+        }
+        if (op == 0x80u || op == 0x81u || op == 0x83u) {
+            if (noff + 1u >= 0x1000u)
+                return FALSE;
+            int aop = (page_ptr[noff + 1u] >> 3) & 7;
+            return (aop != 2 && aop != 3);
+        }
+        if (op == 0x84u || op == 0x85u || op == 0xA8u || op == 0xA9u)
+            return TRUE;
+        return FALSE;
+    }
+    return FALSE;
 }
 
 /* Emit test of x86 condition code `cc` (0..15) from ctx->eflags -> W9 = 1 if taken, 0 if not.
@@ -1357,7 +1617,7 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
     uint32 uflag_valid = ((flags_key & 4u) ? 2u : 0u) | 1u;
     t_bool term_wrote_eip = FALSE;
 
-    em_enter (&em_s, uflag_valid);
+    em_enter_pm32 (&em_s, uflag_valid);
     uint32 loop_top_idx = em_s.n;
 
     while (n_insns < JIT_MAX_INSNS && em_s.n < (JIT_MAX_EMIT - 160u) && off < 0x1000u) {
@@ -1388,7 +1648,7 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             if (!ok_seg && op == 0x0Fu && op_off + 1u < 0x1000u) {
                 uint8 op2 = page_ptr[op_off + 1u];
                 ok_seg = (op2 == 0xB6u || op2 == 0xB7u || op2 == 0xBEu || op2 == 0xBFu ||
-                          op2 == 0xAFu || (op2 >= 0x90u && op2 <= 0x9Fu));
+                          op2 == 0xAFu || (op2 >= 0x40u && op2 <= 0x4Fu) || (op2 >= 0x90u && op2 <= 0x9Fu));
             }
             if (!ok_seg)
                 break;
@@ -1429,10 +1689,9 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
         /* XCHG EAX, r32 (0x91..0x97) */
         if (op >= 0x91u && op <= 0x97u) {
             int r = op & 7;
-            em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_AX));
-            em_ldr_w (&em_s, A64_W10, A64_X19, reg_off32 (r));
-            em_str_w (&em_s, A64_W10, A64_X19, reg_off32 (REG_AX));
-            em_str_w (&em_s, A64_W9, A64_X19, reg_off32 (r));
+            em_mov_w (&em_s, A64_W9, pin_gpr[REG_AX]);
+            em_mov_w (&em_s, pin_gpr[REG_AX], pin_gpr[r]);
+            em_mov_w (&em_s, pin_gpr[r], A64_W9);
             off += 1u;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
@@ -1445,10 +1704,9 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             MODRM32 m;
             if (!decode_modrm32 (page_ptr, &noff, &m) || m.is_mem) break;
             if (m.reg != m.rm) {
-                em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (m.reg));
-                em_ldr_w (&em_s, A64_W10, A64_X19, reg_off32 (m.rm));
-                em_str_w (&em_s, A64_W10, A64_X19, reg_off32 (m.reg));
-                em_str_w (&em_s, A64_W9, A64_X19, reg_off32 (m.rm));
+                em_mov_w (&em_s, A64_W9, pin_gpr[m.reg]);
+                em_mov_w (&em_s, pin_gpr[m.reg], pin_gpr[m.rm]);
+                em_mov_w (&em_s, pin_gpr[m.rm], A64_W9);
             }
             off = noff;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
@@ -1461,11 +1719,13 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             if (off + 2u > 0x1000u) break;
             uint8 op2 = page_ptr[off + 1u];
             if (op2 == 0xA4u || op2 == 0xA5u || op2 == 0xAAu || op2 == 0xABu) {
+                em_pin_spill_all (&em_s);
                 em_mov_x (&em_s, A64_X0, A64_X19);
                 em_movz_w (&em_s, A64_W1, op2, 0u);
                 em_mov_imm32 (&em_s, A64_W2, insn_eip);
                 em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_rep_str32_helper);
                 em_blr (&em_s, A64_X11);
+                em_pin_reload_all (&em_s);
                 off += 2u;
                 em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
                 n_insns++;
@@ -1487,16 +1747,18 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
                    ((uint32)page_ptr[noff + 2u] << 16) | ((uint32)page_ptr[noff + 3u] << 24));
             noff += isz;
             if (m.is_mem) {
-                emit_ea32 (&em_s, &m);
-                em_tlb_load (&em_s, A64_W1, 4u, insn_eip);
+                emit_ea32_pin (&em_s, &m);
+                em_tlb_load_pin (&em_s, A64_W1, 4u, insn_eip);
             } else {
-                em_ldr_w (&em_s, A64_W1, A64_X19, reg_off32 (m.rm));
+                em_mov_w (&em_s, A64_W1, pin_gpr[m.rm]);
             }
+            em_pin_spill_caller (&em_s);
             em_mov_x (&em_s, A64_X0, A64_X19);
             em_mov_imm32 (&em_s, A64_W2, imm);
             em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_imul32_helper);
             em_blr (&em_s, A64_X11);
-            em_str_w (&em_s, A64_W0, A64_X19, reg_off32 (m.reg));
+            em_pin_reload_caller (&em_s);
+            em_mov_w (&em_s, pin_gpr[m.reg], A64_W0);
             off = noff;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
@@ -1506,14 +1768,9 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
         /* PUSH r32 (0x50..0x57) */
         if (op >= 0x50u && op <= 0x57u) {
             int r = op & 7;
-            em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
-            em_sub_w_imm (&em_s, A64_W9, A64_W9, 4u);
-            em_ldr_w (&em_s, A64_W10, A64_X19, reg_off32 (r));
-            em_tlb_store (&em_s, A64_W10, 4u, insn_eip);
-            /* Reload SP-4 after slow-path-safe store */
-            em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
-            em_sub_w_imm (&em_s, A64_W9, A64_W9, 4u);
-            em_str_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
+            em_sub_w_imm (&em_s, A64_W9, A64_W28, 4u);
+            em_tlb_store_pin (&em_s, pin_gpr[r], 4u, insn_eip);
+            em_sub_w_imm (&em_s, A64_W28, A64_W28, 4u);
             off += 1u;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
@@ -1523,12 +1780,10 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
         /* POP r32 (0x58..0x5F) */
         if (op >= 0x58u && op <= 0x5Fu) {
             int r = op & 7;
-            em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
-            em_tlb_load (&em_s, A64_W10, 4u, insn_eip);
-            em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
-            em_add_w_imm (&em_s, A64_W9, A64_W9, 4u);
-            em_str_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
-            em_str_w (&em_s, A64_W10, A64_X19, reg_off32 (r));
+            em_mov_w (&em_s, A64_W9, A64_W28);
+            em_tlb_load_pin (&em_s, A64_W10, 4u, insn_eip);
+            em_add_w_imm (&em_s, A64_W28, A64_W28, 4u);
+            em_mov_w (&em_s, pin_gpr[r], A64_W10);
             off += 1u;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
@@ -1543,13 +1798,10 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
                 ? (uint32)(int32)(int8)page_ptr[off + 1u]
                 : ((uint32)page_ptr[off + 1u] | ((uint32)page_ptr[off + 2u] << 8) |
                    ((uint32)page_ptr[off + 3u] << 16) | ((uint32)page_ptr[off + 4u] << 24));
-            em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
-            em_sub_w_imm (&em_s, A64_W9, A64_W9, 4u);
+            em_sub_w_imm (&em_s, A64_W9, A64_W28, 4u);
             em_mov_imm32 (&em_s, A64_W10, imm);
-            em_tlb_store (&em_s, A64_W10, 4u, insn_eip);
-            em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
-            em_sub_w_imm (&em_s, A64_W9, A64_W9, 4u);
-            em_str_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
+            em_tlb_store_pin (&em_s, A64_W10, 4u, insn_eip);
+            em_sub_w_imm (&em_s, A64_W28, A64_W28, 4u);
             off += need;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
@@ -1559,11 +1811,15 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
         /* INC / DEC r32 (0x40..0x4F) */
         if (op >= 0x40u && op <= 0x4Fu) {
             int r = op & 7;
-            int aop = (op < 0x48u) ? 8 : 9;
-            em_ldr_w (&em_s, A64_W10, A64_X19, reg_off32 (r));
-            em_movz_w (&em_s, A64_W11, 1u, 0u);
-            em_alu32_arith (&em_s, aop, A64_W12, A64_W10, A64_W11);
-            em_str_w (&em_s, A64_W12, A64_X19, reg_off32 (r));
+            if (next_insn_kills_flags (page_ptr, off + 1u)) {
+                if (op < 0x48u) em_add_w_imm (&em_s, pin_gpr[r], pin_gpr[r], 1u);
+                else             em_sub_w_imm (&em_s, pin_gpr[r], pin_gpr[r], 1u);
+            } else {
+                int aop = (op < 0x48u) ? 8 : 9;
+                em_movz_w (&em_s, A64_W11, 1u, 0u);
+                em_alu32_arith (&em_s, aop, A64_W12, pin_gpr[r], A64_W11);
+                em_mov_w (&em_s, pin_gpr[r], A64_W12);
+            }
             off += 1u;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
@@ -1574,7 +1830,7 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
         if (op >= 0xB0u && op <= 0xB7u) {
             if (off + 2u > 0x1000u) break;
             em_movz_w (&em_s, A64_W9, page_ptr[off + 1u], 0u);
-            em_strb_w (&em_s, A64_W9, A64_X19, reg_off8 (op & 7));
+            em_pin_wr8 (&em_s, op & 7, A64_W9);
             off += 2u;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
@@ -1586,8 +1842,7 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             if (off + 5u > 0x1000u) break;
             uint32 imm = (uint32)page_ptr[off + 1u] | ((uint32)page_ptr[off + 2u] << 8) |
                          ((uint32)page_ptr[off + 3u] << 16) | ((uint32)page_ptr[off + 4u] << 24);
-            em_mov_imm32 (&em_s, A64_W9, imm);
-            em_str_w (&em_s, A64_W9, A64_X19, reg_off32 (op & 7));
+            em_mov_imm32 (&em_s, pin_gpr[op & 7], imm);
             off += 5u;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
@@ -1596,9 +1851,7 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
 
         /* CDQ (0x99) */
         if (op == 0x99u) {
-            em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_AX));
-            em_asr_w_imm (&em_s, A64_W9, A64_W9, 31u);
-            em_str_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_DX));
+            em_asr_w_imm (&em_s, pin_gpr[REG_DX], pin_gpr[REG_AX], 31u);
             off += 1u;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
@@ -1607,12 +1860,10 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
 
         /* LEAVE (0xC9): MOV ESP, EBP; POP EBP */
         if (op == 0xC9u) {
-            em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_BP));
-            em_tlb_load (&em_s, A64_W10, 4u, insn_eip);
-            em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_BP));
-            em_add_w_imm (&em_s, A64_W9, A64_W9, 4u);
-            em_str_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
-            em_str_w (&em_s, A64_W10, A64_X19, reg_off32 (REG_BP));
+            em_mov_w (&em_s, A64_W9, pin_gpr[REG_BP]);
+            em_tlb_load_pin (&em_s, A64_W10, 4u, insn_eip);
+            em_add_w_imm (&em_s, A64_W28, pin_gpr[REG_BP], 4u);
+            em_mov_w (&em_s, pin_gpr[REG_BP], A64_W10);
             off += 1u;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
@@ -1625,21 +1876,21 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             MODRM32 m;
             if (!decode_modrm32 (page_ptr, &noff, &m)) break;
             if (op == 0x88u) {
-                em_ldrb_w (&em_s, A64_W10, A64_X19, reg_off8 (m.reg));
+                em_pin_rd8 (&em_s, A64_W10, m.reg);
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_store (&em_s, A64_W10, 1u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_store_pin (&em_s, A64_W10, 1u, insn_eip);
                 } else {
-                    em_strb_w (&em_s, A64_W10, A64_X19, reg_off8 (m.rm));
+                    em_pin_wr8 (&em_s, m.rm, A64_W10);
                 }
             } else {
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_load (&em_s, A64_W10, 1u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load_pin (&em_s, A64_W10, 1u, insn_eip);
                 } else {
-                    em_ldrb_w (&em_s, A64_W10, A64_X19, reg_off8 (m.rm));
+                    em_pin_rd8 (&em_s, A64_W10, m.rm);
                 }
-                em_strb_w (&em_s, A64_W10, A64_X19, reg_off8 (m.reg));
+                em_pin_wr8 (&em_s, m.reg, A64_W10);
             }
             off = noff;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
@@ -1653,21 +1904,19 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             MODRM32 m;
             if (!decode_modrm32 (page_ptr, &noff, &m)) break;
             if (op == 0x89u) {
-                em_ldr_w (&em_s, A64_W10, A64_X19, reg_off32 (m.reg));
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_store (&em_s, A64_W10, 4u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_store_pin (&em_s, pin_gpr[m.reg], 4u, insn_eip);
                 } else {
-                    em_str_w (&em_s, A64_W10, A64_X19, reg_off32 (m.rm));
+                    em_mov_w (&em_s, pin_gpr[m.rm], pin_gpr[m.reg]);
                 }
             } else {
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_load (&em_s, A64_W10, 4u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load_pin (&em_s, pin_gpr[m.reg], 4u, insn_eip);
                 } else {
-                    em_ldr_w (&em_s, A64_W10, A64_X19, reg_off32 (m.rm));
+                    em_mov_w (&em_s, pin_gpr[m.reg], pin_gpr[m.rm]);
                 }
-                em_str_w (&em_s, A64_W10, A64_X19, reg_off32 (m.reg));
             }
             off = noff;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
@@ -1680,8 +1929,8 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             uint32 noff = off + 1u;
             MODRM32 m;
             if (!decode_modrm32 (page_ptr, &noff, &m) || !m.is_mem) break;
-            emit_ea32 (&em_s, &m);
-            em_str_w (&em_s, A64_W9, A64_X19, reg_off32 (m.reg));
+            emit_ea32_pin (&em_s, &m);
+            em_mov_w (&em_s, pin_gpr[m.reg], A64_W9);
             off = noff;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
@@ -1700,14 +1949,15 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
                 : ((uint32)page_ptr[noff] | ((uint32)page_ptr[noff + 1u] << 8) |
                    ((uint32)page_ptr[noff + 2u] << 16) | ((uint32)page_ptr[noff + 3u] << 24));
             noff += sz;
-            em_mov_imm32 (&em_s, A64_W10, imm);
             if (m.is_mem) {
-                emit_ea32_seg (&em_s, &m, seg_ovr);
-                em_tlb_store (&em_s, A64_W10, sz, insn_eip);
+                em_mov_imm32 (&em_s, A64_W10, imm);
+                emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                em_tlb_store_pin (&em_s, A64_W10, sz, insn_eip);
             } else if (sz == 1u) {
-                em_strb_w (&em_s, A64_W10, A64_X19, reg_off8 (m.rm));
+                em_mov_imm32 (&em_s, A64_W10, imm);
+                em_pin_wr8 (&em_s, m.rm, A64_W10);
             } else {
-                em_str_w (&em_s, A64_W10, A64_X19, reg_off32 (m.rm));
+                em_mov_imm32 (&em_s, pin_gpr[m.rm], imm);
             }
             off = noff;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
@@ -1725,13 +1975,16 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             if (seg_ovr == SEG_FS || seg_ovr == SEG_GS)
                 emit_seg_add (&em_s, seg_ovr);
             if (op < 0xA2u) {
-                em_tlb_load (&em_s, A64_W10, sz, insn_eip);
-                if (sz == 1u) em_strb_w (&em_s, A64_W10, A64_X19, reg_off8 (0));
-                else          em_str_w (&em_s, A64_W10, A64_X19, reg_off32 (REG_AX));
+                em_tlb_load_pin (&em_s, A64_W10, sz, insn_eip);
+                if (sz == 1u) em_pin_wr8 (&em_s, 0, A64_W10);
+                else          em_mov_w (&em_s, pin_gpr[REG_AX], A64_W10);
             } else {
-                if (sz == 1u) em_ldrb_w (&em_s, A64_W10, A64_X19, reg_off8 (0));
-                else          em_ldr_w (&em_s, A64_W10, A64_X19, reg_off32 (REG_AX));
-                em_tlb_store (&em_s, A64_W10, sz, insn_eip);
+                if (sz == 1u) {
+                    em_pin_rd8 (&em_s, A64_W10, 0);
+                    em_tlb_store_pin (&em_s, A64_W10, 1u, insn_eip);
+                } else {
+                    em_tlb_store_pin (&em_s, pin_gpr[REG_AX], 4u, insn_eip);
+                }
             }
             off = op_off + 5u;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
@@ -1748,39 +2001,43 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             t_bool dst_is_rm = ((op & 7u) == 0u);
             if (dst_is_rm) {
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_load (&em_s, A64_W2, 1u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load_pin (&em_s, A64_W2, 1u, insn_eip);
                 } else {
-                    em_ldrb_w (&em_s, A64_W2, A64_X19, reg_off8 (m.rm));
+                    em_pin_rd8 (&em_s, A64_W2, m.rm);
                 }
+                em_pin_rd8 (&em_s, A64_W3, m.reg);
+                em_pin_spill_caller (&em_s);
                 em_mov_x (&em_s, A64_X0, A64_X19);
                 em_mov_imm32 (&em_s, A64_W1, (uint32)aop);
-                em_ldrb_w (&em_s, A64_W3, A64_X19, reg_off8 (m.reg));
                 em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_alu8_helper);
                 em_blr (&em_s, A64_X11);
+                em_pin_reload_caller (&em_s);
                 if (aop != 7) {
                     if (m.is_mem) {
                         em_mov_w (&em_s, A64_W10, A64_W0);
-                        emit_ea32_seg (&em_s, &m, seg_ovr);
-                        em_tlb_store (&em_s, A64_W10, 1u, insn_eip);
+                        emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                        em_tlb_store_pin (&em_s, A64_W10, 1u, insn_eip);
                     } else {
-                        em_strb_w (&em_s, A64_W0, A64_X19, reg_off8 (m.rm));
+                        em_pin_wr8 (&em_s, m.rm, A64_W0);
                     }
                 }
             } else {
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_load (&em_s, A64_W3, 1u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load_pin (&em_s, A64_W3, 1u, insn_eip);
                 } else {
-                    em_ldrb_w (&em_s, A64_W3, A64_X19, reg_off8 (m.rm));
+                    em_pin_rd8 (&em_s, A64_W3, m.rm);
                 }
+                em_pin_rd8 (&em_s, A64_W2, m.reg);
+                em_pin_spill_caller (&em_s);
                 em_mov_x (&em_s, A64_X0, A64_X19);
                 em_mov_imm32 (&em_s, A64_W1, (uint32)aop);
-                em_ldrb_w (&em_s, A64_W2, A64_X19, reg_off8 (m.reg));
                 em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_alu8_helper);
                 em_blr (&em_s, A64_X11);
+                em_pin_reload_caller (&em_s);
                 if (aop != 7)
-                    em_strb_w (&em_s, A64_W0, A64_X19, reg_off8 (m.reg));
+                    em_pin_wr8 (&em_s, m.reg, A64_W0);
             }
             off = noff;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
@@ -1795,34 +2052,35 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             if (!decode_modrm32 (page_ptr, &noff, &m)) break;
             int aop = (op >> 3) & 7;
             t_bool dst_is_rm = ((op & 7u) == 1u);
+            t_bool dead_f = (aop != 7) && next_insn_kills_flags (page_ptr, noff);
             if (dst_is_rm) {
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_load (&em_s, A64_W10, 4u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load_pin (&em_s, A64_W10, 4u, insn_eip);
                 } else {
-                    em_ldr_w (&em_s, A64_W10, A64_X19, reg_off32 (m.rm));
+                    em_mov_w (&em_s, A64_W10, pin_gpr[m.rm]);
                 }
-                em_ldr_w (&em_s, A64_W11, A64_X19, reg_off32 (m.reg));
-                em_alu32_op (&em_s, aop);
+                em_mov_w (&em_s, A64_W11, pin_gpr[m.reg]);
+                em_alu32_op_ex (&em_s, aop, TRUE, dead_f);
                 if (aop != 7) {
                     if (m.is_mem) {
-                        emit_ea32_seg (&em_s, &m, seg_ovr);
-                        em_tlb_store (&em_s, A64_W12, 4u, insn_eip);
+                        emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                        em_tlb_store_pin (&em_s, A64_W12, 4u, insn_eip);
                     } else {
-                        em_str_w (&em_s, A64_W12, A64_X19, reg_off32 (m.rm));
+                        em_mov_w (&em_s, pin_gpr[m.rm], A64_W12);
                     }
                 }
             } else {
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_load (&em_s, A64_W11, 4u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load_pin (&em_s, A64_W11, 4u, insn_eip);
                 } else {
-                    em_ldr_w (&em_s, A64_W11, A64_X19, reg_off32 (m.rm));
+                    em_mov_w (&em_s, A64_W11, pin_gpr[m.rm]);
                 }
-                em_ldr_w (&em_s, A64_W10, A64_X19, reg_off32 (m.reg));
-                em_alu32_op (&em_s, aop);
+                em_mov_w (&em_s, A64_W10, pin_gpr[m.reg]);
+                em_alu32_op_ex (&em_s, aop, TRUE, dead_f);
                 if (aop != 7)
-                    em_str_w (&em_s, A64_W12, A64_X19, reg_off32 (m.reg));
+                    em_mov_w (&em_s, pin_gpr[m.reg], A64_W12);
             }
             off = noff;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
@@ -1836,11 +2094,12 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             int aop = (op >> 3) & 7;
             uint32 imm = (uint32)page_ptr[off + 1u] | ((uint32)page_ptr[off + 2u] << 8) |
                          ((uint32)page_ptr[off + 3u] << 16) | ((uint32)page_ptr[off + 4u] << 24);
-            em_ldr_w (&em_s, A64_W10, A64_X19, reg_off32 (REG_AX));
+            t_bool dead_f = (aop != 7) && next_insn_kills_flags (page_ptr, off + 5u);
+            em_mov_w (&em_s, A64_W10, pin_gpr[REG_AX]);
             em_mov_imm32 (&em_s, A64_W11, imm);
-            em_alu32_op (&em_s, aop);
+            em_alu32_op_ex (&em_s, aop, TRUE, dead_f);
             if (aop != 7)
-                em_str_w (&em_s, A64_W12, A64_X19, reg_off32 (REG_AX));
+                em_mov_w (&em_s, pin_gpr[REG_AX], A64_W12);
             off += 5u;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
@@ -1851,14 +2110,16 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
         if ((op & 0xC0u) == 0 && (op & 7u) == 4u) {
             if (off + 2u > 0x1000u) break;
             int aop = (op >> 3) & 7;
+            em_pin_rd8 (&em_s, A64_W2, 0);
+            em_pin_spill_caller (&em_s);
             em_mov_x (&em_s, A64_X0, A64_X19);
             em_mov_imm32 (&em_s, A64_W1, (uint32)aop);
-            em_ldrb_w (&em_s, A64_W2, A64_X19, reg_off8 (0));
             em_movz_w (&em_s, A64_W3, page_ptr[off + 1u], 0u);
             em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_alu8_helper);
             em_blr (&em_s, A64_X11);
+            em_pin_reload_caller (&em_s);
             if (aop != 7)
-                em_strb_w (&em_s, A64_W0, A64_X19, reg_off8 (0));
+                em_pin_wr8 (&em_s, 0, A64_W0);
             off += 2u;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
@@ -1877,20 +2138,21 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
                 : ((uint32)page_ptr[noff] | ((uint32)page_ptr[noff + 1u] << 8) |
                    ((uint32)page_ptr[noff + 2u] << 16) | ((uint32)page_ptr[noff + 3u] << 24));
             noff += isz;
+            t_bool dead_f = (m.reg != 7) && next_insn_kills_flags (page_ptr, noff);
             if (m.is_mem) {
-                emit_ea32_seg (&em_s, &m, seg_ovr);
-                em_tlb_load (&em_s, A64_W10, 4u, insn_eip);
+                emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                em_tlb_load_pin (&em_s, A64_W10, 4u, insn_eip);
             } else {
-                em_ldr_w (&em_s, A64_W10, A64_X19, reg_off32 (m.rm));
+                em_mov_w (&em_s, A64_W10, pin_gpr[m.rm]);
             }
             em_mov_imm32 (&em_s, A64_W11, imm);
-            em_alu32_op (&em_s, m.reg);
+            em_alu32_op_ex (&em_s, m.reg, TRUE, dead_f);
             if (m.reg != 7) {
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_store (&em_s, A64_W12, 4u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_store_pin (&em_s, A64_W12, 4u, insn_eip);
                 } else {
-                    em_str_w (&em_s, A64_W12, A64_X19, reg_off32 (m.rm));
+                    em_mov_w (&em_s, pin_gpr[m.rm], A64_W12);
                 }
             }
             off = noff;
@@ -1907,23 +2169,25 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             if (noff + 1u > 0x1000u) break;
             uint8 imm = page_ptr[noff++];
             if (m.is_mem) {
-                emit_ea32_seg (&em_s, &m, seg_ovr);
-                em_tlb_load (&em_s, A64_W2, 1u, insn_eip);
+                emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                em_tlb_load_pin (&em_s, A64_W2, 1u, insn_eip);
             } else {
-                em_ldrb_w (&em_s, A64_W2, A64_X19, reg_off8 (m.rm));
+                em_pin_rd8 (&em_s, A64_W2, m.rm);
             }
+            em_pin_spill_caller (&em_s);
             em_mov_x (&em_s, A64_X0, A64_X19);
             em_mov_imm32 (&em_s, A64_W1, (uint32)m.reg);
             em_movz_w (&em_s, A64_W3, imm, 0u);
             em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_alu8_helper);
             em_blr (&em_s, A64_X11);
+            em_pin_reload_caller (&em_s);
             if (m.reg != 7) {
                 if (m.is_mem) {
                     em_mov_w (&em_s, A64_W10, A64_W0);
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_store (&em_s, A64_W10, 1u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_store_pin (&em_s, A64_W10, 1u, insn_eip);
                 } else {
-                    em_strb_w (&em_s, A64_W0, A64_X19, reg_off8 (m.rm));
+                    em_pin_wr8 (&em_s, m.rm, A64_W0);
                 }
             }
             off = noff;
@@ -1938,13 +2202,12 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             MODRM32 m;
             if (!decode_modrm32 (page_ptr, &noff, &m)) break;
             if (m.is_mem) {
-                emit_ea32_seg (&em_s, &m, seg_ovr);
-                em_tlb_load (&em_s, A64_W10, 4u, insn_eip);
+                emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                em_tlb_load_pin (&em_s, A64_W10, 4u, insn_eip);
             } else {
-                em_ldr_w (&em_s, A64_W10, A64_X19, reg_off32 (m.rm));
+                em_mov_w (&em_s, A64_W10, pin_gpr[m.rm]);
             }
-            em_ldr_w (&em_s, A64_W11, A64_X19, reg_off32 (m.reg));
-            em_and_w (&em_s, A64_W12, A64_W10, A64_W11);
+            em_and_w (&em_s, A64_W12, A64_W10, pin_gpr[m.reg]);
             em_flags_logic32 (&em_s, A64_W12);
             off = noff;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
@@ -1955,9 +2218,8 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             if (off + 5u > 0x1000u) break;
             uint32 imm = (uint32)page_ptr[off + 1u] | ((uint32)page_ptr[off + 2u] << 8) |
                          ((uint32)page_ptr[off + 3u] << 16) | ((uint32)page_ptr[off + 4u] << 24);
-            em_ldr_w (&em_s, A64_W10, A64_X19, reg_off32 (REG_AX));
             em_mov_imm32 (&em_s, A64_W11, imm);
-            em_and_w (&em_s, A64_W12, A64_W10, A64_W11);
+            em_and_w (&em_s, A64_W12, pin_gpr[REG_AX], A64_W11);
             em_flags_logic32 (&em_s, A64_W12);
             off += 5u;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
@@ -1971,16 +2233,18 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             MODRM32 m;
             if (!decode_modrm32 (page_ptr, &noff, &m)) break;
             if (m.is_mem) {
-                emit_ea32_seg (&em_s, &m, seg_ovr);
-                em_tlb_load (&em_s, A64_W2, 1u, insn_eip);
+                emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                em_tlb_load_pin (&em_s, A64_W2, 1u, insn_eip);
             } else {
-                em_ldrb_w (&em_s, A64_W2, A64_X19, reg_off8 (m.rm));
+                em_pin_rd8 (&em_s, A64_W2, m.rm);
             }
+            em_pin_rd8 (&em_s, A64_W3, m.reg);
+            em_pin_spill_caller (&em_s);
             em_mov_x (&em_s, A64_X0, A64_X19);
             em_mov_imm32 (&em_s, A64_W1, 4u); /* AND flags */
-            em_ldrb_w (&em_s, A64_W3, A64_X19, reg_off8 (m.reg));
             em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_alu8_helper);
             em_blr (&em_s, A64_X11);
+            em_pin_reload_caller (&em_s);
             off = noff;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
@@ -1988,12 +2252,14 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
         }
         if (op == 0xA8u) {
             if (off + 2u > 0x1000u) break;
+            em_pin_rd8 (&em_s, A64_W2, 0);
+            em_pin_spill_caller (&em_s);
             em_mov_x (&em_s, A64_X0, A64_X19);
             em_mov_imm32 (&em_s, A64_W1, 4u);
-            em_ldrb_w (&em_s, A64_W2, A64_X19, reg_off8 (0));
             em_movz_w (&em_s, A64_W3, page_ptr[off + 1u], 0u);
             em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_alu8_helper);
             em_blr (&em_s, A64_X11);
+            em_pin_reload_caller (&em_s);
             off += 2u;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
@@ -2011,10 +2277,10 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
                              ((uint32)page_ptr[noff + 2u] << 16) | ((uint32)page_ptr[noff + 3u] << 24);
                 noff += 4u;
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_load (&em_s, A64_W10, 4u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load_pin (&em_s, A64_W10, 4u, insn_eip);
                 } else {
-                    em_ldr_w (&em_s, A64_W10, A64_X19, reg_off32 (m.rm));
+                    em_mov_w (&em_s, A64_W10, pin_gpr[m.rm]);
                 }
                 em_mov_imm32 (&em_s, A64_W11, imm);
                 em_and_w (&em_s, A64_W12, A64_W10, A64_W11);
@@ -2026,10 +2292,10 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             }
             if (m.reg == 2 || m.reg == 3) {
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_load (&em_s, A64_W11, 4u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load_pin (&em_s, A64_W11, 4u, insn_eip);
                 } else {
-                    em_ldr_w (&em_s, A64_W11, A64_X19, reg_off32 (m.rm));
+                    em_mov_w (&em_s, A64_W11, pin_gpr[m.rm]);
                 }
                 if (m.reg == 2) {
                     em_mvn_w (&em_s, A64_W12, A64_W11);
@@ -2038,10 +2304,10 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
                     em_alu32_arith (&em_s, 5, A64_W12, A64_W10, A64_W11);
                 }
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_store (&em_s, A64_W12, 4u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_store_pin (&em_s, A64_W12, 4u, insn_eip);
                 } else {
-                    em_str_w (&em_s, A64_W12, A64_X19, reg_off32 (m.rm));
+                    em_mov_w (&em_s, pin_gpr[m.rm], A64_W12);
                 }
                 off = noff;
                 em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
@@ -2063,23 +2329,25 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
                 imm = page_ptr[noff++];
             }
             if (m.is_mem) {
-                emit_ea32_seg (&em_s, &m, seg_ovr);
-                em_tlb_load (&em_s, A64_W2, 4u, insn_eip);
+                emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                em_tlb_load_pin (&em_s, A64_W2, 4u, insn_eip);
             } else {
-                em_ldr_w (&em_s, A64_W2, A64_X19, reg_off32 (m.rm));
+                em_mov_w (&em_s, A64_W2, pin_gpr[m.rm]);
             }
+            if (op == 0xD3u) em_pin_rd8 (&em_s, A64_W3, 1); /* CL */
+            else             em_movz_w (&em_s, A64_W3, imm, 0u);
+            em_pin_spill_caller (&em_s);
             em_mov_x (&em_s, A64_X0, A64_X19);
             em_mov_imm32 (&em_s, A64_W1, (uint32)m.reg);
-            if (op == 0xD3u) em_ldrb_w (&em_s, A64_W3, A64_X19, reg_off8 (1)); /* CL */
-            else             em_movz_w (&em_s, A64_W3, imm, 0u);
             em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_shift32_helper);
             em_blr (&em_s, A64_X11);
+            em_pin_reload_caller (&em_s);
             if (m.is_mem) {
                 em_mov_w (&em_s, A64_W10, A64_W0);
-                emit_ea32_seg (&em_s, &m, seg_ovr);
-                em_tlb_store (&em_s, A64_W10, 4u, insn_eip);
+                emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                em_tlb_store_pin (&em_s, A64_W10, 4u, insn_eip);
             } else {
-                em_str_w (&em_s, A64_W0, A64_X19, reg_off32 (m.rm));
+                em_mov_w (&em_s, pin_gpr[m.rm], A64_W0);
             }
             off = noff;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
@@ -2087,25 +2355,31 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             continue;
         }
 
-        /* Group 5 (0xFF): /0 INC r/m32, /1 DEC r/m32, /4 JMP r/m32, /6 PUSH r/m32 */
+        /* Group 5 (0xFF): /0 INC r/m32, /1 DEC r/m32, /2 CALL r/m32, /4 JMP r/m32, /6 PUSH r/m32 */
         if (op == 0xFFu) {
             uint32 noff = op_off + 1u;
             MODRM32 m;
             if (!decode_modrm32 (page_ptr, &noff, &m)) break;
             if (m.reg == 0 || m.reg == 1) {
+                t_bool dead_f = next_insn_kills_flags (page_ptr, noff);
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_load (&em_s, A64_W10, 4u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load_pin (&em_s, A64_W10, 4u, insn_eip);
                 } else {
-                    em_ldr_w (&em_s, A64_W10, A64_X19, reg_off32 (m.rm));
+                    em_mov_w (&em_s, A64_W10, pin_gpr[m.rm]);
                 }
-                em_movz_w (&em_s, A64_W11, 1u, 0u);
-                em_alu32_arith (&em_s, (m.reg == 0) ? 8 : 9, A64_W12, A64_W10, A64_W11);
-                if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_store (&em_s, A64_W12, 4u, insn_eip);
+                if (dead_f) {
+                    if (m.reg == 0) em_add_w_imm (&em_s, A64_W12, A64_W10, 1u);
+                    else            em_sub_w_imm (&em_s, A64_W12, A64_W10, 1u);
                 } else {
-                    em_str_w (&em_s, A64_W12, A64_X19, reg_off32 (m.rm));
+                    em_movz_w (&em_s, A64_W11, 1u, 0u);
+                    em_alu32_arith (&em_s, (m.reg == 0) ? 8 : 9, A64_W12, A64_W10, A64_W11);
+                }
+                if (m.is_mem) {
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_store_pin (&em_s, A64_W12, 4u, insn_eip);
+                } else {
+                    em_mov_w (&em_s, pin_gpr[m.rm], A64_W12);
                 }
                 off = noff;
                 em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
@@ -2114,17 +2388,14 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             }
             if (m.reg == 6) {
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_load (&em_s, A64_W10, 4u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load_pin (&em_s, A64_W10, 4u, insn_eip);
                 } else {
-                    em_ldr_w (&em_s, A64_W10, A64_X19, reg_off32 (m.rm));
+                    em_mov_w (&em_s, A64_W10, pin_gpr[m.rm]);
                 }
-                em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
-                em_sub_w_imm (&em_s, A64_W9, A64_W9, 4u);
-                em_tlb_store (&em_s, A64_W10, 4u, insn_eip);
-                em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
-                em_sub_w_imm (&em_s, A64_W9, A64_W9, 4u);
-                em_str_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
+                em_sub_w_imm (&em_s, A64_W9, A64_W28, 4u);
+                em_tlb_store_pin (&em_s, A64_W10, 4u, insn_eip);
+                em_sub_w_imm (&em_s, A64_W28, A64_W28, 4u);
                 off = noff;
                 em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
                 n_insns++;
@@ -2132,29 +2403,17 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             }
             if (m.reg == 2) { /* CALL r/m32 (block terminator) */
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_load (&em_s, A64_W10, 4u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load_pin (&em_s, A64_W10, 4u, insn_eip);
                 } else {
-                    em_ldr_w (&em_s, A64_W10, A64_X19, reg_off32 (m.rm));
+                    em_mov_w (&em_s, A64_W10, pin_gpr[m.rm]);
                 }
-                /* Save target in W12 before pushing return EIP */
-                em_mov_w (&em_s, A64_W12, A64_W10);
-                em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
-                em_sub_w_imm (&em_s, A64_W9, A64_W9, 4u);
+                em_str_w (&em_s, A64_W10, 31u, 96u); /* stash target in [SP, #96] */
+                em_sub_w_imm (&em_s, A64_W9, A64_W28, 4u);
                 em_mov_imm32 (&em_s, A64_W10, page_lin + noff);
-                /* Note: em_tlb_store clobbers W12, so store target in ctx->eip after store succeeds?
-                 * Safer: recompute target if !m.is_mem? No, target could be [ESP+...]!
-                 * Save target on ARM64 stack or compute after? Wait: push only writes [ESP-4].
-                 * Use a 1-slot scratch? Even simpler: store ret_eip only if !m.is_mem, or
-                 * stage target in X0 (no, slow path clobbers X0). Use W19..W23? No.
-                 * Actually, em_tlb_store can preserve W12 if we don't clobber W12 — wait,
-                 * let's just stash target in [SP, #56] on our 64-byte ARM64 frame! */
-                em_str_w (&em_s, A64_W12, 31u, 56u); /* stash target in [SP, #56] */
-                em_tlb_store (&em_s, A64_W10, 4u, insn_eip);
-                em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
-                em_sub_w_imm (&em_s, A64_W9, A64_W9, 4u);
-                em_str_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
-                em_ldr_w (&em_s, A64_W10, 31u, 56u); /* restore target from [SP, #56] */
+                em_tlb_store_pin (&em_s, A64_W10, 4u, insn_eip);
+                em_sub_w_imm (&em_s, A64_W28, A64_W28, 4u);
+                em_ldr_w (&em_s, A64_W10, 31u, 96u);
                 em_str_w (&em_s, A64_W10, A64_X19, eip_off);
                 em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
                 n_insns++;
@@ -2163,10 +2422,10 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             }
             if (m.reg == 4) { /* JMP r/m32 (block terminator) */
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_load (&em_s, A64_W10, 4u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load_pin (&em_s, A64_W10, 4u, insn_eip);
                 } else {
-                    em_ldr_w (&em_s, A64_W10, A64_X19, reg_off32 (m.rm));
+                    em_mov_w (&em_s, A64_W10, pin_gpr[m.rm]);
                 }
                 em_str_w (&em_s, A64_W10, A64_X19, eip_off);
                 em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
@@ -2177,26 +2436,44 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             break;
         }
 
-        /* Two-byte 0x0F opcodes: MOVZX (B6/B7), MOVSX (BE/BF), Jcc rel32 (80..8F) */
+        /* Two-byte 0x0F opcodes: CMOVcc (40..4F), MOVZX (B6/B7), MOVSX (BE/BF), IMUL (AF), SETcc (90..9F), Jcc rel32 (80..8F) */
         if (op == 0x0Fu) {
             if (op_off + 2u > 0x1000u) break;
             uint8 op2 = page_ptr[op_off + 1u];
+            if (op2 >= 0x40u && op2 <= 0x4Fu) { /* CMOVcc r32, r/m32 -> CSEL */
+                uint32 noff = op_off + 2u;
+                MODRM32 m;
+                if (!decode_modrm32 (page_ptr, &noff, &m)) break;
+                if (m.is_mem) {
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load_pin (&em_s, A64_W12, 4u, insn_eip);
+                } else {
+                    em_mov_w (&em_s, A64_W12, pin_gpr[m.rm]);
+                }
+                emit_eval_jcc (&em_s, op2 & 0x0F);
+                em_subs_w_imm (&em_s, A64_WZR, A64_W9, 0u);
+                em_csel_w (&em_s, pin_gpr[m.reg], A64_W12, pin_gpr[m.reg], A64_NE);
+                off = noff;
+                em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+                n_insns++;
+                continue;
+            }
             if (op2 == 0xB6u || op2 == 0xB7u || op2 == 0xBEu || op2 == 0xBFu) {
                 uint32 noff = op_off + 2u;
                 MODRM32 m;
                 if (!decode_modrm32 (page_ptr, &noff, &m)) break;
                 uint32 sz = (op2 == 0xB6u || op2 == 0xBEu) ? 1u : 2u;
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_load (&em_s, A64_W10, sz, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load_pin (&em_s, A64_W10, sz, insn_eip);
                 } else if (sz == 1u) {
-                    em_ldrb_w (&em_s, A64_W10, A64_X19, reg_off8 (m.rm));
+                    em_pin_rd8 (&em_s, A64_W10, m.rm);
                 } else {
-                    em_ldrh_w (&em_s, A64_W10, A64_X19, reg_off16 (m.rm));
+                    em_pin_rd16 (&em_s, A64_W10, m.rm);
                 }
                 if (op2 == 0xBEu)      em_sxtb_w (&em_s, A64_W10, A64_W10);
                 else if (op2 == 0xBFu) em_sxth_w (&em_s, A64_W10, A64_W10);
-                em_str_w (&em_s, A64_W10, A64_X19, reg_off32 (m.reg));
+                em_mov_w (&em_s, pin_gpr[m.reg], A64_W10);
                 off = noff;
                 em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
                 n_insns++;
@@ -2207,16 +2484,18 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
                 MODRM32 m;
                 if (!decode_modrm32 (page_ptr, &noff, &m)) break;
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_load (&em_s, A64_W2, 4u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load_pin (&em_s, A64_W2, 4u, insn_eip);
                 } else {
-                    em_ldr_w (&em_s, A64_W2, A64_X19, reg_off32 (m.rm));
+                    em_mov_w (&em_s, A64_W2, pin_gpr[m.rm]);
                 }
+                em_mov_w (&em_s, A64_W1, pin_gpr[m.reg]);
+                em_pin_spill_caller (&em_s);
                 em_mov_x (&em_s, A64_X0, A64_X19);
-                em_ldr_w (&em_s, A64_W1, A64_X19, reg_off32 (m.reg));
                 em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_imul32_helper);
                 em_blr (&em_s, A64_X11);
-                em_str_w (&em_s, A64_W0, A64_X19, reg_off32 (m.reg));
+                em_pin_reload_caller (&em_s);
+                em_mov_w (&em_s, pin_gpr[m.reg], A64_W0);
                 off = noff;
                 em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
                 n_insns++;
@@ -2229,10 +2508,10 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
                 emit_eval_jcc (&em_s, op2 & 0x0F);
                 em_mov_w (&em_s, A64_W10, A64_W9);
                 if (m.is_mem) {
-                    emit_ea32_seg (&em_s, &m, seg_ovr);
-                    em_tlb_store (&em_s, A64_W10, 1u, insn_eip);
+                    emit_ea32_pin_seg (&em_s, &m, seg_ovr);
+                    em_tlb_store_pin (&em_s, A64_W10, 1u, insn_eip);
                 } else {
-                    em_strb_w (&em_s, A64_W10, A64_X19, reg_off8 (m.rm));
+                    em_pin_wr8 (&em_s, m.rm, A64_W10);
                 }
                 off = noff;
                 em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
@@ -2313,12 +2592,10 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             uint32 fall = insn_eip + 2u;
             uint32 targ = (uint32)((int32)fall + disp);
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
-            em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_CX));
             if (op == 0xE2u) {
-                em_sub_w_imm (&em_s, A64_W9, A64_W9, 1u);
-                em_str_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_CX));
+                em_sub_w_imm (&em_s, A64_W25, A64_W25, 1u);
                 if (targ == start_eip) {
-                    uint32 b_not_taken = em_cbz_placeholder (&em_s, A64_W9, FALSE);
+                    uint32 b_not_taken = em_cbz_placeholder (&em_s, A64_W25, FALSE);
                     em_subs_w_imm (&em_s, A64_WZR, A64_W20, 4095u);
                     int32 rel = (int32)loop_top_idx - (int32)em_s.n;
                     em (&em_s, 0x54000000u | (((uint32)rel & 0x7FFFFu) << 5) | A64_LS);
@@ -2328,7 +2605,7 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
                     em_mov_imm32 (&em_s, A64_W10, fall);
                     em_patch_b (&em_s, b_end, em_s.n);
                 } else {
-                    uint32 b_not_taken = em_cbz_placeholder (&em_s, A64_W9, FALSE);
+                    uint32 b_not_taken = em_cbz_placeholder (&em_s, A64_W25, FALSE);
                     em_mov_imm32 (&em_s, A64_W10, targ);
                     uint32 b_end = em_b_placeholder (&em_s);
                     em_patch_cbz (&em_s, b_not_taken, em_s.n);
@@ -2336,7 +2613,7 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
                     em_patch_b (&em_s, b_end, em_s.n);
                 }
             } else { /* JECXZ: branch if ECX == 0 */
-                uint32 b_not_taken = em_cbz_placeholder (&em_s, A64_W9, TRUE);
+                uint32 b_not_taken = em_cbz_placeholder (&em_s, A64_W25, TRUE);
                 em_mov_imm32 (&em_s, A64_W10, targ);
                 uint32 b_end = em_b_placeholder (&em_s);
                 em_patch_cbz (&em_s, b_not_taken, em_s.n);
@@ -2373,13 +2650,10 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
                                  ((uint32)page_ptr[off + 3u] << 16) | ((uint32)page_ptr[off + 4u] << 24));
             uint32 ret_eip = insn_eip + 5u;
             uint32 targ = (uint32)((int32)ret_eip + disp);
-            em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
-            em_sub_w_imm (&em_s, A64_W9, A64_W9, 4u);
+            em_sub_w_imm (&em_s, A64_W9, A64_W28, 4u);
             em_mov_imm32 (&em_s, A64_W10, ret_eip);
-            em_tlb_store (&em_s, A64_W10, 4u, insn_eip);
-            em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
-            em_sub_w_imm (&em_s, A64_W9, A64_W9, 4u);
-            em_str_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
+            em_tlb_store_pin (&em_s, A64_W10, 4u, insn_eip);
+            em_sub_w_imm (&em_s, A64_W28, A64_W28, 4u);
             em_mov_imm32 (&em_s, A64_W10, targ);
             em_str_w (&em_s, A64_W10, A64_X19, eip_off);
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
@@ -2395,16 +2669,14 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             uint32 pop_extra = (op == 0xC2u)
                 ? ((uint32)page_ptr[off + 1u] | ((uint32)page_ptr[off + 2u] << 8))
                 : 0u;
-            em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
-            em_tlb_load (&em_s, A64_W10, 4u, insn_eip);
-            em_ldr_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
+            em_mov_w (&em_s, A64_W9, A64_W28);
+            em_tlb_load_pin (&em_s, A64_W10, 4u, insn_eip);
             if (4u + pop_extra < 4096u) {
-                em_add_w_imm (&em_s, A64_W9, A64_W9, 4u + pop_extra);
+                em_add_w_imm (&em_s, A64_W28, A64_W28, 4u + pop_extra);
             } else {
                 em_mov_imm32 (&em_s, A64_W11, 4u + pop_extra);
-                em_add_w (&em_s, A64_W9, A64_W9, A64_W11);
+                em_add_w (&em_s, A64_W28, A64_W28, A64_W11);
             }
-            em_str_w (&em_s, A64_W9, A64_X19, reg_off32 (REG_SP));
             em_str_w (&em_s, A64_W10, A64_X19, eip_off);
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
@@ -2422,7 +2694,7 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
         em_mov_imm32 (&em_s, A64_W9, page_lin + off);
         em_str_w (&em_s, A64_W9, A64_X19, eip_off);
     }
-    em_leave (&em_s);
+    em_leave_pm32 (&em_s);
 
     size_t byte_len = (size_t)em_s.n * 4u;
     if (jit_arena_used + byte_len + 16u > JIT_ARENA_SIZE)
