@@ -419,11 +419,31 @@ static time_t rtc_latched_time = 0;
 static time_t rtc_cached_now = (time_t)-1;
 static struct tm rtc_cached_tm;
 static t_bool rtc_read_locked = FALSE;
+static t_bool rtc_write_mode = FALSE;
 static uint32 u5_rtc_trace_cnt = 0;
 
 static uint8 to_bcd(int v)
 {
+    if (v < 0) v = 0;
+    if (v > 99) v = 99;
     return (uint8)(((v / 10) << 4) | (v % 10));
+}
+
+static int from_bcd(uint8 b)
+{
+    return (int)(((b >> 4) & 0x0Fu) * 10u + (b & 0x0Fu));
+}
+
+/* Portable C99 UTC epoch calculation (avoids non-standard timegm()). */
+static time_t rtc_utc_epoch(int year, int mon, int mday, int hour, int min, int sec)
+{
+    int y = year - (mon <= 2 ? 1 : 0);
+    int era = (y >= 0 ? y : y - 399) / 400;
+    int yoe = y - era * 400;
+    int doy = (153 * (mon + (mon > 2 ? -3 : 9)) + 2) / 5 + mday - 1;
+    int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    t_int64 days = (t_int64)era * 146097 + (t_int64)doe - 719468;
+    return (time_t)(days * 86400 + (t_int64)hour * 3600 + (t_int64)min * 60 + (t_int64)sec);
 }
 
 static time_t rtc_current_time(void)
@@ -443,6 +463,7 @@ static t_stat rtc_reset(DEVICE *dptr)
     rtc_latched_time = rtc_boot_epoch;
     rtc_cached_now = (time_t)-1;
     rtc_read_locked = FALSE;
+    rtc_write_mode = FALSE;
     u5_rtc_trace_cnt = 0;
     /* Sun sun4u IDPROM at 0x1FD8..0x1FF7 */
     nvram[0x1FD8] = 0x01; /* format */
@@ -499,7 +520,12 @@ static uint8 rtc_read(uint32 off)
         case 0x1FFC: res = (uint8)(tm->tm_wday + 1); break;
         case 0x1FFD: res = to_bcd(tm->tm_mday); break;
         case 0x1FFE: res = to_bcd(tm->tm_mon + 1); break;
-        case 0x1FFF: res = to_bcd(tm->tm_year % 100); break;
+        /*
+         * Sun UltraSPARC M48T59 TOD clock stores year relative to 1968
+         * (Solaris todm48t59 YRBASE=1968, OpenBSD/NetBSD YEAR0=1968,
+         * Linux rtc-m48t59 M48T59_YEAR_OFFSET=1968).
+         */
+        case 0x1FFF: res = to_bcd((tm->tm_year >= 68) ? (tm->tm_year - 68) : 0); break;
         default:     res = nvram[off]; break;
         }
     } else {
@@ -523,6 +549,26 @@ static void rtc_write(uint32 off, uint8 val)
             rtc_read_locked = TRUE;
         } else if (!(val & 0x40u)) {
             rtc_read_locked = FALSE;
+        }
+        /* [M48T59] Table 7: Control bit 7 (W) latches written TOD on 1->0. */
+        if (val & 0x80u) {
+            rtc_write_mode = TRUE;
+        } else if (rtc_write_mode) {
+            int sec  = from_bcd(nvram[0x1FF9u] & 0x7Fu);
+            int min  = from_bcd(nvram[0x1FFAu] & 0x7Fu);
+            int hour = from_bcd(nvram[0x1FFBu] & 0x3Fu);
+            int mday = from_bcd(nvram[0x1FFDu] & 0x3Fu);
+            int mon  = from_bcd(nvram[0x1FFEu] & 0x1Fu);
+            int yr   = from_bcd(nvram[0x1FFFu]);
+            rtc_write_mode = FALSE;
+            if (mon >= 1 && mon <= 12 && mday >= 1 && mday <= 31 &&
+                hour >= 0 && hour <= 23 && min >= 0 && min <= 59 &&
+                sec >= 0 && sec <= 59) {
+                time_t new_ep = rtc_utc_epoch(1968 + yr, mon, mday, hour, min, sec);
+                rtc_boot_epoch = new_ep - (time_t)(sparc_cpu.tick / (t_uint64)SPARC_MACH_CLOCK_HZ);
+                rtc_latched_time = new_ep;
+                rtc_cached_now = (time_t)-1;
+            }
         }
     }
     if (off >= 0x1FF8u && u5_io_trace() && u5_rtc_trace_cnt < 60u) {
@@ -687,13 +733,14 @@ static uint8 se_read(uint32 off)
     int ch = (off >= 0x40u) ? 1 : 0;
     uint32 reg = off & 0x3Fu;
     /*
-     * Per [SAB82532] Sec. 3.3.15 (RFC, offset 0x27), bit 4 (RFDF) = 0 stores
-     * data bytes only in RFIFO; bit 4 = 1 stores (data, status) pairs.
-     * Previously this was inverted, so Solaris 8/9/10 (which write RFC=0x00)
-     * saw a spurious NUL (0x00) after every typed character (e.g. "3^@") and
-     * Solaris 10's installer looped on the terminal selection prompt.
+     * Per [SAB82532] Sec. 3.3.15 (RFC, offset 0x28; 0x27 is DAFO), bit 4
+     * (RFDF) = 0 stores data bytes only in RFIFO (Solaris se and Linux sunsab
+     * write RFC=0x4C); bit 4 (RFDF) = 1 stores (data, status) pairs (OpenBSD
+     * and NetBSD sab write RFC=0x5C). Previously this checked offset 0x27
+     * (DAFO), so Linux writing DAFO=0x10 falsely enabled (data, status) pairs
+     * and injected spurious NUL bytes after every typed character.
      */
-    t_bool rfdf_pair = (se_regs[ch][0x27] & 0x10u) != 0u;
+    t_bool rfdf_pair = (se_regs[ch][0x28] & 0x10u) != 0u;
     uint8 res;
     if (reg < 0x20u) {
         if (ch == 0 && rfdf_pair) {
@@ -713,7 +760,7 @@ static uint8 se_read(uint32 off)
         case 0x21: res = 0u; break; /* RSTA */
         case 0x2A:
             if (ch == 0) {
-                uint32 n = rfdf_pair ? (se_rx_cnt * 2u) : se_rx_cnt;
+                uint32 n = rfdf_pair ? (se_rx_cnt * 2u + (se_rx_status_phase ? 1u : 0u)) : se_rx_cnt;
                 if (n >= 32u) n = 30u;
                 res = (uint8)(n & 0x1Fu);
             } else {
