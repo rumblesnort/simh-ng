@@ -848,22 +848,40 @@ t_stat sim_instr(void)
 #if MIPS_HAS_ARM64_JIT
         if (mips_ncpus == 1u && !sim_brk_summ && !c->in_delay_slot && sim_interval >= (int32)MIPS_JIT_MAX_INSNS &&
             !(c->is_r3000 && (c->cp0[CP0_STATUS] & ST_R3K_ISC)) &&
-            !(!c->is_r3000 && (c->cp0[CP0_STATUS] & ST_ERL)) &&
-            !(c->compare_armed && !c->is_r3000 &&
-              (((uint32)c->cp0[CP0_COMPARE] - (uint32)c->cp0[CP0_COUNT]) <= MIPS_JIT_MAX_INSNS))) {
-            uint32 jn = mips_jit_exec(c, jit_mode_ctx(c));
-            if (jn > 0u) {
-                uint32 adv = jn - 1u;
-                if (adv > 0u) {
-                    if (!c->is_r3000) {
-                        uint32 tot = c->count_sub + adv;
-                        c->count_sub = tot & 1u;
-                        c->cp0[CP0_COUNT] = (c->cp0[CP0_COUNT] + (tot >> 1)) & 0xFFFFFFFFULL;
+            !(!c->is_r3000 && (c->cp0[CP0_STATUS] & ST_ERL))) {
+            uint32 jit_budget = (uint32)sim_interval;
+            if (jit_budget > 4096u)
+                jit_budget = 4096u;
+            if (c->compare_armed && !c->is_r3000) {
+                uint32 cdelta = (uint32)c->cp0[CP0_COMPARE] - (uint32)c->cp0[CP0_COUNT];
+                if (cdelta == 0u) {
+                    jit_budget = 0u;
+                } else {
+                    t_uint64 insns_to_cmp = (t_uint64)cdelta * 2ULL;
+                    if (insns_to_cmp > (t_uint64)c->count_sub) {
+                        insns_to_cmp -= (t_uint64)c->count_sub;
+                        if (insns_to_cmp < (t_uint64)jit_budget)
+                            jit_budget = (uint32)insns_to_cmp;
+                    } else {
+                        jit_budget = 0u;
                     }
-                    sim_interval -= (int32)adv;
                 }
-                sim_interval--;
-                continue;
+            }
+            if (jit_budget >= MIPS_JIT_MAX_INSNS) {
+                uint32 jn = mips_jit_exec(c, jit_mode_ctx(c), jit_budget);
+                if (jn > 0u) {
+                    uint32 adv = jn - 1u;
+                    if (adv > 0u) {
+                        if (!c->is_r3000) {
+                            uint32 tot = c->count_sub + adv;
+                            c->count_sub = tot & 1u;
+                            c->cp0[CP0_COUNT] = (c->cp0[CP0_COUNT] + (tot >> 1)) & 0xFFFFFFFFULL;
+                        }
+                        sim_interval -= (int32)adv;
+                    }
+                    sim_interval--;
+                    continue;
+                }
             }
         }
 #endif
