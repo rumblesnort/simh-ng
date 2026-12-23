@@ -245,12 +245,13 @@ void mips_jit_invalidate_phys(t_uint64 pa, t_uint64 len)
 
 void mips_jit_stats(t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
                     t_uint64 *insns_exec, t_uint64 *invals,
-                    t_uint64 *arena_resets)
+                    t_uint64 *arena_used, t_uint64 *arena_resets)
 {
     if (blocks_compiled) *blocks_compiled = jit_stat_compiled;
     if (blocks_exec)     *blocks_exec     = jit_stat_exec;
     if (insns_exec)      *insns_exec      = jit_stat_insns;
     if (invals)          *invals          = jit_stat_invals;
+    if (arena_used)      *arena_used      = (t_uint64)jit_arena_used;
     if (arena_resets)    *arena_resets    = jit_stat_arena_resets;
 }
 
@@ -1389,8 +1390,10 @@ uint32 mips_jit_exec(MIPS_CPU *c, uint16 mode_ctx)
     t_uint64 vpage = c->is_r3000 ? (t_uint64)((uint32)pc & 0xFFFFF000u) : (pc & ~0xFFFULL);
     t_uint64 ppage = 0;
     const uint8 *hpage = NULL;
-    uint32 idx = (uint32)((pc >> 2) & (MIPS_JIT_CACHE_SIZE - 1u));
-    MIPS_JIT_SLOT *slot = &jit_cache[idx];
+    uint32 set_idx = (uint32)((pc >> 2) & (MIPS_JIT_CACHE_SETS - 1u));
+    MIPS_JIT_SLOT *set = &jit_cache[set_idx * MIPS_JIT_CACHE_WAYS];
+    MIPS_JIT_SLOT *slot = NULL;
+    uint32 w;
 
     if (pc & 3ULL)
         return 0u;
@@ -1398,24 +1401,48 @@ uint32 mips_jit_exec(MIPS_CPU *c, uint16 mode_ctx)
     if (!resolve_ifetch_ppage(c, pc, vpage, &ppage, &hpage))
         return 0u;
 
-    /* Physical-page + mode_ctx lookup (ASID-independent: shares KSEG & libs) */
-    if (slot->fn != NULL && slot->gen == jit_gen &&
-        slot->start_pc == pc && slot->ppage == ppage && slot->asid_ctx == mode_ctx) {
-        uint32 n = slot->fn(c);
-        if (n > 0u) {
-            jit_stat_exec++;
-            jit_stat_insns += n;
+    /* 2-way physical-page + mode_ctx lookup (ASID-independent: shares KSEG & libs) */
+    for (w = 0u; w < MIPS_JIT_CACHE_WAYS; w++) {
+        MIPS_JIT_SLOT *s = &set[w];
+        if (s->fn != NULL && s->gen == jit_gen &&
+            s->start_pc == pc && s->ppage == ppage && s->asid_ctx == mode_ctx) {
+            uint32 n = s->fn(c);
+            if (s->hits < 0xFFFFu)
+                s->hits++;
+            if (n > 0u) {
+                jit_stat_exec++;
+                jit_stat_insns += n;
+            }
+            return n;
         }
-        return n;
     }
 
-    if (slot->start_pc == pc && slot->ppage == ppage &&
-        slot->asid_ctx == mode_ctx && slot->gen == jit_gen) {
+    for (w = 0u; w < MIPS_JIT_CACHE_WAYS; w++) {
+        MIPS_JIT_SLOT *s = &set[w];
+        if (s->gen == jit_gen && s->start_pc == pc &&
+            s->ppage == ppage && s->asid_ctx == mode_ctx) {
+            slot = s;
+            break;
+        }
+    }
+
+    if (slot != NULL) {
         if (slot->hits < MIPS_JIT_HOT_THRESH) {
             slot->hits++;
             return 0u;
         }
     } else {
+        /* Pick victim: prefer stale/invalid slot, else lowest hit count */
+        uint32 victim = 0u;
+        for (w = 0u; w < MIPS_JIT_CACHE_WAYS; w++) {
+            if (set[w].gen != jit_gen || (set[w].fn == NULL && set[w].hits == 0u)) {
+                victim = w;
+                break;
+            }
+            if (w > 0u && set[w].hits < set[victim].hits)
+                victim = w;
+        }
+        slot = &set[victim];
         slot->start_pc = pc;
         slot->vpage = vpage;
         slot->ppage = ppage;
@@ -1433,6 +1460,8 @@ uint32 mips_jit_exec(MIPS_CPU *c, uint16 mode_ctx)
     slot->fn = compile_block(c, mode_ctx, pc, hpage, ppage);
     if (slot->fn != NULL) {
         uint32 n = slot->fn(c);
+        if (slot->hits < 0xFFFFu)
+            slot->hits++;
         if (n > 0u) {
             jit_stat_exec++;
             jit_stat_insns += n;

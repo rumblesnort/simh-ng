@@ -175,12 +175,12 @@ static t_stat cpu_show_cfg(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
             mips_cfg_r3000 ? "MIPS-I" : "MIPS-III", mips_cfg_prid);
 #if MIPS_HAS_ARM64_JIT
     {
-        t_uint64 bc, be, ie, inv, resets;
-        mips_jit_stats(&bc, &be, &ie, &inv, &resets);
-        fprintf(st, ", ARM64-JIT(compiled=%llu, exec=%llu, insns=%llu, inval=%llu, arena_resets=%llu)",
+        t_uint64 bc, be, ie, inv, used, resets;
+        mips_jit_stats(&bc, &be, &ie, &inv, &used, &resets);
+        fprintf(st, ", ARM64-JIT(compiled=%llu, exec=%llu, insns=%llu, inval=%llu, arena_used=%llu, arena_resets=%llu)",
                 (unsigned long long)bc, (unsigned long long)be,
                 (unsigned long long)ie, (unsigned long long)inv,
-                (unsigned long long)resets);
+                (unsigned long long)used, (unsigned long long)resets);
     }
 #endif
     return SCPE_OK;
