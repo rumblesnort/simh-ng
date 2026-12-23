@@ -41,6 +41,8 @@
 
 #define M64_DEFAULT_W       1152u
 #define M64_DEFAULT_H       900u
+#define M64_MAX_W           1600u
+#define M64_MAX_H           1200u
 #define M64_VRAM_SIZE       (4u * 1024u * 1024u)
 #define M64_REFRESH_TICKS   50000
 
@@ -57,9 +59,27 @@ static struct {
     uint8   dac_mask;
     uint8   dac_comp;
 
+    /* [MACH64] Active monochrome HOST_DATA0 expansion state */
+    t_bool  hb_active;
+    int32   hb_dx;
+    int32   hb_dy;
+    int32   hb_w;
+    int32   hb_h;
+    int32   hb_x;
+    int32   hb_y;
+    uint32  hb_pitch;
+    uint32  hb_base;
+    uint8   hb_fg;
+    uint8   hb_bg;
+    uint8   hb_fg_mix;
+    uint8   hb_bg_mix;
+
     uint32  width;
     uint32  height;
+    uint32  pitch;
+    uint32  base_off;
     t_bool  dirty;
+    t_bool  geom_dirty;
     t_bool  window_en;
     t_bool  vid_open;
 } m64;
@@ -108,7 +128,64 @@ static void m64_ensure_vram(void)
     if (m64.vram == NULL)
         m64.vram = (uint8 *)calloc(M64_VRAM_SIZE, 1u);
     if (m64.fb_rgb == NULL)
-        m64.fb_rgb = (uint32 *)calloc((size_t)M64_DEFAULT_W * M64_DEFAULT_H, sizeof(uint32));
+        m64.fb_rgb = (uint32 *)calloc((size_t)M64_MAX_W * M64_MAX_H, sizeof(uint32));
+}
+
+static void m64_update_crtc_geom(void)
+{
+    uint32 h_disp = ((m64.regs[0x000u >> 2] >> 16) & 0xFFu);
+    uint32 v_disp = ((m64.regs[0x008u >> 2] >> 16) & 0x7FFu);
+    uint32 off_pitch = m64.regs[0x014u >> 2];
+    uint32 nw = (h_disp + 1u) * 8u;
+    uint32 nh = v_disp + 1u;
+    uint32 npitch = ((off_pitch >> 22) & 0x3FFu) * 8u;
+    uint32 nbase = (off_pitch & 0xFFFFFu) * 8u;
+
+    if (nw >= 64u && nw <= M64_MAX_W && nh >= 64u && nh <= M64_MAX_H) {
+        if (nw != m64.width || nh != m64.height) {
+            m64.width = nw;
+            m64.height = nh;
+            m64.geom_dirty = TRUE;
+        }
+    }
+    if (npitch >= m64.width && npitch <= M64_MAX_W * 4u)
+        m64.pitch = npitch;
+    else
+        m64.pitch = m64.width;
+    m64.base_off = (nbase < M64_VRAM_SIZE) ? nbase : 0u;
+    m64.dirty = TRUE;
+}
+
+static void m64_host_data_write(uint32 val)
+{
+    uint32 b;
+    if (!m64.hb_active || m64.vram == NULL || m64.hb_pitch == 0u)
+        return;
+    for (b = 0; b < 4u && m64.hb_y < m64.hb_h; b++) {
+        uint8 byte = (uint8)((val >> (b * 8u)) & 0xFFu);
+        int32 bit;
+        for (bit = 7; bit >= 0; bit--) {
+            uint8 on = (uint8)((byte >> bit) & 1u);
+            uint8 mix = on ? m64.hb_fg_mix : m64.hb_bg_mix;
+            uint8 clr = on ? m64.hb_fg : m64.hb_bg;
+            int32 px = m64.hb_dx + m64.hb_x;
+            int32 py = m64.hb_dy + m64.hb_y;
+            if (mix != 0x03u && px >= 0 && py >= 0) { /* 0x03 = LEAVE_ALONE */
+                uint32 idx = m64.hb_base + (uint32)py * m64.hb_pitch + (uint32)px;
+                if (idx < M64_VRAM_SIZE)
+                    m64.vram[idx] = clr;
+            }
+            m64.hb_x++;
+            if (m64.hb_x >= m64.hb_w) {
+                m64.hb_x = 0;
+                m64.hb_y++;
+                break;
+            }
+        }
+    }
+    if (m64.hb_y >= m64.hb_h)
+        m64.hb_active = FALSE;
+    m64.dirty = TRUE;
 }
 
 static void m64_gui_exec(void)
@@ -117,8 +194,11 @@ static void m64_gui_exec(void)
     uint32 dst_yx = m64.regs[0x10Cu >> 2];
     uint32 dst_hw = m64.regs[0x118u >> 2];
     uint32 src_yx = m64.regs[0x18Cu >> 2];
+    uint32 dst_cntl = m64.regs[0x130u >> 2];
+    uint32 dp_bkgd = m64.regs[0x2C0u >> 2];
     uint32 dp_frgd = m64.regs[0x2C4u >> 2];
-    uint32 dp_src = m64.regs[0x2CCu >> 2];
+    uint32 dp_mix = m64.regs[0x2D4u >> 2];
+    uint32 dp_src = m64.regs[0x2D8u >> 2]; /* [MACH64] DP_SRC is 0x2D8, not 0x2CC */
     uint32 pitch = ((dst_off_pitch >> 22) & 0x3FFu) * 8u;
     uint32 base_off = (dst_off_pitch & 0xFFFFFu) * 8u;
     int32 dx = (int32)(int16)(dst_yx >> 16);
@@ -127,32 +207,70 @@ static void m64_gui_exec(void)
     int32 h = (int32)(dst_hw & 0xFFFFu);
     int32 sx = (int32)(int16)(src_yx >> 16);
     int32 sy = (int32)(int16)(src_yx & 0xFFFFu);
+    uint32 mono_src = (dp_src >> 16) & 0x7u;
+    uint32 frgd_src = (dp_src >> 8) & 0x7u;
     int32 y, x;
 
     m64_ensure_vram();
     if (m64.vram == NULL || pitch == 0u || w <= 0 || h <= 0)
         return;
 
-    if ((dp_src & 0x700u) == 0x100u) {
+    if (mono_src == 2u) {
+        /* [MACH64] MONO_SRC_HOST: arm expansion from subsequent HOST_DATA0..15 writes */
+        m64.hb_active = TRUE;
+        m64.hb_dx = dx;
+        m64.hb_dy = dy;
+        m64.hb_w = w;
+        m64.hb_h = h;
+        m64.hb_x = 0;
+        m64.hb_y = 0;
+        m64.hb_pitch = pitch;
+        m64.hb_base = base_off;
+        m64.hb_fg = (uint8)(dp_frgd & 0xFFu);
+        m64.hb_bg = (uint8)(dp_bkgd & 0xFFu);
+        m64.hb_fg_mix = (uint8)((dp_mix >> 16) & 0x1Fu);
+        m64.hb_bg_mix = (uint8)(dp_mix & 0x1Fu);
+        return;
+    }
+
+    if (frgd_src == 1u) {
         /* Solid fill using DP_FRGD_CLR */
         uint8 c = (uint8)(dp_frgd & 0xFFu);
         for (y = 0; y < h; y++) {
-            uint32 row = base_off + (uint32)(dy + y) * pitch;
+            int32 py = dy + y;
+            uint32 row;
+            if (py < 0) continue;
+            row = base_off + (uint32)py * pitch;
             for (x = 0; x < w; x++) {
-                uint32 idx = row + (uint32)(dx + x);
+                int32 px = dx + x;
+                uint32 idx;
+                if (px < 0) continue;
+                idx = row + (uint32)px;
                 if (idx < M64_VRAM_SIZE)
                     m64.vram[idx] = c;
             }
         }
         m64.dirty = TRUE;
-    } else if ((dp_src & 0x700u) == 0x300u) {
-        /* Screen-to-screen blit */
+    } else if (frgd_src == 3u) {
+        /* Screen-to-screen blit respecting DST_CNTL X/Y direction bits */
+        int32 x_dir = (dst_cntl & 0x01u) ? 1 : -1;
+        int32 y_dir = (dst_cntl & 0x02u) ? 1 : -1;
         for (y = 0; y < h; y++) {
-            uint32 drow = base_off + (uint32)(dy + y) * pitch;
-            uint32 srow = base_off + (uint32)(sy + y) * pitch;
+            int32 ry = (y_dir > 0) ? y : -y;
+            int32 py = dy + ry;
+            int32 qy = sy + ry;
+            uint32 drow, srow;
+            if (py < 0 || qy < 0) continue;
+            drow = base_off + (uint32)py * pitch;
+            srow = base_off + (uint32)qy * pitch;
             for (x = 0; x < w; x++) {
-                uint32 didx = drow + (uint32)(dx + x);
-                uint32 sidx = srow + (uint32)(sx + x);
+                int32 rx = (x_dir > 0) ? x : -x;
+                int32 px = dx + rx;
+                int32 qx = sx + rx;
+                uint32 didx, sidx;
+                if (px < 0 || qx < 0) continue;
+                didx = drow + (uint32)px;
+                sidx = srow + (uint32)qx;
                 if (didx < M64_VRAM_SIZE && sidx < M64_VRAM_SIZE)
                     m64.vram[didx] = m64.vram[sidx];
             }
@@ -208,13 +326,17 @@ static void m64_reg_write(uint32 reg, uint32 val)
     if (m64_trace_enabled())
         fprintf(stderr, "[M64] W reg=0x%03x <- 0x%08x\n", reg, val);
     m64.regs[reg >> 2] = val;
-    if (reg == 0x0090u) {
+    if (reg == 0x000u || reg == 0x008u || reg == 0x014u) {
+        m64_update_crtc_geom();
+    } else if (reg == 0x0090u) {
         if (val & 0x00000200u) { /* PLL_WR_EN */
             uint32 pll_addr = (val >> 10) & 0x3Fu;
             m64.pll[pll_addr] = (uint8)((val >> 16) & 0xFFu);
         }
     } else if (reg == 0x0118u || reg == 0x0114u) {
         m64_gui_exec();
+    } else if (reg >= 0x0200u && reg <= 0x023Cu) {
+        m64_host_data_write(val);
     }
 }
 
@@ -337,11 +459,22 @@ void ultra5_m64_write(uint32 off, uint32 size, t_uint64 val)
 static t_stat m64_svc(UNIT *uptr)
 {
 #ifdef USE_SIM_VIDEO
+    if (m64.window_en && m64.geom_dirty && m64.vid_open) {
+        vid_close();
+        m64.vid_open = FALSE;
+        if (vid_open(&m64_dev, "Sun Ultra 5 Mach64 (m64B)", m64.width, m64.height, 0) == SCPE_OK)
+            m64.vid_open = TRUE;
+        m64.geom_dirty = FALSE;
+        m64.dirty = TRUE;
+    }
     if (m64.vid_open && m64.dirty && m64.vram && m64.fb_rgb) {
         uint32 y, x;
+        uint32 stride = (m64.pitch >= m64.width) ? m64.pitch : m64.width;
         for (y = 0; y < m64.height; y++) {
+            uint32 row = m64.base_off + y * stride;
             for (x = 0; x < m64.width; x++) {
-                uint8 idx = m64.vram[y * m64.width + x];
+                uint32 vidx = row + x;
+                uint8 idx = (vidx < M64_VRAM_SIZE) ? m64.vram[vidx] : 0u;
                 m64.fb_rgb[y * m64.width + x] =
                     ((uint32)m64.palette[idx][0] << 16) |
                     ((uint32)m64.palette[idx][1] << 8) |
@@ -386,6 +519,10 @@ static t_stat m64_reset(DEVICE *dptr)
     }
     m64.width = M64_DEFAULT_W;
     m64.height = M64_DEFAULT_H;
+    m64.pitch = M64_DEFAULT_W;
+    m64.base_off = 0u;
+    m64.hb_active = FALSE;
+    m64.geom_dirty = FALSE;
     m64.regs[0x0000u >> 2] = 0x008F00AFu; /* CRTC_H_TOTAL_DISP */
     m64.regs[0x0008u >> 2] = 0x038303A0u; /* CRTC_V_TOTAL_DISP */
     m64.regs[0x0014u >> 2] = (M64_DEFAULT_W / 8u) << 22; /* CRTC_OFF_PITCH */
@@ -436,9 +573,12 @@ static t_stat m64_set_snapshot(UNIT *uptr, int32 val, CONST char *cptr, void *de
         return SCPE_OPENERR;
     fprintf(fp, "P6\n%u %u\n255\n", m64.width, m64.height);
     for (y = 0; y < m64.height; y++) {
-        uint8 line[M64_DEFAULT_W * 3u];
+        uint8 line[M64_MAX_W * 3u];
+        uint32 stride = (m64.pitch >= m64.width) ? m64.pitch : m64.width;
+        uint32 row = m64.base_off + y * stride;
         for (x = 0; x < m64.width; x++) {
-            uint8 idx = m64.vram[y * m64.width + x];
+            uint32 vidx = row + x;
+            uint8 idx = (vidx < M64_VRAM_SIZE) ? m64.vram[vidx] : 0u;
             if (idx != 0u)
                 nz++;
             line[x * 3u + 0u] = m64.palette[idx][0];
