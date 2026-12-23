@@ -4,11 +4,13 @@ This file tracks **all** modifications made to upstream Open SIMH (`upstream/mas
 
 When rebasing or merging a new upstream Open SIMH release, re-apply or verify each item below.
 
-## 1. Core SIMH Framework (2 files)
+## 1. Core SIMH Framework (3 files)
 - **`sim_timer.c`** (`PRIORITY_BELOW_NORMAL`):
   - Wrapped `sched_priority.sched_priority = min_prio` in `#if defined(__APPLE__)` early return (`SCPE_OK`) so Apple Silicon QoS does not pin the main CPU simulation loop to Efficiency cores when running from a TTY.
 - **`sim_video.c`**:
   - Added `#if defined (HAVE_ZLIB_NG)` branch in `vid_version()` for `zlib-ng` version reporting.
+- **`slirp_glue/sim_slirp.c`** (`sim_slirp_open`):
+  - Clamped the transmit wakeup doorbell UDP port to unprivileged ports `1024..65534`, incremented `rnd_val` on each retry, and bounded retries (`1024`) with clean `sim_slirp_close()` fallback so `ATTACH <dev> NAT:` never enters an infinite `EACCES`/`EADDRINUSE` bind loop on non-root hosts.
 
 ## 2. Shared PDP-11 / VAX Device Headers (1 file)
 - **`PDP11/pdp11_uqssp.h`**:
@@ -28,9 +30,9 @@ When rebasing or merging a new upstream Open SIMH release, re-apply or verify ea
 
 ## Rebasing Checklist
 ```sh
-git diff --stat upstream/master -- ':!MIPS' ':!alpha' ':!sparc' ':!UPSTREAM_CHANGES.md'
+git diff --stat upstream/master -- ':!MIPS' ':!alpha' ':!sparc' ':!x86' ':!UPSTREAM_CHANGES.md'
 ```
-Only the 9 files listed above should appear.
+Only the 10 files listed above should appear.
 
 ### `makefile` (SGI IP22 / IP24 target)
 - Added `ip22` to `NETWORK_USEFUL` and `VIDEO_USEFUL` match lines.

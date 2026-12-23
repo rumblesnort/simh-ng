@@ -340,24 +340,33 @@ else {
 
     slirp->gpollfds = g_array_new(FALSE, FALSE, sizeof(GPollFD));
     /* setup transmit packet wakeup doorbell */
-    do {
-        if ((rnd_val & 0xFFFF) == 0)
+    {
+        unsigned int tries = 0;
+        do {
+            int port = 1024 + (int)((uint64_t)rnd_val % (65535u - 1024u));
             ++rnd_val;
-        sprintf (db_host, "localhost:%d", (int)(rnd_val & 0xFFFF));
-        slirp->db_chime  = sim_connect_sock_ex (db_host, db_host, NULL, NULL, SIM_SOCK_OPT_DATAGRAM | SIM_SOCK_OPT_BLOCKING);
-        } while (slirp->db_chime == INVALID_SOCKET);
-    memset (&pfd, 0, sizeof (pfd));
-    pfd.fd = slirp->db_chime;
-    pfd.events = G_IO_IN;
-    g_array_append_val(slirp->gpollfds, pfd);
-    slirp->dbit = dbit;
-    slirp->dptr = dptr;
-    
-    sim_slirp_show(slirp, stdout);
-    if (sim_log && (sim_log != stdout))
-        sim_slirp_show(slirp, sim_log);
-    if (sim_deb && (sim_deb != stdout) && (sim_deb != sim_log))
-        sim_slirp_show(slirp, sim_deb);
+            sprintf (db_host, "localhost:%d", port);
+            slirp->db_chime  = sim_connect_sock_ex (db_host, db_host, NULL, NULL, SIM_SOCK_OPT_DATAGRAM | SIM_SOCK_OPT_BLOCKING);
+            } while ((slirp->db_chime == INVALID_SOCKET) && (++tries < 1024u));
+    }
+    if (slirp->db_chime == INVALID_SOCKET) {
+        sim_slirp_close (slirp);
+        slirp = NULL;
+        }
+    else {
+        memset (&pfd, 0, sizeof (pfd));
+        pfd.fd = slirp->db_chime;
+        pfd.events = G_IO_IN;
+        g_array_append_val(slirp->gpollfds, pfd);
+        slirp->dbit = dbit;
+        slirp->dptr = dptr;
+
+        sim_slirp_show(slirp, stdout);
+        if (sim_log && (sim_log != stdout))
+            sim_slirp_show(slirp, sim_log);
+        if (sim_deb && (sim_deb != stdout) && (sim_deb != sim_log))
+            sim_slirp_show(slirp, sim_deb);
+        }
     }
 g_free (targs);
 return slirp;
