@@ -53,8 +53,8 @@ static void pic_reset (void)
 }
 
 static void   lapic_try_route_irq (uint32 irq);
-static t_bool lapic_has_pending_irq (void);
-static uint8  lapic_ack_pending_irq (void);
+static t_bool lapic_has_pending_irq (const X86_CPU_CTX *ctx);
+static uint8  lapic_ack_pending_irq (X86_CPU_CTX *ctx);
 
 void x86_pic_set_irq (uint32 irq, t_bool level)
 {
@@ -76,10 +76,12 @@ void x86_pic_set_irq (uint32 irq, t_bool level)
     }
 }
 
-t_bool x86_pic_has_irq (void)
+t_bool x86_pic_has_irq (X86_CPU_CTX *ctx)
 {
-    if (lapic_has_pending_irq ())
+    if (lapic_has_pending_irq (ctx))
         return TRUE;
+    if (ctx->apic_id != 0u)
+        return FALSE;
     uint8 pend = (uint8)(pic[0].irr & ~pic[0].imr);
     for (int i = 0; i < 8; i++) {
         uint8 bit = (uint8)(1u << i);
@@ -91,11 +93,13 @@ t_bool x86_pic_has_irq (void)
     return FALSE;
 }
 
-uint8 x86_pic_ack_irq (void)
+uint8 x86_pic_ack_irq (X86_CPU_CTX *ctx)
 {
-    uint8 apic_vec = lapic_ack_pending_irq ();
+    uint8 apic_vec = lapic_ack_pending_irq (ctx);
     if (apic_vec != 0xFFu)
         return apic_vec;
+    if (ctx->apic_id != 0u)
+        return 0xFFu;
     uint8 pend = (uint8)(pic[0].irr & ~pic[0].imr);
     for (int i = 0; i < 8; i++) {
         uint8 bit = (uint8)(1u << i);
@@ -1833,15 +1837,16 @@ static void lapic_try_route_irq (uint32 irq)
     }
 }
 
-static t_bool lapic_has_pending_irq (void)
+static t_bool lapic_has_pending_irq (const X86_CPU_CTX *ctx)
 {
-    if ((lapic_svr[x86_cur_cpu] & 0x100u) == 0u)
+    uint32 cpu = ctx ? ctx->apic_id : 0u;
+    if (cpu >= X86_MAX_CPUS || (lapic_svr[cpu] & 0x100u) == 0u)
         return FALSE;
-    int irr_top = lapic_highest_bit (lapic_irr[x86_cur_cpu]);
+    int irr_top = lapic_highest_bit (lapic_irr[cpu]);
     if (irr_top < 0x10)
         return FALSE;
-    int isr_top = lapic_highest_bit (lapic_isr[x86_cur_cpu]);
-    int tpr_prio = (int)(lapic_tpr[x86_cur_cpu] & 0xF0u);
+    int isr_top = lapic_highest_bit (lapic_isr[cpu]);
+    int tpr_prio = (int)(lapic_tpr[cpu] & 0xF0u);
     if ((irr_top & 0xF0) <= tpr_prio)
         return FALSE;
     if (isr_top >= 0 && (irr_top & 0xF0) <= (isr_top & 0xF0))
@@ -1849,63 +1854,68 @@ static t_bool lapic_has_pending_irq (void)
     return TRUE;
 }
 
-static uint8 lapic_ack_pending_irq (void)
+static uint8 lapic_ack_pending_irq (X86_CPU_CTX *ctx)
 {
-    if (!lapic_has_pending_irq ())
+    if (!lapic_has_pending_irq (ctx))
         return 0xFFu;
-    int vec = lapic_highest_bit (lapic_irr[x86_cur_cpu]);
+    uint32 cpu = ctx->apic_id;
+    int vec = lapic_highest_bit (lapic_irr[cpu]);
     if (vec < 0x10)
         return 0xFFu;
-    lapic_irr[x86_cur_cpu][vec >> 5] &= ~(1u << (vec & 31));
-    lapic_isr[x86_cur_cpu][vec >> 5] |=  (1u << (vec & 31));
+    lapic_irr[cpu][vec >> 5] &= ~(1u << (vec & 31));
+    lapic_isr[cpu][vec >> 5] |=  (1u << (vec & 31));
     return (uint8)vec;
 }
 
-static uint32 lapic_rd32 (uint32 off)
+static uint32 lapic_rd32 (const X86_CPU_CTX *ctx, uint32 off)
 {
+    uint32 cpu = ctx ? ctx->apic_id : 0u;
+    if (cpu >= X86_MAX_CPUS) cpu = 0u;
     switch (off & 0xFF0u) {
-    case 0x020: return x86_cur.apic_id << 24;   /* LAPIC ID */
+    case 0x020: return cpu << 24;               /* LAPIC ID */
     case 0x030: return 0x00040011u;             /* P6 version: 0x11, 5 LVT entries */
-    case 0x080: return lapic_tpr[x86_cur_cpu];  /* Task Priority */
+    case 0x080: return lapic_tpr[cpu];          /* Task Priority */
     case 0x0A0: return 0u;                      /* Processor Priority (simplified) */
-    case 0x0F0: return lapic_svr[x86_cur_cpu];  /* Spurious Interrupt Vector */
-    case 0x300: return lapic_icr_lo[x86_cur_cpu] & ~(1u << 12); /* Delivery idle */
-    case 0x310: return lapic_icr_hi[x86_cur_cpu];
+    case 0x0F0: return lapic_svr[cpu];          /* Spurious Interrupt Vector */
+    case 0x300: return lapic_icr_lo[cpu] & ~(1u << 12); /* Delivery idle */
+    case 0x310: return lapic_icr_hi[cpu];
     default:
         if ((off & 0xF00u) == 0x100u) {
             uint32 idx = ((off & 0xFFu) >> 4) & 7u;
-            return lapic_isr[x86_cur_cpu][idx];
+            return lapic_isr[cpu][idx];
         }
         if ((off & 0xF00u) == 0x200u) {
             uint32 idx = ((off & 0xFFu) >> 4) & 7u;
-            return lapic_irr[x86_cur_cpu][idx];
+            return lapic_irr[cpu][idx];
         }
         return 0u;
     }
 }
 
-static void lapic_wr32 (uint32 off, uint32 val)
+static void lapic_wr32 (X86_CPU_CTX *ctx, uint32 off, uint32 val)
 {
+    uint32 cpu = ctx ? ctx->apic_id : 0u;
+    if (cpu >= X86_MAX_CPUS) cpu = 0u;
     switch (off & 0xFF0u) {
     case 0x080:
-        lapic_tpr[x86_cur_cpu] = val;
+        lapic_tpr[cpu] = val;
         break;
     case 0x0B0: {
         /* [INTEL-SDM] EOI clears highest-priority bit in ISR */
-        int top = lapic_highest_bit (lapic_isr[x86_cur_cpu]);
+        int top = lapic_highest_bit (lapic_isr[cpu]);
         if (top >= 0)
-            lapic_isr[x86_cur_cpu][top >> 5] &= ~(1u << (top & 31));
+            lapic_isr[cpu][top >> 5] &= ~(1u << (top & 31));
         break;
     }
     case 0x0F0:
-        lapic_svr[x86_cur_cpu] = val;
+        lapic_svr[cpu] = val;
         break;
     case 0x300:
-        lapic_icr_lo[x86_cur_cpu] = val;
-        x86_lapic_send_ipi (val, lapic_icr_hi[x86_cur_cpu]);
+        lapic_icr_lo[cpu] = val;
+        x86_lapic_send_ipi (ctx, val, lapic_icr_hi[cpu]);
         break;
     case 0x310:
-        lapic_icr_hi[x86_cur_cpu] = val;
+        lapic_icr_hi[cpu] = val;
         break;
     default:
         break;
@@ -2081,13 +2091,13 @@ static inline t_bool phys_is_direct_ram (uint32 paddr, uint32 size)
            (paddr >= 0x00100000u && (paddr + size) <= x86_sys.mem_size);
 }
 
-uint8 x86_phys_rd8 (uint32 paddr)
+uint8 x86_cpu_phys_rd8 (X86_CPU_CTX *ctx, uint32 paddr)
 {
     paddr &= x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
     if (phys_is_direct_ram (paddr, 1u))
         return x86_sys.mem[paddr];
     if (paddr >= X86_LAPIC_BASE && paddr < (X86_LAPIC_BASE + X86_LAPIC_SIZE)) {
-        uint32 v = lapic_rd32 (paddr - X86_LAPIC_BASE);
+        uint32 v = lapic_rd32 (ctx, paddr - X86_LAPIC_BASE);
         return (uint8)(v >> ((paddr & 3u) * 8u));
     }
     if (paddr >= X86_IOAPIC_BASE && paddr < (X86_IOAPIC_BASE + X86_IOAPIC_SIZE)) {
@@ -2106,7 +2116,12 @@ uint8 x86_phys_rd8 (uint32 paddr)
     return 0xFFu;
 }
 
-uint16 x86_phys_rd16 (uint32 paddr)
+uint8 x86_phys_rd8 (uint32 paddr)
+{
+    return x86_cpu_phys_rd8 (&x86_cpus[0], paddr);
+}
+
+uint16 x86_cpu_phys_rd16 (X86_CPU_CTX *ctx, uint32 paddr)
 {
     uint32 a = paddr & (x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF);
     if (phys_is_direct_ram (a, 2u)) {
@@ -2125,12 +2140,17 @@ uint16 x86_phys_rd16 (uint32 paddr)
                 return (uint16)(v & 0xFFFFu);
         }
     }
-    uint8 lo = x86_phys_rd8 (paddr);
-    uint8 hi = x86_phys_rd8 (paddr + 1u);
+    uint8 lo = x86_cpu_phys_rd8 (ctx, paddr);
+    uint8 hi = x86_cpu_phys_rd8 (ctx, paddr + 1u);
     return (uint16)lo | ((uint16)hi << 8);
 }
 
-uint32 x86_phys_rd32 (uint32 paddr)
+uint16 x86_phys_rd16 (uint32 paddr)
+{
+    return x86_cpu_phys_rd16 (&x86_cpus[0], paddr);
+}
+
+uint32 x86_cpu_phys_rd32 (X86_CPU_CTX *ctx, uint32 paddr)
 {
     uint32 a = paddr & (x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF);
     if (phys_is_direct_ram (a, 4u)) {
@@ -2144,7 +2164,7 @@ uint32 x86_phys_rd32 (uint32 paddr)
 #endif
     }
     if (a >= X86_LAPIC_BASE && a < (X86_LAPIC_BASE + X86_LAPIC_SIZE))
-        return lapic_rd32 (a - X86_LAPIC_BASE);
+        return lapic_rd32 (ctx, a - X86_LAPIC_BASE);
     if (a >= X86_IOAPIC_BASE && a < (X86_IOAPIC_BASE + X86_IOAPIC_SIZE))
         return ioapic_rd32 (a - X86_IOAPIC_BASE);
     if (a >= 0xA0000u) {
@@ -2154,7 +2174,12 @@ uint32 x86_phys_rd32 (uint32 paddr)
                 return v;
         }
     }
-    return (uint32)x86_phys_rd16 (paddr) | ((uint32)x86_phys_rd16 (paddr + 2u) << 16);
+    return (uint32)x86_cpu_phys_rd16 (ctx, paddr) | ((uint32)x86_cpu_phys_rd16 (ctx, paddr + 2u) << 16);
+}
+
+uint32 x86_phys_rd32 (uint32 paddr)
+{
+    return x86_cpu_phys_rd32 (&x86_cpus[0], paddr);
 }
 
 void x86_phys_wr8 (uint32 paddr, uint8 val)
@@ -2203,7 +2228,19 @@ void x86_phys_wr16 (uint32 paddr, uint16 val)
     x86_phys_wr8 (paddr + 1u, (uint8)(val >> 8));
 }
 
-void x86_phys_wr32 (uint32 paddr, uint32 val)
+void x86_cpu_phys_wr8 (X86_CPU_CTX *ctx, uint32 paddr, uint8 val)
+{
+    (void)ctx;
+    x86_phys_wr8 (paddr, val);
+}
+
+void x86_cpu_phys_wr16 (X86_CPU_CTX *ctx, uint32 paddr, uint16 val)
+{
+    (void)ctx;
+    x86_phys_wr16 (paddr, val);
+}
+
+void x86_cpu_phys_wr32 (X86_CPU_CTX *ctx, uint32 paddr, uint32 val)
 {
     uint32 a = paddr & (x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF);
     if (phys_is_direct_ram (a, 4u)) {
@@ -2221,7 +2258,7 @@ void x86_phys_wr32 (uint32 paddr, uint32 val)
         return;
     }
     if (a >= X86_LAPIC_BASE && a < (X86_LAPIC_BASE + X86_LAPIC_SIZE)) {
-        lapic_wr32 (a - X86_LAPIC_BASE, val);
+        lapic_wr32 (ctx, a - X86_LAPIC_BASE, val);
         return;
     }
     if (a >= X86_IOAPIC_BASE && a < (X86_IOAPIC_BASE + X86_IOAPIC_SIZE)) {
@@ -2236,6 +2273,11 @@ void x86_phys_wr32 (uint32 paddr, uint32 val)
     }
     x86_phys_wr16 (paddr, (uint16)(val & 0xFFFFu));
     x86_phys_wr16 (paddr + 2u, (uint16)(val >> 16));
+}
+
+void x86_phys_wr32 (uint32 paddr, uint32 val)
+{
+    x86_cpu_phys_wr32 (&x86_cpus[0], paddr, val);
 }
 
 uint8 x86_io_rd8 (uint16 port)
@@ -2520,7 +2562,7 @@ void x86_io_wr8 (uint16 port, uint8 val)
         t_bool new_a20 = (val & 0x02u) != 0;
         if (new_a20 != x86_sys.a20_enabled) {
             x86_sys.a20_enabled = new_a20;
-            x86_tlb_flush_all ();
+            x86_tlb_flush_all_cpus ();
         }
         if (val & 0x01u)
             x86_request_reset ();   /* [IBM-PS2] Fast CPU reset (System Control Port A bit 0) */

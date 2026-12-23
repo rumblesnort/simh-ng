@@ -26,6 +26,8 @@
 #include "sim_defs.h"
 #include "sim_disk.h"
 #include "x86_caps.h"
+#include <setjmp.h>
+#include <stdatomic.h>
 
 #define X86_MAX_CPUS        2u                     /* Dual Pentium Pro SMP */
 #define X86_MEM_DEFAULT     (64u * 1024u * 1024u)  /* 64 MB physical RAM */
@@ -216,6 +218,19 @@ typedef struct x86_cpu_ctx {
     t_uint64 tsc;
     t_bool halted;
     t_uint64 insn_count;
+    /* Per-vCPU decode / fault / TLB sync state (Phase 3 SMP-safe) */
+    int32  seg_ovr;
+    int32  rep;
+    t_bool op32;
+    t_bool addr32;
+    t_bool lock_pfx;
+    t_bool in_step;
+    t_bool irq_shadow;
+    t_bool sup_access;
+    t_bool tlb_last_global;
+    jmp_buf fault_jb;
+    _Atomic uint32 tlb_flush_all_req;
+    _Atomic uint32 tlb_flush_wr_req;
 } X86_CPU_CTX;
 
 /* Shared system state */
@@ -231,16 +246,12 @@ typedef struct x86_sys_state {
 
 extern X86_SYS x86_sys;
 extern X86_CPU_CTX x86_cpus[X86_MAX_CPUS];
-extern uint32 x86_cur_cpu;
 extern const X86_BUS_CB x86_bus;
-
-/* Convenience accessor for currently executing CPU */
-#define x86_cur             (x86_cpus[x86_cur_cpu])
 
 /* CPU functions (x86_cpu.c) */
 extern t_stat x86_cpu_reset (DEVICE *dptr);
 extern t_stat x86_cpu_boot (int32 unitno, DEVICE *dptr);
-extern void   x86_intr (uint8 vec);
+extern void   x86_intr (X86_CPU_CTX *ctx, uint8 vec);
 extern void   x86_register_periph (const X86_PERIPH_OPS *ops);
 
 /* Chipset / memory / I/O functions (x86_chipset.c) */
@@ -255,6 +266,13 @@ extern void   x86_phys_wr8  (uint32 paddr, uint8 val);
 extern void   x86_phys_wr16 (uint32 paddr, uint16 val);
 extern void   x86_phys_wr32 (uint32 paddr, uint32 val);
 
+extern uint8  x86_cpu_phys_rd8  (X86_CPU_CTX *ctx, uint32 paddr);
+extern uint16 x86_cpu_phys_rd16 (X86_CPU_CTX *ctx, uint32 paddr);
+extern uint32 x86_cpu_phys_rd32 (X86_CPU_CTX *ctx, uint32 paddr);
+extern void   x86_cpu_phys_wr8  (X86_CPU_CTX *ctx, uint32 paddr, uint8 val);
+extern void   x86_cpu_phys_wr16 (X86_CPU_CTX *ctx, uint32 paddr, uint16 val);
+extern void   x86_cpu_phys_wr32 (X86_CPU_CTX *ctx, uint32 paddr, uint32 val);
+
 extern uint8  x86_io_rd8  (uint16 port);
 extern uint16 x86_io_rd16 (uint16 port);
 extern uint32 x86_io_rd32 (uint16 port);
@@ -263,28 +281,48 @@ extern void   x86_io_wr16 (uint16 port, uint16 val);
 extern void   x86_io_wr32 (uint16 port, uint32 val);
 
 extern void   x86_pic_set_irq (uint32 irq, t_bool level);
-extern t_bool x86_pic_has_irq (void);
-extern uint8  x86_pic_ack_irq (void);
+extern t_bool x86_pic_has_irq (X86_CPU_CTX *ctx);
+extern uint8  x86_pic_ack_irq (X86_CPU_CTX *ctx);
 
 extern t_stat x86_load_bios_file (const char *path);
 extern void   x86_mp_build_tables (void);
-extern void   x86_lapic_send_ipi (uint32 icr_lo, uint32 icr_hi);
+extern void   x86_lapic_send_ipi (X86_CPU_CTX *ctx, uint32 icr_lo, uint32 icr_hi);
 extern void   x86_ap_startup (uint32 apic_id, uint8 sipi_vec);
 extern void   x86_ap_init (uint32 apic_id);
 extern void   x86_request_reset (void);
-extern void   x86_tlb_flush_all (void);
-extern void   x86_tlb_flush_nonglobal (void);
-extern void   x86_tlb_flush_wr (void);
+extern void   x86_tlb_flush_all (X86_CPU_CTX *ctx);
+extern void   x86_tlb_flush_all_cpus (void);
+extern void   x86_tlb_flush_nonglobal (X86_CPU_CTX *ctx);
+extern void   x86_tlb_flush_wr (X86_CPU_CTX *ctx);
+extern void   x86_tlb_request_wr_flush_all (void);
 extern t_bool x86_jit_translate_code (X86_CPU_CTX *ctx, uint32 lin, uint32 *out_pa);
 extern t_bool x86_lin_translate_nofault (const X86_CPU_CTX *ctx, uint32 lin, uint32 *out_pa);
-extern t_bool x86_lin_rd_buf (uint32 lin, uint8 *dst, uint32 len);
-extern t_bool x86_lin_wr_buf (uint32 lin, const uint8 *src, uint32 len);
-extern uint8  x86_jit_mem_rd8  (uint32 lin);
-extern uint16 x86_jit_mem_rd16 (uint32 lin);
-extern uint32 x86_jit_mem_rd32 (uint32 lin);
-extern void   x86_jit_mem_wr8  (uint32 lin, uint8 val);
-extern void   x86_jit_mem_wr16 (uint32 lin, uint16 val);
-extern void   x86_jit_mem_wr32 (uint32 lin, uint32 val);
+extern t_bool x86_lin_rd_buf (X86_CPU_CTX *ctx, uint32 lin, uint8 *dst, uint32 len);
+extern t_bool x86_lin_wr_buf (X86_CPU_CTX *ctx, uint32 lin, const uint8 *src, uint32 len);
+extern uint8  x86_jit_mem_rd8  (X86_CPU_CTX *ctx, uint32 lin);
+extern uint16 x86_jit_mem_rd16 (X86_CPU_CTX *ctx, uint32 lin);
+extern uint32 x86_jit_mem_rd32 (X86_CPU_CTX *ctx, uint32 lin);
+extern void   x86_jit_mem_wr8  (X86_CPU_CTX *ctx, uint32 lin, uint8 val);
+extern void   x86_jit_mem_wr16 (X86_CPU_CTX *ctx, uint32 lin, uint16 val);
+extern void   x86_jit_mem_wr32 (X86_CPU_CTX *ctx, uint32 lin, uint32 val);
+/* Atomic LOCK RMW operation codes shared between C interpreter and ARM64 JIT */
+enum {
+    X86_LOCK_ADD = 0u,
+    X86_LOCK_OR  = 1u,
+    X86_LOCK_AND = 4u,
+    X86_LOCK_SUB = 5u,
+    X86_LOCK_XOR = 6u,
+    X86_LOCK_XCHG = 7u,
+    X86_LOCK_XADD = 8u,
+    X86_LOCK_CMPXCHG = 9u,
+    X86_LOCK_BTS = 10u,
+    X86_LOCK_BTR = 11u,
+    X86_LOCK_BTC = 12u,
+    X86_LOCK_INC = 13u,
+    X86_LOCK_DEC = 14u
+};
+
+extern uint32 x86_jit_lock_rmw32 (X86_CPU_CTX *ctx, uint32 lin, uint32 lock_op, uint32 src_val);
 
 extern void   x86_ne2000_register (void);
 extern void   x86_ne2000_poll (void);

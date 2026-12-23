@@ -503,7 +503,7 @@ static t_bool vga_kbd_io_wr8 (uint16 port, uint8 b)
             kbd.out_port = b;
             if (new_a20 != x86_sys.a20_enabled) {
                 x86_sys.a20_enabled = new_a20;
-                x86_tlb_flush_all ();
+                x86_tlb_flush_all_cpus ();
             }
             kbd.pending_cmd = 0;
         } else if (kbd.pending_cmd == 0xD3u) {

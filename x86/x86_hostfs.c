@@ -206,28 +206,28 @@ static inline uint32 far_lin (uint16 seg, uint16 off)
 static uint8 guest_rd8 (uint32 lin)
 {
     uint8 v = 0;
-    x86_lin_rd_buf (lin, &v, 1u);
+    x86_lin_rd_buf (&x86_cpus[0], lin, &v, 1u);
     return v;
 }
 
 static uint16 guest_rd16 (uint32 lin)
 {
     uint8 b[2] = { 0, 0 };
-    x86_lin_rd_buf (lin, b, 2u);
+    x86_lin_rd_buf (&x86_cpus[0], lin, b, 2u);
     return (uint16)((uint16)b[0] | ((uint16)b[1] << 8));
 }
 
 static uint32 guest_rd32 (uint32 lin)
 {
     uint8 b[4] = { 0, 0, 0, 0 };
-    x86_lin_rd_buf (lin, b, 4u);
+    x86_lin_rd_buf (&x86_cpus[0], lin, b, 4u);
     return (uint32)b[0] | ((uint32)b[1] << 8) |
            ((uint32)b[2] << 16) | ((uint32)b[3] << 24);
 }
 
 static void guest_wr8 (uint32 lin, uint8 v)
 {
-    x86_lin_wr_buf (lin, &v, 1u);
+    x86_lin_wr_buf (&x86_cpus[0], lin, &v, 1u);
 }
 
 static void guest_wr16 (uint32 lin, uint16 v)
@@ -235,7 +235,7 @@ static void guest_wr16 (uint32 lin, uint16 v)
     uint8 b[2];
     b[0] = (uint8)(v & 0xFFu);
     b[1] = (uint8)(v >> 8);
-    x86_lin_wr_buf (lin, b, 2u);
+    x86_lin_wr_buf (&x86_cpus[0], lin, b, 2u);
 }
 
 static void guest_wr32 (uint32 lin, uint32 v)
@@ -245,7 +245,7 @@ static void guest_wr32 (uint32 lin, uint32 v)
     b[1] = (uint8)((v >> 8) & 0xFFu);
     b[2] = (uint8)((v >> 16) & 0xFFu);
     b[3] = (uint8)(v >> 24);
-    x86_lin_wr_buf (lin, b, 4u);
+    x86_lin_wr_buf (&x86_cpus[0], lin, b, 4u);
 }
 
 static void guest_rd_cstr (uint32 lin, char *dst, size_t max_len)
@@ -270,14 +270,14 @@ static void guest_wr_cstr (uint32 lin, const char *src, size_t max_len)
     if (len >= max_len)
         len = max_len - 1;
     if (len > 0)
-        x86_lin_wr_buf (lin, (const uint8 *)src, (uint32)len);
+        x86_lin_wr_buf (&x86_cpus[0], lin, (const uint8 *)src, (uint32)len);
     guest_wr8 (lin + (uint32)len, 0u);
 }
 
 static t_bool read_frame (HOSTFS_FRAME *f)
 {
     uint8 raw[28];
-    if (!x86_lin_rd_buf (far_lin (hfs.frame_seg, hfs.frame_off), raw, sizeof (raw)))
+    if (!x86_lin_rd_buf (&x86_cpus[0], far_lin (hfs.frame_seg, hfs.frame_off), raw, sizeof (raw)))
         return FALSE;
     uint16 *dst[14] = {
         &f->es, &f->ds, &f->di, &f->si, &f->bp, &f->orig_sp, &f->bx,
@@ -300,7 +300,7 @@ static void write_frame (const HOSTFS_FRAME *f)
         raw[i * 2]     = (uint8)(vals[i] & 0xFFu);
         raw[i * 2 + 1] = (uint8)(vals[i] >> 8);
     }
-    x86_lin_wr_buf (far_lin (hfs.frame_seg, hfs.frame_off), raw, sizeof (raw));
+    x86_lin_wr_buf (&x86_cpus[0], far_lin (hfs.frame_seg, hfs.frame_off), raw, sizeof (raw));
 }
 
 static inline void frame_ok (HOSTFS_FRAME *f)
@@ -1004,7 +1004,7 @@ static void fill_sft (uint32 sft_lin, int slot, uint16 open_mode,
     guest_wr16 (sft_lin + SFT_OFF_DATE, dd);
     guest_wr32 (sft_lin + SFT_OFF_SIZE, fsize);
     guest_wr32 (sft_lin + SFT_OFF_POS, 0u);
-    x86_lin_wr_buf (sft_lin + SFT_OFF_FCB_NAME, (const uint8 *)fcb, 11u);
+    x86_lin_wr_buf (&x86_cpus[0], sft_lin + SFT_OFF_FCB_NAME, (const uint8 *)fcb, 11u);
 }
 
 static void fill_sfn_dirent (uint32 dirent_lin, const HOSTFS_DIR_ENT *e)
@@ -1023,7 +1023,7 @@ static void fill_sfn_dirent (uint32 dirent_lin, const HOSTFS_DIR_ENT *e)
     buf[29] = (uint8)((e->size >> 8) & 0xFFu);
     buf[30] = (uint8)((e->size >> 16) & 0xFFu);
     buf[31] = (uint8)(e->size >> 24);
-    x86_lin_wr_buf (dirent_lin, buf, 32u);
+    x86_lin_wr_buf (&x86_cpus[0], dirent_lin, buf, 32u);
 }
 
 static void fill_win32_find_data (uint32 dst_lin, const HOSTFS_DIR_ENT *e, uint16 dt_fmt)
@@ -1078,7 +1078,7 @@ static void fill_win32_find_data (uint32 dst_lin, const HOSTFS_DIR_ENT *e, uint1
         buf[0x130 + sl] = '\0';
     }
 
-    x86_lin_wr_buf (dst_lin, buf, sizeof (buf));
+    x86_lin_wr_buf (&x86_cpus[0], dst_lin, buf, sizeof (buf));
 }
 
 /* Check DOS FindFirst/FindNext attribute filter */
@@ -1213,7 +1213,7 @@ static uint8 handle_int2f (void)
                     }
                     if (nr == 0)
                         break;
-                    if (!x86_lin_wr_buf (dta_lin + total, buf, (uint32)nr)) {
+                    if (!x86_lin_wr_buf (&x86_cpus[0], dta_lin + total, buf, (uint32)nr)) {
                         frame_err (&f, DOS_ERR_ACCESS);
                         write_frame (&f);
                         return 1u;
@@ -1260,7 +1260,7 @@ static uint8 handle_int2f (void)
                 uint32 chunk = want - total;
                 if (chunk > sizeof (buf))
                     chunk = sizeof (buf);
-                if (!x86_lin_rd_buf (dta_lin + total, buf, chunk)) {
+                if (!x86_lin_rd_buf (&x86_cpus[0], dta_lin + total, buf, chunk)) {
                     frame_err (&f, DOS_ERR_ACCESS);
                     write_frame (&f);
                     return 1u;
@@ -1677,7 +1677,7 @@ static uint8 handle_int2f (void)
                 fcb_wildcard_match (ss->fcb_tmpl, e->fcb)) {
                 fill_sfn_dirent (sda_lin + SDA_OFF_DIRENT, e);
                 guest_wr8  (sdb_lin, (uint8)(0x80u | hfs.drive_idx));
-                x86_lin_wr_buf (sdb_lin + 1u, (const uint8 *)ss->fcb_tmpl, 11u);
+                x86_lin_wr_buf (&x86_cpus[0], sdb_lin + 1u, (const uint8 *)ss->fcb_tmpl, 11u);
                 guest_wr8  (sdb_lin + 0x0Cu, sattr);
                 guest_wr16 (sdb_lin + 0x0Du, (uint16)ss->cursor);
                 guest_wr16 (sdb_lin + 0x0Fu, (uint16)sidx);
@@ -2274,7 +2274,7 @@ static uint8 handle_init (void)
         return 0u;
     uint32 lin = far_lin (hfs.frame_seg, hfs.frame_off);
     uint8 blk[16];
-    if (!x86_lin_rd_buf (lin, blk, sizeof (blk)))
+    if (!x86_lin_rd_buf (&x86_cpus[0], lin, blk, sizeof (blk)))
         return 0u;
 
     close_all_slots ();
@@ -2315,7 +2315,7 @@ static uint8 handle_vxd_init (void)
     if (!hfs.attached)
         return 0u;
     uint32 blk[3] = { 0, 0, 0 };
-    x86_lin_rd_buf (hfs.lin_arg, (uint8 *)blk, sizeof (blk));
+    x86_lin_rd_buf (&x86_cpus[0], hfs.lin_arg, (uint8 *)blk, sizeof (blk));
     if (blk[2] != 0)
         hfs.vxd_active = TRUE;
     if (hfs.trace) {
@@ -2342,7 +2342,7 @@ static uint8 handle_vxd_w32 (void)
      *   [14]    a3 = INT 21h ECX argument
      */
     uint32 st[15];
-    if (!x86_lin_rd_buf (hfs.lin_arg, (uint8 *)st, sizeof (st)))
+    if (!x86_lin_rd_buf (&x86_cpus[0], hfs.lin_arg, (uint8 *)st, sizeof (st)))
         return 0u;
     uint32 crs_lin = st[11];
     uint16 fn_ax   = (uint16)(st[13] & 0xFFFFu);
@@ -2357,7 +2357,7 @@ static uint8 handle_vxd_w32 (void)
         if (hfs.last_w32_err == 0u)
             return 0u;
         uint32 crs[12];
-        if (!x86_lin_rd_buf (crs_lin, (uint8 *)crs, sizeof (crs)))
+        if (!x86_lin_rd_buf (&x86_cpus[0], crs_lin, (uint8 *)crs, sizeof (crs)))
             return 0u;
         uint16 err = hfs.last_w32_err;
         hfs.last_w32_err = 0u;
@@ -2368,7 +2368,7 @@ static uint8 handle_vxd_w32 (void)
         crs[6]  = (0x02u << 8);                             /* CH = locus (block dev) */
         crs[11] &= ~1u;
         st[8]   &= ~1u;
-        x86_lin_wr_buf (crs_lin, (const uint8 *)crs, sizeof (crs));
+        x86_lin_wr_buf (&x86_cpus[0], crs_lin, (const uint8 *)crs, sizeof (crs));
         guest_wr32 (hfs.lin_arg + 28u, (uint32)err);
         guest_wr32 (hfs.lin_arg + 32u, st[8]);
         return 1u;
@@ -2380,7 +2380,7 @@ static uint8 handle_vxd_w32 (void)
     }
 
     uint32 crs[12];
-    if (!x86_lin_rd_buf (crs_lin, (uint8 *)crs, sizeof (crs)))
+    if (!x86_lin_rd_buf (&x86_cpus[0], crs_lin, (uint8 *)crs, sizeof (crs)))
         return 0u;
 
     HOSTFS_LFN_CTX ctx;
@@ -2421,7 +2421,7 @@ static uint8 handle_vxd_w32 (void)
         st[8]   &= ~1u;
         hfs.last_w32_err = 0u;
     }
-    x86_lin_wr_buf (crs_lin, (const uint8 *)crs, sizeof (crs));
+    x86_lin_wr_buf (&x86_cpus[0], crs_lin, (const uint8 *)crs, sizeof (crs));
     guest_wr32 (hfs.lin_arg + 28u, ctx.eax);
     guest_wr32 (hfs.lin_arg + 32u, st[8]);
     return ctx.cf ? 4u : 1u;
@@ -2437,7 +2437,7 @@ static uint8 handle_vxd_v86 (void)
     if (crs_lin < 0x80000000u)
         return 0u;
     uint32 crs[16];
-    if (!x86_lin_rd_buf (crs_lin, (uint8 *)crs, sizeof (crs)))
+    if (!x86_lin_rd_buf (&x86_cpus[0], crs_lin, (uint8 *)crs, sizeof (crs)))
         return 0u;
     if (((crs[7] >> 8) & 0xFFu) != 0x71u)
         return 0u;
@@ -2465,7 +2465,7 @@ static uint8 handle_vxd_v86 (void)
             crs[5] = (crs[5] & 0xFFFF0000u) | 0x0001u;
         crs[15] = (crs[15] & 0xFFFF0000u) | hfs.scratch_seg;
         crs[1]  = (crs[1] & 0xFFFF0000u) | hfs.scratch_off;
-        x86_lin_wr_buf (crs_lin, (const uint8 *)crs, sizeof (crs));
+        x86_lin_wr_buf (&x86_cpus[0], crs_lin, (const uint8 *)crs, sizeof (crs));
         return 0u; /* chain to IFSMGR/DOS 6C00h */
     }
 
@@ -2479,7 +2479,7 @@ static uint8 handle_vxd_v86 (void)
         crs[11] |= 1u;
     else
         crs[11] &= ~1u;
-    x86_lin_wr_buf (crs_lin, (const uint8 *)crs, sizeof (crs));
+    x86_lin_wr_buf (&x86_cpus[0], crs_lin, (const uint8 *)crs, sizeof (crs));
     return 1u;
 }
 
