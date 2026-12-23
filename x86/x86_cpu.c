@@ -414,6 +414,82 @@ t_bool x86_jit_translate_code (X86_CPU_CTX *ctx, uint32 lin, uint32 *out_pa)
     return TRUE;
 }
 
+/*
+ * Non-faulting linear-address page walk & bulk RAM copy for paravirtual
+ * devices (e.g., HostFS). Works identically in Real Mode (CR0.PG=0),
+ * Windows 95 V86 VMs (CR0.PG=1), and flat 32-bit Protected Mode, while
+ * invalidating ARM64 JIT SMC tracking on every written physical RAM page.
+ */
+static t_bool x86_lin_translate_nofault (const X86_CPU_CTX *ctx, uint32 lin, uint32 *out_pa)
+{
+    uint32 a20 = x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
+    if (!(ctx->cr0 & CR0_PG)) {
+        *out_pa = lin & a20;
+        return TRUE;
+    }
+    uint32 pd_base = ctx->cr3 & 0xFFFFF000u;
+    uint32 pdi = (lin >> 22) & 0x3FFu;
+    uint32 pde = x86_phys_rd32 (pd_base + pdi * 4u);
+    if (!(pde & 1u))
+        return FALSE;
+    if ((ctx->cr4 & CR4_PSE) && (pde & (1u << 7))) {
+        *out_pa = ((pde & 0xFFC00000u) | (lin & 0x003FFFFFu)) & a20;
+        return TRUE;
+    }
+    uint32 pt_base = pde & 0xFFFFF000u;
+    uint32 pti = (lin >> 12) & 0x3FFu;
+    uint32 pte = x86_phys_rd32 (pt_base + pti * 4u);
+    if (!(pte & 1u))
+        return FALSE;
+    *out_pa = ((pte & 0xFFFFF000u) | (lin & 0x00000FFFu)) & a20;
+    return TRUE;
+}
+
+t_bool x86_lin_rd_buf (uint32 lin, uint8 *dst, uint32 len)
+{
+    while (len > 0u) {
+        uint32 pa = 0;
+        if (!x86_lin_translate_nofault (&x86_cur, lin, &pa))
+            return FALSE;
+        uint32 page_rem = 0x1000u - (lin & 0xFFFu);
+        uint32 chunk = (len < page_rem) ? len : page_rem;
+        if (x86_sys.mem && pa < x86_sys.mem_size && chunk <= x86_sys.mem_size - pa &&
+            (pa + chunk <= 0xA0000u || pa >= 0x100000u)) {
+            memcpy (dst, x86_sys.mem + pa, chunk);
+        } else {
+            for (uint32 i = 0; i < chunk; i++)
+                dst[i] = x86_phys_rd8 (pa + i);
+        }
+        lin += chunk;
+        dst += chunk;
+        len -= chunk;
+    }
+    return TRUE;
+}
+
+t_bool x86_lin_wr_buf (uint32 lin, const uint8 *src, uint32 len)
+{
+    while (len > 0u) {
+        uint32 pa = 0;
+        if (!x86_lin_translate_nofault (&x86_cur, lin, &pa))
+            return FALSE;
+        uint32 page_rem = 0x1000u - (lin & 0xFFFu);
+        uint32 chunk = (len < page_rem) ? len : page_rem;
+        if (x86_sys.mem && pa < x86_sys.mem_size && chunk <= x86_sys.mem_size - pa &&
+            (pa + chunk <= 0xA0000u || pa >= 0x100000u)) {
+            memcpy (x86_sys.mem + pa, src, chunk);
+            x86_jit_invalidate_phys (pa);
+        } else {
+            for (uint32 i = 0; i < chunk; i++)
+                x86_phys_wr8 (pa + i, src[i]);
+        }
+        lin += chunk;
+        src += chunk;
+        len -= chunk;
+    }
+    return TRUE;
+}
+
 static inline uint8 fetch_u8 (void)
 {
     uint8 v = x86_lin_rd8 (seg_addr (SEG_CS, x86_cur.eip));

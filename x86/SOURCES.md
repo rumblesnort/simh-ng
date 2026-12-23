@@ -65,6 +65,10 @@ All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_ji
     - Creative Technology Ltd. (1996)
     - Used for: Sound Blaster 16 ISA I/O registers (`0x220`–`0x22F`, OPL3 stub `0x388`–`0x38B`), CT1745 Mixer (`0x224`/`0x225`, IRQ/DMA setup `0x80`/`0x81`, IRQ status `0x82`), DSP v4.05 commands (`0x14`/`0x1C`/`0x40`–`0x42`/`0x48`/`0xB0`–`0xCF`/`0xD0`–`0xDA`/`0xE0`–`0xE8`/`0xF2`/`0xF3`), 8-bit/16-bit DMA playback on ISA DMA1 Ch 1 / DMA2 Ch 5, and IRQ 5 acknowledgement (`0x22E`/`0x22F`) (`x86/x86_sb16.c`).
 
+16. **`[RBIL]` & `[UNDOC-DOS]` — _Ralf Brown's Interrupt List (Rev. 61)_ & _Undocumented DOS (2nd ed., Schulman et al.)_**
+    - Public DOS/Windows 95 system programming references
+    - Used for: MS-DOS 4.0–7.1 List of Lists (`INT 21h AH=52h`, `LoL+0x16` CDS array, `LoL+0x21` `LASTDRIVE`), Swappable Data Area (`INT 21h AX=5D06h`), Current Directory Structure (`CDS`, 88 bytes), System File Table (`SFT`, 59 bytes), DOS Network Redirector interface (`INT 2Fh AX=1100h`–`112Eh`), and Windows 95 / MS-DOS 7.1 Long File Name API (`INT 21h AX=71xxh`, `WIN32_FIND_DATA` 318-byte structure) (`x86/x86_hostfs.c`, `x86/hostfs/hostfs.asm`).
+
 ## 2. Vendored Permissive BIOS (`x86/BIOS/`, MIT License)
 
 - **Origin**: Vendored from MIT-licensed `b-dmitry1/BIOS` (`Copyright (c) 2025 b-dmitry1`, license preserved verbatim in `x86/BIOS/LICENSE`).

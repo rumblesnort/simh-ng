@@ -2493,6 +2493,7 @@ t_stat x86_chipset_init (void)
         x86_vga_kbd_register ();
         x86_ne2000_register ();
         x86_sb16_register ();
+        x86_hostfs_register ();
     }
     return SCPE_OK;
 }

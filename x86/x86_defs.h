@@ -274,6 +274,8 @@ extern void   x86_request_reset (void);
 extern void   x86_tlb_flush_all (void);
 extern void   x86_tlb_flush_wr (void);
 extern t_bool x86_jit_translate_code (X86_CPU_CTX *ctx, uint32 lin, uint32 *out_pa);
+extern t_bool x86_lin_rd_buf (uint32 lin, uint8 *dst, uint32 len);
+extern t_bool x86_lin_wr_buf (uint32 lin, const uint8 *src, uint32 len);
 extern uint8  x86_jit_mem_rd8  (uint32 lin);
 extern uint16 x86_jit_mem_rd16 (uint32 lin);
 extern uint32 x86_jit_mem_rd32 (uint32 lin);
@@ -285,6 +287,7 @@ extern void   x86_ne2000_register (void);
 extern void   x86_ne2000_poll (void);
 extern void   x86_sb16_register (void);
 extern void   x86_sb16_poll (void);
+extern void   x86_hostfs_register (void);
 extern t_bool x86_dma_ch_enabled (int ch);
 extern uint32 x86_dma_read_ch (int ch, uint8 *buf, uint32 max_bytes, t_bool *hit_tc);
 extern uint32 x86_dma_write_ch (int ch, const uint8 *buf, uint32 len);
@@ -310,5 +313,6 @@ extern DEVICE ne_dev;
 extern DEVICE tti_dev;
 extern DEVICE vga_dev;
 extern DEVICE sb16_dev;
+extern DEVICE hostfs_dev;
 
 #endif /* X86_DEFS_H_ */
