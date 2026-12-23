@@ -2248,7 +2248,8 @@ CDC1700_OPT = -I ${CDC1700D}
 # NETWORK_OPT (PCAP/VDE/NAT/UDP), VIDEO_CCDEFS/LDFLAGS, plus AIO_CCDEFS (async disk/console I/O) for UNIX/VMS guests.
 ALPHAD = ${SIMHD}/alpha
 ALPHA_CORE = ${ALPHAD}/alpha_cpu.c ${ALPHAD}/alpha_fpi.c ${ALPHAD}/alpha_fpv.c \
-    ${ALPHAD}/alpha_mmu.c ${ALPHAD}/alpha_sys.c ${ALPHAD}/alpha_jit.c
+    ${ALPHAD}/alpha_mmu.c ${ALPHAD}/alpha_sys.c ${ALPHAD}/alpha_jit.c \
+    ${ALPHAD}/alpha_smp.c
 ALPHA_EV5 = ${ALPHAD}/alpha_ev5_cons.c ${ALPHAD}/alpha_ev5_pal.c \
     ${ALPHAD}/alpha_ev5_tlb.c
 ALPHA_DEV = ${ALPHAD}/alpha_tulip.c ${ALPHAD}/alpha_periph.c \

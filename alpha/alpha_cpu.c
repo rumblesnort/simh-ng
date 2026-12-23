@@ -599,6 +599,9 @@ t_uint64 idle_snap_r[31] = { 0 };
 uint32 idle_loop_cnt = 0;
 uint32 idle_same_pc_cnt = 0;
 t_bool idle_loop_wr = FALSE;
+t_uint64 idle_jit_pc = 0;
+uint32 idle_jit_cnt = 0;
+ALPHA_VCPU *cur_vcpu = alpha_smp_cur_vcpu ();
 
 while (reason == 0) {
 
@@ -606,11 +609,15 @@ while (reason == 0) {
     t_int64 s1, s2, sr;
     t_uint64 ea, dsp, rbv, res, t64, seq_pc;
 
-    if (cpu_astop) {                                    /* debug stop? */
+    if (cpu_astop || atomic_load_explicit (&cur_vcpu->cpu_astop, memory_order_acquire)) { /* debug stop? */
         cpu_astop = 0;                                  /* clear */
+        atomic_store_explicit (&cur_vcpu->cpu_astop, 0u, memory_order_release);
         reason = SCPE_STOP;                             /* stop simulation */
         break;
         }
+
+    if (alpha_ncpus > 1u)
+        alpha_smp_drain_pending (cur_vcpu);
 
     if (sim_interval <= 0) {                            /* chk clock queue */
         if ((reason = sim_process_event ())) break;
@@ -664,7 +671,10 @@ while (reason == 0) {
                       ? (int32) ALPHA_JIT_CHAIN_BUDGET : sim_interval;
         jctx.utlb_tag = ALPHA_UTLB_TAG (dtlb_asn, dtlb_cm, 0u);
         jctx.kseg_spage = kseg_sp;
+        jctx.smp_active = (alpha_ncpus > 1u) ? 1u : 0u;
+        jctx.block_flags = 0u;
         jctx.ram_base = (uint8 *) M;
+        jctx.jit_state = cur_vcpu->jit_state;
         jctx.utlb_read = alpha_utlb_read;
         jctx.utlb_write = alpha_utlb_write;
         jctx.ifetch_ppage_base = alpha_ifetch_page.ppage_base;
@@ -676,11 +686,42 @@ while (reason == 0) {
                              alpha_ifetch_page.host_page,
                              alpha_ifetch_page.ppage_base);
         if (jn > 0u) {
+            t_uint64 entry_pc = PC;
             PC = jctx.pc;
             lock_flag = jctx.lock_flag;
             alpha_ifetch_page.valid = jctx.ifetch_valid;
             sim_interval -= (int32) jn;
             pcc_l += pcc_enb * jn;
+            if (sim_idle_enab && !pal_mode && (itlb_cm == MODE_K) &&
+                (ev5_ipl == 0) && !intr_summ && !alpha_irq_dirty && !trap_summ &&
+                !(jctx.block_flags & (ALPHA_JIT_FLG_HAS_STORE | ALPHA_JIT_FLG_WIDE_SPAN)) &&
+                (PC >= entry_pc) && ((PC - entry_pc) <= 0x40u)) {
+                if (idle_jit_pc == entry_pc) {
+                    if (idle_jit_cnt == 0u) {
+                        memcpy (idle_snap_r, R, sizeof (idle_snap_r));
+                        idle_jit_cnt = 1u;
+                        }
+                    else if (memcmp (R, idle_snap_r, sizeof (idle_snap_r)) == 0) {
+                        if (++idle_jit_cnt >= 8u) {
+                            sim_idle (TMR_CLK, 0);
+                            intr_summ = pal_eval_intr (1);
+                            alpha_irq_dirty = 0u;
+                            idle_jit_cnt = 0u;
+                            }
+                        }
+                    else {
+                        memcpy (idle_snap_r, R, sizeof (idle_snap_r));
+                        idle_jit_cnt = 1u;
+                        }
+                    }
+                else {
+                    idle_jit_pc = entry_pc;
+                    idle_jit_cnt = 0u;
+                    }
+                }
+            else if (sim_idle_enab) {
+                idle_jit_cnt = 0u;
+                }
             continue;
             }
         }
@@ -857,9 +898,14 @@ while (reason == 0) {
         if (ra != 31) {
             dsp = I_GETMDSP (ir);
             ea = (R[rb] + SEXT_MDSP (dsp)) & M64;
-            res = ReadL (ea);
-            R[ra] = SEXT_L_Q (res);
-            lock_flag = 1;                              /* set lock flag */
+            if (alpha_ncpus > 1u) {
+                R[ra] = alpha_smp_ldl_l (ea, cur_vcpu->cpu_id);
+                }
+            else {
+                res = ReadL (ea);
+                R[ra] = SEXT_L_Q (res);
+                lock_flag = 1;                          /* set lock flag */
+                }
             }
         break;
 
@@ -867,8 +913,13 @@ while (reason == 0) {
         if (ra != 31) {
             dsp = I_GETMDSP (ir);
             ea = (R[rb] + SEXT_MDSP (dsp)) & M64;
-            R[ra] = ReadQ (ea);
-            lock_flag = 1;                              /* set lock flag */
+            if (alpha_ncpus > 1u) {
+                R[ra] = alpha_smp_ldq_l (ea, cur_vcpu->cpu_id);
+                }
+            else {
+                R[ra] = ReadQ (ea);
+                lock_flag = 1;                          /* set lock flag */
+                }
             }
         break;
 
@@ -887,23 +938,35 @@ while (reason == 0) {
     case OP_STL_C:                                      /* STL_C */
         dsp = I_GETMDSP (ir);
         ea = (R[rb] + SEXT_MDSP (dsp)) & M64;
-        if (lock_flag) {
-            WriteL (ea, R[ra]);                         /* unlocking? ok */
-            if (ra != 31) R[ra] = 1;
+        if (alpha_ncpus > 1u) {
+            t_uint64 ok = alpha_smp_stl_c (ea, R[ra], cur_vcpu->cpu_id);
+            if (ra != 31) R[ra] = ok;
             }
-        else if (ra != 31) R[ra] = 0;                   /* write fails */
-        lock_flag = 0;                                  /* clear lock */
+        else {
+            if (lock_flag) {
+                WriteL (ea, R[ra]);                     /* unlocking? ok */
+                if (ra != 31) R[ra] = 1;
+                }
+            else if (ra != 31) R[ra] = 0;               /* write fails */
+            lock_flag = 0;                              /* clear lock */
+            }
         break;
 
     case OP_STQ_C:                                      /* STQ_C */
         dsp = I_GETMDSP (ir);
         ea = (R[rb] + SEXT_MDSP (dsp)) & M64;
-        if (lock_flag) {
-            WriteQ (ea, R[ra]);                         /* unlocking? ok */
-            if (ra != 31) R[ra] = 1;
+        if (alpha_ncpus > 1u) {
+            t_uint64 ok = alpha_smp_stq_c (ea, R[ra], cur_vcpu->cpu_id);
+            if (ra != 31) R[ra] = ok;
             }
-        else if (ra != 31) R[ra] = 0;                   /* write fails */
-        lock_flag = 0;                                  /* clear lock */
+        else {
+            if (lock_flag) {
+                WriteQ (ea, R[ra]);                     /* unlocking? ok */
+                if (ra != 31) R[ra] = 1;
+                }
+            else if (ra != 31) R[ra] = 0;               /* write fails */
+            lock_flag = 0;                              /* clear lock */
+            }
         break;
 
 /* Control instructions */
@@ -2110,6 +2173,7 @@ trap_summ = 0;
 trap_mask = 0;
 if (M == NULL) M = (t_uint64 *) calloc (((uint32) MEMSIZE) >> 3, sizeof (t_uint64));
 if (M == NULL) return SCPE_MEM;
+alpha_smp_reset_all ();
 alpha_utlb_flush ();
 alpha_jit_init ();
 alpha_irq_dirty = 1u;

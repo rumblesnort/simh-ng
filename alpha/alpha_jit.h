@@ -54,7 +54,10 @@ typedef struct {
     int32    budget;
     uint32   utlb_tag;
     uint32   kseg_spage;
+    uint32   smp_active;
+    uint32   block_flags;
     uint8   *ram_base;
+    void    *jit_state;
     void    *utlb_read;
     void    *utlb_write;
     t_uint64 ifetch_ppage_base;
@@ -64,12 +67,18 @@ typedef struct {
     t_uint64 ifetch_vpage_base;
 } ALPHA_JIT_CTX;
 
+#define ALPHA_JIT_FLG_HAS_STORE 0x01u
+#define ALPHA_JIT_FLG_WIDE_SPAN 0x02u
+
 #if ALPHA_HAS_ARM64_JIT
 
 void alpha_jit_init (void);
+void *alpha_jit_state_create (void);
+void alpha_jit_state_free (void *state);
 void alpha_jit_invalidate_all (void);
 void alpha_jit_invalidate_gen (void);
 void alpha_jit_invalidate_phys (t_uint64 pa, t_uint64 len);
+void alpha_jit_invalidate_phys_local (t_uint64 pa, t_uint64 len);
 t_bool alpha_jit_is_code_page (t_uint64 ppage);
 uint32 alpha_jit_exec (ALPHA_JIT_CTX *ctx, t_uint64 pc, uint16 mode_ctx,
                        const uint8 *hpage, t_uint64 ppage);
@@ -80,9 +89,16 @@ void alpha_jit_stats (t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
 #else
 
 static inline void alpha_jit_init (void) {}
+static inline void *alpha_jit_state_create (void) { return NULL; }
+static inline void alpha_jit_state_free (void *state) { (void) state; }
 static inline void alpha_jit_invalidate_all (void) {}
 static inline void alpha_jit_invalidate_gen (void) {}
 static inline void alpha_jit_invalidate_phys (t_uint64 pa, t_uint64 len)
+{
+    (void) pa;
+    (void) len;
+}
+static inline void alpha_jit_invalidate_phys_local (t_uint64 pa, t_uint64 len)
 {
     (void) pa;
     (void) len;

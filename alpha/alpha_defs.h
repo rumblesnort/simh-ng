@@ -536,12 +536,14 @@ void alpha_utlb_inval_d_va (t_uint64 va, uint32 gh_mask);
 uint32 ReadI_slow (t_uint64 va);
 
 #include "alpha_jit.h"
+#include "alpha_smp.h"
 
 static inline void alpha_ifetch_check_store_pa (t_uint64 pa, uint32 width)
 {
 if (alpha_ifetch_page.valid &&
     ((pa & ~ALPHA_PAGE_MASK) == alpha_ifetch_page.ppage_base))
     alpha_ifetch_page.valid = 0u;
+alpha_smp_clear_llsc_pa (pa, (t_uint64) width);
 alpha_jit_invalidate_phys (pa, (t_uint64) width);
 }
 
@@ -555,6 +557,7 @@ if (alpha_ifetch_page.valid) {
     if (alpha_ifetch_page.ppage_base >= p0 && alpha_ifetch_page.ppage_base <= p1)
         alpha_ifetch_page.valid = 0u;
     }
+alpha_smp_clear_llsc_pa (pa, len);
 alpha_jit_invalidate_phys (pa, len);
 }
 
