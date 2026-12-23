@@ -46,8 +46,9 @@ int02:
 	jmp trap
 
 int03:
-	mov bl, '3'
-	jmp trap
+	; Standard PC/AT BIOS INT 03h returns cleanly via IRET (IBM PC DOS 2000
+	; FDISK writes 0xCC at MBR offset 0x7C00 expecting a no-op BIOS INT 3).
+	iret
 
 int04:
 	mov bl, 'O'
