@@ -370,6 +370,7 @@ typedef struct {
 
     t_uint64 intr_rx_reg;
     t_uint64 intr_data[3];
+    t_uint64 xcall_buf[3];
     t_uint64 intr_dispatch_status;
     t_uint64 upa_config;
     t_uint64 estate_err_en;
@@ -399,6 +400,7 @@ typedef struct {
     uint8    last_jit_pure_poll;
     t_uint64 idle_last_pc;
     uint32   idle_pc_streak;
+    t_uint64 idle_waits;
 } SPARC_CPU;
 
 extern SPARC_CPU sparc_cpu;
@@ -515,5 +517,9 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val);
 const uint8 *sparc_phys_host_ptr(t_uint64 pa_page);
 void sparc_prom_hypercall(SPARC_CPU *cpu, uint32 imm);
 void sparc_check_irqs(SPARC_CPU *cpu);
+void sparc_vcpu_wake(SPARC_CPU *cpu);
+void sparc_xcall_send(SPARC_CPU *target, t_uint64 d0, t_uint64 d1, t_uint64 d2);
+void ultra5_io_quiesce(void);
+void ultra5_hme_quiesce(void);
 
 #endif /* _SPARC_DEFS_H_ */

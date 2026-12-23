@@ -1524,6 +1524,7 @@ uint32 sparc_jit_exec(SPARC_CPU *cpu, int32 max_budget)
     uint32 entry_pstate;
     uint16 ctx_key;
     uint8 gbank, win_key;
+    uint8 all_pure_poll = 1u;
     t_uint64 vpage = 0ULL;
     t_uint64 ppage = 0ULL;
     const uint8 *hp = NULL;
@@ -1663,6 +1664,8 @@ uint32 sparc_jit_exec(SPARC_CPU *cpu, int32 max_budget)
             }
             if (s->hits < 65535u)
                 s->hits++;
+            if (!s->is_pure_poll)
+                all_pure_poll = 0u;
             if (cpu->idle_enabled && s->is_pure_poll && cpu->pc == pc) {
                 cpu->last_jit_pure_poll = 1u;
                 break; /* Return to sim_instr() for idle streak detection */
@@ -1679,6 +1682,8 @@ uint32 sparc_jit_exec(SPARC_CPU *cpu, int32 max_budget)
         prev = s;
     }
 
+    if (total_insns > 0u && all_pure_poll)
+        cpu->last_jit_pure_poll = 1u;
     return total_insns;
 }
 

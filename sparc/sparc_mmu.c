@@ -739,6 +739,24 @@ t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_u
         cpu->intr_rx_reg = val;
         sparc_irq_dirty = 1u;
         return TRUE;
+    case ASI_INTR_W: {
+        /* [US2I] Ch. 7: Mondo data regs at 0x40/0x50/0x60; dispatch at 0x70. */
+        t_uint64 off = va & 0xFFULL;
+        if (off == 0x40ULL) {
+            cpu->xcall_buf[0] = val;
+        } else if (off == 0x50ULL) {
+            cpu->xcall_buf[1] = val;
+        } else if (off == 0x60ULL) {
+            cpu->xcall_buf[2] = val;
+        } else if (off == 0x70ULL) {
+            uint32 mid = (uint32)((va >> 14) & 0x1Fu);
+            cpu->intr_dispatch_status = 0ULL;
+            if (mid == 0u)
+                sparc_xcall_send(&sparc_cpu, cpu->xcall_buf[0],
+                                 cpu->xcall_buf[1], cpu->xcall_buf[2]);
+        }
+        return TRUE;
+    }
     case ASI_UPA_CONFIG_REG:
         cpu->upa_config = val;
         return TRUE;

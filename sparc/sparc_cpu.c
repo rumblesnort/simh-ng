@@ -37,7 +37,12 @@
 #include <stdlib.h>
 #include <string.h>
 #if SPARC_HAS_PTHREAD
+#include <pthread.h>
+#include <time.h>
 #include <unistd.h>
+static pthread_mutex_t sparc_idle_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  sparc_idle_cond = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t sparc_intr_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
 SPARC_CPU sparc_cpu;
@@ -116,12 +121,13 @@ static t_stat cpu_show_jit(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
         uint32 arena_used;
         sparc_jit_drain_smc(&sparc_cpu);
         sparc_jit_stats(&sparc_cpu, &compiled, &execs, &insns, &invals, &arena_resets, &arena_used);
-        fprintf(st, "jit=on idle=%s (compiled=%llu, exec=%llu, insns=%llu, invals=%llu, arena_used=%u/%u, arena_resets=%llu)",
+        fprintf(st, "jit=on idle=%s (compiled=%llu, exec=%llu, insns=%llu, invals=%llu, arena_used=%u/%u, arena_resets=%llu, idle_waits=%llu)",
                 sparc_cpu.idle_enabled ? "on" : "off",
                 (unsigned long long)compiled, (unsigned long long)execs,
                 (unsigned long long)insns, (unsigned long long)invals,
                 arena_used, SPARC_JIT_CODE_SIZE,
-                (unsigned long long)arena_resets);
+                (unsigned long long)arena_resets,
+                (unsigned long long)sparc_cpu.idle_waits);
     }
 #else
     fprintf(st, "jit=off idle=%s", sparc_cpu.idle_enabled ? "on" : "off");
@@ -182,6 +188,8 @@ static t_stat cpu_set_size(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
     uint8 *new_mem;
     if (new_sz < SPARC_MINMEMSIZE || new_sz > SPARC_MAXMEMSIZE)
         return SCPE_ARG;
+    ultra5_io_quiesce();
+    ultra5_hme_quiesce();
     new_mem = (uint8 *)calloc(1, (size_t)new_sz);
     if (!new_mem)
         return SCPE_MEM;
@@ -246,6 +254,8 @@ static t_stat cpu_reset(DEVICE *dptr)
 {
     struct SPARC_JIT_STATE *saved_jit = sparc_cpu.jit;
     t_bool saved_idle = sparc_idle_default;
+    ultra5_io_quiesce();
+    ultra5_hme_quiesce();
     memset(trap_hist, 0, sizeof(trap_hist));
     if (!sparc_mem) {
         sparc_mem = (uint8 *)calloc(1, (size_t)sparc_mem_size);
@@ -1253,12 +1263,61 @@ static void exec_format3_mem(SPARC_CPU *cpu, uint32 insn)
     }
 }
 
-static void sparc_cpu_idle_wait(SPARC_CPU *cpu)
+void sparc_vcpu_wake(SPARC_CPU *cpu)
 {
     (void)cpu;
+    __atomic_store_n(&sparc_irq_dirty, 1u, __ATOMIC_RELEASE);
 #if SPARC_HAS_PTHREAD
-    /* Commit 3A yield; upgraded to pthread_cond_timedwait in Commit 3B. */
-    usleep(1000u);
+    pthread_mutex_lock(&sparc_idle_lock);
+    pthread_cond_signal(&sparc_idle_cond);
+    pthread_mutex_unlock(&sparc_idle_lock);
+#endif
+}
+
+/* [US2I] Ch. 7: Cross-call mondo delivery under target IRQ mutex + wake. */
+void sparc_xcall_send(SPARC_CPU *target, t_uint64 d0, t_uint64 d1, t_uint64 d2)
+{
+    if (target == NULL)
+        return;
+#if SPARC_HAS_PTHREAD
+    pthread_mutex_lock(&sparc_intr_lock);
+#endif
+    target->intr_data[0] = d0;
+    target->intr_data[1] = d1;
+    target->intr_data[2] = d2;
+    target->intr_rx_reg |= (1ULL << 5);
+#if SPARC_HAS_PTHREAD
+    pthread_mutex_unlock(&sparc_intr_lock);
+#endif
+    sparc_vcpu_wake(target);
+}
+
+static void sparc_cpu_idle_wait(SPARC_CPU *cpu)
+{
+    cpu->idle_waits++;
+#if SPARC_HAS_PTHREAD
+    struct timespec ts;
+    /*
+     * Bounded 1 ms cond_timedwait quantum prevents Solaris missed-tick/NTP
+     * drift while cutting host idle CPU from ~100% to ~1-5%. Never advance
+     * tick past tick_cmpr here without raising TICK_INT (softint |= 1u).
+     */
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&sparc_idle_lock);
+    if (!__atomic_load_n(&sparc_irq_dirty, __ATOMIC_ACQUIRE) &&
+        !sparc_halt_req && !stop_cpu &&
+        __atomic_load_n(&cpu->smc_head, __ATOMIC_ACQUIRE) ==
+        __atomic_load_n(&cpu->smc_tail, __ATOMIC_RELAXED)) {
+        pthread_cond_timedwait(&sparc_idle_cond, &sparc_idle_lock, &ts);
+    }
+    pthread_mutex_unlock(&sparc_idle_lock);
+#else
+    (void)cpu;
 #endif
 }
 
@@ -1346,12 +1405,13 @@ t_stat sim_instr(void)
                             sparc_cpu.idle_uart_poll = FALSE;
                             sparc_cpu_idle_wait(&sparc_cpu);
                         } else if (sparc_cpu.last_jit_pure_poll &&
-                                   sparc_cpu.pc == pre_pc &&
+                                   !(sparc_cpu.tick_cmpr & (1ULL << 63)) &&
+                                   (sparc_cpu.pstate & PSTATE_PRIV) &&
                                    (sparc_cpu.pstate & PSTATE_IE) &&
                                    sparc_cpu.pil == 0u && sparc_cpu.tl <= 1u &&
                                    !sparc_irq_dirty) {
                             if (sparc_cpu.idle_last_pc == pre_pc) {
-                                if (++sparc_cpu.idle_pc_streak >= 64u) {
+                                if (++sparc_cpu.idle_pc_streak >= 4096u) {
                                     sparc_cpu.idle_pc_streak = 0u;
                                     sparc_cpu_idle_wait(&sparc_cpu);
                                 }

@@ -38,6 +38,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if SPARC_HAS_PTHREAD
+#include <pthread.h>
+#include <time.h>
+#endif
 
 #define HME_POLL_INTERVAL   5000
 
@@ -88,6 +92,8 @@ static struct {
 
 static t_stat hme_svc(UNIT *uptr);
 static t_stat hme_reset(DEVICE *dptr);
+static int hme_use_sync(void);
+static void hme_rx_start(void);
 static t_stat hme_attach(UNIT *uptr, CONST char *cptr);
 static t_stat hme_detach(UNIT *uptr);
 static t_stat hme_set_mac(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
@@ -458,8 +464,12 @@ static void hme_reg_write(uint32 off, uint32 val)
         uint32 idx = (off - 0x4000u) >> 2;
         uint32 prev = hme.erx[idx];
         hme.erx[idx] = val;
-        if (off == 0x4000u && !(prev & 1u) && (val & 1u))
-            sim_activate(&hme_unit, HME_POLL_INTERVAL);
+        if (off == 0x4000u && !(prev & 1u) && (val & 1u)) {
+            if (hme_use_sync())
+                sim_activate(&hme_unit, HME_POLL_INTERVAL);
+            else if (hme.attached)
+                hme_rx_start();
+        }
         return;
     }
     if (off >= 0x6000u && off < 0x6400u) {
@@ -517,11 +527,114 @@ void ultra5_hme_write(uint32 off, uint32 size, t_uint64 val)
     hme_reg_write(off & ~3u, v);
 }
 
+#if SPARC_HAS_PTHREAD
+static pthread_mutex_t hme_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  hme_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t       hme_rx_thread;
+static t_bool          hme_rx_started = FALSE;
+static t_bool          hme_rx_stop = FALSE;
+static t_bool          hme_atexit_reg = FALSE;
+
+static void *hme_rx_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ETH_PACK pkt;
+        struct timespec ts;
+        t_bool active;
+
+        pthread_mutex_lock(&hme_lock);
+        if (hme_rx_stop) {
+            pthread_mutex_unlock(&hme_lock);
+            break;
+        }
+        active = (hme.attached && (hme.erx[0] & 1u) != 0u);
+        pthread_mutex_unlock(&hme_lock);
+
+        if (active && eth_read(&hme.eth, &pkt, NULL) > 0) {
+            pthread_mutex_lock(&hme_lock);
+            if (!hme_rx_stop && hme.attached && (hme.erx[0] & 1u)) {
+                if (hme_trace()) {
+                    fprintf(stderr, "[HME] RX len=%u dst=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                            pkt.len, pkt.msg[0], pkt.msg[1], pkt.msg[2], pkt.msg[3], pkt.msg[4], pkt.msg[5]);
+                }
+                hme_deliver_rx(pkt.msg, pkt.len);
+            }
+            pthread_mutex_unlock(&hme_lock);
+            continue;
+        }
+
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 2000000L; /* 2 ms background RX poll */
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        pthread_mutex_lock(&hme_lock);
+        if (!hme_rx_stop)
+            pthread_cond_timedwait(&hme_cond, &hme_lock, &ts);
+        pthread_mutex_unlock(&hme_lock);
+    }
+    return NULL;
+}
+
+static int hme_use_sync(void)
+{
+    static int sync_hme = -1;
+    if (sync_hme < 0) {
+        const char *env = getenv("SPARC_SYNC_HME");
+        sync_hme = (env && env[0] && env[0] != '0') ? 1 : 0;
+    }
+    return sync_hme;
+}
+
+static void hme_rx_start(void)
+{
+    if (hme_use_sync())
+        return;
+    pthread_mutex_lock(&hme_lock);
+    if (!hme_rx_started) {
+        hme_rx_stop = FALSE;
+        if (pthread_create(&hme_rx_thread, NULL, hme_rx_worker, NULL) == 0) {
+            hme_rx_started = TRUE;
+            if (!hme_atexit_reg) {
+                atexit(ultra5_hme_quiesce);
+                hme_atexit_reg = TRUE;
+            }
+        }
+    }
+    pthread_mutex_unlock(&hme_lock);
+}
+
+void ultra5_hme_quiesce(void)
+{
+    pthread_t th;
+    t_bool need_join = FALSE;
+    pthread_mutex_lock(&hme_lock);
+    if (hme_rx_started) {
+        hme_rx_stop = TRUE;
+        pthread_cond_signal(&hme_cond);
+        th = hme_rx_thread;
+        hme_rx_started = FALSE;
+        need_join = TRUE;
+    }
+    pthread_mutex_unlock(&hme_lock);
+    if (need_join)
+        pthread_join(th, NULL);
+}
+#else
+static int hme_use_sync(void) { return 1; }
+static void hme_rx_start(void) {}
+void ultra5_hme_quiesce(void) {}
+#endif
+
 static t_stat hme_svc(UNIT *uptr)
 {
     ETH_PACK pkt;
     int cnt = 0;
 
+    if (!hme_use_sync())
+        return SCPE_OK;
     if (!(hme.erx[0] & 1u))
         return SCPE_OK;
     if (hme.attached) {
@@ -544,6 +657,7 @@ static t_stat hme_svc(UNIT *uptr)
 static t_stat hme_reset(DEVICE *dptr)
 {
     (void)dptr;
+    ultra5_hme_quiesce();
     ultra5_set_irq(U5_INO_HME, FALSE);
     if (!hme.mac_set) {
         hme.mac[0] = 0x08u; hme.mac[1] = 0x00u; hme.mac[2] = 0x20u;
@@ -586,6 +700,7 @@ static t_stat hme_attach(UNIT *uptr, CONST char *cptr)
     hme.attached = TRUE;
     eth_setcrc(&hme.eth, 0);
     hme_apply_filter();
+    hme_rx_start();
     return SCPE_OK;
 }
 
@@ -593,6 +708,7 @@ static t_stat hme_detach(UNIT *uptr)
 {
     if (!(uptr->flags & UNIT_ATT))
         return SCPE_OK;
+    ultra5_hme_quiesce();
     eth_close(&hme.eth);
     hme.attached = FALSE;
     uptr->flags &= ~UNIT_ATT;
