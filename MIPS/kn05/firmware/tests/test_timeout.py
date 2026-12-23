@@ -37,6 +37,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Optional
 
 _procs_lock = threading.Lock()
 _active_procs: set[subprocess.Popen] = set()
@@ -91,7 +92,7 @@ def assert_pid_dead(pid: int, timeout: float = 5.0) -> None:
     raise AssertionError(f"Simulator process PID {pid} is still alive after test cleanup!")
 
 
-def safe_close_proc(proc: subprocess.Popen, master: int | None = None, verify_dead: bool = True) -> None:
+def safe_close_proc(proc: subprocess.Popen, master: Optional[int] = None, verify_dead: bool = True) -> None:
     """Close PTY master (if any) and terminate/reap a tracked subprocess without hanging."""
     with _procs_lock:
         _active_procs.discard(proc)
