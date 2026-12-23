@@ -35,8 +35,10 @@
 
 #define SPARC_JIT_MAX_INSNS   32u
 #define SPARC_JIT_HOT_THRESH  12u
-#define SPARC_JIT_CACHE_SIZE  4096u
-#define SPARC_JIT_CODE_SIZE   (4u * 1024u * 1024u)
+#define SPARC_JIT_CACHE_SETS  16384u
+#define SPARC_JIT_CACHE_WAYS  2u
+#define SPARC_JIT_CACHE_SIZE  (SPARC_JIT_CACHE_SETS * SPARC_JIT_CACHE_WAYS)
+#define SPARC_JIT_CODE_SIZE   (32u * 1024u * 1024u)
 
 #if SPARC_HAS_ARM64_JIT
 void sparc_jit_init(void);
@@ -47,7 +49,7 @@ t_bool sparc_jit_is_code_page(t_uint64 ppage);
 uint32 sparc_jit_exec(SPARC_CPU *cpu);
 void sparc_jit_stats(t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
                      t_uint64 *insns_exec, t_uint64 *invals,
-                     t_uint64 *arena_resets);
+                     t_uint64 *arena_resets, uint32 *arena_used);
 #else
 static SIM_INLINE void sparc_jit_init(void) {}
 static SIM_INLINE void sparc_jit_invalidate_all(void) {}
@@ -57,13 +59,14 @@ static SIM_INLINE t_bool sparc_jit_is_code_page(t_uint64 ppage) { (void)ppage; r
 static SIM_INLINE uint32 sparc_jit_exec(SPARC_CPU *cpu) { (void)cpu; return 0u; }
 static SIM_INLINE void sparc_jit_stats(t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
                                        t_uint64 *insns_exec, t_uint64 *invals,
-                                       t_uint64 *arena_resets)
+                                       t_uint64 *arena_resets, uint32 *arena_used)
 {
     if (blocks_compiled) *blocks_compiled = 0;
     if (blocks_exec) *blocks_exec = 0;
     if (insns_exec) *insns_exec = 0;
     if (invals) *invals = 0;
     if (arena_resets) *arena_resets = 0;
+    if (arena_used) *arena_used = 0;
 }
 #endif
 

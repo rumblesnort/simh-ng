@@ -97,10 +97,12 @@ static t_stat cpu_show_jit(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 #if SPARC_HAS_ARM64_JIT
     {
         t_uint64 compiled, execs, insns, invals, arena_resets;
-        sparc_jit_stats(&compiled, &execs, &insns, &invals, &arena_resets);
-        fprintf(st, "jit=on (compiled=%llu, exec=%llu, insns=%llu, invals=%llu, arena_resets=%llu)",
+        uint32 arena_used;
+        sparc_jit_stats(&compiled, &execs, &insns, &invals, &arena_resets, &arena_used);
+        fprintf(st, "jit=on (compiled=%llu, exec=%llu, insns=%llu, invals=%llu, arena_used=%u/%u, arena_resets=%llu)",
                 (unsigned long long)compiled, (unsigned long long)execs,
                 (unsigned long long)insns, (unsigned long long)invals,
+                arena_used, SPARC_JIT_CODE_SIZE,
                 (unsigned long long)arena_resets);
     }
 #else

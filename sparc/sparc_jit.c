@@ -306,13 +306,14 @@ void sparc_jit_invalidate_phys(t_uint64 pa, t_uint64 len)
 
 void sparc_jit_stats(t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
                      t_uint64 *insns_exec, t_uint64 *invals,
-                     t_uint64 *arena_resets)
+                     t_uint64 *arena_resets, uint32 *arena_used)
 {
     if (blocks_compiled) *blocks_compiled = jit_stat_compiled;
     if (blocks_exec)     *blocks_exec     = jit_stat_exec;
     if (insns_exec)      *insns_exec      = jit_stat_insns;
     if (invals)          *invals          = jit_stat_invals;
     if (arena_resets)    *arena_resets    = jit_stat_arena_resets;
+    if (arena_used)      *arena_used      = jit_arena_used;
 }
 
 /* --- ARM64 Code Emitter --- */
@@ -1253,52 +1254,71 @@ uint32 sparc_jit_exec(SPARC_CPU *cpu)
                           (cpu->pstate & PSTATE_MG) ? 2u :
                           (cpu->pstate & PSTATE_AG) ? 1u : 0u);
     uint8 win_key = (uint8)((cpu->cwp & SPARC_MAXWIN) | (gbank << 3));
-    uint32 sidx = (uint32)(((pc >> 2) ^ (pc >> 13)) & (SPARC_JIT_CACHE_SIZE - 1u));
-    SPARC_JIT_SLOT *s = &jit_cache[sidx];
+    uint32 set = (uint32)(((pc >> 2) ^ (pc >> 13)) & (SPARC_JIT_CACHE_SETS - 1u));
+    SPARC_JIT_SLOT *bucket = &jit_cache[set * SPARC_JIT_CACHE_WAYS];
+    SPARC_JIT_SLOT *s = NULL;
+    uint32 w;
 
-    /* Physical-page-keyed lookup: stays hot across TLB refills & context switches. */
-    if (s->fn != NULL && s->gen == jit_gen && s->start_pc == pc &&
-        s->ppage == ppage && s->ctx_key == ctx_key && s->win_key == win_key) {
-        uint32 n = s->fn(cpu);
-        if (n > 0u) {
-            jit_stat_exec++;
-            jit_stat_insns += n;
+    /* 2-way set-associative physical-page-keyed lookup. */
+    for (w = 0u; w < SPARC_JIT_CACHE_WAYS; w++) {
+        SPARC_JIT_SLOT *cand = &bucket[w];
+        if (cand->gen == jit_gen && cand->start_pc == pc &&
+            cand->ppage == ppage && cand->ctx_key == ctx_key && cand->win_key == win_key) {
+            s = cand;
+            break;
         }
-        return n;
     }
 
-    if (s->gen != jit_gen || s->start_pc != pc || s->ppage != ppage ||
-        s->ctx_key != ctx_key || s->win_key != win_key) {
-        s->start_pc = pc;
-        s->vpage = vpage;
-        s->ppage = ppage;
-        s->gen = jit_gen;
-        s->ctx_key = ctx_key;
-        s->win_key = win_key;
-        s->hits = 1u;
-        s->code_bytes = 0u;
-        s->fn = NULL;
-        return 0u;
-    }
-
-    if (s->hits < SPARC_JIT_HOT_THRESH) {
-        s->hits++;
-        return 0u;
-    }
-
-    {
-        uint8 code_bytes = 0u;
-        s->fn = compile_block(cpu, pc, vpage, ppage, ctx_key, hp, &code_bytes);
+    if (s != NULL) {
         if (s->fn != NULL) {
-            s->code_bytes = code_bytes;
             uint32 n = s->fn(cpu);
             if (n > 0u) {
                 jit_stat_exec++;
                 jit_stat_insns += n;
             }
+            if (s->hits < 65535u)
+                s->hits++;
             return n;
         }
+        if (s->hits < SPARC_JIT_HOT_THRESH) {
+            s->hits++;
+            return 0u;
+        }
+        {
+            uint8 code_bytes = 0u;
+            s->fn = compile_block(cpu, pc, vpage, ppage, ctx_key, hp, &code_bytes);
+            if (s->fn != NULL) {
+                s->code_bytes = code_bytes;
+                uint32 n = s->fn(cpu);
+                if (n > 0u) {
+                    jit_stat_exec++;
+                    jit_stat_insns += n;
+                }
+                return n;
+            }
+        }
+        return 0u;
     }
+
+    /* Miss: pick empty/stale way first, otherwise coldest way (lowest hits). */
+    s = &bucket[0];
+    for (w = 0u; w < SPARC_JIT_CACHE_WAYS; w++) {
+        if (bucket[w].gen != jit_gen || (bucket[w].fn == NULL && bucket[w].hits == 0u)) {
+            s = &bucket[w];
+            break;
+        }
+        if (bucket[w].hits < s->hits)
+            s = &bucket[w];
+    }
+    s->start_pc = pc;
+    s->vpage = vpage;
+    s->ppage = ppage;
+    s->gen = jit_gen;
+    s->ctx_key = ctx_key;
+    s->win_key = win_key;
+    s->hits = 1u;
+    s->code_bytes = 0u;
+    s->fn = NULL;
     return 0u;
 }
 
