@@ -202,7 +202,9 @@ typedef struct {
     uint8 global;
 } MIPS_TLB_ENTRY;
 
-#define MIPS_UTLB_SIZE  256u
+#ifndef MIPS_UTLB_SIZE
+#define MIPS_UTLB_SIZE  4096u
+#endif
 #define MIPS_UTLB_MASK  (MIPS_UTLB_SIZE - 1u)
 
 typedef struct {

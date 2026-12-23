@@ -43,6 +43,20 @@
 #include <libkern/OSCacheControl.h>
 #endif
 
+#if MIPS_UTLB_SIZE == 256u
+#define MIPS_UTLB_UBFM_IMMS 19u
+#elif MIPS_UTLB_SIZE == 512u
+#define MIPS_UTLB_UBFM_IMMS 20u
+#elif MIPS_UTLB_SIZE == 1024u
+#define MIPS_UTLB_UBFM_IMMS 21u
+#elif MIPS_UTLB_SIZE == 2048u
+#define MIPS_UTLB_UBFM_IMMS 22u
+#elif MIPS_UTLB_SIZE == 4096u
+#define MIPS_UTLB_UBFM_IMMS 23u
+#else
+#error "Unsupported MIPS_UTLB_SIZE"
+#endif
+
 typedef char mips_utlb_sz_check[(sizeof(MIPS_UTLB_ENTRY) == 32) ? 1 : -1];
 
 /*
@@ -558,7 +572,7 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
                                           : (uint32)offsetof(MIPS_CPU, utlb_read);
                 /* idx = (va >> 12) & (MIPS_UTLB_SIZE - 1) */
                 emit_add_imm(j, A64_X15, A64_X19, tbl_off);
-                emit32(j, 0xD34C4C00u | (x_va << 5) | A64_X14); /* UBFM x14, x_va, #12, #19 */
+                emit32(j, 0xD34C0000u | (MIPS_UTLB_UBFM_IMMS << 10) | (x_va << 5) | A64_X14); /* UBFM x14, x_va, #12, #imms */
                 emit32(j, 0xD37BE800u | (A64_X14 << 5) | A64_X14); /* LSL x14, x14, #5 (* 32) */
                 emit32(j, 0x8B000000u | (A64_X14 << 16) | (A64_X15 << 5) | A64_X15);
                 /* Check gen == c->utlb_dgen */
@@ -597,7 +611,7 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
         uint32 tbl_off = is_store ? (uint32)offsetof(MIPS_CPU, utlb_write)
                                   : (uint32)offsetof(MIPS_CPU, utlb_read);
         emit_add_imm(j, A64_X15, A64_X19, tbl_off);
-        emit32(j, 0xD34C4C00u | (x_va << 5) | A64_X14); /* UBFM x14, x_va, #12, #19 */
+        emit32(j, 0xD34C0000u | (MIPS_UTLB_UBFM_IMMS << 10) | (x_va << 5) | A64_X14); /* UBFM x14, x_va, #12, #imms */
         emit32(j, 0xD37BE800u | (A64_X14 << 5) | A64_X14); /* LSL x14, x14, #5 */
         emit32(j, 0x8B000000u | (A64_X14 << 16) | (A64_X15 << 5) | A64_X15);
         emit_ldr32_off(j, A64_X13, A64_X15, (uint32)offsetof(MIPS_UTLB_ENTRY, gen));
