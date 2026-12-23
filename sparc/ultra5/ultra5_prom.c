@@ -752,6 +752,13 @@ static void of_build_tree(void)
     of_set_str(opts_n, "ttyb-ignore-cd", "true");
     of_set_str(opts_n, "ttya-mode", "9600,8,n,1,-");
     of_set_str(opts_n, "ttyb-mode", "9600,8,n,1,-");
+    /*
+     * [OBP3] Default Sun 1152x900 text console dimensions in /options NVRAM.
+     * FreeBSD 12.4 sparc64 machfb_init() queries "screen-#rows" and
+     * "screen-#columns" from /options and aborts attach with ENXIO if absent.
+     */
+    of_set_str(opts_n, "screen-#rows", "34");
+    of_set_str(opts_n, "screen-#columns", "80");
 
     oprom_n = of_add_node(root, "openprom", "/openprom");
     of_set_str(oprom_n, "name", "openprom");
