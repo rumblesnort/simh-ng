@@ -22,6 +22,7 @@ extern t_stat x86_jit_show (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 #if X86_HAS_ARM64_JIT
 
 extern void   x86_jit_invalidate_phys (uint32 paddr);
+extern void   x86_jit_invalidate_phys_range (uint32 paddr, uint32 len);
 extern t_bool x86_jit_page_is_code (uint32 paddr);
 extern void   x86_jit_flush (void);
 extern uint32 x86_jit_try_exec (X86_CPU_CTX *ctx);
@@ -31,6 +32,12 @@ extern uint32 x86_jit_try_exec (X86_CPU_CTX *ctx);
 static inline void x86_jit_invalidate_phys (uint32 paddr)
 {
     (void)paddr;
+}
+
+static inline void x86_jit_invalidate_phys_range (uint32 paddr, uint32 len)
+{
+    (void)paddr;
+    (void)len;
 }
 
 static inline t_bool x86_jit_page_is_code (uint32 paddr)

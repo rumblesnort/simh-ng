@@ -466,7 +466,7 @@ t_bool x86_jit_translate_code (X86_CPU_CTX *ctx, uint32 lin, uint32 *out_pa)
  * Windows 95 V86 VMs (CR0.PG=1), and flat 32-bit Protected Mode, while
  * invalidating ARM64 JIT SMC tracking on every written physical RAM page.
  */
-static t_bool x86_lin_translate_nofault (const X86_CPU_CTX *ctx, uint32 lin, uint32 *out_pa)
+t_bool x86_lin_translate_nofault (const X86_CPU_CTX *ctx, uint32 lin, uint32 *out_pa)
 {
     uint32 a20 = x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
     if (!(ctx->cr0 & CR0_PG)) {
@@ -524,7 +524,7 @@ t_bool x86_lin_wr_buf (uint32 lin, const uint8 *src, uint32 len)
         if (x86_sys.mem && pa < x86_sys.mem_size && chunk <= x86_sys.mem_size - pa &&
             (pa + chunk <= 0xA0000u || pa >= 0x100000u)) {
             memcpy (x86_sys.mem + pa, src, chunk);
-            x86_jit_invalidate_phys (pa);
+            x86_jit_invalidate_phys_range (pa, chunk);
         } else {
             for (uint32 i = 0; i < chunk; i++)
                 x86_phys_wr8 (pa + i, src[i]);

@@ -276,6 +276,7 @@ extern void   x86_tlb_flush_all (void);
 extern void   x86_tlb_flush_nonglobal (void);
 extern void   x86_tlb_flush_wr (void);
 extern t_bool x86_jit_translate_code (X86_CPU_CTX *ctx, uint32 lin, uint32 *out_pa);
+extern t_bool x86_lin_translate_nofault (const X86_CPU_CTX *ctx, uint32 lin, uint32 *out_pa);
 extern t_bool x86_lin_rd_buf (uint32 lin, uint8 *dst, uint32 len);
 extern t_bool x86_lin_wr_buf (uint32 lin, const uint8 *src, uint32 len);
 extern uint8  x86_jit_mem_rd8  (uint32 lin);
