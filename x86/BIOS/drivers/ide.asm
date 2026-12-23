@@ -185,3 +185,132 @@ ide_write_done:
 	ret
 ide_write_timeout:
 	ret
+
+; atapi_wait_drq
+; Waits for Primary ATAPI device DRQ=1 or ERR=1.
+; Out: CF=0 if DRQ, CF=1 on ERR/timeout.
+atapi_wait_drq:
+	push ax
+	push cx
+	push dx
+	mov cx, 65535
+	mov dx, IDE_PORT_STATUS
+.loop:
+	in al, dx
+	test al, 0x01			; ERR?
+	jnz .err
+	test al, IDE_STATUS_DRQ
+	jnz .ok
+	loop .loop
+.err:
+	stc
+	jmp .done
+.ok:
+	clc
+.done:
+	pop dx
+	pop cx
+	pop ax
+	ret
+
+; atapi_read_sector
+; Read one 2048-byte CD-ROM sector from Primary Slave (IDE1, 0xB0) via ATAPI READ(10).
+; In:
+;   DX:AX = 32-bit CD-ROM LBA
+;   ES:BX = 2048-byte destination buffer
+; Out:
+;   CF = 0 on success (BX preserved), CF = 1 on error
+atapi_read_sector:
+	push ax
+	push bx
+	push cx
+	push dx
+	push di
+
+	push dx				; [sp+2] = LBA high 16
+	push ax				; [sp+0] = LBA low 16
+
+	; Select Primary Slave (0xB0)
+	mov dx, IDE_PORT_HEAD_DRV_LBA
+	mov al, 0xB0
+	out dx, al
+
+	; Quick check if controller/drive responds (0xFF or 0x00 = absent)
+	mov dx, IDE_PORT_STATUS
+	in al, dx
+	cmp al, 0xFF
+	je .fail_pop2
+	or al, al
+	jz .fail_pop2
+
+	; FEATURES = 0, BYTE_COUNT = 2048 (0x0800)
+	mov dx, 0x1F1
+	xor al, al
+	out dx, al
+	mov dx, IDE_PORT_CYL_LOW
+	out dx, al
+	mov dx, IDE_PORT_CYL_HIGH
+	mov al, 0x08
+	out dx, al
+
+	; Issue ATAPI PACKET (0xA0)
+	mov dx, IDE_PORT_CMD
+	mov al, 0xA0
+	out dx, al
+
+	call atapi_wait_drq
+	jc .fail_pop2
+
+	pop ax				; LBA[15:0]
+	pop cx				; LBA[31:16] -> CX
+	push ax
+
+	; Send 12-byte READ(10) CDB as 6 little-endian 16-bit words
+	mov dx, IDE_PORT_DATA
+	mov ax, 0x0028			; CDB[0]=0x28 READ(10), CDB[1]=0
+	out dx, ax
+
+	mov al, ch			; CDB[2]=LBA[31:24], CDB[3]=LBA[23:16]
+	mov ah, cl
+	out dx, ax
+
+	pop ax				; restore LBA[15:0]
+	xchg al, ah			; CDB[4]=LBA[15:8], CDB[5]=LBA[7:0]
+	out dx, ax
+
+	xor ax, ax			; CDB[6]=0, CDB[7]=0
+	out dx, ax
+
+	mov ax, 0x0001			; CDB[8]=1 sector, CDB[9]=0
+	out dx, ax
+
+	xor ax, ax			; CDB[10]=0, CDB[11]=0
+	out dx, ax
+
+	call atapi_wait_drq
+	jc .fail
+
+	; Read 1024 words (2048 bytes)
+	mov cx, 1024
+	mov dx, IDE_PORT_DATA
+	mov di, bx
+.rd_loop:
+	in ax, dx
+	mov [es:di], ax
+	add di, 2
+	loop .rd_loop
+
+	clc
+	jmp .done
+
+.fail_pop2:
+	add sp, 4
+.fail:
+	stc
+.done:
+	pop di
+	pop dx
+	pop cx
+	pop bx
+	pop ax
+	ret

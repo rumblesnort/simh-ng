@@ -384,7 +384,7 @@ begin_memory_test:
 	mov si, msg_bootsector
 	call putsv
 
-	; Load boot sector: try floppy (DL=0x00) first, fall back to HDD (DL=0x80)
+	; Load boot sector: try floppy (DL=0x00), then HDD (DL=0x80), then El Torito CD (DL=0xE0)
 	xor ax, ax
 	mov es, ax
 	mov bx, 0x7C00
@@ -392,7 +392,10 @@ begin_memory_test:
 	mov dx, 0x0000
 	mov cx, 1
 	int 0x13
-	jnc .boot_loaded
+	jc .try_hdd
+	cmp word [es:0x7DFE], 0xAA55
+	je .boot_loaded
+.try_hdd:
 	xor ax, ax
 	mov es, ax
 	mov bx, 0x7C00
@@ -400,6 +403,58 @@ begin_memory_test:
 	mov dx, 0x0080
 	mov cx, 1
 	int 0x13
+	jc .try_cd
+	cmp word [es:0x7DFE], 0xAA55
+	je .boot_loaded
+.try_cd:
+	; El Torito CD-ROM boot (DL=0xE0) using scratch segment 0x0800
+	mov ax, 0x0800
+	mov es, ax
+	xor bx, bx
+	xor dx, dx
+	mov ax, 17			; Primary/Boot Volume Descriptor at LBA 17
+	call atapi_read_sector
+	jc .boot_loaded			; fallback if no CD
+	cmp word [es:0x01], 0x4443	; 'CD'
+	jne .boot_loaded
+	cmp word [es:0x03], 0x3030	; '00'
+	jne .boot_loaded
+	cmp word [es:0x07], 0x4C45	; 'EL'
+	jne .boot_loaded
+	mov ax, [es:0x47]		; Boot Catalog LBA low16
+	mov dx, [es:0x49]		; Boot Catalog LBA high16
+	xor bx, bx
+	call atapi_read_sector
+	jc .boot_loaded
+	cmp byte [es:0x20], 0x88	; Bootable entry?
+	jne .boot_loaded
+	mov cx, [es:0x26]		; 512-byte sector count
+	add cx, 3
+	shr cx, 1
+	shr cx, 1			; CD 2048-byte sectors = (sec_cnt + 3) / 4
+	or cx, cx
+	jnz .cd_cnt_ok
+	mov cx, 1
+.cd_cnt_ok:
+	mov ax, [es:0x28]		; Boot image LBA low16
+	mov dx, [es:0x2A]		; Boot image LBA high16
+	push cx
+	xor bx, bx
+	mov es, bx
+	mov bx, 0x7C00
+	pop cx
+.cd_load_loop:
+	call atapi_read_sector
+	jc .boot_loaded
+	add ax, 1
+	adc dx, 0
+	push ax
+	mov ax, es
+	add ax, 0x0080			; advance 2048 bytes via ES
+	mov es, ax
+	pop ax
+	loop .cd_load_loop
+	mov dx, 0x00E0
 .boot_loaded:
 	push dx			; save actual boot drive in DL for 0000:7C00
 

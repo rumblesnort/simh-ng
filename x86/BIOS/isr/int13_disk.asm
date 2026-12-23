@@ -40,6 +40,14 @@ int13:
 	je int13_10
 	cmp ah, 0x15
 	je int13_get_type
+	cmp ah, 0x41
+	je int13_edd_check
+	cmp ah, 0x42
+	je int13_edd_read
+	cmp ah, 0x48
+	je int13_edd_params
+	cmp ah, 0x4B
+	je int13_eltorito_status
 	jmp int13_no_command
 
 int13_success:
@@ -95,8 +103,10 @@ int13_reset:
 	cmp dl, 0x00
 	je int13_success
 	cmp dl, 0x80
-	jne int13_not_ready
-	jmp int13_success
+	je int13_success
+	cmp dl, 0xE0
+	je int13_success
+	jmp int13_not_ready
 
 int13_get_last_error:
 	; Get last error
@@ -364,5 +374,113 @@ int13_calc_lba:
 	adc dx, 0       ; DX:AX = lba32
 
 	ret
+
+; int13_edd_check (AH=41h): EDD Installation Check [EDD]
+int13_edd_check:
+	cmp bx, 0x55AA
+	jne int13_no_command
+	cmp dl, 0x80
+	je .ok
+	cmp dl, 0xE0
+	jne int13_no_drive
+.ok:
+	mov ah, 0x21			; EDD 1.1
+	mov bx, 0xAA55
+	mov cx, 0x0005			; fixed disk / EDD + removable/CD
+	clc
+	jmp iret_carry
+
+; int13_edd_read (AH=42h): Extended Read Sectors (DS:SI = DAP) [EDD]
+int13_edd_read:
+	cmp dl, 0xE0
+	jne int13_no_command		; HDD uses CHS INT 13h unless needed
+	push bx
+	push cx
+	push dx
+	push es
+	push ax
+
+	mov cx, [si + 2]		; sector count
+	or cx, cx
+	jz .done_ok
+	mov bx, [si + 4]		; buffer offset
+	mov ax, [si + 6]		; buffer segment
+	mov es, ax
+	mov ax, [si + 8]		; LBA[15:0]
+	mov dx, [si + 10]		; LBA[31:16]
+.loop:
+	call atapi_read_sector
+	jc .fail
+	add ax, 1
+	adc dx, 0
+	push ax
+	mov ax, es
+	add ax, 0x0080			; advance 2048 bytes via ES
+	mov es, ax
+	pop ax
+	loop .loop
+.done_ok:
+	pop ax
+	pop es
+	pop dx
+	pop cx
+	pop bx
+	jmp int13_success
+.fail:
+	pop ax
+	pop es
+	pop dx
+	pop cx
+	pop bx
+	jmp int13_not_ready
+
+; int13_edd_params (AH=48h): Get Drive Parameters (DS:SI = result buffer) [EDD]
+int13_edd_params:
+	cmp dl, 0xE0
+	jne int13_no_drive
+	push cx
+	push bx
+	mov bx, si
+	xor cx, cx
+	mov word [bx + 0], 0x001E	; buffer size = 30
+	mov word [bx + 2], 0x0004	; flags: removable
+	mov word [bx + 4], cx		; cyl
+	mov word [bx + 6], cx
+	mov word [bx + 8], cx		; heads
+	mov word [bx + 10], cx
+	mov word [bx + 12], cx		; spt
+	mov word [bx + 14], cx
+	mov word [bx + 16], cx		; total sectors
+	mov word [bx + 18], 0x0005
+	mov word [bx + 20], cx
+	mov word [bx + 22], cx
+	mov word [bx + 24], 2048	; bytes per sector
+	mov word [bx + 26], cx
+	mov word [bx + 28], cx
+	pop bx
+	pop cx
+	jmp int13_success
+
+; int13_eltorito_status (AH=4Bh, AL=01h): Get Status (DS:SI = 19B packet) [ELTORITO]
+int13_eltorito_status:
+	cmp al, 0x01
+	jne int13_no_command
+	cmp dl, 0xE0
+	jne int13_no_drive
+	push cx
+	push bx
+	mov bx, si
+	mov cx, 19
+.clr:
+	mov byte [bx], 0
+	inc bx
+	loop .clr
+	mov bx, si
+	mov byte [bx + 0], 0x13		; packet size = 19
+	mov byte [bx + 1], 0x00		; no emulation
+	mov byte [bx + 2], 0xE0		; drive number
+	pop bx
+	pop cx
+	jmp int13_success
 
 %endif	; hypercall

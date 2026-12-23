@@ -52,10 +52,16 @@ static void pic_reset (void)
     pic[1].imr = 0xFFu;
 }
 
+static void   lapic_try_route_irq (uint32 irq);
+static t_bool lapic_has_pending_irq (void);
+static uint8  lapic_ack_pending_irq (void);
+
 void x86_pic_set_irq (uint32 irq, t_bool level)
 {
     if (irq >= 16u)
         return;
+    if (level)
+        lapic_try_route_irq (irq);
     PIC8259 *p = &pic[irq >> 3];
     uint8 bit = (uint8)(1u << (irq & 7u));
     if (level)
@@ -72,6 +78,8 @@ void x86_pic_set_irq (uint32 irq, t_bool level)
 
 t_bool x86_pic_has_irq (void)
 {
+    if (lapic_has_pending_irq ())
+        return TRUE;
     uint8 pend = (uint8)(pic[0].irr & ~pic[0].imr);
     for (int i = 0; i < 8; i++) {
         uint8 bit = (uint8)(1u << i);
@@ -85,6 +93,9 @@ t_bool x86_pic_has_irq (void)
 
 uint8 x86_pic_ack_irq (void)
 {
+    uint8 apic_vec = lapic_ack_pending_irq ();
+    if (apic_vec != 0xFFu)
+        return apic_vec;
     uint8 pend = (uint8)(pic[0].irr & ~pic[0].imr);
     for (int i = 0; i < 8; i++) {
         uint8 bit = (uint8)(1u << i);
@@ -264,6 +275,20 @@ static void pit_wr (uint16 port, uint8 val)
  * ========================================================================= */
 static uint8 cmos_idx = 0;
 static uint8 cmos_ram[128];
+static t_uint64 x86_next_rtc_ns = 0;
+
+static t_uint64 cmos_rtc_period_ns (void)
+{
+    /* [MC146818] Reg A bits 3:0 rate selector (32.768 kHz timebase) */
+    uint8 rs = cmos_ram[0x0Au] & 0x0Fu;
+    if (rs == 0u)
+        return 0ull;
+    uint32 hz = (rs <= 2u) ? (512u >> rs) : (32768u >> (rs - 1u));
+    if (hz == 0u)
+        return 0ull;
+    t_uint64 p = 1000000000ull / (t_uint64)hz;
+    return (p < 1000000ull) ? 1000000ull : p; /* clamp >= 1 ms host tick */
+}
 
 static uint8 to_bcd (int v)
 {
@@ -702,12 +727,29 @@ static void ide_put_str (uint16 *w, int start, int nwords, const char *s)
     }
 }
 
+#define IDE_DBG_CMD         0x0001u
+#define IDE_DBG_ATAPI       0x0002u
+#define IDE_DBG_APIC        0x0004u
+
+static DEBTAB ide_debug[] = {
+    { "CMD",   IDE_DBG_CMD,   "IDE ATA commands" },
+    { "ATAPI", IDE_DBG_ATAPI, "ATAPI CDB commands" },
+    { "APIC",  IDE_DBG_APIC,  "IOAPIC/LAPIC IRQ routing" },
+    { NULL, 0 }
+};
+
+DEVICE ide_dev;
+
 static void ide_read_atapi_sector (int ch, UNIT *u)
 {
     X86_IDE *ide = &ide_ch[ch];
     uint32 sect_read = 0;
     memset (ide->buf, 0, 2048);
     sim_disk_rdsect (u, (t_lba)(ide->cur_lba * 4u), ide->buf, &sect_read, 4);
+    sim_debug (IDE_DBG_ATAPI, &ide_dev,
+               "ch%d ATAPI RD lba=%llu sect_read=%u data=%02X%02X%02X%02X%02X%02X\n",
+               ch, (unsigned long long)ide->cur_lba, sect_read,
+               ide->buf[0], ide->buf[1], ide->buf[2], ide->buf[3], ide->buf[4], ide->buf[5]);
     ide->buf_pos = 0;
     ide->buf_len = 2048;
     ide->buf_write = FALSE;
@@ -738,6 +780,10 @@ static void atapi_exec_cdb (int ch, UNIT *u, const uint8 *cdb)
 {
     X86_IDE *ide = &ide_ch[ch];
     uint8 op = cdb[0];
+    sim_debug (IDE_DBG_ATAPI, &ide_dev,
+               "ch%d CDB %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X att=%d\n",
+               ch, cdb[0], cdb[1], cdb[2], cdb[3], cdb[4],
+               cdb[5], cdb[6], cdb[7], cdb[8], cdb[9], (u->flags & UNIT_ATT) ? 1 : 0);
     ide->atapi_cdb_wait = FALSE;
     ide->error = 0;
 
@@ -873,6 +919,8 @@ static void ide_cmd (int ch, uint8 cmd)
     X86_IDE *ide = &ide_ch[ch];
     int dev = (ide->drive_head >> 4) & 1;
     UNIT *u = &ide_units[ch * 2 + dev];
+    sim_debug (IDE_DBG_CMD, &ide_dev, "ch%d dev=%d cmd=%02X att=%d\n",
+               ch, dev, cmd, (u->flags & UNIT_ATT) ? 1 : 0);
     if (!(u->flags & UNIT_ATT)) {
         ide->error = 0x04u;     /* ABRT */
         ide->status = IDE_SR_DRDY | IDE_SR_ERR;
@@ -1019,6 +1067,7 @@ static uint16 ide_data_rd16 (int ch)
             ide->atapi_data_read = FALSE;
             ide->sec_cnt = 0x03u;   /* I/O=1, CoD=1 (command complete) */
             ide->status = IDE_SR_DRDY | IDE_SR_DSC;
+            sim_debug (IDE_DBG_ATAPI, &ide_dev, "ch%d ATAPI XFER DONE len=%u\n", ch, ide->buf_len);
             x86_pic_set_irq (ide_irq_num (ch), TRUE);
         }
     }
@@ -1060,7 +1109,7 @@ DEVICE ide_dev = {
     4, 16, 32, 1, 16, 8,
     NULL, NULL, &ide_reset,
     NULL, &ide_attach, &ide_detach,
-    NULL, DEV_DISK
+    NULL, DEV_DISK | DEV_DEBUG, 0, ide_debug
 };
 
 /* =========================================================================
@@ -1734,10 +1783,83 @@ static uint32 lapic_svr[X86_MAX_CPUS];
 static uint32 lapic_icr_lo[X86_MAX_CPUS];
 static uint32 lapic_icr_hi[X86_MAX_CPUS];
 static uint32 lapic_tpr[X86_MAX_CPUS];
+static uint32 lapic_irr[X86_MAX_CPUS][8];
+static uint32 lapic_isr[X86_MAX_CPUS][8];
 
 static uint32 ioapic_sel = 0;
 static uint32 ioapic_id  = 0x02000000u; /* I/O APIC ID = 2 */
 static uint32 ioapic_redir[24 * 2];
+
+static int lapic_highest_bit (const uint32 words[8])
+{
+    for (int w = 7; w >= 0; w--) {
+        if (words[w]) {
+            for (int b = 31; b >= 0; b--) {
+                if (words[w] & (1u << b))
+                    return (w << 5) | b;
+            }
+        }
+    }
+    return -1;
+}
+
+static void lapic_raise_vec (uint32 cpu, uint8 vec)
+{
+    if (cpu >= X86_MAX_CPUS || vec < 0x10u)
+        return;
+    lapic_irr[cpu][vec >> 5] |= (1u << (vec & 31u));
+}
+
+static void lapic_try_route_irq (uint32 irq)
+{
+    if (irq >= 24u || (lapic_svr[0] & 0x100u) == 0u)
+        return;
+    uint32 lo = ioapic_redir[irq * 2u];
+    if (lo & (1u << 16))
+        return; /* masked in I/O APIC */
+    uint8 vec = (uint8)(lo & 0xFFu);
+    sim_debug (IDE_DBG_APIC, &ide_dev, "IOAPIC irq=%u -> vec=%02X dst=%02X svr=%08X\n",
+               irq, vec, (unsigned)(ioapic_redir[irq * 2u + 1u] >> 24), lapic_svr[0]);
+    if (vec < 0x10u)
+        return;
+    uint32 dst_id = ioapic_redir[irq * 2u + 1u] >> 24;
+    if (dst_id == 0xFFu) {
+        for (uint32 c = 0; c < x86_sys.ncpus; c++)
+            lapic_raise_vec (c, vec);
+    } else if (dst_id < x86_sys.ncpus) {
+        lapic_raise_vec (dst_id, vec);
+    } else {
+        lapic_raise_vec (0u, vec);
+    }
+}
+
+static t_bool lapic_has_pending_irq (void)
+{
+    if ((lapic_svr[x86_cur_cpu] & 0x100u) == 0u)
+        return FALSE;
+    int irr_top = lapic_highest_bit (lapic_irr[x86_cur_cpu]);
+    if (irr_top < 0x10)
+        return FALSE;
+    int isr_top = lapic_highest_bit (lapic_isr[x86_cur_cpu]);
+    int tpr_prio = (int)(lapic_tpr[x86_cur_cpu] & 0xF0u);
+    if ((irr_top & 0xF0) <= tpr_prio)
+        return FALSE;
+    if (isr_top >= 0 && (irr_top & 0xF0) <= (isr_top & 0xF0))
+        return FALSE;
+    return TRUE;
+}
+
+static uint8 lapic_ack_pending_irq (void)
+{
+    if (!lapic_has_pending_irq ())
+        return 0xFFu;
+    int vec = lapic_highest_bit (lapic_irr[x86_cur_cpu]);
+    if (vec < 0x10)
+        return 0xFFu;
+    lapic_irr[x86_cur_cpu][vec >> 5] &= ~(1u << (vec & 31));
+    lapic_isr[x86_cur_cpu][vec >> 5] |=  (1u << (vec & 31));
+    return (uint8)vec;
+}
 
 static uint32 lapic_rd32 (uint32 off)
 {
@@ -1745,10 +1867,20 @@ static uint32 lapic_rd32 (uint32 off)
     case 0x020: return x86_cur.apic_id << 24;   /* LAPIC ID */
     case 0x030: return 0x00040011u;             /* P6 version: 0x11, 5 LVT entries */
     case 0x080: return lapic_tpr[x86_cur_cpu];  /* Task Priority */
+    case 0x0A0: return 0u;                      /* Processor Priority (simplified) */
     case 0x0F0: return lapic_svr[x86_cur_cpu];  /* Spurious Interrupt Vector */
     case 0x300: return lapic_icr_lo[x86_cur_cpu] & ~(1u << 12); /* Delivery idle */
     case 0x310: return lapic_icr_hi[x86_cur_cpu];
-    default:    return 0u;
+    default:
+        if ((off & 0xF00u) == 0x100u) {
+            uint32 idx = ((off & 0xFFu) >> 4) & 7u;
+            return lapic_isr[x86_cur_cpu][idx];
+        }
+        if ((off & 0xF00u) == 0x200u) {
+            uint32 idx = ((off & 0xFFu) >> 4) & 7u;
+            return lapic_irr[x86_cur_cpu][idx];
+        }
+        return 0u;
     }
 }
 
@@ -1758,9 +1890,13 @@ static void lapic_wr32 (uint32 off, uint32 val)
     case 0x080:
         lapic_tpr[x86_cur_cpu] = val;
         break;
-    case 0x0B0:
-        /* EOI */
+    case 0x0B0: {
+        /* [INTEL-SDM] EOI clears highest-priority bit in ISR */
+        int top = lapic_highest_bit (lapic_isr[x86_cur_cpu]);
+        if (top >= 0)
+            lapic_isr[x86_cur_cpu][top >> 5] &= ~(1u << (top & 31));
         break;
+    }
     case 0x0F0:
         lapic_svr[x86_cur_cpu] = val;
         break;
@@ -1804,8 +1940,11 @@ static void ioapic_wr32 (uint32 off, uint32 val)
             ioapic_id = val & 0x0F000000u;
             break;
         default:
-            if (ioapic_sel >= 0x10u && ioapic_sel < 0x40u)
+            if (ioapic_sel >= 0x10u && ioapic_sel < 0x40u) {
                 ioapic_redir[ioapic_sel - 0x10u] = val;
+                sim_debug (IDE_DBG_APIC, &ide_dev, "IOAPIC wr redir[%02X] = %08X\n",
+                           ioapic_sel - 0x10u, val);
+            }
             break;
         }
     }
@@ -1844,7 +1983,7 @@ void x86_mp_build_tables (void)
 
     /* Build PCMP configuration table at X86_MP_CT_ADDR */
     uint8 *ct = x86_sys.mem + X86_MP_CT_ADDR;
-    memset (ct, 0, 256);
+    memset (ct, 0, 512);
     memcpy (ct + 0,  "PCMP", 4);
     wr_le16 (ct + 4, 0);                        /* base table length (filled below) */
     ct[6] = 4;                                  /* MP Spec 1.4 */
@@ -1887,6 +2026,20 @@ void x86_mp_build_tables (void)
         e[2] = 0x11;                            /* 82093AA version */
         e[3] = 0x01;                            /* Enabled */
         wr_le32 (e + 4, X86_IOAPIC_BASE);
+        off += 8;
+        entries++;
+    }
+
+    /* I/O Interrupt Assignment entries (Type 3, 8 bytes each) for ISA IRQs 0..15 [INTEL-MP14] */
+    for (uint8 irq = 0; irq < 16; irq++) {
+        uint8 *e = ct + off;
+        e[0] = 3;                               /* Entry type: I/O Interrupt Assignment */
+        e[1] = 0;                               /* INT (vectored) */
+        wr_le16 (e + 2, 0);                     /* Default polarity/trigger (ISA edge) */
+        e[4] = 0;                               /* Source bus: ISA */
+        e[5] = irq;                             /* Source bus IRQ */
+        e[6] = 2;                               /* Destination I/O APIC ID = 2 */
+        e[7] = irq;                             /* Destination I/O APIC INTIN */
         off += 8;
         entries++;
     }
@@ -2119,8 +2272,15 @@ uint8 x86_io_rd8 (uint16 port)
     if (port == 0x64)
         return 0x14u;           /* self-test passed, no output buffer full */
     if (port == 0x71) {
+        uint8 reg = cmos_idx & 0x7Fu;
         cmos_refresh_time ();
-        return cmos_ram[cmos_idx & 0x7Fu];
+        uint8 val = cmos_ram[reg];
+        if (reg == 0x0Cu) {
+            /* [MC146818] Reading Status Register C clears interrupt flags and IRQ 8 */
+            cmos_ram[0x0Cu] = 0u;
+            x86_pic_set_irq (8, FALSE);
+        }
+        return val;
     }
     if (port == 0x92)
         return x86_sys.a20_enabled ? 0x02u : 0x00u;
@@ -2261,6 +2421,13 @@ static uint32 x86_io_rd32_impl (uint16 port)
         if (x86_periphs[i]->io_rd && x86_periphs[i]->io_rd (port, 4, &v))
             return v;
     }
+    if (port == 0x1F0u || port == 0x170u) {
+        /* 32-bit IDE PIO (REP INSD) reads two 16-bit FIFO words from the same data port */
+        int ch = (port == 0x1F0u) ? 0 : 1;
+        uint32 lo = (uint32)ide_data_rd16 (ch);
+        uint32 hi = (uint32)ide_data_rd16 (ch);
+        return lo | (hi << 16);
+    }
     return (uint32)x86_io_rd16 (port) | ((uint32)x86_io_rd16 ((uint16)(port + 2)) << 16);
 }
 
@@ -2277,6 +2444,13 @@ static void x86_io_wr32_impl (uint16 port, uint32 val)
     for (int i = 0; i < x86_periph_count; i++) {
         if (x86_periphs[i]->io_wr && x86_periphs[i]->io_wr (port, val, 4))
             return;
+    }
+    if (port == 0x1F0u || port == 0x170u) {
+        /* 32-bit IDE PIO (REP OUTSD) writes two 16-bit FIFO words to the same data port */
+        int ch = (port == 0x1F0u) ? 0 : 1;
+        ide_data_wr16 (ch, (uint16)(val & 0xFFFFu));
+        ide_data_wr16 (ch, (uint16)(val >> 16));
+        return;
     }
     x86_io_wr16 (port, (uint16)(val & 0xFFFFu));
     x86_io_wr16 ((uint16)(port + 2), (uint16)(val >> 16));
@@ -2330,7 +2504,16 @@ void x86_io_wr8 (uint16 port, uint8 val)
         return;
     }
     if (port == 0x71) {
-        cmos_ram[cmos_idx & 0x7Fu] = val;
+        uint8 reg = cmos_idx & 0x7Fu;
+        if (reg != 0x0Cu && reg != 0x0Du)
+            cmos_ram[reg] = val;
+        if (reg == 0x0Bu && (val & 0x40u) == 0u) {
+            cmos_ram[0x0Cu] &= (uint8)~0x40u;
+            if ((cmos_ram[0x0Cu] & 0x70u) == 0u) {
+                cmos_ram[0x0Cu] = 0u;
+                x86_pic_set_irq (8, FALSE);
+            }
+        }
         return;
     }
     if (port == 0x92) {
@@ -2527,6 +2710,14 @@ void x86_chipset_reset (void)
     ioapic_id = 0x02000000u;
     lapic_svr[0] = 0x000001FFu;
     lapic_svr[1] = 0x000001FFu;
+    memset (lapic_irr, 0, sizeof (lapic_irr));
+    memset (lapic_isr, 0, sizeof (lapic_isr));
+    memset (lapic_svr, 0, sizeof (lapic_svr));
+    memset (lapic_tpr, 0, sizeof (lapic_tpr));
+    for (uint32 i = 0; i < 24u; i++) {
+        ioapic_redir[i * 2u]      = (1u << 16); /* [82093AA] masked on reset */
+        ioapic_redir[i * 2u + 1u] = 0u;
+    }
     x86_mp_build_tables ();
     kbd_port61 = 0;
     vga_crtc_idx = 0;
@@ -2564,6 +2755,24 @@ t_stat x86_chipset_tick (uint32 steps)
             return st;
         x86_ne2000_poll ();
         x86_sb16_poll ();
+    }
+
+    /* [MC146818] RTC Periodic Interrupt (IRQ 8) for Windows NT 4.0 HAL calibration */
+    if (cmos_ram[0x0Bu] & 0x40u) {
+        t_uint64 rtc_p = cmos_rtc_period_ns ();
+        if (rtc_p > 0ull) {
+            if (x86_next_rtc_ns == 0ull)
+                x86_next_rtc_ns = now_ns + rtc_p;
+            if (now_ns >= x86_next_rtc_ns) {
+                x86_next_rtc_ns += rtc_p;
+                if (x86_next_rtc_ns + rtc_p * 4ull < now_ns)
+                    x86_next_rtc_ns = now_ns + rtc_p;
+                cmos_ram[0x0Cu] |= 0xC0u; /* IRQF | PF */
+                x86_pic_set_irq (8, TRUE);
+            }
+        }
+    } else {
+        x86_next_rtc_ns = 0ull;
     }
 
     /*
