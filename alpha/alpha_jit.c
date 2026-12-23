@@ -773,9 +773,11 @@ else if (width > 1u) {
 if (kseg_spage != 0u) {
     uint32 sp_next[3];
     uint32 sp_next_cnt = 0;
-    if (kseg_spage & 2u) { /* SPEN_43: 0xFFFFFC0000000000..0xFFFFFDFFFFFFFFFF */
-        emit32 (j, 0xD369FC00u | (x_va << 5) | A64_X13); /* lsr x13, x_va, #41 */
-        emit_mov_imm64 (j, A64_X14, 0x7FFFFEULL);
+    if (kseg_spage & 2u) { /* SPEN_43 RAM half: 0xFFFFFC0000000000..0xFFFFFCFFFFFFFFFF (VA[40]==0) */
+        /* On 44-bit EV6, VA[40]==1 (0xFFFFFD...) maps to PA[43] I/O space ([EV6HRM] / ev6_kseg_trans);
+           require VA[40]==0 here so EV6 I/O accesses never alias low guest RAM. */
+        emit32 (j, 0xD368FC00u | (x_va << 5) | A64_X13); /* lsr x13, x_va, #40 */
+        emit_mov_imm64 (j, A64_X14, 0xFFFFFCULL);
         emit32 (j, 0xEB000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
         sp_next[sp_next_cnt] = j->len;
         emit32 (j, 0x54000000u | A64_COND_NE); /* b.ne next_sp */
