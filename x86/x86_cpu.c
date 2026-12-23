@@ -35,6 +35,12 @@ static uint32 x86_step_eip = 0;     /* EIP at start of current instruction (for 
 static uint32 x86_step_esp = 0;     /* ESP at start of current instruction (for faults) */
 static jmp_buf x86_fault_jb;        /* Unwind target when an exception aborts x86_step() */
 static t_bool  x86_in_step = FALSE;
+static t_bool  x86_reset_pending = FALSE; /* i8042 0xFE / port 0x92 bit 0 warm CPU reset */
+
+void x86_request_reset (void)
+{
+    x86_reset_pending = TRUE;
+}
 
 static inline t_bool is_v86 (void)
 {
@@ -3608,6 +3614,13 @@ t_stat sim_instr (void)
         if (reason != SCPE_OK)
             break;
 
+        if (x86_reset_pending) {
+            /* [IBM-PS2] Guest-initiated warm CPU reset (i8042 0x64<-0xFE or port 0x92 bit 0) */
+            x86_reset_pending = FALSE;
+            x86_cpu_reset (&cpu_dev);
+            continue;
+        }
+
         t_bool any_active = FALSE;
         for (uint32 c = 0; c < x86_sys.ncpus; c++) {
             x86_cur_cpu = c;
@@ -3695,6 +3708,7 @@ t_stat x86_cpu_reset (DEVICE *dptr)
         return r;
     x86_irq_shadow = FALSE;
     x86_sup_access = FALSE;
+    x86_reset_pending = FALSE;
     memset (x86_cpus, 0, sizeof (x86_cpus));
     for (uint32 i = 0; i < X86_MAX_CPUS; i++) {
         x86_cpus[i].apic_id = i;

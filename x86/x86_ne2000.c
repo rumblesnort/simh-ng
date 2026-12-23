@@ -188,12 +188,19 @@ static t_bool ne_io_rd (uint16 port, uint32 size, uint32 *val)
         *val = 0xFFu;
         return TRUE;
     }
-    if (off == 0x10u) {     /* Remote DMA data port (8-bit or 16-bit) */
+    if (off >= 0x10u && off <= 0x17u) { /* Remote DMA data port (8-bit or 16-bit) */
+        /* [DP8390] When DCR.WTS (bit 0) is set, the DP8390 remote DMA engine
+         * runs 16-bit word cycles and increments RSAR by 2 even on 8-bit port
+         * reads (used by Windows 95 NE2000.SYS when reading the doubled PROM). */
+        uint32 step = (size == 1u && (ne.dcr & 0x01u)) ? 2u : 1u;
         uint32 res = 0;
         for (uint32 i = 0; i < size; i++) {
-            res |= (uint32)ne_mem_rd (ne.rsar++) << (i * 8u);
-            if (ne.rbcr > 0)
-                ne.rbcr--;
+            res |= (uint32)ne_mem_rd (ne.rsar) << (i * 8u);
+            ne.rsar = (uint16)(ne.rsar + step);
+            if (ne.rbcr >= step)
+                ne.rbcr = (uint16)(ne.rbcr - step);
+            else
+                ne.rbcr = 0;
         }
         if (ne.rbcr == 0) {
             ne.isr |= 0x40u; /* RDC */
@@ -251,11 +258,15 @@ static t_bool ne_io_wr (uint16 port, uint32 val, uint32 size)
         ne_update_irq ();
         return TRUE;
     }
-    if (off == 0x10u) {     /* Remote DMA write port (8-bit or 16-bit) */
+    if (off >= 0x10u && off <= 0x17u) { /* Remote DMA write port (8-bit or 16-bit) */
+        uint32 step = (size == 1u && (ne.dcr & 0x01u)) ? 2u : 1u;
         for (uint32 i = 0; i < size; i++) {
-            ne_mem_wr (ne.rsar++, (uint8)((val >> (i * 8u)) & 0xFFu));
-            if (ne.rbcr > 0)
-                ne.rbcr--;
+            ne_mem_wr (ne.rsar, (uint8)((val >> (i * 8u)) & 0xFFu));
+            ne.rsar = (uint16)(ne.rsar + step);
+            if (ne.rbcr >= step)
+                ne.rbcr = (uint16)(ne.rbcr - step);
+            else
+                ne.rbcr = 0;
         }
         if (ne.rbcr == 0) {
             ne.isr |= 0x40u; /* RDC */

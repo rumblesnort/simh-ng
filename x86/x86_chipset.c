@@ -273,7 +273,7 @@ static uint8 to_bcd (int v)
 static void cmos_refresh_time (void)
 {
     time_t now = time (NULL);
-    struct tm *t = gmtime (&now);
+    struct tm *t = localtime (&now);
     if (!t)
         return;
     cmos_ram[0x00] = to_bcd (t->tm_sec);
@@ -2090,6 +2090,8 @@ void x86_io_wr8 (uint16 port, uint8 val)
     }
     if (port == 0x92) {
         x86_sys.a20_enabled = (val & 0x02u) != 0;
+        if (val & 0x01u)
+            x86_request_reset ();   /* [IBM-PS2] Fast CPU reset (System Control Port A bit 0) */
         return;
     }
     if ((port >= 0x1F0 && port <= 0x1F7) || (port >= 0x170 && port <= 0x177)) {

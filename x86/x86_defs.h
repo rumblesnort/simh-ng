@@ -255,6 +255,7 @@ extern void   x86_mp_build_tables (void);
 extern void   x86_lapic_send_ipi (uint32 icr_lo, uint32 icr_hi);
 extern void   x86_ap_startup (uint32 apic_id, uint8 sipi_vec);
 extern void   x86_ap_init (uint32 apic_id);
+extern void   x86_request_reset (void);
 
 extern void   x86_ne2000_register (void);
 extern void   x86_ne2000_poll (void);

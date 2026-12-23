@@ -386,6 +386,7 @@ static t_bool vga_kbd_io_wr8 (uint16 port, uint8 b)
         case 0xD1: kbd.pending_cmd = b; break;
         case 0xD3: kbd.pending_cmd = b; break;          /* write aux output buf */
         case 0xD4: kbd.pending_cmd = b; break;          /* send byte to aux */
+        case 0xFE: x86_request_reset (); break;         /* [IBM-PS2] Pulse CPU reset line */
         default: break;
         }
         return TRUE;
