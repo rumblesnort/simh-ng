@@ -1816,6 +1816,13 @@ uint16 x86_phys_rd16 (uint32 paddr)
         return (uint16)x86_sys.mem[a] | ((uint16)x86_sys.mem[a + 1u] << 8);
 #endif
     }
+    if (a >= 0xA0000u) {
+        for (int i = 0; i < x86_periph_count; i++) {
+            uint32 v = 0;
+            if (x86_periphs[i]->mem_rd && x86_periphs[i]->mem_rd (a, 2, &v))
+                return (uint16)(v & 0xFFFFu);
+        }
+    }
     uint8 lo = x86_phys_rd8 (paddr);
     uint8 hi = x86_phys_rd8 (paddr + 1u);
     return (uint16)lo | ((uint16)hi << 8);
@@ -1838,7 +1845,7 @@ uint32 x86_phys_rd32 (uint32 paddr)
         return lapic_rd32 (a - X86_LAPIC_BASE);
     if (a >= X86_IOAPIC_BASE && a < (X86_IOAPIC_BASE + X86_IOAPIC_SIZE))
         return ioapic_rd32 (a - X86_IOAPIC_BASE);
-    if (a >= 0xC0000u) {
+    if (a >= 0xA0000u) {
         for (int i = 0; i < x86_periph_count; i++) {
             uint32 v = 0;
             if (x86_periphs[i]->mem_rd && x86_periphs[i]->mem_rd (a, 4, &v))
@@ -1884,6 +1891,12 @@ void x86_phys_wr16 (uint32 paddr, uint16 val)
             x86_jit_invalidate_phys (a + 1u);
         return;
     }
+    if (a >= 0xA0000u) {
+        for (int i = 0; i < x86_periph_count; i++) {
+            if (x86_periphs[i]->mem_wr && x86_periphs[i]->mem_wr (a, (uint32)val, 2))
+                return;
+        }
+    }
     x86_phys_wr8 (paddr, (uint8)(val & 0xFFu));
     x86_phys_wr8 (paddr + 1u, (uint8)(val >> 8));
 }
@@ -1913,7 +1926,7 @@ void x86_phys_wr32 (uint32 paddr, uint32 val)
         ioapic_wr32 (a - X86_IOAPIC_BASE, val);
         return;
     }
-    if (a >= 0xC0000u) {
+    if (a >= 0xA0000u) {
         for (int i = 0; i < x86_periph_count; i++) {
             if (x86_periphs[i]->mem_wr && x86_periphs[i]->mem_wr (a, val, 4))
                 return;
@@ -2049,11 +2062,11 @@ static uint32 pci_cfg_rd32 (uint32 addr)
         if (reg == 0x08) return 0x01018000u;
         return 0x00000000u;
     }
-    if (dev == 2 && fn == 0) {          /* S3 Trio64V+ VGA */
+    if (dev == 2 && fn == 0) {          /* S3 Trio64V+ VGA (64 MB BAR0: LFB + New MMIO @ +16 MB) */
         if (reg == 0x00) return 0x88115333u;
         if (reg == 0x04) return (uint32)pci_vga_cmd;
-        if (reg == 0x08) return 0x03000000u;
-        if (reg == 0x10) return pci_vga_bar0_probe ? 0xFF000008u : pci_vga_bar0;
+        if (reg == 0x08) return 0x03000040u;    /* Display VGA, Rev 0x40 = Trio64V+ (matches CR2F) */
+        if (reg == 0x10) return pci_vga_bar0_probe ? 0xFC000008u : pci_vga_bar0;
         return 0x00000000u;
     }
     return 0xFFFFFFFFu;
@@ -2075,8 +2088,8 @@ static void pci_cfg_wr32 (uint32 addr, uint32 val)
                 pci_vga_bar0_probe = TRUE;
             } else {
                 pci_vga_bar0_probe = FALSE;
-                pci_vga_bar0 = (val & 0xFF000000u) | 0x08u;
-                x86_vga_set_lfb_base (val & 0xFF000000u);
+                pci_vga_bar0 = (val & 0xFC000000u) | 0x08u;
+                x86_vga_set_lfb_base (val & 0xFC000000u);
             }
         }
     }
@@ -2088,6 +2101,11 @@ static uint32 x86_io_rd32_impl (uint16 port)
         return pci_cfg_addr;
     if (port >= 0xCFCu && port <= 0xCFFu)
         return pci_cfg_rd32 (pci_cfg_addr);
+    for (int i = 0; i < x86_periph_count; i++) {
+        uint32 v = 0;
+        if (x86_periphs[i]->io_rd && x86_periphs[i]->io_rd (port, 4, &v))
+            return v;
+    }
     return (uint32)x86_io_rd16 (port) | ((uint32)x86_io_rd16 ((uint16)(port + 2)) << 16);
 }
 
@@ -2100,6 +2118,10 @@ static void x86_io_wr32_impl (uint16 port, uint32 val)
     if (port >= 0xCFCu && port <= 0xCFFu) {
         pci_cfg_wr32 (pci_cfg_addr, val);
         return;
+    }
+    for (int i = 0; i < x86_periph_count; i++) {
+        if (x86_periphs[i]->io_wr && x86_periphs[i]->io_wr (port, val, 4))
+            return;
     }
     x86_io_wr16 (port, (uint16)(val & 0xFFFFu));
     x86_io_wr16 ((uint16)(port + 2), (uint16)(val >> 16));

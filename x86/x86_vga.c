@@ -51,7 +51,7 @@
 static struct {
     const X86_BUS_CB *cb;
     uint8  misc_out;
-    uint8  seq_idx, seq[8];
+    uint8  seq_idx, seq[32];        /* 0x00..0x04 standard VGA + S3 SR08..SR1F PLL/RAMDAC */
     uint8  crtc_idx, crtc[128];     /* 0x00..0x18 standard VGA + S3 CR2D..CR6F */
     uint8  gc_idx, gc[16];
     uint8  attr_idx, attr[32];
@@ -70,6 +70,43 @@ static struct {
     uint32 vbe_virt_w;
     uint32 svga_bank;               /* 64 KB window bank for 0xA0000 */
     uint32 lfb_base;                /* PCI BAR0 linear framebuffer base */
+
+    /* S3 Trio64V+ 8514/A Enhanced 2D Graphics Engine [S3-TRIO64VP] §18-20 */
+    uint16 s3_advfunc;              /* 0x4AE8 ADVFUNC_CNTL */
+    uint16 s3_subsys_cntl;          /* 0x42E8 SUBSYS_CNTL */
+    int32  s3_cur_x, s3_cur_y;      /* 0x86E8 CUR_X, 0x82E8 CUR_Y */
+    int32  s3_dest_x, s3_dest_y;    /* 0x8EE8 DESTX_DIASTP, 0x8AE8 DESTY_AXSTP */
+    int32  s3_err_term;             /* 0x92E8 ERR_TERM */
+    uint16 s3_maj_axis;             /* 0x96E8 MAJ_AXIS_PCNT (width - 1) */
+    uint16 s3_min_axis;             /* 0xBEE8 idx 0: MIN_AXIS_PCNT (height - 1) */
+    uint16 s3_cmd;                  /* 0x9AE8 CMD */
+    uint32 s3_bkgd_color;           /* 0xA2E8 BKGD_COLOR */
+    uint32 s3_frgd_color;           /* 0xA6E8 FRGD_COLOR */
+    uint32 s3_wrt_mask;             /* 0xAAE8 WRT_MASK */
+    uint32 s3_rd_mask;              /* 0xAEE8 RD_MASK */
+    uint32 s3_color_cmp;            /* 0xB2E8 COLOR_CMP */
+    uint16 s3_bkgd_mix;             /* 0xB6E8 BKGD_MIX */
+    uint16 s3_frgd_mix;             /* 0xBAE8 FRGD_MIX */
+    uint16 s3_clip_t, s3_clip_l;    /* 0xBEE8 idx 1/2: SCISSORS_T / SCISSORS_L */
+    uint16 s3_clip_b, s3_clip_r;    /* 0xBEE8 idx 3/4: SCISSORS_B / SCISSORS_R */
+    uint16 s3_pix_cntl;             /* 0xBEE8 idx A: PIX_CNTL */
+    uint16 s3_mult_misc;            /* 0xBEE8 idx E: MULT_MISC */
+    uint16 s3_mult_misc2;           /* 0xBEE8 idx D: MULT_MISC2 */
+    uint16 s3_read_sel;             /* 0xBEE8 idx F: READ_SEL */
+    t_bool s3_color32_hi;           /* 2-write 32-bit reg toggle (MULT_MISC bit 4) */
+    /* Active CPU->Screen PIX_TRANS transfer state */
+    t_bool s3_xfer_active;
+    uint16 s3_xfer_cmd;
+    int32  s3_xfer_x0, s3_xfer_y0;
+    uint32 s3_xfer_col, s3_xfer_row;
+    uint32 s3_xfer_w, s3_xfer_h;
+    int32  s3_xfer_dx, s3_xfer_dy;
+    uint32 s3_ge_ops;
+    /* S3 Hardware Graphics Cursor color stacks (CR4A / CR4B) */
+    uint8  s3_cur_fg[4];
+    uint8  s3_cur_bg[4];
+    uint8  s3_cur_fg_idx;
+    uint8  s3_cur_bg_idx;
 
     uint8 *vram;                    /* 16 MB VRAM (allocated once) */
     uint8  text_ram[32768];         /* 0xB8000-0xBFFFF text buffer */
@@ -122,7 +159,9 @@ uint32 x86_vga_get_lfb_base (void)
 
 void x86_vga_set_lfb_base (uint32 base)
 {
-    vga.lfb_base = base & 0xFF000000u;
+    vga.lfb_base = base & 0xFC000000u;
+    vga.crtc[0x59] = (uint8)(vga.lfb_base >> 24);
+    vga.crtc[0x5A] = (uint8)((vga.lfb_base >> 16) & 0xFFu);
 }
 
 /* =========================================================================
@@ -268,13 +307,25 @@ static void vga_kbd_reset (const X86_BUS_CB *cb)
     vga.dac_mask = 0xFFu;
     vga.lfb_base = X86_VGA_LFB_BASE;
     vga.seq[2] = 0x0Fu;             /* Map Mask: all 4 planes */
+    vga.seq[0x10] = 0x42u;          /* [S3-TRIO64VP] §16.4: Default MCLK/DCLK PLL regs */
+    vga.seq[0x11] = 0x41u;
+    vga.seq[0x12] = 0x42u;
+    vga.seq[0x13] = 0x41u;
     vga.gc[8]  = 0xFFu;             /* Bit Mask: all 8 bits */
-    /* S3 Trio64V+ identification defaults */
+    /* S3 Trio64V+ identification defaults [S3-TRIO64VP] §15-17 */
     vga.crtc[0x2D] = 0x88u;         /* Chip ID high (8811) */
     vga.crtc[0x2E] = 0x11u;         /* Chip ID low */
-    vga.crtc[0x2F] = 0x00u;         /* Revision */
+    vga.crtc[0x2F] = 0x40u;         /* Trio64V+ revision */
     vga.crtc[0x30] = 0xE1u;         /* Trio64V+ Chip ID */
-    vga.crtc[0x36] = 0x1Au;         /* PCI bus, 4 MB+ DRAM */
+    vga.crtc[0x36] = 0x1Au;         /* PCI bus, 4 MB DRAM */
+    vga.crtc[0x59] = (uint8)(X86_VGA_LFB_BASE >> 24);
+    vga.crtc[0x5A] = (uint8)((X86_VGA_LFB_BASE >> 16) & 0xFFu);
+    vga.s3_wrt_mask = 0xFFFFFFFFu;
+    vga.s3_rd_mask  = 0xFFFFFFFFu;
+    vga.s3_clip_r   = 2047u;
+    vga.s3_clip_b   = 2047u;
+    vga.s3_frgd_mix = 0x0027u;      /* Frgd color, SRC COPY */
+    vga.s3_bkgd_mix = 0x0007u;      /* Bkgd color, SRC COPY */
     vga_init_default_dac ();
     vga.dirty = TRUE;
 
@@ -312,6 +363,48 @@ static void vbe_update_mode (void)
             if (bytes > X86_VGA_VRAM_SIZE) bytes = X86_VGA_VRAM_SIZE;
             memset (vga.vram, 0, bytes);
         }
+        /*
+         * Sync S3 Trio64V+ CRTC/Sequencer registers on packed/direct VBE modes
+         * [S3-TRIO64VP] §15, §17. Windows 95 s3.drv / s3mm.drv sets the mode
+         * via INT 10h AX=4F02h and then reads back CR01/CR12/CR13/CR51/CR67 to
+         * compute wScreenWidthBytes and wMaxWidth; without syncing CR13, it
+         * reads text-mode 0x28 (320 bytes < 640) and aborts mode init.
+         */
+        if (bpp >= 8u) {
+            uint32 bpp_bytes = (bpp + 7u) / 8u;
+            uint32 stride = vga.vbe_virt_w * bpp_bytes;
+            uint32 pitch8 = stride >> 3;
+            uint32 hd = (w >> 3) - 1u;
+            uint32 vd = h - 1u;
+            vga.gc[6] = (uint8)((vga.gc[6] & ~0x0Cu) | 0x05u);  /* Graphics, 64KB @ A0000 */
+            vga.seq[4] = 0x0Eu;                                 /* Chain-4 + ext mem */
+            vga.crtc[0x01] = (uint8)(hd & 0xFFu);
+            vga.crtc[0x5D] = (uint8)((vga.crtc[0x5D] & ~0x02u) | ((hd & 0x100u) ? 0x02u : 0u));
+            vga.crtc[0x12] = (uint8)(vd & 0xFFu);
+            vga.crtc[0x07] = (uint8)((vga.crtc[0x07] & ~0x42u) |
+                                     ((vd & 0x100u) ? 0x02u : 0u) |
+                                     ((vd & 0x200u) ? 0x40u : 0u));
+            vga.crtc[0x5E] = (uint8)((vga.crtc[0x5E] & ~0x02u) | ((vd & 0x400u) ? 0x02u : 0u));
+            vga.crtc[0x13] = (uint8)(pitch8 & 0xFFu);
+            vga.crtc[0x51] = (uint8)((vga.crtc[0x51] & ~0x30u) | (((pitch8 >> 8) & 3u) << 4));
+            vga.crtc[0x31] = (uint8)((vga.crtc[0x31] & ~0x09u) | 0x09u);
+            vga.crtc[0x58] = 0x13u;                             /* Linear addressing + 4 MB LAW */
+            uint8 cr50_w = (w == 640u) ? 0x40u : (w == 800u) ? 0x80u :
+                           (w == 1280u) ? 0xC0u : (w == 1600u) ? 0x01u : 0x00u;
+            uint8 cr50_p = (bpp >= 24u) ? 0x30u : (bpp >= 15u) ? 0x10u : 0x00u;
+            vga.crtc[0x50] = (uint8)(cr50_p | cr50_w);
+            vga.crtc[0x67] = (bpp >= 24u) ? 0xD0u : (bpp == 16u) ? 0x50u :
+                             (bpp == 15u) ? 0x30u : 0x00u;
+            vga.s3_advfunc = 0x0001u;
+        } else {
+            vga.crtc[0x31] &= (uint8)~0x09u;
+            vga.crtc[0x58] &= (uint8)~0x10u;
+            vga.s3_advfunc = 0u;
+        }
+    } else {
+        vga.crtc[0x31] &= (uint8)~0x09u;
+        vga.crtc[0x58] &= (uint8)~0x10u;
+        vga.s3_advfunc = 0u;
     }
     vga.dirty = TRUE;
 }
@@ -340,7 +433,7 @@ static t_bool vga_kbd_io_rd8 (uint16 port, uint8 *out)
     case 0x3C1: *out = vga.attr[vga.attr_idx & 0x1Fu]; return TRUE;
     case 0x3C2: *out = 0x10u; return TRUE;
     case 0x3C4: *out = vga.seq_idx; return TRUE;
-    case 0x3C5: *out = vga.seq[vga.seq_idx & 7u]; return TRUE;
+    case 0x3C5: *out = vga.seq[vga.seq_idx & 0x1Fu]; return TRUE;
     case 0x3C6: *out = vga.dac_mask; return TRUE;
     case 0x3C7: *out = 0x03u; return TRUE;
     case 0x3C8: *out = vga.dac_wr_idx; return TRUE;
@@ -354,7 +447,16 @@ static t_bool vga_kbd_io_rd8 (uint16 port, uint8 *out)
     case 0x3CE: *out = vga.gc_idx; return TRUE;
     case 0x3CF: *out = vga.gc[vga.gc_idx & 0x0Fu]; return TRUE;
     case 0x3D4: *out = vga.crtc_idx; return TRUE;
-    case 0x3D5: *out = vga.crtc[vga.crtc_idx & 0x7Fu]; return TRUE;
+    case 0x3D5: {
+        uint8 idx = vga.crtc_idx & 0x7Fu;
+        /* [S3-TRIO64VP] §17.13: Reading CR45 resets hardware cursor color stack indices */
+        if (idx == 0x45u) {
+            vga.s3_cur_fg_idx = 0;
+            vga.s3_cur_bg_idx = 0;
+        }
+        *out = vga.crtc[idx];
+        return TRUE;
+    }
     case 0x3DA:
         vga.attr_flip = FALSE;
         vga.status ^= 0x09u; /* Toggle display enable / VBlank */
@@ -428,7 +530,15 @@ static t_bool vga_kbd_io_wr8 (uint16 port, uint8 b)
         return TRUE;
     case 0x3C2: vga.misc_out = b; vga.dirty = TRUE; return TRUE;
     case 0x3C4: vga.seq_idx = b; return TRUE;
-    case 0x3C5: vga.seq[vga.seq_idx & 7u] = b; vga.dirty = TRUE; return TRUE;
+    case 0x3C5: {
+        uint8 sidx = vga.seq_idx & 0x1Fu;
+        /* [S3-TRIO64VP] §16.1: SR08=0x06 unlocks extended sequencer SR09..SR1F */
+        if (sidx <= 0x08u || (vga.seq[0x08] & 0x0Fu) == 0x06u) {
+            vga.seq[sidx] = b;
+            vga.dirty = TRUE;
+        }
+        return TRUE;
+    }
     case 0x3C6: vga.dac_mask = b; return TRUE;
     case 0x3C7: vga.dac_rd_idx = b; vga.dac_sub = 0; return TRUE;
     case 0x3C8: vga.dac_wr_idx = b; vga.dac_sub = 0; return TRUE;
@@ -444,15 +554,40 @@ static t_bool vga_kbd_io_wr8 (uint16 port, uint8 b)
     case 0x3D4: vga.crtc_idx = b; return TRUE;
     case 0x3D5: {
         uint8 idx = vga.crtc_idx & 0x7Fu;
-        /* Keep S3 Trio64V+ read-only ID registers intact */
-        if (idx != 0x2Du && idx != 0x2Eu && idx != 0x30u)
-            vga.crtc[idx] = b;
+        /*
+         * [S3-TRIO64VP] §17.1-2: Enforce S3 Register Lock 1 (CR38=0x48 unlocks
+         * CR2D..CR3F) and Register Lock 2 (CR39 bit 7|5 = 0xA0/0xA5 unlocks
+         * CR40..CR7F). Windows 95 s3.drv / s3mm.drv chip detection explicitly
+         * verifies that CR35/CR31 cannot be modified while CR38 is locked.
+         */
+        if (idx == 0x2Du || idx == 0x2Eu || idx == 0x2Fu || idx == 0x30u)
+            return TRUE;    /* Read-only S3 Trio64V+ Chip ID / Revision */
+        if (idx >= 0x2Du && idx <= 0x3Fu && idx != 0x38u && idx != 0x39u) {
+            if ((vga.crtc[0x38] & 0xCCu) != 0x48u)
+                return TRUE;
+        }
+        if (idx >= 0x40u && idx <= 0x7Fu) {
+            if ((vga.crtc[0x39] & 0xA0u) != 0xA0u)
+                return TRUE;
+        }
+        vga.crtc[idx] = b;
         if (idx == 0x35u)
             vga.svga_bank = (vga.svga_bank & ~0x0Fu) | (b & 0x0Fu);
         else if (idx == 0x51u)
             vga.svga_bank = (vga.svga_bank & 0x0Fu) | (((uint32)(b & 0x0Cu)) << 2);
         else if (idx == 0x6Au)
             vga.svga_bank = b & 0x3Fu;
+        else if (idx == 0x4Au) {
+            vga.s3_cur_fg[vga.s3_cur_fg_idx & 3u] = b;
+            vga.s3_cur_fg_idx = (uint8)((vga.s3_cur_fg_idx + 1u) & 3u);
+        } else if (idx == 0x4Bu) {
+            vga.s3_cur_bg[vga.s3_cur_bg_idx & 3u] = b;
+            vga.s3_cur_bg_idx = (uint8)((vga.s3_cur_bg_idx + 1u) & 3u);
+        } else if (idx == 0x59u || idx == 0x5Au) {
+            uint32 base = ((uint32)vga.crtc[0x59] << 24) | ((uint32)vga.crtc[0x5A] << 16);
+            if (base >= 0x10000000u)
+                vga.lfb_base = base & 0xFFFF0000u;
+        }
         vga.dirty = TRUE;
         return TRUE;
     }
@@ -465,8 +600,540 @@ static t_bool vga_kbd_io_wr8 (uint16 port, uint8 b)
     }
 }
 
+/* =========================================================================
+ * S3 Trio64V+ 8514/A Enhanced 2D Graphics Engine [S3-TRIO64VP] §18-20
+ * ========================================================================= */
+static inline int32 s3_sext12 (uint32 v)
+{
+    v &= 0x0FFFu;
+    return (v & 0x0800u) ? (int32)(v | 0xFFFFF000u) : (int32)v;
+}
+
+static inline int32 s3_sext13 (uint32 v)
+{
+    v &= 0x1FFFu;
+    return (v & 0x1000u) ? (int32)(v | 0xFFFFE000u) : (int32)v;
+}
+
+static uint32 s3_bpp_bytes (void)
+{
+    uint8 cm = (vga.crtc[0x67] >> 4) & 0x0Fu;
+    if (cm >= 0x0Du) return 4u;
+    if (cm >= 0x02u) return 2u;
+    /* [S3-TRIO64VP] §17.15: CR50 bits 5:4 = PLEN (00=8bpp, 01=16bpp, 11=32bpp) */
+    uint8 p = (vga.crtc[0x50] >> 4) & 3u;
+    if (p == 3u) return 4u;
+    if (p == 1u) return 2u;
+    return 1u;
+}
+
+static uint32 s3_pitch_bytes (void)
+{
+    uint32 off = (uint32)vga.crtc[0x13] | (((uint32)vga.crtc[0x51] & 0x30u) << 4);
+    if (off > 0u)
+        return off * 8u;
+    uint32 bpp = s3_bpp_bytes ();
+    uint32 gw = 1024u;
+    /* [S3-TRIO64VP] §17.15: CR50 bits 7:6 + bit 0 = GE_PWIDTH */
+    uint8 wbits = (uint8)(((vga.crtc[0x50] >> 5) & 6u) | (vga.crtc[0x50] & 1u));
+    switch (wbits) {
+    case 2: gw = 640u; break;
+    case 4: gw = 800u; break;
+    case 6: gw = 1280u; break;
+    case 1: gw = 1600u; break;
+    case 7: gw = 2048u; break;
+    default: gw = 1024u; break;
+    }
+    return gw * bpp;
+}
+
+static uint32 s3_vram_rd_pix (int32 x, int32 y, uint32 bpp, uint32 pitch)
+{
+    if (!vga.vram || x < 0 || y < 0)
+        return 0;
+    uint32 a = (uint32)y * pitch + (uint32)x * bpp;
+    if (a + bpp > X86_VGA_VRAM_SIZE)
+        return 0;
+    if (bpp == 1u) return vga.vram[a];
+    if (bpp == 2u) return (uint32)vga.vram[a] | ((uint32)vga.vram[a + 1u] << 8);
+    return (uint32)vga.vram[a] | ((uint32)vga.vram[a + 1u] << 8) |
+           ((uint32)vga.vram[a + 2u] << 16) | ((uint32)vga.vram[a + 3u] << 24);
+}
+
+static uint32 s3_rop (uint8 mix, uint32 s, uint32 d)
+{
+    switch (mix & 0x0Fu) {
+    case 0x00: return ~d;
+    case 0x01: return 0u;
+    case 0x02: return 0xFFFFFFFFu;
+    case 0x03: return d;
+    case 0x04: return ~s;
+    case 0x05: return s ^ d;
+    case 0x06: return ~(s ^ d);
+    case 0x07: return s;
+    case 0x08: return ~(s & d);
+    case 0x09: return (~s) | d;
+    case 0x0A: return s | (~d);
+    case 0x0B: return s | d;
+    case 0x0C: return s & d;
+    case 0x0D: return (~s) & d;
+    case 0x0E: return s & (~d);
+    case 0x0F: return ~(s | d);
+    default:   return s;
+    }
+}
+
+static uint32 s3_mix_src (uint8 mix, uint32 cpu_pix, uint32 vram_pix)
+{
+    switch ((mix >> 5) & 3u) {
+    case 0: return vga.s3_bkgd_color;
+    case 1: return vga.s3_frgd_color;
+    case 2: return cpu_pix;
+    case 3: return vram_pix;
+    default: return vga.s3_frgd_color;
+    }
+}
+
+static void s3_plot (int32 x, int32 y, uint8 mix, uint32 cpu_pix, uint32 vram_pix,
+                     uint32 bpp, uint32 pitch)
+{
+    if (!vga.vram)
+        return;
+    if (x < (int32)vga.s3_clip_l || x > (int32)vga.s3_clip_r ||
+        y < (int32)vga.s3_clip_t || y > (int32)vga.s3_clip_b)
+        return;
+    if (x < 0 || y < 0)
+        return;
+    uint32 a = (uint32)y * pitch + (uint32)x * bpp;
+    if (a + bpp > X86_VGA_VRAM_SIZE)
+        return;
+
+    uint32 mask_bpp = (bpp == 1u) ? 0xFFu : (bpp == 2u) ? 0xFFFFu : 0xFFFFFFFFu;
+    uint32 d = s3_vram_rd_pix (x, y, bpp, pitch);
+    uint32 s = s3_mix_src (mix, cpu_pix, vram_pix);
+    uint32 out = s3_rop (mix, s, d);
+
+    /* Color compare (MULT_MISC bits 8..7): skip write on match if enabled */
+    if (vga.s3_mult_misc & 0x0100u) {
+        t_bool eq = ((out & mask_bpp) == (vga.s3_color_cmp & mask_bpp));
+        if (((vga.s3_mult_misc & 0x0080u) != 0) ? eq : !eq)
+            return;
+    }
+
+    uint32 wm = vga.s3_wrt_mask & mask_bpp;
+    uint32 fin = (out & wm) | (d & ~wm);
+    if (bpp == 1u) {
+        vga.vram[a] = (uint8)(fin & 0xFFu);
+    } else if (bpp == 2u) {
+        vga.vram[a + 0u] = (uint8)(fin & 0xFFu);
+        vga.vram[a + 1u] = (uint8)((fin >> 8) & 0xFFu);
+    } else {
+        vga.vram[a + 0u] = (uint8)(fin & 0xFFu);
+        vga.vram[a + 1u] = (uint8)((fin >> 8) & 0xFFu);
+        vga.vram[a + 2u] = (uint8)((fin >> 16) & 0xFFu);
+        vga.vram[a + 3u] = (uint8)((fin >> 24) & 0xFFu);
+    }
+    vga.dirty = TRUE;
+}
+
+static void s3_pix_trans_wr (uint32 val, uint32 size)
+{
+    if (!vga.s3_xfer_active)
+        return;
+    uint32 bpp = s3_bpp_bytes ();
+    uint32 pitch = s3_pitch_bytes ();
+    uint32 bus = (vga.s3_xfer_cmd >> 9) & 3u;
+    uint32 xbytes = size;
+    if (bus == 0u && xbytes > 1u) xbytes = 1u;
+    else if (bus == 1u && xbytes > 2u) xbytes = 2u;
+
+    t_bool mono = ((vga.s3_pix_cntl & 0x00C0u) == 0x0080u) || ((vga.s3_xfer_cmd & 0x0002u) != 0);
+    if (mono) {
+        t_bool bswap = (vga.s3_xfer_cmd & 0x1000u) != 0;
+        uint8 bytes[4];
+        if (xbytes == 1u) {
+            bytes[0] = (uint8)(val & 0xFFu);
+        } else if (xbytes == 2u) {
+            if (bswap) { bytes[0] = (uint8)(val & 0xFFu); bytes[1] = (uint8)((val >> 8) & 0xFFu); }
+            else       { bytes[0] = (uint8)((val >> 8) & 0xFFu); bytes[1] = (uint8)(val & 0xFFu); }
+        } else {
+            if (bswap) {
+                bytes[0] = (uint8)(val & 0xFFu);
+                bytes[1] = (uint8)((val >> 8) & 0xFFu);
+                bytes[2] = (uint8)((val >> 16) & 0xFFu);
+                bytes[3] = (uint8)((val >> 24) & 0xFFu);
+            } else {
+                bytes[0] = (uint8)((val >> 24) & 0xFFu);
+                bytes[1] = (uint8)((val >> 16) & 0xFFu);
+                bytes[2] = (uint8)((val >> 8) & 0xFFu);
+                bytes[3] = (uint8)(val & 0xFFu);
+            }
+        }
+        for (uint32 bi = 0; bi < xbytes && vga.s3_xfer_active; bi++) {
+            uint8 bits = bytes[bi];
+            for (int b = 7; b >= 0; b--) {
+                uint8 mix = (bits & (1u << b)) ? (uint8)vga.s3_frgd_mix : (uint8)vga.s3_bkgd_mix;
+                int32 px = vga.s3_xfer_x0 + (int32)vga.s3_xfer_col * vga.s3_xfer_dx;
+                int32 py = vga.s3_xfer_y0 + (int32)vga.s3_xfer_row * vga.s3_xfer_dy;
+                if (vga.s3_xfer_cmd & 0x0010u)
+                    s3_plot (px, py, mix, vga.s3_frgd_color, 0u, bpp, pitch);
+                if (++vga.s3_xfer_col >= vga.s3_xfer_w) {
+                    vga.s3_xfer_col = 0;
+                    if (++vga.s3_xfer_row >= vga.s3_xfer_h) {
+                        vga.s3_xfer_active = FALSE;
+                        vga.s3_cur_y = vga.s3_xfer_y0 + (int32)vga.s3_xfer_h * vga.s3_xfer_dy;
+                    }
+                    return; /* Discard remaining padding bits on this scanline */
+                }
+            }
+        }
+        return;
+    }
+
+    /* Direct color CPU-to-Screen pixel transfer */
+    uint32 npix = (xbytes >= bpp) ? (xbytes / bpp) : 1u;
+    for (uint32 i = 0; i < npix && vga.s3_xfer_active; i++) {
+        uint32 pix = (bpp == 1u) ? ((val >> (i * 8u)) & 0xFFu) :
+                     (bpp == 2u) ? ((val >> (i * 16u)) & 0xFFFFu) : val;
+        int32 px = vga.s3_xfer_x0 + (int32)vga.s3_xfer_col * vga.s3_xfer_dx;
+        int32 py = vga.s3_xfer_y0 + (int32)vga.s3_xfer_row * vga.s3_xfer_dy;
+        if (vga.s3_xfer_cmd & 0x0010u)
+            s3_plot (px, py, (uint8)vga.s3_frgd_mix, pix, 0u, bpp, pitch);
+        if (++vga.s3_xfer_col >= vga.s3_xfer_w) {
+            vga.s3_xfer_col = 0;
+            if (++vga.s3_xfer_row >= vga.s3_xfer_h) {
+                vga.s3_xfer_active = FALSE;
+                vga.s3_cur_y = vga.s3_xfer_y0 + (int32)vga.s3_xfer_h * vga.s3_xfer_dy;
+            }
+            return; /* Scanline ends on word boundary */
+        }
+    }
+}
+
+static void s3_exec_cmd (uint16 cmd)
+{
+    vga.s3_cmd = cmd;
+    vga.s3_xfer_active = FALSE;
+    vga.s3_ge_ops++;
+    uint32 type = (cmd >> 13) & 7u;
+    uint32 bpp = s3_bpp_bytes ();
+    uint32 pitch = s3_pitch_bytes ();
+    int32 dx = (cmd & 0x0020u) ? 1 : -1;
+    int32 dy = (cmd & 0x0080u) ? 1 : -1;
+    uint32 w = (uint32)(vga.s3_maj_axis & 0x0FFFu) + 1u;
+    uint32 h = (uint32)(vga.s3_min_axis & 0x0FFFu) + 1u;
+
+    if (type == 0u)
+        return;
+
+    /* CPU->Screen image/text transfer (WAIT bit 8 set) */
+    if (cmd & 0x0100u) {
+        vga.s3_xfer_active = TRUE;
+        vga.s3_xfer_cmd = cmd;
+        vga.s3_xfer_x0  = vga.s3_cur_x;
+        vga.s3_xfer_y0  = vga.s3_cur_y;
+        vga.s3_xfer_col = 0;
+        vga.s3_xfer_row = 0;
+        vga.s3_xfer_w   = w;
+        vga.s3_xfer_h   = (type == 1u) ? 1u : h;
+        vga.s3_xfer_dx  = dx;
+        vga.s3_xfer_dy  = dy;
+        return;
+    }
+
+    if (type == 1u) { /* Draw Line (Radial or Bresenham) */
+        int32 x = vga.s3_cur_x;
+        int32 y = vga.s3_cur_y;
+        uint32 cnt = (cmd & 0x0004u) ? (w - 1u) : w; /* LASTPIX omits final pixel */
+        if (cmd & 0x0008u) { /* Radial */
+            static const int32 rdx[8] = { 1, 1, 0, -1, -1, -1, 0, 1 };
+            static const int32 rdy[8] = { 0, -1, -1, -1, 0, 1, 1, 1 };
+            uint32 dir = (cmd >> 5) & 7u;
+            for (uint32 i = 0; i < cnt; i++) {
+                if (cmd & 0x0010u)
+                    s3_plot (x, y, (uint8)vga.s3_frgd_mix, 0u, 0u, bpp, pitch);
+                x += rdx[dir];
+                y += rdy[dir];
+            }
+        } else { /* Bresenham */
+            int32 err = s3_sext13 ((uint32)vga.s3_err_term);
+            int32 ax  = s3_sext13 ((uint32)vga.s3_dest_y);
+            int32 dia = s3_sext13 ((uint32)vga.s3_dest_x);
+            t_bool ymaj = (cmd & 0x0040u) != 0;
+            for (uint32 i = 0; i < cnt; i++) {
+                if (cmd & 0x0010u)
+                    s3_plot (x, y, (uint8)vga.s3_frgd_mix, 0u, 0u, bpp, pitch);
+                if (err >= 0) {
+                    err += dia;
+                    x += dx;
+                    y += dy;
+                } else {
+                    err += ax;
+                    if (ymaj) y += dy;
+                    else      x += dx;
+                }
+            }
+            vga.s3_err_term = err;
+        }
+        vga.s3_cur_x = x;
+        vga.s3_cur_y = y;
+        return;
+    }
+
+    if (type == 2u || type == 3u) { /* Rectangle Fill */
+        for (uint32 r = 0; r < h; r++) {
+            int32 py = vga.s3_cur_y + (int32)r * dy;
+            for (uint32 c = 0; c < w; c++) {
+                int32 px = vga.s3_cur_x + (int32)c * dx;
+                if (cmd & 0x0010u)
+                    s3_plot (px, py, (uint8)vga.s3_frgd_mix, 0u, 0u, bpp, pitch);
+            }
+        }
+        vga.s3_cur_y += (int32)h * dy;
+        return;
+    }
+
+    if (type == 6u) { /* Screen-to-Screen BitBlt */
+        t_bool vram_mono = ((vga.s3_pix_cntl & 0x00C0u) == 0x00C0u) || ((cmd & 0x0002u) != 0);
+        for (uint32 r = 0; r < h; r++) {
+            int32 sy = vga.s3_cur_y + (int32)r * dy;
+            int32 ty = vga.s3_dest_y + (int32)r * dy;
+            for (uint32 c = 0; c < w; c++) {
+                int32 sx = vga.s3_cur_x + (int32)c * dx;
+                int32 tx = vga.s3_dest_x + (int32)c * dx;
+                uint32 sp = s3_vram_rd_pix (sx, sy, bpp, pitch);
+                uint8 mix = (uint8)vga.s3_frgd_mix;
+                if (vram_mono)
+                    mix = (sp & vga.s3_rd_mask) ? (uint8)vga.s3_frgd_mix : (uint8)vga.s3_bkgd_mix;
+                if (cmd & 0x0010u)
+                    s3_plot (tx, ty, mix, 0u, sp, bpp, pitch);
+            }
+        }
+        vga.s3_cur_y  += (int32)h * dy;
+        vga.s3_dest_y += (int32)h * dy;
+        return;
+    }
+
+    if (type == 7u) { /* Pattern Fill (8x8 VRAM pattern tile at CUR_X, CUR_Y -> DESTX, DESTY) */
+        int32 pat_x0 = vga.s3_cur_x & ~7;
+        int32 pat_y0 = vga.s3_cur_y & ~7;
+        t_bool vram_mono = ((vga.s3_pix_cntl & 0x00C0u) == 0x00C0u) || ((cmd & 0x0002u) != 0);
+        for (uint32 r = 0; r < h; r++) {
+            int32 ty = vga.s3_dest_y + (int32)r * dy;
+            int32 py = pat_y0 + (ty & 7);
+            for (uint32 c = 0; c < w; c++) {
+                int32 tx = vga.s3_dest_x + (int32)c * dx;
+                int32 px = pat_x0 + (tx & 7);
+                uint32 sp = s3_vram_rd_pix (px, py, bpp, pitch);
+                uint8 mix = (uint8)vga.s3_frgd_mix;
+                if (vram_mono)
+                    mix = (sp & vga.s3_rd_mask) ? (uint8)vga.s3_frgd_mix : (uint8)vga.s3_bkgd_mix;
+                if (cmd & 0x0010u)
+                    s3_plot (tx, ty, mix, 0u, sp, bpp, pitch);
+            }
+        }
+        vga.s3_dest_y += (int32)h * dy;
+        return;
+    }
+}
+
+static void s3_set_color32 (uint32 *reg, uint32 val, uint32 size)
+{
+    if (size == 4u) {
+        *reg = val;
+        vga.s3_color32_hi = FALSE;
+    } else if (vga.s3_mult_misc & 0x0010u) {
+        if (!vga.s3_color32_hi)
+            *reg = (*reg & 0xFFFF0000u) | (val & 0xFFFFu);
+        else
+            *reg = (*reg & 0x0000FFFFu) | ((val & 0xFFFFu) << 16);
+        vga.s3_color32_hi = !vga.s3_color32_hi;
+    } else {
+        *reg = val & 0xFFFFu;
+    }
+}
+
+static t_bool s3_ge_io_rd (uint16 port, uint32 size, uint32 *val)
+{
+    (void)size;
+    switch (port) {
+    case 0x42E8u: *val = 0x0000u; return TRUE;          /* SUBSYS_STAT */
+    case 0x4AE8u: *val = vga.s3_advfunc; return TRUE;   /* ADVFUNC_CNTL */
+    case 0x82E8u: *val = (uint32)(vga.s3_cur_y & 0x0FFFu); return TRUE;
+    case 0x86E8u: *val = (uint32)(vga.s3_cur_x & 0x0FFFu); return TRUE;
+    case 0x9AE8u: *val = 0x0000u; return TRUE;          /* GP_STAT: FIFO empty, GE idle */
+    case 0xA2E8u: *val = vga.s3_bkgd_color; return TRUE;
+    case 0xA6E8u: *val = vga.s3_frgd_color; return TRUE;
+    case 0xAAE8u: *val = vga.s3_wrt_mask; return TRUE;
+    case 0xAEE8u: *val = vga.s3_rd_mask; return TRUE;
+    case 0xB2E8u: *val = vga.s3_color_cmp; return TRUE;
+    case 0xB6E8u: *val = vga.s3_bkgd_mix; return TRUE;
+    case 0xBAE8u: *val = vga.s3_frgd_mix; return TRUE;
+    case 0xBEE8u: {
+        uint32 sel = vga.s3_read_sel & 7u;
+        if (sel == 0u)      *val = vga.s3_min_axis;
+        else if (sel == 1u) *val = vga.s3_clip_t;
+        else if (sel == 2u) *val = vga.s3_clip_l;
+        else if (sel == 3u) *val = vga.s3_clip_b;
+        else if (sel == 4u) *val = vga.s3_clip_r;
+        else if (sel == 5u) *val = vga.s3_pix_cntl;
+        else if (sel == 6u) *val = vga.s3_mult_misc2;
+        else                *val = vga.s3_mult_misc;
+        return TRUE;
+    }
+    case 0xE2E8u:
+    case 0xE2EAu: *val = 0u; return TRUE;
+    default: return FALSE;
+    }
+}
+
+static t_bool s3_ge_io_wr (uint16 port, uint32 val, uint32 size)
+{
+    switch (port) {
+    case 0x42E8u: /* SUBSYS_CNTL */
+        vga.s3_subsys_cntl = (uint16)(val & 0xFFFFu);
+        if ((val & 0xC000u) == 0x8000u) {
+            vga.s3_xfer_active = FALSE;
+            vga.s3_color32_hi = FALSE;
+        }
+        return TRUE;
+    case 0x4AE8u: vga.s3_advfunc = (uint16)(val & 0xFFFFu); vga.dirty = TRUE; return TRUE;
+    case 0x82E8u: vga.s3_cur_y = s3_sext12 (val); return TRUE;
+    case 0x86E8u: vga.s3_cur_x = s3_sext12 (val); return TRUE;
+    case 0x8AE8u: vga.s3_dest_y = s3_sext12 (val); return TRUE;
+    case 0x8EE8u: vga.s3_dest_x = s3_sext12 (val); return TRUE;
+    case 0x92E8u: vga.s3_err_term = s3_sext13 (val); return TRUE;
+    case 0x96E8u: vga.s3_maj_axis = (uint16)(val & 0x0FFFu); return TRUE;
+    case 0x9AE8u: s3_exec_cmd ((uint16)(val & 0xFFFFu)); return TRUE;
+    case 0x9EE8u: return TRUE; /* SHORT_STROKE */
+    case 0xA2E8u: s3_set_color32 (&vga.s3_bkgd_color, val, size); return TRUE;
+    case 0xA6E8u: s3_set_color32 (&vga.s3_frgd_color, val, size); return TRUE;
+    case 0xAAE8u: s3_set_color32 (&vga.s3_wrt_mask, val, size); return TRUE;
+    case 0xAEE8u: s3_set_color32 (&vga.s3_rd_mask, val, size); return TRUE;
+    case 0xB2E8u: s3_set_color32 (&vga.s3_color_cmp, val, size); return TRUE;
+    case 0xB6E8u: vga.s3_bkgd_mix = (uint16)(val & 0xFFFFu); return TRUE;
+    case 0xBAE8u: vga.s3_frgd_mix = (uint16)(val & 0xFFFFu); return TRUE;
+    case 0xBEE8u: {
+        uint32 idx = (val >> 12) & 0x0Fu;
+        uint16 dat = (uint16)(val & 0x0FFFu);
+        if (idx == 0x0u)      vga.s3_min_axis = dat;
+        else if (idx == 0x1u) vga.s3_clip_t = dat;
+        else if (idx == 0x2u) vga.s3_clip_l = dat;
+        else if (idx == 0x3u) vga.s3_clip_b = dat;
+        else if (idx == 0x4u) vga.s3_clip_r = dat;
+        else if (idx == 0xAu) vga.s3_pix_cntl = dat;
+        else if (idx == 0xDu) vga.s3_mult_misc2 = dat;
+        else if (idx == 0xEu) { vga.s3_mult_misc = dat; vga.s3_color32_hi = FALSE; }
+        else if (idx == 0xFu) vga.s3_read_sel = dat;
+        return TRUE;
+    }
+    case 0xE2E8u:
+    case 0xE2EAu:
+        s3_pix_trans_wr (val, size);
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+static t_bool vga_kbd_io_rd (uint16 port, uint32 size, uint32 *val);
+static t_bool vga_kbd_io_wr (uint16 port, uint32 val, uint32 size);
+
+/* S3 Trio64V+ Packed MMIO (0x8100..0x814C) + Classic MMIO (0x82E8..0xE2E8) */
+static t_bool s3_mmio_rd (uint32 off, uint32 size, uint32 *val)
+{
+    if (off < 0x8000u) { *val = 0u; return TRUE; }
+    if (off >= 0x83B0u && off <= 0x83DFu) {
+        uint16 p = (uint16)(0x0300u | (off & 0xFFu));
+        return vga_kbd_io_rd (p, size, val);
+    }
+    if (off == 0x8504u) { *val = 0x0000u; return TRUE; }
+    if (off == 0x850Cu) { *val = vga.s3_advfunc; return TRUE; }
+    if (off == 0x8100u) { *val = (uint32)(vga.s3_cur_y & 0xFFFFu) | ((uint32)(vga.s3_cur_x & 0xFFFFu) << 16); return TRUE; }
+    if (off == 0x8118u) { *val = 0x0000u; return TRUE; } /* GP_STAT */
+    if (s3_ge_io_rd ((uint16)(off & 0xFFFFu), size, val))
+        return TRUE;
+    *val = 0u;
+    return TRUE;
+}
+
+static t_bool s3_mmio_wr (uint32 off, uint32 val, uint32 size)
+{
+    if (off < 0x8000u) {
+        s3_pix_trans_wr (val, size);
+        return TRUE;
+    }
+    if (off >= 0x83B0u && off <= 0x83DFu) {
+        uint16 p = (uint16)(0x0300u | (off & 0xFFu));
+        return vga_kbd_io_wr (p, val, size);
+    }
+    if (off == 0x8504u) return s3_ge_io_wr (0x42E8u, val, size);
+    if (off == 0x850Cu) return s3_ge_io_wr (0x4AE8u, val, size);
+    /* Trio64V+ Packed Enhanced Registers (0x8100..0x814A) [S3-TRIO64VP] §20.2 */
+    switch (off) {
+    case 0x8100u:
+        vga.s3_cur_y = s3_sext12 (val);
+        if (size == 4u) vga.s3_cur_x = s3_sext12 (val >> 16);
+        return TRUE;
+    case 0x8102u: vga.s3_cur_x = s3_sext12 (val); return TRUE;
+    case 0x8108u:
+        vga.s3_dest_y = s3_sext12 (val);
+        if (size == 4u) vga.s3_dest_x = s3_sext12 (val >> 16);
+        return TRUE;
+    case 0x810Au: vga.s3_dest_x = s3_sext12 (val); return TRUE;
+    case 0x8110u: vga.s3_err_term = s3_sext13 (val); return TRUE;
+    case 0x8114u: vga.s3_maj_axis = (uint16)(val & 0x0FFFu); return TRUE;
+    case 0x8118u: s3_exec_cmd ((uint16)(val & 0xFFFFu)); return TRUE;
+    case 0x811Cu: return TRUE; /* SHORT_STROKE */
+    case 0x8120u: vga.s3_bkgd_color = val; return TRUE;
+    case 0x8124u: vga.s3_frgd_color = val; return TRUE;
+    case 0x8128u: vga.s3_wrt_mask = val; return TRUE;
+    case 0x812Cu: vga.s3_rd_mask = val; return TRUE;
+    case 0x8130u: vga.s3_color_cmp = val; return TRUE;
+    case 0x8134u:
+        vga.s3_bkgd_mix = (uint16)(val & 0xFFFFu);
+        if (size == 4u) vga.s3_frgd_mix = (uint16)((val >> 16) & 0xFFFFu);
+        return TRUE;
+    case 0x8136u: vga.s3_frgd_mix = (uint16)(val & 0xFFFFu); return TRUE;
+    case 0x8138u:
+        vga.s3_clip_t = (uint16)(val & 0x0FFFu);
+        if (size == 4u) vga.s3_clip_l = (uint16)((val >> 16) & 0x0FFFu);
+        return TRUE;
+    case 0x813Au: vga.s3_clip_l = (uint16)(val & 0x0FFFu); return TRUE;
+    case 0x813Cu:
+        vga.s3_clip_b = (uint16)(val & 0x0FFFu);
+        if (size == 4u) vga.s3_clip_r = (uint16)((val >> 16) & 0x0FFFu);
+        return TRUE;
+    case 0x813Eu: vga.s3_clip_r = (uint16)(val & 0x0FFFu); return TRUE;
+    case 0x8140u:
+        vga.s3_pix_cntl = (uint16)(val & 0x0FFFu);
+        if (size == 4u) vga.s3_mult_misc2 = (uint16)((val >> 16) & 0x0FFFu);
+        return TRUE;
+    case 0x8142u: vga.s3_mult_misc2 = (uint16)(val & 0x0FFFu); return TRUE;
+    case 0x8144u:
+        vga.s3_mult_misc = (uint16)(val & 0x0FFFu);
+        vga.s3_color32_hi = FALSE;
+        if (size == 4u) vga.s3_read_sel = (uint16)((val >> 16) & 0x0FFFu);
+        return TRUE;
+    case 0x8146u: vga.s3_read_sel = (uint16)(val & 0x0FFFu); return TRUE;
+    case 0x8148u:
+        vga.s3_min_axis = (uint16)(val & 0x0FFFu);
+        if (size == 4u) vga.s3_maj_axis = (uint16)((val >> 16) & 0x0FFFu);
+        return TRUE;
+    case 0x814Au: vga.s3_maj_axis = (uint16)(val & 0x0FFFu); return TRUE;
+    default:
+        break;
+    }
+    return s3_ge_io_wr ((uint16)(off & 0xFFFFu), val, size);
+}
+
 static t_bool vga_kbd_io_rd (uint16 port, uint32 size, uint32 *val)
 {
+    /* S3 Trio64V+ 8514/A Enhanced 2D ports (0x42E8..0xE2EA) */
+    if ((port & 0x03FFu) == 0x02E8u || port == 0xE2EAu) {
+        if (s3_ge_io_rd (port, size, val))
+            return TRUE;
+    }
     /* Native 16-bit Bochs VBE Dispi ports (0x01CE / 0x01CF).
      * Restrict to 16-bit accesses so Win95 DETECTMACH32 8-bit ATI probes
      * on 0x01CE/0x01CF read 0xFF instead of misidentifying an ATI Mach32. */
@@ -501,6 +1168,11 @@ static t_bool vga_kbd_io_rd (uint16 port, uint32 size, uint32 *val)
 
 static t_bool vga_kbd_io_wr (uint16 port, uint32 val, uint32 size)
 {
+    /* S3 Trio64V+ 8514/A Enhanced 2D ports (0x42E8..0xE2EA) */
+    if ((port & 0x03FFu) == 0x02E8u || port == 0xE2EAu) {
+        if (s3_ge_io_wr (port, val, size))
+            return TRUE;
+    }
     /* Native 16-bit Bochs VBE Dispi ports (0x01CE / 0x01CF) */
     if (size == 2u && port == 0x01CEu) {
         vga.vbe_idx = (uint16)(val & 0xFFFFu);
@@ -612,6 +1284,9 @@ static t_bool vga_is_linear_banked (void)
 static t_bool vga_mem_rd (uint32 paddr, uint32 size, uint32 *val)
 {
     uint32 lfb = vga.lfb_base ? vga.lfb_base : X86_VGA_LFB_BASE;
+    /* S3 Trio64V+ New MMIO window at LFB + 16 MB (CR53 bit 3) */
+    if ((vga.crtc[0x53] & 0x08u) && paddr >= (lfb + 0x01000000u) && paddr < (lfb + 0x01010000u))
+        return s3_mmio_rd (paddr - (lfb + 0x01000000u), size, val);
     if (paddr >= lfb && paddr < (lfb + X86_VGA_VRAM_SIZE)) {
         uint32 off = paddr - lfb;
         if (!vga.vram) { *val = 0xFFu; return TRUE; }
@@ -628,8 +1303,16 @@ static t_bool vga_mem_rd (uint32 paddr, uint32 size, uint32 *val)
     if (paddr < 0xA0000u || paddr >= 0xC0000u)
         return FALSE;
 
+    /* S3 Legacy MMIO at 0xA0000..0xAFFFF (CR53 bit 4) */
+    if ((vga.crtc[0x53] & 0x10u) && paddr < 0xB0000u)
+        return s3_mmio_rd (paddr - 0xA0000u, size, val);
+
     if (paddr >= 0xB8000u && !(vga.gc[6] & 0x01u) && !vga.vbe_enabled) {
-        *val = vga.text_ram[paddr - 0xB8000u];
+        uint32 o = paddr - 0xB8000u;
+        uint32 r = 0;
+        for (uint32 i = 0; i < size && o + i < sizeof (vga.text_ram); i++)
+            r |= (uint32)vga.text_ram[o + i] << (i * 8u);
+        *val = r;
         return TRUE;
     }
     if (paddr < 0xB0000u) {
@@ -637,10 +1320,18 @@ static t_bool vga_mem_rd (uint32 paddr, uint32 size, uint32 *val)
         vga.a000_wr_cnt++;
         if (vga_is_linear_banked ()) {
             uint32 a = (vga.svga_bank << 16) + off;
-            *val = (vga.vram && a < X86_VGA_VRAM_SIZE) ? vga.vram[a] : 0xFFu;
+            uint32 r = 0;
+            for (uint32 i = 0; i < size; i++) {
+                uint8 b = (vga.vram && a + i < X86_VGA_VRAM_SIZE) ? vga.vram[a + i] : 0xFFu;
+                r |= (uint32)b << (i * 8u);
+            }
+            *val = r;
             return TRUE;
         }
-        *val = vga_planar_rd8 (off);
+        uint32 r = 0;
+        for (uint32 i = 0; i < size; i++)
+            r |= (uint32)vga_planar_rd8 (off + i) << (i * 8u);
+        *val = r;
         return TRUE;
     }
     *val = 0xFFu;
@@ -650,6 +1341,9 @@ static t_bool vga_mem_rd (uint32 paddr, uint32 size, uint32 *val)
 static t_bool vga_mem_wr (uint32 paddr, uint32 val, uint32 size)
 {
     uint32 lfb = vga.lfb_base ? vga.lfb_base : X86_VGA_LFB_BASE;
+    /* S3 Trio64V+ New MMIO window at LFB + 16 MB (CR53 bit 3) */
+    if ((vga.crtc[0x53] & 0x08u) && paddr >= (lfb + 0x01000000u) && paddr < (lfb + 0x01010000u))
+        return s3_mmio_wr (paddr - (lfb + 0x01000000u), val, size);
     if (paddr >= lfb && paddr < (lfb + X86_VGA_VRAM_SIZE)) {
         uint32 off = paddr - lfb;
         if (!vga.vram) return TRUE;
@@ -670,8 +1364,14 @@ static t_bool vga_mem_wr (uint32 paddr, uint32 val, uint32 size)
     if (paddr < 0xA0000u || paddr >= 0xC0000u)
         return FALSE;
 
+    /* S3 Legacy MMIO at 0xA0000..0xAFFFF (CR53 bit 4) */
+    if ((vga.crtc[0x53] & 0x10u) && paddr < 0xB0000u)
+        return s3_mmio_wr (paddr - 0xA0000u, val, size);
+
     if (paddr >= 0xB8000u && !(vga.gc[6] & 0x01u) && !vga.vbe_enabled) {
-        vga.text_ram[paddr - 0xB8000u] = (uint8)(val & 0xFFu);
+        uint32 o = paddr - 0xB8000u;
+        for (uint32 i = 0; i < size && o + i < sizeof (vga.text_ram); i++)
+            vga.text_ram[o + i] = (uint8)((val >> (i * 8u)) & 0xFFu);
         vga.dirty = TRUE;
         return TRUE;
     }
@@ -680,12 +1380,15 @@ static t_bool vga_mem_wr (uint32 paddr, uint32 val, uint32 size)
         vga.a000_wr_cnt++;
         if (vga_is_linear_banked ()) {
             uint32 a = (vga.svga_bank << 16) + off;
-            if (vga.vram && a < X86_VGA_VRAM_SIZE)
-                vga.vram[a] = (uint8)(val & 0xFFu);
+            for (uint32 i = 0; i < size; i++) {
+                if (vga.vram && a + i < X86_VGA_VRAM_SIZE)
+                    vga.vram[a + i] = (uint8)((val >> (i * 8u)) & 0xFFu);
+            }
             vga.dirty = TRUE;
             return TRUE;
         }
-        vga_planar_wr8 (off, (uint8)(val & 0xFFu));
+        for (uint32 i = 0; i < size; i++)
+            vga_planar_wr8 (off + i, (uint8)((val >> (i * 8u)) & 0xFFu));
         return TRUE;
     }
     return TRUE;
@@ -839,18 +1542,15 @@ static inline uint32 vga_dac_argb (uint8 idx)
 static void vga_detect_geometry (uint32 *out_w, uint32 *out_h, uint32 *out_bpp,
                                  uint32 *out_stride, const char **out_desc)
 {
-    if (vga.vbe_enabled && vga.vbe_w >= 320u && vga.vbe_h >= 200u) {
+    if (vga.vbe_enabled && vga.vbe_bpp == 4u && vga.vbe_w >= 320u && vga.vbe_h >= 200u) {
         *out_w = vga.vbe_w;
         *out_h = vga.vbe_h;
-        *out_bpp = vga.vbe_bpp;
-        if (vga.vbe_bpp == 4u)
-            *out_stride = vga.vbe_virt_w / 8u;
-        else
-            *out_stride = vga.vbe_virt_w * ((vga.vbe_bpp + 7u) / 8u);
-        *out_desc = "VBE SVGA";
+        *out_bpp = 4u;
+        *out_stride = vga.vbe_virt_w / 8u;
+        *out_desc = "VBE SVGA 4bpp";
         return;
     }
-    if ((vga.gc[6] & 0x01u) == 0) {
+    if ((vga.gc[6] & 0x01u) == 0 && !vga.vbe_enabled) {
         *out_w = 640u;
         *out_h = 400u;
         *out_bpp = 0u;      /* Text mode */
@@ -858,8 +1558,8 @@ static void vga_detect_geometry (uint32 *out_w, uint32 *out_h, uint32 *out_bpp,
         *out_desc = "VGA Text 80x25";
         return;
     }
-    /* S3 Trio64V+ extended CRTC mode (when S3.DRV enables enhanced addressing) */
-    if ((vga.crtc[0x31] & 0x08u) || (vga.crtc[0x58] & 0x10u)) {
+    /* S3 Trio64V+ extended CRTC mode (also synced by VBE packed/direct modes) */
+    if ((vga.crtc[0x31] & 0x08u) || (vga.crtc[0x58] & 0x10u) || (vga.s3_advfunc & 0x0001u)) {
         uint32 hd = (uint32)vga.crtc[1] | (((uint32)vga.crtc[0x5D] & 0x02u) << 7);
         uint32 vd = (uint32)vga.crtc[0x12] |
                     (((uint32)vga.crtc[7] & 0x02u) << 7) |
@@ -868,16 +1568,30 @@ static void vga_detect_geometry (uint32 *out_w, uint32 *out_h, uint32 *out_bpp,
         uint32 w = (hd + 1u) * 8u;
         uint32 h = vd + 1u;
         uint8  cm = (vga.crtc[0x67] >> 4) & 0x0Fu;
-        uint32 bpp = (cm >= 0x0Du) ? 32u : (cm >= 0x05u) ? 16u : (cm >= 0x03u) ? 15u : 8u;
-        uint32 off_reg = (uint32)vga.crtc[0x13] | (((uint32)vga.crtc[0x51] & 0x30u) << 4);
+        uint32 bpp = (cm >= 0x0Du) ? 32u :
+                     (cm == 0x05u || cm == 0x04u) ? 16u :
+                     (cm == 0x03u || cm == 0x02u) ? 15u :
+                     ((vga.crtc[0x50] & 0x30u) == 0x30u) ? 32u :
+                     ((vga.crtc[0x50] & 0x30u) == 0x10u) ? 16u : 8u;
+        if (cm == 0x02u || cm == 0x04u)
+            w >>= 1;
+        uint32 stride = s3_pitch_bytes ();
         if (w >= 320u && w <= X86_VGA_MAX_W && h >= 200u && h <= X86_VGA_MAX_H) {
             *out_w = w;
             *out_h = h;
             *out_bpp = bpp;
-            *out_stride = off_reg ? (off_reg * 8u) : (w * ((bpp + 7u) / 8u));
+            *out_stride = stride ? stride : (w * ((bpp + 7u) / 8u));
             *out_desc = "S3 Trio64V+ SVGA";
             return;
         }
+    }
+    if (vga.vbe_enabled && vga.vbe_w >= 320u && vga.vbe_h >= 200u) {
+        *out_w = vga.vbe_w;
+        *out_h = vga.vbe_h;
+        *out_bpp = vga.vbe_bpp;
+        *out_stride = vga.vbe_virt_w * ((vga.vbe_bpp + 7u) / 8u);
+        *out_desc = "VBE SVGA";
+        return;
     }
     /* Mode 13h (Chain-4 320x200 256-color) */
     if (vga.seq[4] & 0x08u) {
@@ -1055,6 +1769,60 @@ static uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
                     uint32 g = src[x * 4u + 1u];
                     uint32 r = src[x * 4u + 2u];
                     dst[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+    }
+    /* S3 Trio64V+ 64x64 Hardware Graphics Cursor overlay (CR45..CR4F) [S3-TRIO64VP] §17.13 */
+    if ((vga.crtc[0x45] & 0x01u) && vga.vram) {
+        uint32 cx = ((uint32)(vga.crtc[0x46] & 0x07u) << 8) | vga.crtc[0x47];
+        uint32 cy = ((uint32)(vga.crtc[0x48] & 0x07u) << 8) | vga.crtc[0x49];
+        uint32 sx0 = vga.crtc[0x4E] & 0x3Fu;
+        uint32 sy0 = vga.crtc[0x4F] & 0x3Fu;
+        uint32 caddr = (((uint32)(vga.crtc[0x4C] & 0x0Fu) << 8) | vga.crtc[0x4D]) * 1024u;
+        uint32 fg_argb = 0xFFFFFFFFu;
+        uint32 bg_argb = 0xFF000000u;
+        if (bpp == 8u) {
+            fg_argb = vga_dac_argb (vga.s3_cur_fg[0]);
+            bg_argb = vga_dac_argb (vga.s3_cur_bg[0]);
+        } else if (bpp == 15u || bpp == 16u) {
+            uint16 fp = (uint16)vga.s3_cur_fg[0] | ((uint16)vga.s3_cur_fg[1] << 8);
+            uint16 bp = (uint16)vga.s3_cur_bg[0] | ((uint16)vga.s3_cur_bg[1] << 8);
+            uint32 fr = ((fp >> 11) & 0x1Fu); fr = (fr << 3) | (fr >> 2);
+            uint32 fg = ((fp >> 5)  & 0x3Fu); fg = (fg << 2) | (fg >> 4);
+            uint32 fb_c = (fp & 0x1Fu);       fb_c = (fb_c << 3) | (fb_c >> 2);
+            uint32 br = ((bp >> 11) & 0x1Fu); br = (br << 3) | (br >> 2);
+            uint32 bg = ((bp >> 5)  & 0x3Fu); bg = (bg << 2) | (bg >> 4);
+            uint32 bb = (bp & 0x1Fu);         bb = (bb << 3) | (bb >> 2);
+            fg_argb = 0xFF000000u | (fr << 16) | (fg << 8) | fb_c;
+            bg_argb = 0xFF000000u | (br << 16) | (bg << 8) | bb;
+        } else {
+            fg_argb = 0xFF000000u | ((uint32)vga.s3_cur_fg[2] << 16) | ((uint32)vga.s3_cur_fg[1] << 8) | vga.s3_cur_fg[0];
+            bg_argb = 0xFF000000u | ((uint32)vga.s3_cur_bg[2] << 16) | ((uint32)vga.s3_cur_bg[1] << 8) | vga.s3_cur_bg[0];
+        }
+        t_bool x11 = (vga.crtc[0x55] & 0x10u) != 0;
+        if (caddr + 1024u <= X86_VGA_VRAM_SIZE) {
+            for (uint32 ry = sy0; ry < 64u; ry++) {
+                uint32 dy = cy + (ry - sy0);
+                if (dy >= h) break;
+                const uint8 *rowp = &vga.vram[caddr + ry * 16u];
+                for (uint32 rx = sx0; rx < 64u; rx++) {
+                    uint32 dx = cx + (rx - sx0);
+                    if (dx >= w) break;
+                    uint32 grp = rx >> 4;
+                    uint32 bit = 15u - (rx & 15u);
+                    uint16 aw = (uint16)((uint16)rowp[grp * 4u + 0u] << 8) | rowp[grp * 4u + 1u];
+                    uint16 xw = (uint16)((uint16)rowp[grp * 4u + 2u] << 8) | rowp[grp * 4u + 3u];
+                    uint32 ab = (aw >> bit) & 1u;
+                    uint32 xb = (xw >> bit) & 1u;
+                    if (!x11) {
+                        if (ab == 0u && xb == 0u)      fb[dy * w + dx] = bg_argb;
+                        else if (ab == 0u && xb == 1u) fb[dy * w + dx] = fg_argb;
+                        else if (ab == 1u && xb == 1u) fb[dy * w + dx] ^= 0x00FFFFFFu;
+                    } else {
+                        if (ab == 1u)
+                            fb[dy * w + dx] = xb ? fg_argb : bg_argb;
+                    }
                 }
             }
         }
@@ -1293,9 +2061,11 @@ t_stat x86_vga_show_mode (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
             if ((fb[i] & 0x00FFFFFFu) != 0)
                 nonblack++;
     }
-    fprintf (st, "VGA Mode: %s | %ux%u | %u bpp | stride=%u | VBE=%s | LFB=%08X | bank=%u | a000_wr=%u | nonblack=%u/%u\n",
+    fprintf (st, "VGA Mode: %s | %ux%u | %u bpp | stride=%u | VBE=%s | LFB=%08X | bank=%u | a000_wr=%u | s3_ge=%u | s3(%02X/%02X/%02X/%02X/%02X/%04X) | nonblack=%u/%u\n",
              mdesc, w, h, bpp, stride, vga.vbe_enabled ? "ON" : "OFF",
-             x86_vga_get_lfb_base (), vga.svga_bank, vga.a000_wr_cnt, nonblack, rw * rh);
+             x86_vga_get_lfb_base (), vga.svga_bank, vga.a000_wr_cnt, vga.s3_ge_ops,
+             vga.crtc[0x31], vga.crtc[0x50], vga.crtc[0x53], vga.crtc[0x58],
+             vga.crtc[0x67], vga.s3_advfunc, nonblack, rw * rh);
     return SCPE_OK;
 }
 

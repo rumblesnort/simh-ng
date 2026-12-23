@@ -40,9 +40,9 @@ All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_ji
    - IBM Corporation (Part Nos. `68X2341`, `S68X-2270`)
    - Used for: VGA CRTC/Sequencer/Graphics Controller/Attribute Controller/DAC registers (`0x3C0`–`0x3DF`), 4-plane Read/Write modes 0–3, 80×25 text mode (`0xB8000`), Mode 12h/13h/6Ah, i8042 PS/2 keyboard/auxiliary controller (`0x60`/`0x64`, IRQ 1 / IRQ 12), and `INT 15h AH=C2h` PS/2 pointing-device BIOS interface (`x86/BIOS/isr/int15_at.asm`).
 
-10. **`[S3-TRIO64V]` — _S3 Trio64V+ Integrated Graphics/Video Accelerator Databook_**
+10. **`[S3-TRIO64VP]` — _S3 Trio64V+ Integrated Graphics/Video Accelerator Databook_**
     - S3 Incorporated (Document `DB014-B`, 1995)
-    - Used for: PCI Vendor/Device ID (`5333:8811`), BAR0 linear framebuffer (`0xE0000000`), S3 identification and extended CRTC registers (`CR2D`–`CR30`, `CR31`, `CR35`, `CR36`, `CR51`, `CR58`, `CR5D`, `CR5E`, `CR67`, `CR6A`).
+    - Used for: PCI Vendor/Device ID (`5333:8811`, Rev `0x40`), 64 MB BAR0 layout (LFB at `BAR0 + 0`, New MMIO at `BAR0 + 16 MB`), extended Sequencer registers (`SR08`–`SR1F`), CRTC identification & register locks (`CR2D`–`CR30`, `CR31`, `CR35`, `CR36`, `CR38`, `CR39`, `CR45`–`CR4F` 64×64 hardware cursor, `CR50`, `CR51`, `CR53`, `CR58`, `CR59`/`CR5A`, `CR5D`, `CR5E`, `CR67`, `CR6A`), and the 8514/A Enhanced 2D Graphics Engine (I/O `0x42E8`–`0xE2EA`, Legacy MMIO `0xA0000`–`0xAFFFF`, New MMIO packed registers `0x8100`–`0x814A`, 16 ROP mixes, scissor clipping, Line/RectFill/BitBlt/PatBlt/CPU-to-Screen `PIX_TRANS`).
 
 11. **`[VBE20]` — _VESA BIOS Extension (VBE) Core Functions Standard, Version 2.0_**
     - Video Electronics Standards Association (VESA), November 1994
