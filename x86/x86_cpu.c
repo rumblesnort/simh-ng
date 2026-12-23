@@ -3615,8 +3615,12 @@ t_stat sim_instr (void)
             break;
 
         if (x86_reset_pending) {
-            /* [IBM-PS2] Guest-initiated warm CPU reset (i8042 0x64<-0xFE or port 0x92 bit 0) */
+            /* [IBM-PS2] Guest-initiated warm CPU reset (i8042 0x64<-0xFE or port 0x92 bit 0).
+             * Clear extended memory (>= 1 MB) like BIOS POST memory scrub so Windows 95
+             * HIMEM.SYS does not see a stale VDISK signature at 0x100013 after Restart. */
             x86_reset_pending = FALSE;
+            if (x86_sys.mem && x86_sys.mem_size > 0x100000u)
+                memset (x86_sys.mem + 0x100000u, 0, x86_sys.mem_size - 0x100000u);
             x86_cpu_reset (&cpu_dev);
             continue;
         }
