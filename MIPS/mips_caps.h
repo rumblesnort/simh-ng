@@ -103,4 +103,13 @@
 #define MIPS_HAS_ARM64_JIT 0
 #endif
 
+/* Dual RW/RX memfd W^X alias mapping on Linux ARM64 (eliminates per-block mprotect) */
+#ifndef MIPS_JIT_USE_MEMFD
+#if MIPS_HAS_ARM64_JIT && MIPS_JIT_OS_LINUX
+#define MIPS_JIT_USE_MEMFD 1
+#else
+#define MIPS_JIT_USE_MEMFD 0
+#endif
+#endif
+
 #endif /* MIPS_CAPS_H */

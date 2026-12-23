@@ -41,6 +41,11 @@
 #if MIPS_JIT_OS_APPLE && defined(__aarch64__)
 #include <pthread.h>
 #include <libkern/OSCacheControl.h>
+#elif MIPS_JIT_USE_MEMFD
+#include <sys/syscall.h>
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001u
+#endif
 #endif
 
 #if MIPS_UTLB_SIZE == 256u
@@ -120,6 +125,11 @@ typedef struct {
 typedef char mips_jit_slot_sz_check[(sizeof(MIPS_JIT_SLOT) == 48) ? 1 : -1];
 
 static uint8 *jit_arena = NULL;
+static uint8 *jit_arena_rw = NULL;
+#if MIPS_JIT_USE_MEMFD
+static int jit_memfd = -1;
+static t_bool jit_using_memfd = FALSE;
+#endif
 static uint32 jit_tramp_size = 0;
 static uint32 jit_arena_used = 0;
 static uint32 jit_gen = 1u;
@@ -135,31 +145,44 @@ static t_uint64 jit_stat_arena_resets = 0;
 
 /* --- Host OS W^X & I-Cache Isolation --- */
 
-static void jit_write_begin(void *start, size_t len)
+static void jit_write_begin(void *rx_start, size_t len)
 {
 #if MIPS_JIT_OS_APPLE && defined(__aarch64__)
-    (void)start;
+    (void)rx_start;
     (void)len;
     pthread_jit_write_protect_np(0);
 #elif MIPS_JIT_OS_LINUX && defined(__aarch64__)
+#if MIPS_JIT_USE_MEMFD
+    if (jit_using_memfd) {
+        (void)rx_start;
+        (void)len;
+        return; /* Write directly via jit_arena_rw alias; zero mprotect() syscalls */
+    }
+#endif
     uintptr_t ps = (uintptr_t)sysconf(_SC_PAGESIZE);
-    uintptr_t a0 = (uintptr_t)start & ~(ps - 1u);
-    uintptr_t a1 = ((uintptr_t)start + len + ps - 1u) & ~(ps - 1u);
+    uintptr_t a0 = (uintptr_t)rx_start & ~(ps - 1u);
+    uintptr_t a1 = ((uintptr_t)rx_start + len + ps - 1u) & ~(ps - 1u);
     mprotect((void *)a0, (size_t)(a1 - a0), PROT_READ | PROT_WRITE);
 #endif
 }
 
-static void jit_write_end(void *start, size_t len)
+static void jit_write_end(void *rx_start, size_t len)
 {
 #if MIPS_JIT_OS_APPLE && defined(__aarch64__)
     pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(start, len);
+    sys_icache_invalidate(rx_start, len);
 #elif MIPS_JIT_OS_LINUX && defined(__aarch64__)
+#if MIPS_JIT_USE_MEMFD
+    if (jit_using_memfd) {
+        __builtin___clear_cache((char *)rx_start, (char *)rx_start + len);
+        return;
+    }
+#endif
     uintptr_t ps = (uintptr_t)sysconf(_SC_PAGESIZE);
-    uintptr_t a0 = (uintptr_t)start & ~(ps - 1u);
-    uintptr_t a1 = ((uintptr_t)start + len + ps - 1u) & ~(ps - 1u);
+    uintptr_t a0 = (uintptr_t)rx_start & ~(ps - 1u);
+    uintptr_t a1 = ((uintptr_t)rx_start + len + ps - 1u) & ~(ps - 1u);
     mprotect((void *)a0, (size_t)(a1 - a0), PROT_READ | PROT_EXEC);
-    __builtin___clear_cache((char *)start, (char *)start + len);
+    __builtin___clear_cache((char *)rx_start, (char *)rx_start + len);
 #endif
 }
 
@@ -172,13 +195,44 @@ void mips_jit_init(void)
         jit_arena = (uint8 *)mmap(NULL, MIPS_JIT_CODE_SIZE,
                                   PROT_READ | PROT_WRITE | PROT_EXEC,
                                   MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+        jit_arena_rw = jit_arena;
 #elif MIPS_JIT_OS_LINUX && defined(__aarch64__)
-        jit_arena = (uint8 *)mmap(NULL, MIPS_JIT_CODE_SIZE,
-                                  PROT_READ | PROT_WRITE,
-                                  MAP_PRIVATE | MAP_ANON, -1, 0);
+#if MIPS_JIT_USE_MEMFD && defined(__NR_memfd_create)
+        {
+            int fd = (int)syscall(__NR_memfd_create, "mips_jit", MFD_CLOEXEC);
+            if (fd >= 0 && ftruncate(fd, (off_t)MIPS_JIT_CODE_SIZE) == 0) {
+                uint8 *rw = (uint8 *)mmap(NULL, MIPS_JIT_CODE_SIZE,
+                                          PROT_READ | PROT_WRITE,
+                                          MAP_SHARED, fd, 0);
+                uint8 *rx = (uint8 *)mmap(NULL, MIPS_JIT_CODE_SIZE,
+                                          PROT_READ | PROT_EXEC,
+                                          MAP_SHARED, fd, 0);
+                if (rw != MAP_FAILED && rx != MAP_FAILED) {
+                    jit_memfd = fd;
+                    jit_arena_rw = rw;
+                    jit_arena = rx;
+                    jit_using_memfd = TRUE;
+                } else {
+                    if (rw != MAP_FAILED) munmap(rw, MIPS_JIT_CODE_SIZE);
+                    if (rx != MAP_FAILED) munmap(rx, MIPS_JIT_CODE_SIZE);
+                    close(fd);
+                }
+            } else if (fd >= 0) {
+                close(fd);
+            }
+        }
 #endif
-        if (jit_arena == MAP_FAILED)
+        if (jit_arena == NULL) {
+            jit_arena = (uint8 *)mmap(NULL, MIPS_JIT_CODE_SIZE,
+                                      PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANON, -1, 0);
+            jit_arena_rw = jit_arena;
+        }
+#endif
+        if (jit_arena == MAP_FAILED) {
             jit_arena = NULL;
+            jit_arena_rw = NULL;
+        }
     }
     jit_tramp_size = 0;
     if (jit_arena != NULL)
@@ -277,6 +331,7 @@ void mips_jit_stats(t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
 
 typedef struct {
     uint32 *buf;
+    uint32 *rx_buf;
     uint32 len;
     uint32 cap;
     int8 gpr_map[32];      /* guest reg -> A64 reg (20..27), or -1 */
@@ -505,9 +560,10 @@ static void emit_chain_trampoline(void)
     JIT_CTX j;
     uint32 p_budget, p_nopp;
     memset(&j, 0, sizeof(j));
-    j.buf = (uint32 *)jit_arena;
+    j.buf = (uint32 *)jit_arena_rw;
+    j.rx_buf = (uint32 *)jit_arena;
     j.cap = 128u;
-    jit_write_begin(j.buf, 512u);
+    jit_write_begin(j.rx_buf, 512u);
 
     /*
      * Shared direct-chain & slice-exit trampoline at offset 0 of jit_arena
@@ -570,7 +626,7 @@ static void emit_chain_trampoline(void)
     emit_epilogue_restore_ret(&j);
 
     jit_tramp_size = (j.len * 4u + 15u) & ~15u;
-    jit_write_end(j.buf, jit_tramp_size);
+    jit_write_end(j.rx_buf, jit_tramp_size);
 }
 
 static void emit_chain_to_target(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
@@ -606,7 +662,7 @@ static void emit_chain_to_target(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx
     emit32(j, 0x52800000u | (((uint32)block_ctx & 0xFFFFu) << 5) | A64_X12); /* movz w12, #block_ctx */
     {
         /* Branch to shared trampoline at offset 0 of jit_arena (always within ±32 MB) */
-        int32 diff = (int32)((uint32 *)jit_arena - (j->buf + j->len));
+        int32 diff = (int32)((uint32 *)jit_arena - (j->rx_buf + j->len));
         emit32(j, 0x14000000u | ((uint32)diff & 0x3FFFFFFu));
     }
 }
@@ -639,7 +695,9 @@ static t_bool is_simple_alu(uint32 inst)
         case 0x00u: case 0x02u: case 0x03u:
         case 0x04u: case 0x06u: case 0x07u:
         case 0x0Fu:
+        case 0x10u: case 0x12u: /* MFHI, MFLO */
         case 0x14u: case 0x16u: case 0x17u:
+        case 0x18u: case 0x19u: /* MULT, MULTU */
         case 0x21u: case 0x23u:
         case 0x24u: case 0x25u: case 0x26u: case 0x27u:
         case 0x2Au: case 0x2Bu:
@@ -670,9 +728,9 @@ static t_bool is_supported_insn(uint32 inst, t_bool *is_mem)
         return (fn == 0x20u || fn == 0x22u); /* ADD, SUB */
     case 0x08u: /* ADDI */
         return TRUE;
-    case 0x20u: case 0x21u: case 0x23u: case 0x24u:
-    case 0x25u: case 0x27u: case 0x37u: /* LB, LH, LW, LBU, LHU, LWU, LD */
-    case 0x28u: case 0x29u: case 0x2Bu: case 0x3Fu: /* SB, SH, SW, SD */
+    case 0x20u: case 0x21u: case 0x22u: case 0x23u: case 0x24u:
+    case 0x25u: case 0x26u: case 0x27u: case 0x37u: /* LB, LH, LWL, LW, LBU, LHU, LWR, LWU, LD */
+    case 0x28u: case 0x29u: case 0x2Au: case 0x2Bu: case 0x2Eu: case 0x3Fu: /* SB, SH, SWL, SW, SWR, SD */
         *is_mem = TRUE;
         return TRUE;
     default:
@@ -947,6 +1005,259 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
     }
 }
 
+static void emit_unaligned_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
+                                  uint32 inst, t_uint64 pc, uint32 executed,
+                                  t_bool is_store, t_bool is_left, t_bool is_kseg_kern)
+{
+    uint32 rs = MIPS_RS(inst);
+    uint32 rt = MIPS_RT(inst);
+    t_int64 simm = (t_int64)MIPS_SIMM(inst);
+    uint32 base_reg = guest_read(j, rs, A64_X9);
+    uint32 x_va_orig = A64_X10;
+    uint32 x_va = A64_X10;
+    uint32 x_hp = A64_X11;
+    uint32 x_pa = A64_X12;
+    (void)block_ctx;
+
+    if (rs == 0u) {
+        emit_mov_imm64(j, x_va_orig, (t_uint64)simm);
+    } else if (simm >= 0 && simm <= 0xFFFu) {
+        emit32(j, 0x91000000u | ((uint32)simm << 10) | (base_reg << 5) | x_va_orig);
+    } else {
+        emit_mov_imm64(j, A64_X14, (t_uint64)simm);
+        emit32(j, 0x8B000000u | (A64_X14 << 16) | (base_reg << 5) | x_va_orig);
+    }
+
+    /* Save lane byte offset into x9 (Wait: x9 is free throughout translation) */
+    emit32(j, 0x92400400u | (x_va_orig << 5) | A64_X9); /* and x9, x10, #3 */
+#if defined(MIPS_BIG_ENDIAN)
+    emit32(j, 0x52000400u | (A64_X9 << 5) | A64_X9); /* eor w9, w9, #3 */
+#endif
+    /* Align va down to 4-byte boundary for word translation */
+    emit32(j, 0x927EF400u | (x_va_orig << 5) | x_va); /* and x10, x10, #~3 */
+
+    if (is_kseg_kern) {
+        uint32 patch_miss1, patch_miss2;
+        if (c->is_r3000) {
+            emit_mov_imm64(j, A64_X14, 0x80000000ULL);
+            emit32(j, 0x6B000000u | (A64_X14 << 16) | (x_va << 5) | A64_XZR);
+            patch_miss1 = j->len;
+            emit32(j, 0x54000000u | A64_COND_CC);
+            emit_mov_imm64(j, A64_X14, 0xC0000000ULL);
+            emit32(j, 0x6B000000u | (A64_X14 << 16) | (x_va << 5) | A64_XZR);
+            patch_miss2 = j->len;
+            emit32(j, 0x54000000u | A64_COND_CS);
+        } else {
+            emit_mov_imm64(j, A64_X14, 0xFFFFFFFF80000000ULL);
+            emit32(j, 0xEB000000u | (A64_X14 << 16) | (x_va << 5) | A64_XZR);
+            patch_miss1 = j->len;
+            emit32(j, 0x54000000u | A64_COND_CC);
+            emit_mov_imm64(j, A64_X14, 0xFFFFFFFFC0000000ULL);
+            emit32(j, 0xEB000000u | (A64_X14 << 16) | (x_va << 5) | A64_XZR);
+            patch_miss2 = j->len;
+            emit32(j, 0x54000000u | A64_COND_CS);
+        }
+        emit_mov_imm64(j, A64_X14, 0x1FFFFFFFULL);
+        emit32(j, 0x8A000000u | (A64_X14 << 16) | (x_va << 5) | x_pa);
+        emit_ldr64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ram_phys_base));
+        emit32(j, 0xEB000000u | (A64_X14 << 16) | (x_pa << 5) | A64_X13);
+        emit_bail_bcond(j, A64_COND_CC, pc, executed);
+        emit_ldr64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ram_size_bytes));
+        emit_add_imm(j, A64_X15, A64_X13, 4u);
+        emit32(j, 0xEB000000u | (A64_X14 << 16) | (A64_X15 << 5) | A64_XZR);
+        emit_bail_bcond(j, A64_COND_HI, pc, executed);
+        emit32(j, 0x8B000000u | (A64_X13 << 16) | (A64_X28 << 5) | x_hp);
+        {
+            uint32 patch_done = j->len;
+            emit32(j, 0x14000000u);
+            j->buf[patch_miss1] |= ((j->len - patch_miss1) & 0x7FFFFu) << 5;
+            j->buf[patch_miss2] |= ((j->len - patch_miss2) & 0x7FFFFu) << 5;
+            {
+                uint32 tbl_off = is_store ? (uint32)offsetof(MIPS_CPU, utlb_write)
+                                          : (uint32)offsetof(MIPS_CPU, utlb_read);
+                emit_add_imm(j, A64_X15, A64_X19, tbl_off);
+                emit32(j, 0xD34C0000u | (MIPS_UTLB_UBFM_IMMS << 10) | (x_va << 5) | A64_X14);
+                emit32(j, 0xD37BE800u | (A64_X14 << 5) | A64_X14);
+                emit32(j, 0x8B000000u | (A64_X14 << 16) | (A64_X15 << 5) | A64_X15);
+                emit_ldr32_off(j, A64_X13, A64_X15, (uint32)offsetof(MIPS_UTLB_ENTRY, gen));
+                emit_ldr32_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, utlb_dgen));
+                emit32(j, 0x6B000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
+                emit_bail_bcond(j, A64_COND_NE, pc, executed);
+                emit32(j, 0x79400000u | (((uint32)offsetof(MIPS_UTLB_ENTRY, asid_ctx) >> 1) << 10) | (A64_X15 << 5) | A64_X13);
+                emit32(j, 0x79400000u | (((uint32)offsetof(MIPS_CPU, cur_ctx) >> 1) << 10) | (A64_X19 << 5) | A64_X14);
+                emit32(j, 0x6B000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
+                emit_bail_bcond(j, A64_COND_NE, pc, executed);
+                emit_mov_imm64(j, A64_X14, c->is_r3000 ? 0xFFFFF000ULL : ~0xFFFULL);
+                if (c->is_r3000)
+                    emit32(j, 0x0A000000u | (A64_X14 << 16) | (x_va << 5) | A64_X13);
+                else
+                    emit32(j, 0x8A000000u | (A64_X14 << 16) | (x_va << 5) | A64_X13);
+                emit_ldr64_off(j, A64_X14, A64_X15, (uint32)offsetof(MIPS_UTLB_ENTRY, vpn_tag));
+                emit32(j, 0xEB000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
+                emit_bail_bcond(j, A64_COND_NE, pc, executed);
+                emit_ldr64_off(j, A64_X13, A64_X15, (uint32)offsetof(MIPS_UTLB_ENTRY, host_page));
+                emit32(j, 0xF100001Fu | (A64_X13 << 5));
+                emit_bail_bcond(j, A64_COND_EQ, pc, executed);
+                emit32(j, 0x92402C00u | (x_va << 5) | A64_X14);
+                emit32(j, 0x8B000000u | (A64_X14 << 16) | (A64_X13 << 5) | x_hp);
+                emit_ldr64_off(j, A64_X13, A64_X15, (uint32)offsetof(MIPS_UTLB_ENTRY, phys_page));
+                emit32(j, 0x8B000000u | (A64_X14 << 16) | (A64_X13 << 5) | x_pa);
+            }
+            j->buf[patch_done] |= ((j->len - patch_done) & 0x3FFFFFFu);
+        }
+    } else {
+        uint32 tbl_off = is_store ? (uint32)offsetof(MIPS_CPU, utlb_write)
+                                  : (uint32)offsetof(MIPS_CPU, utlb_read);
+        emit_add_imm(j, A64_X15, A64_X19, tbl_off);
+        emit32(j, 0xD34C0000u | (MIPS_UTLB_UBFM_IMMS << 10) | (x_va << 5) | A64_X14);
+        emit32(j, 0xD37BE800u | (A64_X14 << 5) | A64_X14);
+        emit32(j, 0x8B000000u | (A64_X14 << 16) | (A64_X15 << 5) | A64_X15);
+        emit_ldr32_off(j, A64_X13, A64_X15, (uint32)offsetof(MIPS_UTLB_ENTRY, gen));
+        emit_ldr32_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, utlb_dgen));
+        emit32(j, 0x6B000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
+        emit_bail_bcond(j, A64_COND_NE, pc, executed);
+        emit32(j, 0x79400000u | (((uint32)offsetof(MIPS_UTLB_ENTRY, asid_ctx) >> 1) << 10) | (A64_X15 << 5) | A64_X13);
+        emit32(j, 0x79400000u | (((uint32)offsetof(MIPS_CPU, cur_ctx) >> 1) << 10) | (A64_X19 << 5) | A64_X14);
+        emit32(j, 0x6B000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
+        emit_bail_bcond(j, A64_COND_NE, pc, executed);
+        emit_mov_imm64(j, A64_X14, c->is_r3000 ? 0xFFFFF000ULL : ~0xFFFULL);
+        if (c->is_r3000)
+            emit32(j, 0x0A000000u | (A64_X14 << 16) | (x_va << 5) | A64_X13);
+        else
+            emit32(j, 0x8A000000u | (A64_X14 << 16) | (x_va << 5) | A64_X13);
+        emit_ldr64_off(j, A64_X14, A64_X15, (uint32)offsetof(MIPS_UTLB_ENTRY, vpn_tag));
+        emit32(j, 0xEB000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
+        emit_bail_bcond(j, A64_COND_NE, pc, executed);
+        emit_ldr64_off(j, A64_X13, A64_X15, (uint32)offsetof(MIPS_UTLB_ENTRY, host_page));
+        emit32(j, 0xF100001Fu | (A64_X13 << 5));
+        emit_bail_bcond(j, A64_COND_EQ, pc, executed);
+        emit32(j, 0x92402C00u | (x_va << 5) | A64_X14);
+        emit32(j, 0x8B000000u | (A64_X14 << 16) | (A64_X13 << 5) | x_hp);
+        emit_ldr64_off(j, A64_X13, A64_X15, (uint32)offsetof(MIPS_UTLB_ENTRY, phys_page));
+        emit32(j, 0x8B000000u | (A64_X14 << 16) | (A64_X13 << 5) | x_pa);
+    }
+
+    /* w13 = sh = lane * 8 in {0, 8, 16, 24} */
+    emit32(j, 0x531D7000u | (A64_X9 << 5) | A64_X13); /* lsl w13, w9, #3 */
+    /* w10 = *(uint32*)hp (byte-swapped on BE) */
+    emit32(j, 0xB9400000u | (x_hp << 5) | A64_X10);
+#if defined(MIPS_BIG_ENDIAN)
+    emit32(j, 0x5AC00800u | (A64_X10 << 5) | A64_X10);
+#endif
+
+    if (!is_store) {
+        if (rt == 0u)
+            return;
+        uint32 cur = guest_read(j, rt, A64_X14);
+        uint32 dst = guest_write_reg(j, rt, A64_X9);
+        if (is_left) {
+            /* LWL: inv = 24 - sh; res = (mem << inv) | (cur & ((1 << inv) - 1)) */
+            emit32(j, 0x52800300u | A64_X15); /* movz w15, #24 */
+            emit32(j, 0x4B000000u | (A64_X13 << 16) | (A64_X15 << 5) | A64_X15); /* sub w15, w15, w13 */
+            emit32(j, 0x1AC02000u | (A64_X15 << 16) | (A64_X10 << 5) | A64_X10); /* lsl w10, w10, w15 */
+            emit32(j, 0x52800020u | A64_X13); /* movz w13, #1 */
+            emit32(j, 0x1AC02000u | (A64_X15 << 16) | (A64_X13 << 5) | A64_X13); /* lsl w13, w13, w15 */
+            emit32(j, 0x51000400u | (A64_X13 << 5) | A64_X13); /* sub w13, w13, #1 */
+            emit32(j, 0x0A000000u | (A64_X13 << 16) | (cur << 5) | A64_X14); /* and w14, w_cur, w13 */
+            emit32(j, 0x2A000000u | (A64_X14 << 16) | (A64_X10 << 5) | dst); /* orr w_dst, w10, w14 */
+        } else {
+            /* LWR: res = (sh == 0) ? mem : ((mem >> sh) | (cur & (~0u << (32 - sh)))) */
+            uint32 skip_merge;
+            emit32(j, 0x1AC02400u | (A64_X13 << 16) | (A64_X10 << 5) | A64_X10); /* lsr w10, w10, w13 */
+            skip_merge = j->len;
+            emit32(j, 0x34000000u | A64_X13); /* cbz w13, skip_merge */
+            emit32(j, 0x52800400u | A64_X15); /* movz w15, #32 */
+            emit32(j, 0x4B000000u | (A64_X13 << 16) | (A64_X15 << 5) | A64_X15); /* sub w15, w15, w13 */
+            emit32(j, 0x12800000u | A64_X13); /* movn w13, #0 => 0xFFFFFFFF */
+            emit32(j, 0x1AC02000u | (A64_X15 << 16) | (A64_X13 << 5) | A64_X13); /* lsl w13, w13, w15 */
+            emit32(j, 0x0A000000u | (A64_X13 << 16) | (cur << 5) | A64_X14); /* and w14, w_cur, w13 */
+            emit32(j, 0x2A000000u | (A64_X14 << 16) | (A64_X10 << 5) | A64_X10); /* orr w10, w10, w14 */
+            j->buf[skip_merge] |= ((j->len - skip_merge) & 0x7FFFFu) << 5;
+            emit32(j, 0x2A0003E0u | (A64_X10 << 16) | dst);
+        }
+        emit_sxtw(j, dst, dst);
+        guest_commit(j, rt, dst);
+    } else {
+        /* Inline ll_bit clear if store word matches ll_addr */
+        emit_ldr32_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ll_bit));
+        {
+            uint32 skip_ll = j->len, skip_ll2;
+            emit32(j, 0x34000000u | A64_X14);
+            emit_ldr64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ll_addr));
+            emit32(j, 0xCA000000u | (x_pa << 16) | (A64_X14 << 5) | A64_X14);
+            emit32(j, 0xD342FC00u | (A64_X14 << 5) | A64_X14);
+            skip_ll2 = j->len;
+            emit32(j, 0xB5000000u | A64_X14);
+            emit_str32_off(j, A64_XZR, A64_X19, (uint32)offsetof(MIPS_CPU, ll_bit));
+            j->buf[skip_ll]  |= ((j->len - skip_ll)  & 0x7FFFFu) << 5;
+            j->buf[skip_ll2] |= ((j->len - skip_ll2) & 0x7FFFFu) << 5;
+        }
+        /* Keep SMC check on unmapped KSEG0/KSEG1 kernel stores */
+        if (is_kseg_kern) {
+            emit_ldr64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ram_phys_base));
+            emit32(j, 0xEB000000u | (A64_X14 << 16) | (x_pa << 5) | A64_X15);
+            {
+                uint32 skip_bmp = j->len;
+                emit32(j, 0x54000000u | A64_COND_CC);
+                emit32(j, 0xD34CFC00u | (A64_X15 << 5) | A64_X15);
+                emit_mov_imm64(j, A64_X14, (t_uint64)JIT_BITMAP_PAGES);
+                emit32(j, 0xEB000000u | (A64_X14 << 16) | (A64_X15 << 5) | A64_XZR);
+                emit_bail_bcond(j, A64_COND_CS, pc, executed);
+                emit_mov_imm64(j, A64_X14, (t_uint64)(uintptr_t)jit_code_bitmap);
+                emit32(j, 0xD346FC00u | (A64_X15 << 5) | A64_X9);
+                emit32(j, 0xF8607800u | (A64_X9 << 16) | (A64_X14 << 5) | A64_X14);
+                emit32(j, 0x9AC02400u | (A64_X15 << 16) | (A64_X14 << 5) | A64_X14);
+                emit32(j, 0xF240001Fu | (A64_X14 << 5));
+                emit_bail_bcond(j, A64_COND_NE, pc, executed);
+                j->buf[skip_bmp] |= ((j->len - skip_bmp) & 0x7FFFFu) << 5;
+            }
+        }
+        /* Invalidate c->ifetch_page if ppage_base == (x_pa & ~0xFFF) */
+        emit_mov_imm64(j, A64_X14, ~0xFFFULL);
+        emit32(j, 0x8A000000u | (A64_X14 << 16) | (x_pa << 5) | A64_X15);
+        emit_ldr64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ifetch_page.ppage_base));
+        emit32(j, 0xEB000000u | (A64_X14 << 16) | (A64_X15 << 5) | A64_XZR);
+        {
+            uint32 skip = j->len;
+            emit32(j, 0x54000000u | A64_COND_NE);
+            emit_str32_off(j, A64_XZR, A64_X19, (uint32)offsetof(MIPS_CPU, ifetch_page.valid));
+            j->buf[skip] |= ((j->len - skip) & 0x7FFFFu) << 5;
+        }
+        {
+            uint32 src = guest_read(j, rt, A64_X9);
+            if (is_left) {
+                /* SWL: mask = (sh == 24) ? ~0 : ((1 << (sh + 8)) - 1); res = (old & ~mask) | (src >> (24 - sh)) */
+                uint32 p_have_mask;
+                emit32(j, 0x12800000u | A64_X15); /* movn w15, #0 => ~0u */
+                emit32(j, 0x7100601Fu | (A64_X13 << 5)); /* cmp w13, #24 */
+                p_have_mask = j->len;
+                emit32(j, 0x54000000u | A64_COND_EQ);
+                emit32(j, 0x11002000u | (A64_X13 << 5) | A64_X14); /* add w14, w13, #8 */
+                emit32(j, 0x52800020u | A64_X15); /* movz w15, #1 */
+                emit32(j, 0x1AC02000u | (A64_X14 << 16) | (A64_X15 << 5) | A64_X15); /* lsl w15, w15, w14 */
+                emit32(j, 0x51000400u | (A64_X15 << 5) | A64_X15); /* sub w15, w15, #1 */
+                j->buf[p_have_mask] |= ((j->len - p_have_mask) & 0x7FFFFu) << 5;
+                emit32(j, 0x0A200000u | (A64_X15 << 16) | (A64_X10 << 5) | A64_X10); /* bic w10, w10, w15 */
+                emit32(j, 0x52800300u | A64_X14); /* movz w14, #24 */
+                emit32(j, 0x4B000000u | (A64_X13 << 16) | (A64_X14 << 5) | A64_X14); /* sub w14, w14, w13 */
+                emit32(j, 0x1AC02400u | (A64_X14 << 16) | (src << 5) | A64_X14); /* lsr w14, w_src, w14 */
+                emit32(j, 0x2A000000u | (A64_X14 << 16) | (A64_X10 << 5) | A64_X10); /* orr w10, w10, w14 */
+            } else {
+                /* SWR: mask = ~0u << sh; res = (old & ~mask) | (src << sh) */
+                emit32(j, 0x12800000u | A64_X15); /* movn w15, #0 */
+                emit32(j, 0x1AC02000u | (A64_X13 << 16) | (A64_X15 << 5) | A64_X15); /* lsl w15, w15, w13 */
+                emit32(j, 0x0A200000u | (A64_X15 << 16) | (A64_X10 << 5) | A64_X10); /* bic w10, w10, w15 */
+                emit32(j, 0x1AC02000u | (A64_X13 << 16) | (src << 5) | A64_X14); /* lsl w14, w_src, w13 */
+                emit32(j, 0x2A000000u | (A64_X14 << 16) | (A64_X10 << 5) | A64_X10); /* orr w10, w10, w14 */
+            }
+#if defined(MIPS_BIG_ENDIAN)
+            emit32(j, 0x5AC00800u | (A64_X10 << 5) | A64_X10);
+#endif
+            emit32(j, 0xB9000000u | (x_hp << 5) | A64_X10);
+        }
+    }
+}
+
 static void emit_alu_insn(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
                           uint32 inst, t_uint64 pc, uint32 executed)
 {
@@ -1017,6 +1328,18 @@ static void emit_alu_insn(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
             break;
         case 0x0Fu: /* SYNC */
             break;
+        case 0x10u: /* MFHI */
+            if (rd == 0u) break;
+            d = guest_write_reg(j, rd, A64_X9);
+            emit_ldr64_off(j, d, A64_X19, (uint32)offsetof(MIPS_CPU, hi));
+            guest_commit(j, rd, d);
+            break;
+        case 0x12u: /* MFLO */
+            if (rd == 0u) break;
+            d = guest_write_reg(j, rd, A64_X9);
+            emit_ldr64_off(j, d, A64_X19, (uint32)offsetof(MIPS_CPU, lo));
+            guest_commit(j, rd, d);
+            break;
         case 0x14u: /* DSLLV */
             if (rd == 0u) break;
             s1 = guest_read(j, rs, A64_X9);
@@ -1040,6 +1363,24 @@ static void emit_alu_insn(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
             d = guest_write_reg(j, rd, A64_X9);
             emit32(j, 0x9AC02800u | (s1 << 16) | (s2 << 5) | d);
             guest_commit(j, rd, d);
+            break;
+        case 0x18u: /* MULT */
+            s1 = guest_read(j, rs, A64_X9);
+            s2 = guest_read(j, rt, A64_X10);
+            emit32(j, 0x9B207C00u | (s2 << 16) | (s1 << 5) | A64_X11); /* smull x11, w_s1, w_s2 */
+            emit_sxtw(j, A64_X12, A64_X11);
+            emit_str64_off(j, A64_X12, A64_X19, (uint32)offsetof(MIPS_CPU, lo));
+            emit32(j, 0x9360FC00u | (A64_X11 << 5) | A64_X13); /* asr x13, x11, #32 */
+            emit_str64_off(j, A64_X13, A64_X19, (uint32)offsetof(MIPS_CPU, hi));
+            break;
+        case 0x19u: /* MULTU */
+            s1 = guest_read(j, rs, A64_X9);
+            s2 = guest_read(j, rt, A64_X10);
+            emit32(j, 0x9BA07C00u | (s2 << 16) | (s1 << 5) | A64_X11); /* umull x11, w_s1, w_s2 */
+            emit_sxtw(j, A64_X12, A64_X11);
+            emit_str64_off(j, A64_X12, A64_X19, (uint32)offsetof(MIPS_CPU, lo));
+            emit32(j, 0x9360FC00u | (A64_X11 << 5) | A64_X13); /* asr x13, x11, #32 */
+            emit_str64_off(j, A64_X13, A64_X19, (uint32)offsetof(MIPS_CPU, hi));
             break;
         case 0x20u: /* ADD */
             s1 = guest_read(j, rs, A64_X9);
@@ -1268,14 +1609,18 @@ static void emit_alu_insn(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
     }
     case 0x20u: emit_mem_op(j, c, block_ctx, inst, pc, executed, FALSE, 1u, TRUE,  c->is_r3000 ? ((c->cp0[CP0_STATUS] & ST_R3K_KUC) == 0) : ((c->cp0[CP0_STATUS] & (ST_EXL | ST_ERL)) || ((c->cp0[CP0_STATUS] >> ST_KSU_SHIFT) & 3u) == 0u)); break;
     case 0x21u: emit_mem_op(j, c, block_ctx, inst, pc, executed, FALSE, 2u, TRUE,  c->is_r3000 ? ((c->cp0[CP0_STATUS] & ST_R3K_KUC) == 0) : ((c->cp0[CP0_STATUS] & (ST_EXL | ST_ERL)) || ((c->cp0[CP0_STATUS] >> ST_KSU_SHIFT) & 3u) == 0u)); break;
+    case 0x22u: emit_unaligned_mem_op(j, c, block_ctx, inst, pc, executed, FALSE, TRUE,  c->is_r3000 ? ((c->cp0[CP0_STATUS] & ST_R3K_KUC) == 0) : ((c->cp0[CP0_STATUS] & (ST_EXL | ST_ERL)) || ((c->cp0[CP0_STATUS] >> ST_KSU_SHIFT) & 3u) == 0u)); break;
     case 0x23u: emit_mem_op(j, c, block_ctx, inst, pc, executed, FALSE, 4u, TRUE,  c->is_r3000 ? ((c->cp0[CP0_STATUS] & ST_R3K_KUC) == 0) : ((c->cp0[CP0_STATUS] & (ST_EXL | ST_ERL)) || ((c->cp0[CP0_STATUS] >> ST_KSU_SHIFT) & 3u) == 0u)); break;
     case 0x24u: emit_mem_op(j, c, block_ctx, inst, pc, executed, FALSE, 1u, FALSE, c->is_r3000 ? ((c->cp0[CP0_STATUS] & ST_R3K_KUC) == 0) : ((c->cp0[CP0_STATUS] & (ST_EXL | ST_ERL)) || ((c->cp0[CP0_STATUS] >> ST_KSU_SHIFT) & 3u) == 0u)); break;
     case 0x25u: emit_mem_op(j, c, block_ctx, inst, pc, executed, FALSE, 2u, FALSE, c->is_r3000 ? ((c->cp0[CP0_STATUS] & ST_R3K_KUC) == 0) : ((c->cp0[CP0_STATUS] & (ST_EXL | ST_ERL)) || ((c->cp0[CP0_STATUS] >> ST_KSU_SHIFT) & 3u) == 0u)); break;
+    case 0x26u: emit_unaligned_mem_op(j, c, block_ctx, inst, pc, executed, FALSE, FALSE, c->is_r3000 ? ((c->cp0[CP0_STATUS] & ST_R3K_KUC) == 0) : ((c->cp0[CP0_STATUS] & (ST_EXL | ST_ERL)) || ((c->cp0[CP0_STATUS] >> ST_KSU_SHIFT) & 3u) == 0u)); break;
     case 0x27u: emit_mem_op(j, c, block_ctx, inst, pc, executed, FALSE, 4u, FALSE, c->is_r3000 ? ((c->cp0[CP0_STATUS] & ST_R3K_KUC) == 0) : ((c->cp0[CP0_STATUS] & (ST_EXL | ST_ERL)) || ((c->cp0[CP0_STATUS] >> ST_KSU_SHIFT) & 3u) == 0u)); break;
     case 0x37u: emit_mem_op(j, c, block_ctx, inst, pc, executed, FALSE, 8u, FALSE, c->is_r3000 ? ((c->cp0[CP0_STATUS] & ST_R3K_KUC) == 0) : ((c->cp0[CP0_STATUS] & (ST_EXL | ST_ERL)) || ((c->cp0[CP0_STATUS] >> ST_KSU_SHIFT) & 3u) == 0u)); break;
     case 0x28u: emit_mem_op(j, c, block_ctx, inst, pc, executed, TRUE,  1u, FALSE, c->is_r3000 ? ((c->cp0[CP0_STATUS] & ST_R3K_KUC) == 0) : ((c->cp0[CP0_STATUS] & (ST_EXL | ST_ERL)) || ((c->cp0[CP0_STATUS] >> ST_KSU_SHIFT) & 3u) == 0u)); break;
     case 0x29u: emit_mem_op(j, c, block_ctx, inst, pc, executed, TRUE,  2u, FALSE, c->is_r3000 ? ((c->cp0[CP0_STATUS] & ST_R3K_KUC) == 0) : ((c->cp0[CP0_STATUS] & (ST_EXL | ST_ERL)) || ((c->cp0[CP0_STATUS] >> ST_KSU_SHIFT) & 3u) == 0u)); break;
+    case 0x2Au: emit_unaligned_mem_op(j, c, block_ctx, inst, pc, executed, TRUE,  TRUE,  c->is_r3000 ? ((c->cp0[CP0_STATUS] & ST_R3K_KUC) == 0) : ((c->cp0[CP0_STATUS] & (ST_EXL | ST_ERL)) || ((c->cp0[CP0_STATUS] >> ST_KSU_SHIFT) & 3u) == 0u)); break;
     case 0x2Bu: emit_mem_op(j, c, block_ctx, inst, pc, executed, TRUE,  4u, FALSE, c->is_r3000 ? ((c->cp0[CP0_STATUS] & ST_R3K_KUC) == 0) : ((c->cp0[CP0_STATUS] & (ST_EXL | ST_ERL)) || ((c->cp0[CP0_STATUS] >> ST_KSU_SHIFT) & 3u) == 0u)); break;
+    case 0x2Eu: emit_unaligned_mem_op(j, c, block_ctx, inst, pc, executed, TRUE,  FALSE, c->is_r3000 ? ((c->cp0[CP0_STATUS] & ST_R3K_KUC) == 0) : ((c->cp0[CP0_STATUS] & (ST_EXL | ST_ERL)) || ((c->cp0[CP0_STATUS] >> ST_KSU_SHIFT) & 3u) == 0u)); break;
     case 0x3Fu: emit_mem_op(j, c, block_ctx, inst, pc, executed, TRUE,  8u, FALSE, c->is_r3000 ? ((c->cp0[CP0_STATUS] & ST_R3K_KUC) == 0) : ((c->cp0[CP0_STATUS] & (ST_EXL | ST_ERL)) || ((c->cp0[CP0_STATUS] >> ST_KSU_SHIFT) & 3u) == 0u)); break;
     default:
         break;
@@ -1354,7 +1699,8 @@ static jit_block_fn compile_block(MIPS_CPU *c, uint16 block_ctx, t_uint64 start_
         return NULL;
 
     memset(&j, 0, sizeof(j));
-    j.buf = (uint32 *)(jit_arena + jit_arena_used);
+    j.buf = (uint32 *)(jit_arena_rw + jit_arena_used);
+    j.rx_buf = (uint32 *)(jit_arena + jit_arena_used);
     j.cap = 2048u;
     for (uint32 r = 0; r < 32u; r++)
         j.gpr_map[r] = -1;
@@ -1375,7 +1721,7 @@ static jit_block_fn compile_block(MIPS_CPU *c, uint16 block_ctx, t_uint64 start_
         j.mapped_mask |= (1u << best_r);
     }
 
-    jit_write_begin(j.buf, 8192u);
+    jit_write_begin(j.rx_buf, 8192u);
 
     /* Outer prologue: stp x29, x30, [sp, #-96]!; save x19..x28; init x19=c, w26=budget, w27=0, x28=ram_host_base */
     emit32(&j, 0xA9BA7BFDu); /* stp x29, x30, [sp, #-96]! */
@@ -1522,13 +1868,13 @@ static jit_block_fn compile_block(MIPS_CPU *c, uint16 block_ctx, t_uint64 start_
     }
 
     if (j.overflow) {
-        jit_write_end(j.buf, 8192u);
+        jit_write_end(j.rx_buf, 8192u);
         return NULL;
     }
 
     {
         uint32 bytes = (j.len * 4u + 15u) & ~15u;
-        jit_write_end(j.buf, bytes);
+        jit_write_end(j.rx_buf, bytes);
         jit_arena_used += bytes;
         if (ppage >= c->ram_phys_base) {
             t_uint64 pg = (ppage - c->ram_phys_base) >> 12;
@@ -1543,8 +1889,8 @@ static jit_block_fn compile_block(MIPS_CPU *c, uint16 block_ctx, t_uint64 start_
         }
         jit_stat_compiled++;
         if (inner_fn_out != NULL)
-            *inner_fn_out = (void *)(j.buf + inner_entry_idx);
-        return (jit_block_fn)(void *)j.buf;
+            *inner_fn_out = (void *)(j.rx_buf + inner_entry_idx);
+        return (jit_block_fn)(void *)j.rx_buf;
     }
 }
 
