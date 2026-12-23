@@ -50,6 +50,7 @@
 
 typedef char alpha_utlb_sz_check[(sizeof (ALPHA_UTLB_ENTRY) == 32) ? 1 : -1];
 typedef char alpha_utlb_pow2_check[((ALPHA_UTLB_SIZE & (ALPHA_UTLB_SIZE - 1u)) == 0u) ? 1 : -1];
+typedef char alpha_jit_sets_pow2_check[((ALPHA_JIT_CACHE_SETS & (ALPHA_JIT_CACHE_SETS - 1u)) == 0u) ? 1 : -1];
 
 #if ALPHA_UTLB_SIZE == 256u
 #define ALPHA_UTLB_IDX_IMMS 20u
@@ -105,7 +106,8 @@ typedef struct {
 static uint8 *jit_arena = NULL;
 static uint32 jit_arena_used = 0;
 static uint32 jit_gen = 1u;
-static ALPHA_JIT_SLOT jit_cache[ALPHA_JIT_CACHE_SIZE];
+static ALPHA_JIT_SLOT jit_cache[ALPHA_JIT_CACHE_SETS][ALPHA_JIT_CACHE_WAYS];
+static uint8 jit_cache_rr[ALPHA_JIT_CACHE_SETS];
 static t_uint64 jit_code_bitmap[JIT_BITMAP_WORDS];
 
 static t_uint64 jit_stat_compiled = 0;
@@ -160,6 +162,7 @@ if (jit_arena == NULL) {
 jit_arena_used = 0;
 jit_gen = 1u;
 memset (jit_cache, 0, sizeof (jit_cache));
+memset (jit_cache_rr, 0, sizeof (jit_cache_rr));
 memset (jit_code_bitmap, 0, sizeof (jit_code_bitmap));
 }
 
@@ -171,6 +174,7 @@ jit_gen++;
 if (jit_gen == 0u)
     jit_gen = 1u;
 memset (jit_cache, 0, sizeof (jit_cache));
+memset (jit_cache_rr, 0, sizeof (jit_cache_rr));
 memset (jit_code_bitmap, 0, sizeof (jit_code_bitmap));
 }
 
@@ -212,12 +216,14 @@ for (p = p0; p <= p1; p++) {
 if (!hit)
     return;
 jit_stat_invals++;
-for (uint32 i = 0; i < ALPHA_JIT_CACHE_SIZE; i++) {
-    if (jit_cache[i].fn != NULL) {
-        t_uint64 cp = jit_cache[i].ppage >> ALPHA_PAGE_SHIFT;
-        if (cp >= p0 && cp <= p1) {
-            jit_cache[i].fn = NULL;
-            jit_cache[i].hits = 0;
+for (uint32 s = 0; s < ALPHA_JIT_CACHE_SETS; s++) {
+    for (uint32 w = 0; w < ALPHA_JIT_CACHE_WAYS; w++) {
+        if (jit_cache[s][w].fn != NULL) {
+            t_uint64 cp = jit_cache[s][w].ppage >> ALPHA_PAGE_SHIFT;
+            if (cp >= p0 && cp <= p1) {
+                jit_cache[s][w].fn = NULL;
+                jit_cache[s][w].hits = 0;
+                }
             }
         }
     }
@@ -227,13 +233,14 @@ for (p = p0; p <= p1; p++)
 
 void alpha_jit_stats (t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
                       t_uint64 *insns_exec, t_uint64 *invals,
-                      t_uint64 *arena_resets)
+                      t_uint64 *arena_resets, t_uint64 *arena_used)
 {
 if (blocks_compiled) *blocks_compiled = jit_stat_compiled;
 if (blocks_exec)     *blocks_exec     = jit_stat_exec;
 if (insns_exec)      *insns_exec      = jit_stat_insns;
 if (invals)          *invals          = jit_stat_invals;
 if (arena_resets)    *arena_resets    = jit_stat_arena_resets;
+if (arena_used)      *arena_used      = (t_uint64) jit_arena_used;
 }
 
 typedef struct {
@@ -965,30 +972,50 @@ uint32 alpha_jit_exec (ALPHA_JIT_CTX *ctx, t_uint64 pc, uint16 mode_ctx,
                        const uint8 *hpage, t_uint64 ppage)
 {
 t_uint64 vpage = pc & ~ALPHA_PAGE_MASK;
-uint32 idx = (uint32) ((pc >> 2) & (ALPHA_JIT_CACHE_SIZE - 1u));
-ALPHA_JIT_SLOT *slot = &jit_cache[idx];
+uint32 set = (uint32) ((pc >> 2) & (ALPHA_JIT_CACHE_SETS - 1u));
+ALPHA_JIT_SLOT *ways = jit_cache[set];
+ALPHA_JIT_SLOT *slot = NULL;
+uint32 w;
 
 if (pc & 3ULL)
     return 0u;
 
-if (slot->fn != NULL && slot->gen == jit_gen &&
-    slot->start_pc == pc && slot->ppage == ppage && slot->mode_ctx == mode_ctx) {
-    uint32 n = slot->fn (ctx);
-    if (n > 0u) {
-        jit_stat_exec++;
-        jit_stat_insns += n;
+/* Fast path: check all ways for a matching compiled entry or warming entry. */
+for (w = 0; w < ALPHA_JIT_CACHE_WAYS; w++) {
+    ALPHA_JIT_SLOT *cand = &ways[w];
+    if (cand->gen == jit_gen && cand->start_pc == pc &&
+        cand->ppage == ppage && cand->mode_ctx == mode_ctx) {
+        if (cand->fn != NULL) {
+            uint32 n = cand->fn (ctx);
+            if (n > 0u) {
+                jit_stat_exec++;
+                jit_stat_insns += n;
+                }
+            return n;
+            }
+        if (cand->hits < ALPHA_JIT_HOT_THRESH) {
+            cand->hits++;
+            return 0u;
+            }
+        slot = cand;
+        break;
         }
-    return n;
     }
 
-if (slot->start_pc == pc && slot->ppage == ppage &&
-    slot->mode_ctx == mode_ctx && slot->gen == jit_gen) {
-    if (slot->hits < ALPHA_JIT_HOT_THRESH) {
-        slot->hits++;
-        return 0u;
+/* Miss: prefer an empty/stale-gen way, else an uncompiled way, else round-robin. */
+if (slot == NULL) {
+    uint32 victim = jit_cache_rr[set] & (ALPHA_JIT_CACHE_WAYS - 1u);
+    for (w = 0; w < ALPHA_JIT_CACHE_WAYS; w++) {
+        ALPHA_JIT_SLOT *cand = &ways[w];
+        if (cand->gen != jit_gen || (cand->fn == NULL && cand->hits == 0u)) {
+            victim = w;
+            break;
+            }
+        if (cand->fn == NULL && ways[victim].fn != NULL)
+            victim = w;
         }
-    }
-else {
+    jit_cache_rr[set] = (uint8) ((victim + 1u) & (ALPHA_JIT_CACHE_WAYS - 1u));
+    slot = &ways[victim];
     slot->start_pc = pc;
     slot->vpage = vpage;
     slot->ppage = ppage;

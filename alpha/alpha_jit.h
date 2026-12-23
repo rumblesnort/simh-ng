@@ -33,8 +33,10 @@
 
 #include "alpha_caps.h"
 
-#define ALPHA_JIT_CODE_SIZE  (8u * 1024u * 1024u)
-#define ALPHA_JIT_CACHE_SIZE 16384u
+#define ALPHA_JIT_CODE_SIZE  (32u * 1024u * 1024u)
+#define ALPHA_JIT_CACHE_SETS 16384u
+#define ALPHA_JIT_CACHE_WAYS 2u
+#define ALPHA_JIT_CACHE_SIZE (ALPHA_JIT_CACHE_SETS * ALPHA_JIT_CACHE_WAYS)
 #define ALPHA_JIT_HOT_THRESH 64u
 #define ALPHA_JIT_MAX_INSNS  64u
 
@@ -69,7 +71,7 @@ uint32 alpha_jit_exec (ALPHA_JIT_CTX *ctx, t_uint64 pc, uint16 mode_ctx,
                        const uint8 *hpage, t_uint64 ppage);
 void alpha_jit_stats (t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
                       t_uint64 *insns_exec, t_uint64 *invals,
-                      t_uint64 *arena_resets);
+                      t_uint64 *arena_resets, t_uint64 *arena_used);
 
 #else
 
@@ -98,13 +100,14 @@ static inline uint32 alpha_jit_exec (ALPHA_JIT_CTX *ctx, t_uint64 pc, uint16 mod
 }
 static inline void alpha_jit_stats (t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
                                     t_uint64 *insns_exec, t_uint64 *invals,
-                                    t_uint64 *arena_resets)
+                                    t_uint64 *arena_resets, t_uint64 *arena_used)
 {
     if (blocks_compiled) *blocks_compiled = 0;
     if (blocks_exec)     *blocks_exec     = 0;
     if (insns_exec)      *insns_exec      = 0;
     if (invals)          *invals          = 0;
     if (arena_resets)    *arena_resets    = 0;
+    if (arena_used)      *arena_used      = 0;
 }
 
 #endif /* ALPHA_HAS_ARM64_JIT */

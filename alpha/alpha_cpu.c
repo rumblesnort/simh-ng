@@ -474,12 +474,16 @@ static t_stat cpu_show_jit (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 (void) uptr; (void) val; (void) desc;
 #if ALPHA_HAS_ARM64_JIT
 {
-    t_uint64 compiled, execs, insns, invals, resets;
-    alpha_jit_stats (&compiled, &execs, &insns, &invals, &resets);
-    fprintf (st, "jit=%s (utlb=%u, compiled=%llu, exec=%llu, insns=%llu, invals=%llu, arena_resets=%llu)",
+    t_uint64 compiled, execs, insns, invals, resets, arena_used;
+    alpha_jit_stats (&compiled, &execs, &insns, &invals, &resets, &arena_used);
+    fprintf (st, "jit=%s (utlb=%u, cache=%ux%u, compiled=%llu, exec=%llu, insns=%llu, invals=%llu, arena=%.2f/%uMB (%.1f%%), arena_resets=%llu)",
              alpha_jit_enab ? "on" : "off", (unsigned) ALPHA_UTLB_SIZE,
+             (unsigned) ALPHA_JIT_CACHE_SETS, (unsigned) ALPHA_JIT_CACHE_WAYS,
              (unsigned long long) compiled, (unsigned long long) execs,
              (unsigned long long) insns, (unsigned long long) invals,
+             (double) arena_used / (1024.0 * 1024.0),
+             (unsigned) (ALPHA_JIT_CODE_SIZE / (1024u * 1024u)),
+             100.0 * (double) arena_used / (double) ALPHA_JIT_CODE_SIZE,
              (unsigned long long) resets);
 }
 #else
@@ -2371,12 +2375,16 @@ if (first)
 fprintf (st, ")");
 #if ALPHA_HAS_ARM64_JIT
 {
-    t_uint64 compiled, execs, insns, invals, resets;
-    alpha_jit_stats (&compiled, &execs, &insns, &invals, &resets);
-    fprintf (st, ", jit=%s (utlb=%u, compiled=%llu, exec=%llu, insns=%llu, invals=%llu, arena_resets=%llu)",
+    t_uint64 compiled, execs, insns, invals, resets, arena_used;
+    alpha_jit_stats (&compiled, &execs, &insns, &invals, &resets, &arena_used);
+    fprintf (st, ", jit=%s (utlb=%u, cache=%ux%u, compiled=%llu, exec=%llu, insns=%llu, invals=%llu, arena=%.2f/%uMB (%.1f%%), arena_resets=%llu)",
              alpha_jit_enab ? "on" : "off", (unsigned) ALPHA_UTLB_SIZE,
+             (unsigned) ALPHA_JIT_CACHE_SETS, (unsigned) ALPHA_JIT_CACHE_WAYS,
              (unsigned long long) compiled, (unsigned long long) execs,
              (unsigned long long) insns, (unsigned long long) invals,
+             (double) arena_used / (1024.0 * 1024.0),
+             (unsigned) (ALPHA_JIT_CODE_SIZE / (1024u * 1024u)),
+             100.0 * (double) arena_used / (double) ALPHA_JIT_CODE_SIZE,
              (unsigned long long) resets);
 }
 #endif
