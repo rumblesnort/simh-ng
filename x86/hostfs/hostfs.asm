@@ -49,7 +49,7 @@ start:
 
 old_int2f:      dd 0
 old_int21:      dd 0
-lfn_scratch:    times 128 db 0
+lfn_scratch:    times 260 db 0
 
 ; INT 2Fh AX=11xxh DOS Network Redirector handler
 int2f_handler:

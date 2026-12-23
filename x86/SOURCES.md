@@ -67,7 +67,11 @@ All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_ji
 
 16. **`[RBIL]` & `[UNDOC-DOS]` — _Ralf Brown's Interrupt List (Rev. 61)_ & _Undocumented DOS (2nd ed., Schulman et al.)_**
     - Public DOS/Windows 95 system programming references
-    - Used for: MS-DOS 4.0–7.1 List of Lists (`INT 21h AH=52h`, `LoL+0x16` CDS array, `LoL+0x21` `LASTDRIVE`), Swappable Data Area (`INT 21h AX=5D06h`), Current Directory Structure (`CDS`, 88 bytes), System File Table (`SFT`, 59 bytes), DOS Network Redirector interface (`INT 2Fh AX=1100h`–`112Eh`), and Windows 95 / MS-DOS 7.1 Long File Name API (`INT 21h AX=71xxh`, `WIN32_FIND_DATA` 318-byte structure) (`x86/x86_hostfs.c`, `x86/hostfs/hostfs.asm`).
+    - Used for: MS-DOS 4.0–7.1 List of Lists (`INT 21h AH=52h`, `LoL+0x16` CDS array, `LoL+0x21` `LASTDRIVE`), Swappable Data Area (`INT 21h AX=5D06h`), Current Directory Structure (`CDS`, 88 bytes), System File Table (`SFT`, 59 bytes), DOS Network Redirector interface (`INT 2Fh AX=1100h`–`112Eh`), Extended Error Information (`INT 21h AH=59h`), and Windows 95 / MS-DOS 7.1 Long File Name API (`INT 21h AX=71xxh`, `WIN32_FIND_DATA` 318-byte structure) (`x86/x86_hostfs.c`, `x86/hostfs/hostfs.asm`).
+
+17. **`[IBM-LX]`, `[WIN95-DDK]`, & `[W95-SECR]` — _IBM OS/2 Linear Executable (LE/LX) Module Format_, _Microsoft Windows 95 DDK (`VMM.INC`, `VWIN32.INC`)_, & _Windows 95 System Programming Secrets_ (M. Pietrek, 1995)**
+    - Public binary format and Windows 95 Ring-0 VxD ABI documentation
+    - Used for: Clean-room ELF32-to-LE VxD linker (`x86/hostfs/mk_vxd.py`), Windows 4.00 `VxD_Desc_Block` (`DDB`) layout, `VMM` services (`Get_DDB` `0x00010146`, `Hook_V86_Int_Chain` `0x00010041`), `Client_Reg_Struc` register frame, and `VWIN32_Int21Dispatch` (`0x002A0010`) Win32 service table hook (`x86/hostfs/hostfs_vxd.asm`, `x86/x86_hostfs.c`).
 
 ## 2. Vendored Permissive BIOS (`x86/BIOS/`, MIT License)
 

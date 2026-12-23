@@ -59,6 +59,9 @@
 #define HOSTFS_CMD_INIT     0x00u
 #define HOSTFS_CMD_INT2F    0x01u
 #define HOSTFS_CMD_INT21LFN 0x02u
+#define HOSTFS_CMD_VXD_INIT 0x03u
+#define HOSTFS_CMD_VXD_W32  0x04u
+#define HOSTFS_CMD_VXD_V86  0x05u
 
 /* DOS Swappable Data Area (SDA) offsets, MS-DOS 4.0-7.1 ([UNDOC-DOS], [RBIL]) */
 #define SDA_OFF_DTA         0x000Cu /* DWORD far ptr: current DTA */
@@ -112,7 +115,7 @@
 #define HOSTFS_MAX_FILES    64u
 #define HOSTFS_MAX_SFN_SRCH 32u
 #define HOSTFS_MAX_LFN_SRCH 32u
-#define HOSTFS_LFN_HBASE    0x4000u
+#define HOSTFS_LFN_HBASE    0x7F00u
 
 /* Stack frame saved by HOSTFS.COM around OUT 0x5646:
  *   +0  ES, +2 DS, +4 DI, +6 SI, +8 BP, +10 origSP, +12 BX,
@@ -172,6 +175,9 @@ typedef struct hostfs_state {
     uint16   cds_seg, cds_off;
     uint16   scratch_seg, scratch_off;
     uint16   frame_seg, frame_off;
+    uint32   lin_arg;
+    t_bool   vxd_active;
+    uint16   last_w32_err;
     uint8    last_result;
     uint32   search_seq;
     HOSTFS_FILE_SLOT   files[HOSTFS_MAX_FILES];
@@ -180,6 +186,7 @@ typedef struct hostfs_state {
     /* Stats for SHOW HOSTFS STATE */
     t_uint64 int2f_calls;
     t_uint64 lfn_calls;
+    t_uint64 w32_lfn_calls;
     t_uint64 bytes_read;
     t_uint64 bytes_written;
 } HOSTFS_STATE;
@@ -1697,13 +1704,526 @@ static uint8 handle_int2f (void)
 }
 
 /* =========================================================================
- * INT 21h AX=71xxh Windows 95 / MS-DOS 7.1 Long File Name Hook ([RBIL])
+ * Shared INT 21h AX=71xxh Long File Name Core ([RBIL], [WIN95-DDK])
+ * Serves 16-bit Real Mode (HOSTFS.COM), 32-bit Win32 (HOSTFS.VXD via
+ * VWIN32_Int21Dispatch 0x002A0010), and Win95 V86 DOS boxes identically.
+ *
  * Returns:
- *   0 = not ours (chain to old_int21)
- *   1 = fully handled (IRET)
- *   2 = 716Ch bridge: HOSTFS.COM invokes INT 21h AX=6C00h on scratch SFN path
- *   3 = 716Ch bridge (newly created): call 6C00h with DX=0x0001, override CX=2
+ *   0 = not ours (chain to previous handler)
+ *   1 = fully handled (r->eax..r->edi & r->cf updated)
+ *   2 = 716Ch bridge: open/trunc existing LFN via deterministic 8.3 alias
+ *   3 = 716Ch bridge: newly created LFN; open existing alias then return CX=2
  * ========================================================================= */
+
+typedef struct hostfs_lfn_ctx {
+    uint32 eax, ebx, ecx, edx, esi, edi;
+    uint16 ds, es;
+    t_bool flat32;      /* TRUE for Win32 flat linear pointers, FALSE for seg:off */
+    t_bool cf;          /* Output Carry Flag (1 = DOS error in eax) */
+    uint32 scratch_lin; /* Output linear address of 8.3 alias on bridge (2/3) */
+} HOSTFS_LFN_CTX;
+
+static inline uint32 lfn_ptr_ds (const HOSTFS_LFN_CTX *c, uint32 reg)
+{
+    return c->flat32 ? reg : far_lin (c->ds, (uint16)(reg & 0xFFFFu));
+}
+
+static inline uint32 lfn_ptr_es (const HOSTFS_LFN_CTX *c, uint32 reg)
+{
+    return c->flat32 ? reg : far_lin (c->es, (uint16)(reg & 0xFFFFu));
+}
+
+static uint8 hostfs_exec_lfn (HOSTFS_LFN_CTX *c)
+{
+    if (!hfs.attached || !hfs.inited)
+        return 0u;
+
+    uint8 sub = (uint8)(c->eax & 0xFFu);
+    uint32 sda_lin = far_lin (hfs.sda_seg, hfs.sda_off);
+    c->cf = FALSE;
+
+    /* Handle-based LFN calls: FindNext (714Fh) and FindClose (71A1h) */
+    if (sub == 0x4Fu || sub == 0xA1u) {
+        uint16 hdl = (uint16)(c->ebx & 0xFFFFu);
+        if (hdl < HOSTFS_LFN_HBASE || hdl >= HOSTFS_LFN_HBASE + HOSTFS_MAX_LFN_SRCH)
+            return 0u;
+        uint32 sidx = (uint32)(hdl - HOSTFS_LFN_HBASE);
+        HOSTFS_SEARCH_SLOT *ss = &hfs.lfn_srch[sidx];
+        hfs.lfn_calls++;
+        if (c->flat32)
+            hfs.w32_lfn_calls++;
+        if (sub == 0xA1u) {
+            if (!ss->in_use) {
+                c->eax = DOS_ERR_INV_HANDLE;
+                c->cf = TRUE;
+            } else {
+                dir_list_free (&ss->list);
+                ss->in_use = FALSE;
+                if (c->flat32)
+                    c->eax = 0u;
+            }
+            return 1u;
+        }
+        /* 714Fh: LFN FindNext */
+        if (!ss->in_use) {
+            c->eax = DOS_ERR_INV_HANDLE;
+            c->cf = TRUE;
+            return 1u;
+        }
+        t_bool found = FALSE;
+        while (ss->cursor < ss->list.count) {
+            const HOSTFS_DIR_ENT *e = &ss->list.items[ss->cursor++];
+            if (attr_matches (e->attr, ss->attr_mask, ss->attr_must) &&
+                (lfn_wildcard_match (ss->pattern, e->lfn) ||
+                 lfn_wildcard_match (ss->pattern, e->sfn))) {
+                fill_win32_find_data (lfn_ptr_es (c, c->edi), e, (uint16)(c->esi & 0xFFFFu));
+                c->ecx = 0u; /* no Unicode conversion warnings */
+                if (c->flat32)
+                    c->eax = 0u;
+                found = TRUE;
+                break;
+            }
+        }
+        if (!found) {
+            c->eax = DOS_ERR_NO_MORE;
+            c->cf = TRUE;
+        }
+        return 1u;
+    }
+
+    /* 7147h: LFN Get Current Directory (DL = 0 default, 1=A..26=Z; DS:SI/ESI = buf) */
+    if (sub == 0x47u) {
+        uint8 dl = (uint8)(c->edx & 0xFFu);
+        uint8 target = (dl == 0u)
+            ? guest_rd8 (sda_lin + SDA_OFF_CUR_DRV)
+            : (uint8)(dl - 1u);
+        if (target != hfs.drive_idx)
+            return 0u;
+        hfs.lfn_calls++;
+        if (c->flat32)
+            hfs.w32_lfn_calls++;
+        char out[260];
+        size_t i = 0;
+        for (; hfs.cwd_rel[i] && i < sizeof (out) - 1; i++)
+            out[i] = (hfs.cwd_rel[i] == '/') ? '\\' : hfs.cwd_rel[i];
+        out[i] = '\0';
+        guest_wr_cstr (lfn_ptr_ds (c, c->esi), out, sizeof (out));
+        if (c->flat32)
+            c->eax = 0u;
+        return 1u;
+    }
+
+    /* Path-based LFN calls: extract path from DS:DX/EDX or DS:SI/ESI */
+    uint32 path_lin;
+    if (sub == 0x60u || sub == 0x6Cu)
+        path_lin = lfn_ptr_ds (c, c->esi);
+    else if (sub == 0x39u || sub == 0x3Au || sub == 0x3Bu || sub == 0x41u ||
+             sub == 0x43u || sub == 0x4Eu || sub == 0x56u || sub == 0xA0u)
+        path_lin = lfn_ptr_ds (c, c->edx);
+    else
+        return 0u;
+
+    if (c->flat32 && path_lin < 0x1000u)
+        return 0u;
+
+    char dpath[260];
+    guest_rd_cstr (path_lin, dpath, sizeof (dpath));
+    char rel[260];
+    if (!guest_path_to_rel (dpath, TRUE, rel, sizeof (rel)))
+        return 0u;
+
+    hfs.lfn_calls++;
+    if (c->flat32)
+        hfs.w32_lfn_calls++;
+    if (hfs.trace)
+        fprintf (stderr, "[HOSTFS] %s LFN %04X path='%s' rel='%s'\n",
+                 c->flat32 ? "W32" : "INT21", (unsigned)(c->eax & 0xFFFFu), dpath, rel);
+
+    switch (sub) {
+    case 0x39u: { /* LFN MKDIR */
+        if (hfs.read_only) { c->eax = DOS_ERR_ACCESS; c->cf = TRUE; break; }
+        char hpath[PATH_MAX];
+        if (!hostfs_resolve_rel (rel, TRUE, hpath, sizeof (hpath), NULL, 0, NULL, 0)) {
+            c->eax = DOS_ERR_PATH_NF;
+            c->cf = TRUE;
+            break;
+        }
+        if (mkdir (hpath, 0755) != 0) {
+            c->eax = (errno == EEXIST) ? DOS_ERR_ACCESS : errno_to_dos (errno);
+            c->cf = TRUE;
+        } else if (c->flat32) {
+            c->eax = 0u;
+        }
+        break;
+    }
+    case 0x3Au: { /* LFN RMDIR */
+        if (hfs.read_only) { c->eax = DOS_ERR_ACCESS; c->cf = TRUE; break; }
+        if (rel[0] == '\0') { c->eax = DOS_ERR_RM_CURDIR; c->cf = TRUE; break; }
+        char hpath[PATH_MAX];
+        if (!hostfs_resolve_rel (rel, FALSE, hpath, sizeof (hpath), NULL, 0, NULL, 0)) {
+            c->eax = DOS_ERR_PATH_NF;
+            c->cf = TRUE;
+            break;
+        }
+        if (rmdir (hpath) != 0) {
+            c->eax = errno_to_dos (errno);
+            c->cf = TRUE;
+        } else if (c->flat32) {
+            c->eax = 0u;
+        }
+        break;
+    }
+    case 0x3Bu: { /* LFN CHDIR */
+        char hpath[PATH_MAX], lfn_rel[260], sfn_rel[260];
+        if (!hostfs_resolve_rel (rel, FALSE, hpath, sizeof (hpath),
+                                 lfn_rel, sizeof (lfn_rel), sfn_rel, sizeof (sfn_rel))) {
+            c->eax = DOS_ERR_PATH_NF;
+            c->cf = TRUE;
+            break;
+        }
+        struct stat st;
+        if (stat (hpath, &st) != 0 || !S_ISDIR (st.st_mode)) {
+            c->eax = DOS_ERR_PATH_NF;
+            c->cf = TRUE;
+            break;
+        }
+        strcpy (hfs.cwd_rel, lfn_rel);
+        update_guest_cds_path (sfn_rel);
+        if (c->flat32)
+            c->eax = 0u;
+        break;
+    }
+    case 0x41u: { /* LFN Delete File (SI=1 wildcard, SI=0 exact) */
+        if (hfs.read_only) { c->eax = DOS_ERR_ACCESS; c->cf = TRUE; break; }
+        char parent_rel[260], leaf[260], hparent[PATH_MAX];
+        split_rel_parent_leaf (rel, parent_rel, sizeof (parent_rel), leaf, sizeof (leaf));
+        if (!hostfs_resolve_rel (parent_rel, FALSE, hparent, sizeof (hparent), NULL, 0, NULL, 0)) {
+            c->eax = DOS_ERR_PATH_NF;
+            c->cf = TRUE;
+            break;
+        }
+        HOSTFS_DIR_LIST dl;
+        if (!hostfs_scan_dir (hparent, FALSE, &dl)) {
+            c->eax = DOS_ERR_PATH_NF;
+            c->cf = TRUE;
+            break;
+        }
+        int deleted = 0;
+        t_bool allow_wild = ((c->esi & 0xFFFFu) != 0u);
+        for (uint32 i = 0; i < dl.count; i++) {
+            const HOSTFS_DIR_ENT *e = &dl.items[i];
+            if (e->attr & (DOS_ATTR_DIR | DOS_ATTR_RO))
+                continue;
+            t_bool hit = allow_wild
+                ? (lfn_wildcard_match (leaf, e->lfn) || lfn_wildcard_match (leaf, e->sfn))
+                : (str_ieq (leaf, e->lfn) || str_ieq (leaf, e->sfn));
+            if (hit) {
+                char fp[PATH_MAX];
+                if (path_join (fp, sizeof (fp), hparent, e->lfn) && unlink (fp) == 0)
+                    deleted++;
+            }
+        }
+        dir_list_free (&dl);
+        if (deleted == 0) {
+            c->eax = DOS_ERR_FILE_NF;
+            c->cf = TRUE;
+        } else if (c->flat32) {
+            c->eax = 0u;
+        }
+        break;
+    }
+    case 0x43u: { /* LFN Extended Get/Set Attributes & Timestamps (BL = subfunc) */
+        uint8 bl = (uint8)(c->ebx & 0xFFu);
+        char hpath[PATH_MAX], lfn_rel[260];
+        if (!hostfs_resolve_rel (rel, FALSE, hpath, sizeof (hpath),
+                                 lfn_rel, sizeof (lfn_rel), NULL, 0)) {
+            c->eax = DOS_ERR_FILE_NF;
+            c->cf = TRUE;
+            break;
+        }
+        struct stat st;
+        if (stat (hpath, &st) != 0) {
+            c->eax = errno_to_dos (errno);
+            c->cf = TRUE;
+            break;
+        }
+        switch (bl) {
+        case 0u: /* Get attributes -> CX */
+            c->ecx = stat_to_dos_attr (&st, lfn_rel);
+            if (c->flat32) c->eax = 0u;
+            break;
+        case 1u: /* Set attributes <- CX */
+            if (hfs.read_only) { c->eax = DOS_ERR_ACCESS; c->cf = TRUE; break; }
+            if (!S_ISDIR (st.st_mode)) {
+                mode_t m = st.st_mode;
+                if (c->ecx & DOS_ATTR_RO) m &= (mode_t)~0222u;
+                else m |= 0200u;
+                chmod (hpath, m);
+            }
+            if (c->flat32) c->eax = 0u;
+            break;
+        case 2u: { /* Get physical file size -> DX:AX */
+            uint32 sz = S_ISDIR (st.st_mode) ? 0u :
+                        ((st.st_size > 0xFFFFFFFFLL) ? 0xFFFFFFFFu : (uint32)st.st_size);
+            c->edx = (sz >> 16) & 0xFFFFu;
+            c->eax = sz & 0xFFFFu;
+            break;
+        }
+        case 3u: /* Set last-write time (CX=time, DI=date) */
+        case 5u: /* Set last-access date */
+        case 7u: { /* Set creation time */
+            if (hfs.read_only) { c->eax = DOS_ERR_ACCESS; c->cf = TRUE; break; }
+            struct utimbuf ut;
+            time_t nt = dos_to_unix_time ((uint16)(c->ecx & 0xFFFFu), (uint16)(c->edi & 0xFFFFu));
+            ut.actime  = (bl == 5u) ? nt : st.st_atime;
+            ut.modtime = (bl == 3u) ? nt : st.st_mtime;
+            utime (hpath, &ut);
+            if (c->flat32) c->eax = 0u;
+            break;
+        }
+        case 4u: { /* Get last-write time -> CX=time, DI=date */
+            uint16 dt, dd;
+            unix_to_dos_time (st.st_mtime, &dt, &dd);
+            c->ecx = dt;
+            c->edi = dd;
+            if (c->flat32) c->eax = 0u;
+            break;
+        }
+        case 6u: { /* Get last-access date -> DI=date */
+            uint16 dt, dd;
+            unix_to_dos_time (st.st_atime, &dt, &dd);
+            c->ecx = dt;
+            c->edi = dd;
+            if (c->flat32) c->eax = 0u;
+            break;
+        }
+        case 8u: { /* Get creation time -> CX=time, DI=date, SI=10ms */
+            uint16 dt, dd;
+            unix_to_dos_time (st.st_ctime, &dt, &dd);
+            c->ecx = dt;
+            c->edi = dd;
+            c->esi = 0u;
+            if (c->flat32) c->eax = 0u;
+            break;
+        }
+        default:
+            c->eax = DOS_ERR_INV_FUNC;
+            c->cf = TRUE;
+            break;
+        }
+        break;
+    }
+    case 0x4Eu: { /* LFN FindFirst (DS:DX/EDX=pattern, CX=attr(CH=must,CL=allow), SI=dtfmt, ES:DI/EDI=buf) */
+        char parent_rel[260], leaf[260], hparent[PATH_MAX];
+        split_rel_parent_leaf (rel, parent_rel, sizeof (parent_rel), leaf, sizeof (leaf));
+        if (leaf[0] == '\0') {
+            c->eax = DOS_ERR_FILE_NF;
+            c->cf = TRUE;
+            break;
+        }
+        uint8 allow_mask = (uint8)(c->ecx & 0xFFu);
+        uint8 must_mask  = (uint8)((c->ecx >> 8) & 0xFFu);
+
+        /* Volume-label-only query on root (e.g., Win32 GetVolumeInformationA) */
+        t_bool vol_query = (parent_rel[0] == '\0') &&
+            (((must_mask & DOS_ATTR_VOL) != 0u) ||
+             ((allow_mask & DOS_ATTR_VOL) != 0u &&
+              (allow_mask & (DOS_ATTR_DIR | DOS_ATTR_HID | DOS_ATTR_SYS)) == 0u));
+        if (vol_query) {
+            int sidx = alloc_search_slot (hfs.lfn_srch, HOSTFS_MAX_LFN_SRCH);
+            HOSTFS_SEARCH_SLOT *ss = &hfs.lfn_srch[sidx];
+            HOSTFS_DIR_ENT ve;
+            memset (&ve, 0, sizeof (ve));
+            strcpy (ve.lfn, "SIMH_HOSTFS");
+            strcpy (ve.sfn, "SIMH_HOSTFS");
+            ve.attr = DOS_ATTR_VOL;
+            ss->in_use    = TRUE;
+            ss->seq       = ++hfs.search_seq;
+            ss->cursor    = 0;
+            ss->attr_mask = allow_mask;
+            ss->attr_must = must_mask;
+            strcpy (ss->pattern, leaf);
+            fill_win32_find_data (lfn_ptr_es (c, c->edi), &ve, (uint16)(c->esi & 0xFFFFu));
+            c->eax = HOSTFS_LFN_HBASE + (uint32)sidx;
+            c->ecx = 0u;
+            break;
+        }
+
+        if (!hostfs_resolve_rel (parent_rel, FALSE, hparent, sizeof (hparent), NULL, 0, NULL, 0)) {
+            c->eax = DOS_ERR_PATH_NF;
+            c->cf = TRUE;
+            break;
+        }
+        int sidx = alloc_search_slot (hfs.lfn_srch, HOSTFS_MAX_LFN_SRCH);
+        HOSTFS_SEARCH_SLOT *ss = &hfs.lfn_srch[sidx];
+        t_bool include_dots = (parent_rel[0] != '\0');
+        if (!hostfs_scan_dir (hparent, include_dots, &ss->list)) {
+            c->eax = DOS_ERR_PATH_NF;
+            c->cf = TRUE;
+            break;
+        }
+        ss->in_use    = TRUE;
+        ss->seq       = ++hfs.search_seq;
+        ss->cursor    = 0;
+        ss->attr_mask = allow_mask;
+        ss->attr_must = must_mask;
+        strcpy (ss->pattern, leaf);
+
+        t_bool found = FALSE;
+        while (ss->cursor < ss->list.count) {
+            const HOSTFS_DIR_ENT *e = &ss->list.items[ss->cursor++];
+            if (attr_matches (e->attr, ss->attr_mask, ss->attr_must) &&
+                (lfn_wildcard_match (ss->pattern, e->lfn) ||
+                 lfn_wildcard_match (ss->pattern, e->sfn))) {
+                fill_win32_find_data (lfn_ptr_es (c, c->edi), e, (uint16)(c->esi & 0xFFFFu));
+                c->eax = HOSTFS_LFN_HBASE + (uint32)sidx;
+                c->ecx = 0u;
+                found = TRUE;
+                break;
+            }
+        }
+        if (!found) {
+            dir_list_free (&ss->list);
+            ss->in_use = FALSE;
+            c->eax = DOS_ERR_FILE_NF;
+            c->cf = TRUE;
+        }
+        break;
+    }
+    case 0x56u: { /* LFN Rename (DS:DX/EDX=old, ES:DI/EDI=new) */
+        if (hfs.read_only) { c->eax = DOS_ERR_ACCESS; c->cf = TRUE; break; }
+        char dpath2[260], rel2[260];
+        guest_rd_cstr (lfn_ptr_es (c, c->edi), dpath2, sizeof (dpath2));
+        if (!guest_path_to_rel (dpath2, TRUE, rel2, sizeof (rel2))) {
+            c->eax = DOS_ERR_NOT_SAME;
+            c->cf = TRUE;
+            break;
+        }
+        char hsrc[PATH_MAX], hdst[PATH_MAX];
+        if (!hostfs_resolve_rel (rel, FALSE, hsrc, sizeof (hsrc), NULL, 0, NULL, 0)) {
+            c->eax = DOS_ERR_FILE_NF;
+            c->cf = TRUE;
+            break;
+        }
+        if (!hostfs_resolve_rel (rel2, TRUE, hdst, sizeof (hdst), NULL, 0, NULL, 0)) {
+            c->eax = DOS_ERR_PATH_NF;
+            c->cf = TRUE;
+            break;
+        }
+        if (rename (hsrc, hdst) != 0) {
+            c->eax = errno_to_dos (errno);
+            c->cf = TRUE;
+        } else if (c->flat32) {
+            c->eax = 0u;
+        }
+        break;
+    }
+    case 0x60u: { /* LFN Canonicalize (CL=0), Get Short Path (CL=1), Get Long Path (CL=2) */
+        uint8 cl = (uint8)(c->ecx & 0xFFu);
+        char hpath[PATH_MAX], lfn_rel[260], sfn_rel[260];
+        t_bool allow_miss = (cl == 0u);
+        if (!hostfs_resolve_rel (rel, allow_miss, hpath, sizeof (hpath),
+                                 lfn_rel, sizeof (lfn_rel), sfn_rel, sizeof (sfn_rel))) {
+            c->eax = DOS_ERR_FILE_NF;
+            c->cf = TRUE;
+            break;
+        }
+        char out[260];
+        if (cl == 1u)
+            rel_to_dos_path (sfn_rel, out, sizeof (out));
+        else
+            rel_to_dos_path (lfn_rel, out, sizeof (out));
+        guest_wr_cstr (lfn_ptr_es (c, c->edi), out, sizeof (out));
+        if (c->flat32)
+            c->eax = 0u;
+        break;
+    }
+    case 0x6Cu: { /* LFN Extended Open/Create -> bridge via deterministic 8.3 alias */
+        uint16 action = (uint16)(c->edx & 0xFFFFu);
+        char hpath[PATH_MAX], sfn_rel[260];
+        t_bool existed = hostfs_resolve_rel (rel, FALSE, hpath, sizeof (hpath),
+                                             NULL, 0, sfn_rel, sizeof (sfn_rel));
+        struct stat st;
+        if (existed && stat (hpath, &st) == 0) {
+            if (S_ISDIR (st.st_mode)) {
+                c->eax = DOS_ERR_ACCESS;
+                c->cf = TRUE;
+                break;
+            }
+        } else {
+            existed = FALSE;
+        }
+
+        uint8 bridge_mode = 2u; /* open/truncate existing via 8.3 alias */
+        if (existed) {
+            if ((action & 0x0Fu) == 0u) {
+                c->eax = DOS_ERR_FILE_EXISTS;
+                c->cf = TRUE;
+                break;
+            }
+            if ((action & 0x0Fu) == 2u && hfs.read_only) {
+                c->eax = DOS_ERR_ACCESS;
+                c->cf = TRUE;
+                break;
+            }
+        } else {
+            if ((action & 0xF0u) != 0x10u) {
+                c->eax = DOS_ERR_FILE_NF;
+                c->cf = TRUE;
+                break;
+            }
+            if (hfs.read_only) {
+                c->eax = DOS_ERR_ACCESS;
+                c->cf = TRUE;
+                break;
+            }
+            if (!hostfs_resolve_rel (rel, TRUE, hpath, sizeof (hpath), NULL, 0, NULL, 0)) {
+                c->eax = DOS_ERR_PATH_NF;
+                c->cf = TRUE;
+                break;
+            }
+            int fd = open (hpath, O_CREAT | O_EXCL | O_RDWR, 0644);
+            if (fd < 0) {
+                c->eax = errno_to_dos (errno);
+                c->cf = TRUE;
+                break;
+            }
+            close (fd);
+            /* Re-resolve to obtain deterministic 8.3 alias of the newly created LFN */
+            if (!hostfs_resolve_rel (rel, FALSE, hpath, sizeof (hpath),
+                                     NULL, 0, sfn_rel, sizeof (sfn_rel))) {
+                c->eax = DOS_ERR_PATH_NF;
+                c->cf = TRUE;
+                break;
+            }
+            bridge_mode = 3u; /* open existing alias, then override CX=2 (created) */
+        }
+
+        char sfn_dos[260];
+        rel_to_dos_path (sfn_rel, sfn_dos, sizeof (sfn_dos));
+        c->scratch_lin = far_lin (hfs.scratch_seg, hfs.scratch_off);
+        guest_wr_cstr (c->scratch_lin, sfn_dos, 260u);
+        return bridge_mode;
+    }
+    case 0xA0u: { /* LFN Get Volume Information */
+        uint32 fs_buf_sz = c->ecx & 0xFFFFu;
+        uint32 fs_dst = lfn_ptr_es (c, c->edi);
+        if (fs_buf_sz > 0 && (!c->flat32 || fs_dst >= 0x1000u))
+            guest_wr_cstr (fs_dst, "HOSTFS", (fs_buf_sz > 32u) ? 32u : fs_buf_sz);
+        /* FS_CASE_IS_PRESERVED (0x0002) | FS_VOL_SUPPORTS_LONG_NAMES (0x4000) */
+        c->ebx = 0x4002u;
+        c->ecx = 255u;  /* max filename length */
+        c->edx = 260u;  /* max path length */
+        if (c->flat32)
+            c->eax = 0u;
+        break;
+    }
+    default:
+        return 0u;
+    }
+
+    return 1u;
+}
 
 static uint8 handle_int21_lfn (void)
 {
@@ -1714,396 +2234,32 @@ static uint8 handle_int21_lfn (void)
     if (!read_frame (&f))
         return 0u;
 
-    uint8 sub = (uint8)(f.ax & 0xFFu);
-    uint32 sda_lin = far_lin (hfs.sda_seg, hfs.sda_off);
+    HOSTFS_LFN_CTX ctx;
+    memset (&ctx, 0, sizeof (ctx));
+    ctx.eax    = f.ax;
+    ctx.ebx    = f.bx;
+    ctx.ecx    = f.cx;
+    ctx.edx    = f.dx;
+    ctx.esi    = f.si;
+    ctx.edi    = f.di;
+    ctx.ds     = f.ds;
+    ctx.es     = f.es;
+    ctx.flat32 = FALSE;
 
-    /* Handle-based LFN calls: FindNext (714Fh) and FindClose (71A1h) */
-    if (sub == 0x4Fu || sub == 0xA1u) {
-        if (f.bx < HOSTFS_LFN_HBASE || f.bx >= HOSTFS_LFN_HBASE + HOSTFS_MAX_LFN_SRCH)
-            return 0u;
-        uint32 sidx = (uint32)(f.bx - HOSTFS_LFN_HBASE);
-        HOSTFS_SEARCH_SLOT *ss = &hfs.lfn_srch[sidx];
-        hfs.lfn_calls++;
-        if (sub == 0xA1u) {
-            if (!ss->in_use) {
-                frame_err (&f, DOS_ERR_INV_HANDLE);
-            } else {
-                dir_list_free (&ss->list);
-                ss->in_use = FALSE;
-                frame_ok (&f);
-            }
-            write_frame (&f);
-            return 1u;
-        }
-        /* 714Fh: LFN FindNext */
-        if (!ss->in_use) {
-            frame_err (&f, DOS_ERR_INV_HANDLE);
-            write_frame (&f);
-            return 1u;
-        }
-        t_bool found = FALSE;
-        while (ss->cursor < ss->list.count) {
-            const HOSTFS_DIR_ENT *e = &ss->list.items[ss->cursor++];
-            if (attr_matches (e->attr, ss->attr_mask, ss->attr_must) &&
-                (lfn_wildcard_match (ss->pattern, e->lfn) ||
-                 lfn_wildcard_match (ss->pattern, e->sfn))) {
-                fill_win32_find_data (far_lin (f.es, f.di), e, f.si);
-                f.cx = 0u; /* no Unicode conversion errors */
-                found = TRUE;
-                break;
-            }
-        }
-        if (found)
-            frame_ok (&f);
-        else
-            frame_err (&f, DOS_ERR_NO_MORE);
-        write_frame (&f);
-        return 1u;
-    }
+    uint8 res = hostfs_exec_lfn (&ctx);
+    if (res != 1u)
+        return res; /* 0 = chain, 2/3 = 716Ch bridge */
 
-    /* 7147h: LFN Get Current Directory (DL = 0 default, 1=A..26=Z; DS:SI = buf) */
-    if (sub == 0x47u) {
-        uint8 dl = (uint8)(f.dx & 0xFFu);
-        uint8 target = (dl == 0u)
-            ? guest_rd8 (sda_lin + SDA_OFF_CUR_DRV)
-            : (uint8)(dl - 1u);
-        if (target != hfs.drive_idx)
-            return 0u;
-        hfs.lfn_calls++;
-        char out[260];
-        size_t i = 0;
-        for (; hfs.cwd_rel[i] && i < sizeof (out) - 1; i++)
-            out[i] = (hfs.cwd_rel[i] == '/') ? '\\' : hfs.cwd_rel[i];
-        out[i] = '\0';
-        guest_wr_cstr (far_lin (f.ds, f.si), out, sizeof (out));
-        frame_ok (&f);
-        write_frame (&f);
-        return 1u;
-    }
-
-    /* Path-based LFN calls: extract path from DS:DX or DS:SI */
-    uint32 path_lin;
-    if (sub == 0x60u || sub == 0x6Cu)
-        path_lin = far_lin (f.ds, f.si);
-    else if (sub == 0x39u || sub == 0x3Au || sub == 0x3Bu || sub == 0x41u ||
-             sub == 0x43u || sub == 0x4Eu || sub == 0x56u || sub == 0xA0u)
-        path_lin = far_lin (f.ds, f.dx);
+    f.ax = (uint16)(ctx.eax & 0xFFFFu);
+    f.bx = (uint16)(ctx.ebx & 0xFFFFu);
+    f.cx = (uint16)(ctx.ecx & 0xFFFFu);
+    f.dx = (uint16)(ctx.edx & 0xFFFFu);
+    f.si = (uint16)(ctx.esi & 0xFFFFu);
+    f.di = (uint16)(ctx.edi & 0xFFFFu);
+    if (ctx.cf)
+        frame_err (&f, (uint16)(ctx.eax & 0xFFFFu));
     else
-        return 0u;
-
-    char dpath[260];
-    guest_rd_cstr (path_lin, dpath, sizeof (dpath));
-    char rel[260];
-    if (!guest_path_to_rel (dpath, TRUE, rel, sizeof (rel)))
-        return 0u;
-
-    hfs.lfn_calls++;
-    if (hfs.trace)
-        fprintf (stderr, "[HOSTFS] INT21 LFN %04X path='%s' rel='%s'\n", f.ax, dpath, rel);
-
-    switch (sub) {
-    case 0x39u: { /* LFN MKDIR */
-        if (hfs.read_only) { frame_err (&f, DOS_ERR_ACCESS); break; }
-        char hpath[PATH_MAX];
-        if (!hostfs_resolve_rel (rel, TRUE, hpath, sizeof (hpath), NULL, 0, NULL, 0)) {
-            frame_err (&f, DOS_ERR_PATH_NF);
-            break;
-        }
-        if (mkdir (hpath, 0755) != 0)
-            frame_err (&f, (errno == EEXIST) ? DOS_ERR_ACCESS : errno_to_dos (errno));
-        else
-            frame_ok (&f);
-        break;
-    }
-    case 0x3Au: { /* LFN RMDIR */
-        if (hfs.read_only) { frame_err (&f, DOS_ERR_ACCESS); break; }
-        if (rel[0] == '\0') { frame_err (&f, DOS_ERR_RM_CURDIR); break; }
-        char hpath[PATH_MAX];
-        if (!hostfs_resolve_rel (rel, FALSE, hpath, sizeof (hpath), NULL, 0, NULL, 0)) {
-            frame_err (&f, DOS_ERR_PATH_NF);
-            break;
-        }
-        if (rmdir (hpath) != 0)
-            frame_err (&f, errno_to_dos (errno));
-        else
-            frame_ok (&f);
-        break;
-    }
-    case 0x3Bu: { /* LFN CHDIR */
-        char hpath[PATH_MAX], lfn_rel[260], sfn_rel[260];
-        if (!hostfs_resolve_rel (rel, FALSE, hpath, sizeof (hpath),
-                                 lfn_rel, sizeof (lfn_rel), sfn_rel, sizeof (sfn_rel))) {
-            frame_err (&f, DOS_ERR_PATH_NF);
-            break;
-        }
-        struct stat st;
-        if (stat (hpath, &st) != 0 || !S_ISDIR (st.st_mode)) {
-            frame_err (&f, DOS_ERR_PATH_NF);
-            break;
-        }
-        strcpy (hfs.cwd_rel, lfn_rel);
-        update_guest_cds_path (sfn_rel);
         frame_ok (&f);
-        break;
-    }
-    case 0x41u: { /* LFN Delete File (SI=1 wildcard, SI=0 exact) */
-        if (hfs.read_only) { frame_err (&f, DOS_ERR_ACCESS); break; }
-        char parent_rel[260], leaf[260], hparent[PATH_MAX];
-        split_rel_parent_leaf (rel, parent_rel, sizeof (parent_rel), leaf, sizeof (leaf));
-        if (!hostfs_resolve_rel (parent_rel, FALSE, hparent, sizeof (hparent), NULL, 0, NULL, 0)) {
-            frame_err (&f, DOS_ERR_PATH_NF);
-            break;
-        }
-        HOSTFS_DIR_LIST dl;
-        if (!hostfs_scan_dir (hparent, FALSE, &dl)) {
-            frame_err (&f, DOS_ERR_PATH_NF);
-            break;
-        }
-        int deleted = 0;
-        for (uint32 i = 0; i < dl.count; i++) {
-            const HOSTFS_DIR_ENT *e = &dl.items[i];
-            if (e->attr & (DOS_ATTR_DIR | DOS_ATTR_RO))
-                continue;
-            t_bool hit = (f.si != 0)
-                ? (lfn_wildcard_match (leaf, e->lfn) || lfn_wildcard_match (leaf, e->sfn))
-                : (str_ieq (leaf, e->lfn) || str_ieq (leaf, e->sfn));
-            if (hit) {
-                char fp[PATH_MAX];
-                if (path_join (fp, sizeof (fp), hparent, e->lfn) && unlink (fp) == 0)
-                    deleted++;
-            }
-        }
-        dir_list_free (&dl);
-        if (deleted == 0)
-            frame_err (&f, DOS_ERR_FILE_NF);
-        else
-            frame_ok (&f);
-        break;
-    }
-    case 0x43u: { /* LFN Extended Get/Set Attributes & Timestamps (BL = subfunc) */
-        uint8 bl = (uint8)(f.bx & 0xFFu);
-        char hpath[PATH_MAX], lfn_rel[260];
-        if (!hostfs_resolve_rel (rel, FALSE, hpath, sizeof (hpath),
-                                 lfn_rel, sizeof (lfn_rel), NULL, 0)) {
-            frame_err (&f, DOS_ERR_FILE_NF);
-            break;
-        }
-        struct stat st;
-        if (stat (hpath, &st) != 0) {
-            frame_err (&f, errno_to_dos (errno));
-            break;
-        }
-        switch (bl) {
-        case 0u: /* Get attributes -> CX */
-            f.cx = stat_to_dos_attr (&st, lfn_rel);
-            frame_ok (&f);
-            break;
-        case 1u: /* Set attributes <- CX */
-            if (hfs.read_only) { frame_err (&f, DOS_ERR_ACCESS); break; }
-            if (!S_ISDIR (st.st_mode)) {
-                mode_t m = st.st_mode;
-                if (f.cx & DOS_ATTR_RO) m &= (mode_t)~0222u;
-                else m |= 0200u;
-                chmod (hpath, m);
-            }
-            frame_ok (&f);
-            break;
-        case 2u: { /* Get physical file size -> DX:AX */
-            uint32 sz = S_ISDIR (st.st_mode) ? 0u :
-                        ((st.st_size > 0xFFFFFFFFLL) ? 0xFFFFFFFFu : (uint32)st.st_size);
-            f.dx = (uint16)(sz >> 16);
-            f.ax = (uint16)(sz & 0xFFFFu);
-            frame_ok (&f);
-            break;
-        }
-        case 3u: /* Set last-write time (CX=time, DI=date) */
-        case 5u: /* Set last-access date */
-        case 7u: { /* Set creation time */
-            if (hfs.read_only) { frame_err (&f, DOS_ERR_ACCESS); break; }
-            struct utimbuf ut;
-            time_t nt = dos_to_unix_time (f.cx, f.di);
-            ut.actime  = (bl == 5u) ? nt : st.st_atime;
-            ut.modtime = (bl == 3u) ? nt : st.st_mtime;
-            utime (hpath, &ut);
-            frame_ok (&f);
-            break;
-        }
-        case 4u: /* Get last-write time -> CX=time, DI=date */
-            unix_to_dos_time (st.st_mtime, &f.cx, &f.di);
-            frame_ok (&f);
-            break;
-        case 6u: /* Get last-access date -> DI=date */
-            unix_to_dos_time (st.st_atime, &f.cx, &f.di);
-            frame_ok (&f);
-            break;
-        case 8u: /* Get creation time -> CX=time, DI=date, SI=10ms */
-            unix_to_dos_time (st.st_ctime, &f.cx, &f.di);
-            f.si = 0u;
-            frame_ok (&f);
-            break;
-        default:
-            frame_err (&f, DOS_ERR_INV_FUNC);
-            break;
-        }
-        break;
-    }
-    case 0x4Eu: { /* LFN FindFirst (DS:DX=pattern, CX=attr(CH=must,CL=allow), SI=dtfmt, ES:DI=buf) */
-        char parent_rel[260], leaf[260], hparent[PATH_MAX];
-        split_rel_parent_leaf (rel, parent_rel, sizeof (parent_rel), leaf, sizeof (leaf));
-        if (!hostfs_resolve_rel (parent_rel, FALSE, hparent, sizeof (hparent), NULL, 0, NULL, 0)) {
-            frame_err (&f, DOS_ERR_PATH_NF);
-            break;
-        }
-        int sidx = alloc_search_slot (hfs.lfn_srch, HOSTFS_MAX_LFN_SRCH);
-        HOSTFS_SEARCH_SLOT *ss = &hfs.lfn_srch[sidx];
-        t_bool include_dots = (parent_rel[0] != '\0');
-        if (!hostfs_scan_dir (hparent, include_dots, &ss->list)) {
-            frame_err (&f, DOS_ERR_PATH_NF);
-            break;
-        }
-        ss->in_use    = TRUE;
-        ss->seq       = ++hfs.search_seq;
-        ss->cursor    = 0;
-        ss->attr_mask = (uint8)(f.cx & 0xFFu);
-        ss->attr_must = (uint8)(f.cx >> 8);
-        strcpy (ss->pattern, leaf);
-
-        t_bool found = FALSE;
-        while (ss->cursor < ss->list.count) {
-            const HOSTFS_DIR_ENT *e = &ss->list.items[ss->cursor++];
-            if (attr_matches (e->attr, ss->attr_mask, ss->attr_must) &&
-                (lfn_wildcard_match (ss->pattern, e->lfn) ||
-                 lfn_wildcard_match (ss->pattern, e->sfn))) {
-                fill_win32_find_data (far_lin (f.es, f.di), e, f.si);
-                f.ax = (uint16)(HOSTFS_LFN_HBASE + (uint32)sidx);
-                f.cx = 0u;
-                found = TRUE;
-                break;
-            }
-        }
-        if (found) {
-            frame_ok (&f);
-        } else {
-            dir_list_free (&ss->list);
-            ss->in_use = FALSE;
-            frame_err (&f, DOS_ERR_FILE_NF);
-        }
-        break;
-    }
-    case 0x56u: { /* LFN Rename (DS:DX=old, ES:DI=new) */
-        if (hfs.read_only) { frame_err (&f, DOS_ERR_ACCESS); break; }
-        char dpath2[260], rel2[260];
-        guest_rd_cstr (far_lin (f.es, f.di), dpath2, sizeof (dpath2));
-        if (!guest_path_to_rel (dpath2, TRUE, rel2, sizeof (rel2))) {
-            frame_err (&f, DOS_ERR_NOT_SAME);
-            break;
-        }
-        char hsrc[PATH_MAX], hdst[PATH_MAX];
-        if (!hostfs_resolve_rel (rel, FALSE, hsrc, sizeof (hsrc), NULL, 0, NULL, 0)) {
-            frame_err (&f, DOS_ERR_FILE_NF);
-            break;
-        }
-        if (!hostfs_resolve_rel (rel2, TRUE, hdst, sizeof (hdst), NULL, 0, NULL, 0)) {
-            frame_err (&f, DOS_ERR_PATH_NF);
-            break;
-        }
-        if (rename (hsrc, hdst) != 0)
-            frame_err (&f, errno_to_dos (errno));
-        else
-            frame_ok (&f);
-        break;
-    }
-    case 0x60u: { /* LFN Canonicalize (CL=0), Get Short Path (CL=1), Get Long Path (CL=2) */
-        uint8 cl = (uint8)(f.cx & 0xFFu);
-        char hpath[PATH_MAX], lfn_rel[260], sfn_rel[260];
-        t_bool allow_miss = (cl == 0u);
-        if (!hostfs_resolve_rel (rel, allow_miss, hpath, sizeof (hpath),
-                                 lfn_rel, sizeof (lfn_rel), sfn_rel, sizeof (sfn_rel))) {
-            frame_err (&f, DOS_ERR_FILE_NF);
-            break;
-        }
-        char out[260];
-        if (cl == 1u)
-            rel_to_dos_path (sfn_rel, out, sizeof (out));
-        else
-            rel_to_dos_path (lfn_rel, out, sizeof (out));
-        guest_wr_cstr (far_lin (f.es, f.di), out, sizeof (out));
-        frame_ok (&f);
-        break;
-    }
-    case 0x6Cu: { /* LFN Extended Open/Create -> bridge through DOS INT 21h AX=6C00h */
-        uint16 action = f.dx;
-        char hpath[PATH_MAX], sfn_rel[260];
-        t_bool existed = hostfs_resolve_rel (rel, FALSE, hpath, sizeof (hpath),
-                                             NULL, 0, sfn_rel, sizeof (sfn_rel));
-        struct stat st;
-        if (existed && stat (hpath, &st) == 0) {
-            if (S_ISDIR (st.st_mode)) {
-                frame_err (&f, DOS_ERR_ACCESS);
-                break;
-            }
-        } else {
-            existed = FALSE;
-        }
-
-        uint8 bridge_mode = 2u; /* call 6C00h with caller's DX */
-        if (existed) {
-            if ((action & 0x0Fu) == 0u) {
-                frame_err (&f, DOS_ERR_FILE_EXISTS);
-                break;
-            }
-            if ((action & 0x0Fu) == 2u && hfs.read_only) {
-                frame_err (&f, DOS_ERR_ACCESS);
-                break;
-            }
-        } else {
-            if ((action & 0xF0u) != 0x10u) {
-                frame_err (&f, DOS_ERR_FILE_NF);
-                break;
-            }
-            if (hfs.read_only) {
-                frame_err (&f, DOS_ERR_ACCESS);
-                break;
-            }
-            if (!hostfs_resolve_rel (rel, TRUE, hpath, sizeof (hpath), NULL, 0, NULL, 0)) {
-                frame_err (&f, DOS_ERR_PATH_NF);
-                break;
-            }
-            int fd = open (hpath, O_CREAT | O_EXCL | O_RDWR, 0644);
-            if (fd < 0) {
-                frame_err (&f, errno_to_dos (errno));
-                break;
-            }
-            close (fd);
-            /* Re-resolve to obtain deterministic 8.3 alias of the newly created LFN */
-            if (!hostfs_resolve_rel (rel, FALSE, hpath, sizeof (hpath),
-                                     NULL, 0, sfn_rel, sizeof (sfn_rel))) {
-                frame_err (&f, DOS_ERR_PATH_NF);
-                break;
-            }
-            bridge_mode = 3u; /* open existing via 6C00h, then override CX=2 (created) */
-        }
-
-        char sfn_dos[128];
-        rel_to_dos_path (sfn_rel, sfn_dos, sizeof (sfn_dos));
-        guest_wr_cstr (far_lin (hfs.scratch_seg, hfs.scratch_off), sfn_dos, sizeof (sfn_dos));
-        /* Do not overwrite caller frame yet; HOSTFS.COM will invoke 6C00h */
-        return bridge_mode;
-    }
-    case 0xA0u: { /* LFN Get Volume Information */
-        /* FS_CASE_IS_PRESERVED (0x0002) | FS_VOL_SUPPORTS_LONG_NAMES (0x4000) */
-        f.bx = 0x4002u;
-        f.cx = 255u;    /* max filename length */
-        f.dx = 260u;    /* max path length */
-        if (f.cx > 0)
-            guest_wr_cstr (far_lin (f.es, f.di), "HOSTFS", 32u);
-        frame_ok (&f);
-        break;
-    }
-    default:
-        return 0u;
-    }
-
     write_frame (&f);
     return 1u;
 }
@@ -2154,12 +2310,188 @@ static t_bool hostfs_io_rd (uint16 port, uint32 size, uint32 *val)
     }
 }
 
+static uint8 handle_vxd_init (void)
+{
+    if (!hfs.attached)
+        return 0u;
+    uint32 blk[3] = { 0, 0, 0 };
+    x86_lin_rd_buf (hfs.lin_arg, (uint8 *)blk, sizeof (blk));
+    if (blk[2] != 0)
+        hfs.vxd_active = TRUE;
+    if (hfs.trace) {
+        fprintf (stderr, "[HOSTFS-VXD] active msg=0x%X vwin32_ddb=0x%08X drv=%u\n",
+                 blk[0], blk[2], (unsigned)(hfs.inited ? hfs.drive_idx + 1u : 26u));
+    }
+    return hfs.inited ? (uint8)(hfs.drive_idx + 1u) : 26u;
+}
+
+/* Ring-0 hook on VWIN32_Int21Dispatch (Win32 service 0x002A0010, __cdecl) */
+static uint8 handle_vxd_w32 (void)
+{
+    if (!hfs.attached || !hfs.inited)
+        return 0u;
+
+    /* Stack at hfs.lin_arg:
+     *   [0..7]  pushad (EDI, ESI, EBP, ESP, EBX, EDX, ECX, EAX)
+     *   [8]     pushfd (EFLAGS)
+     *   [9]     scratch_lin output slot (sub esp, 4)
+     *   [10]    VMM return address
+     *   [11]    a0 = Client_Reg_Struc * (CRS)
+     *   [12]    a1 = hVM
+     *   [13]    a2 = INT 21h AX function code
+     *   [14]    a3 = INT 21h ECX argument
+     */
+    uint32 st[15];
+    if (!x86_lin_rd_buf (hfs.lin_arg, (uint8 *)st, sizeof (st)))
+        return 0u;
+    uint32 crs_lin = st[11];
+    uint16 fn_ax   = (uint16)(st[13] & 0xFFFFu);
+    if (crs_lin < 0x80000000u)
+        return 0u;
+
+    /* INT 21h AH=59h (Get Extended Error Information) right after a HostFS LFN error:
+     * KERNEL32.DLL calls AH=59h whenever VWIN32_Int21Dispatch returns CF=1 so it can
+     * translate the DOS error code via SetLastError(). Without this, IFSMGR returns a
+     * stale error code (e.g. ERROR_ACCESS_DENIED) for our intercepted LFN failures. */
+    if ((fn_ax & 0xFF00u) == 0x5900u) {
+        if (hfs.last_w32_err == 0u)
+            return 0u;
+        uint32 crs[12];
+        if (!x86_lin_rd_buf (crs_lin, (uint8 *)crs, sizeof (crs)))
+            return 0u;
+        uint16 err = hfs.last_w32_err;
+        hfs.last_w32_err = 0u;
+        uint8 err_cls = (err == DOS_ERR_ACCESS) ? 0x03u :
+                        (err == DOS_ERR_FILE_EXISTS) ? 0x0Cu : 0x08u;
+        crs[7]  = (uint32)err;                              /* EAX = extended error */
+        crs[4]  = ((uint32)err_cls << 8) | 0x04u;           /* BH = class, BL = action */
+        crs[6]  = (0x02u << 8);                             /* CH = locus (block dev) */
+        crs[11] &= ~1u;
+        st[8]   &= ~1u;
+        x86_lin_wr_buf (crs_lin, (const uint8 *)crs, sizeof (crs));
+        guest_wr32 (hfs.lin_arg + 28u, (uint32)err);
+        guest_wr32 (hfs.lin_arg + 32u, st[8]);
+        return 1u;
+    }
+
+    if ((fn_ax & 0xFF00u) != 0x7100u) {
+        hfs.last_w32_err = 0u;
+        return 0u;
+    }
+
+    uint32 crs[12];
+    if (!x86_lin_rd_buf (crs_lin, (uint8 *)crs, sizeof (crs)))
+        return 0u;
+
+    HOSTFS_LFN_CTX ctx;
+    memset (&ctx, 0, sizeof (ctx));
+    ctx.eax    = fn_ax;
+    ctx.ebx    = crs[4];
+    ctx.ecx    = st[14];
+    ctx.edx    = crs[5];
+    ctx.esi    = crs[1];
+    ctx.edi    = crs[0];
+    ctx.flat32 = TRUE;
+
+    uint8 res = hostfs_exec_lfn (&ctx);
+    if (res == 0u) {
+        hfs.last_w32_err = 0u;
+        return 0u;
+    }
+    if (res == 2u || res == 3u) {
+        /* Pass low-memory 8.3 alias pointer back to hostfs_w32_int21 in [esp+36] */
+        hfs.last_w32_err = 0u;
+        guest_wr32 (hfs.lin_arg + 36u, ctx.scratch_lin);
+        return res;
+    }
+
+    /* Fully handled: update Client_Reg_Struc + return EAX (st[7]) & CF (st[8]) */
+    crs[0]  = ctx.edi;
+    crs[1]  = ctx.esi;
+    crs[4]  = ctx.ebx;
+    crs[5]  = ctx.edx;
+    crs[6]  = ctx.ecx;
+    crs[7]  = ctx.eax;
+    if (ctx.cf) {
+        crs[11] |= 1u;
+        st[8]   |= 1u;
+        hfs.last_w32_err = (uint16)(ctx.eax & 0xFFFFu);
+    } else {
+        crs[11] &= ~1u;
+        st[8]   &= ~1u;
+        hfs.last_w32_err = 0u;
+    }
+    x86_lin_wr_buf (crs_lin, (const uint8 *)crs, sizeof (crs));
+    guest_wr32 (hfs.lin_arg + 28u, ctx.eax);
+    guest_wr32 (hfs.lin_arg + 32u, st[8]);
+    return ctx.cf ? 4u : 1u;
+}
+
+/* Ring-0 VMM V86 INT 21h hook for Windows 95 MS-DOS Prompt boxes */
+static uint8 handle_vxd_v86 (void)
+{
+    if (!hfs.attached || !hfs.inited)
+        return 0u;
+
+    uint32 crs_lin = hfs.lin_arg;
+    if (crs_lin < 0x80000000u)
+        return 0u;
+    uint32 crs[16];
+    if (!x86_lin_rd_buf (crs_lin, (uint8 *)crs, sizeof (crs)))
+        return 0u;
+    if (((crs[7] >> 8) & 0xFFu) != 0x71u)
+        return 0u;
+
+    HOSTFS_LFN_CTX ctx;
+    memset (&ctx, 0, sizeof (ctx));
+    ctx.eax    = crs[7] & 0xFFFFu;
+    ctx.ebx    = crs[4] & 0xFFFFu;
+    ctx.ecx    = crs[6] & 0xFFFFu;
+    ctx.edx    = crs[5] & 0xFFFFu;
+    ctx.esi    = crs[1] & 0xFFFFu;
+    ctx.edi    = crs[0] & 0xFFFFu;
+    ctx.es     = (uint16)(crs[14] & 0xFFFFu);
+    ctx.ds     = (uint16)(crs[15] & 0xFFFFu);
+    ctx.flat32 = FALSE;
+
+    uint8 res = hostfs_exec_lfn (&ctx);
+    if (res == 0u)
+        return 0u;
+    if (res == 2u || res == 3u) {
+        /* Bridge V86 716Ch through DOS 6C00h on low-memory 8.3 alias */
+        crs[7]  = (crs[7] & 0xFFFF0000u) | 0x6C00u;
+        crs[4]  = (crs[4] & 0xFFFF0000u) | (crs[4] & 0x6077u);
+        if (res == 3u)
+            crs[5] = (crs[5] & 0xFFFF0000u) | 0x0001u;
+        crs[15] = (crs[15] & 0xFFFF0000u) | hfs.scratch_seg;
+        crs[1]  = (crs[1] & 0xFFFF0000u) | hfs.scratch_off;
+        x86_lin_wr_buf (crs_lin, (const uint8 *)crs, sizeof (crs));
+        return 0u; /* chain to IFSMGR/DOS 6C00h */
+    }
+
+    crs[0] = (crs[0] & 0xFFFF0000u) | (ctx.edi & 0xFFFFu);
+    crs[1] = (crs[1] & 0xFFFF0000u) | (ctx.esi & 0xFFFFu);
+    crs[4] = (crs[4] & 0xFFFF0000u) | (ctx.ebx & 0xFFFFu);
+    crs[5] = (crs[5] & 0xFFFF0000u) | (ctx.edx & 0xFFFFu);
+    crs[6] = (crs[6] & 0xFFFF0000u) | (ctx.ecx & 0xFFFFu);
+    crs[7] = (crs[7] & 0xFFFF0000u) | (ctx.eax & 0xFFFFu);
+    if (ctx.cf)
+        crs[11] |= 1u;
+    else
+        crs[11] &= ~1u;
+    x86_lin_wr_buf (crs_lin, (const uint8 *)crs, sizeof (crs));
+    return 1u;
+}
+
 static t_bool hostfs_io_wr (uint16 port, uint32 val, uint32 size)
 {
     if (port < HOSTFS_PORT_BASE || port > HOSTFS_PORT_END)
         return FALSE;
     (void)size;
     switch (port) {
+    case HOSTFS_PORT_MAGIC:
+        hfs.lin_arg = val;
+        return TRUE;
     case HOSTFS_PORT_SEG:
         hfs.frame_seg = (uint16)(val & 0xFFFFu);
         return TRUE;
@@ -2177,6 +2509,15 @@ static t_bool hostfs_io_wr (uint16 port, uint32 val, uint32 size)
         case HOSTFS_CMD_INT21LFN:
             hfs.last_result = handle_int21_lfn ();
             break;
+        case HOSTFS_CMD_VXD_INIT:
+            hfs.last_result = handle_vxd_init ();
+            break;
+        case HOSTFS_CMD_VXD_W32:
+            hfs.last_result = handle_vxd_w32 ();
+            break;
+        case HOSTFS_CMD_VXD_V86:
+            hfs.last_result = handle_vxd_v86 ();
+            break;
         default:
             hfs.last_result = 0u;
             break;
@@ -2192,6 +2533,8 @@ static void hostfs_bus_reset (const X86_BUS_CB *cb)
     (void)cb;
     close_all_slots ();
     hfs.inited = FALSE;
+    hfs.vxd_active = FALSE;
+    hfs.last_w32_err = 0u;
     hfs.cwd_rel[0] = '\0';
 }
 
@@ -2268,6 +2611,8 @@ static t_stat hostfs_reset (DEVICE *dptr)
     (void)dptr;
     close_all_slots ();
     hfs.inited = FALSE;
+    hfs.vxd_active = FALSE;
+    hfs.last_w32_err = 0u;
     hfs.cwd_rel[0] = '\0';
     return SCPE_OK;
 }
@@ -2309,10 +2654,13 @@ static t_stat hostfs_show_state (FILE *st, UNIT *uptr, int32 val, CONST void *de
     if (hfs.inited)
         fprintf (st, " drive=%c: dos=%u.%u cwd='\\%s'",
                  'A' + hfs.drive_idx, hfs.dos_major, hfs.dos_minor, hfs.cwd_rel);
-    fprintf (st, " open=%u int2f=%llu lfn=%llu rd=%lluB wr=%lluB\n",
+    if (hfs.vxd_active)
+        fprintf (st, " vxd=active");
+    fprintf (st, " open=%u int2f=%llu lfn=%llu w32_lfn=%llu rd=%lluB wr=%lluB\n",
              open_cnt,
              (unsigned long long)hfs.int2f_calls,
              (unsigned long long)hfs.lfn_calls,
+             (unsigned long long)hfs.w32_lfn_calls,
              (unsigned long long)hfs.bytes_read,
              (unsigned long long)hfs.bytes_written);
     return SCPE_OK;
