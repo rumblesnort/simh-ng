@@ -39,6 +39,10 @@
 
 #include "sim_defs.h"
 #include "mips_caps.h"
+#if MIPS_HAS_PTHREAD
+#include <pthread.h>
+#include <stdatomic.h>
+#endif
 
 /* Simulator stops */
 #define STOP_HALT       1
@@ -224,6 +228,8 @@ typedef struct {
     t_bool valid;
 } MIPS_IFETCH_PAGE;
 
+struct MIPS_JIT_STATE;
+
 typedef struct {
     t_uint64 pc;
     t_uint64 gpr[32];
@@ -259,12 +265,21 @@ typedef struct {
     uint32 r3k_dtag[16384];
     uint32 r3k_itag[16384];
     MIPS_TLB_ENTRY tlb[MIPS_TLB_ENTRIES];
+    uint32 cpu_id;
+    struct MIPS_JIT_STATE *jit;
 } MIPS_CPU;
 
 extern MIPS_CPU mips_cpu[MIPS_MAX_CPUS];
 extern uint32 mips_ncpus;
 extern uint32 mips_cur_cpu;
 #define CPU (&mips_cpu[mips_cur_cpu])
+
+#if MIPS_HAS_PTHREAD
+extern pthread_mutex_t mips_bus_lock;
+extern pthread_mutex_t mips_llsc_lock;
+extern _Atomic t_uint64 mips_ll_active_mask;
+#endif
+void mips_llsc_clear_pa(t_uint64 pa);
 
 extern DEVICE cpu_dev;
 extern DEVICE tlb_dev;

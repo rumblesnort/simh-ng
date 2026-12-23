@@ -42,6 +42,7 @@
 
 #if MIPS_HAS_ARM64_JIT
 void mips_jit_init(void);
+void mips_jit_free_all(void);
 void mips_jit_invalidate_all(void);
 void mips_jit_invalidate_gen(void);
 void mips_jit_invalidate_phys(t_uint64 pa, t_uint64 len);
@@ -52,6 +53,7 @@ void mips_jit_stats(t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
                     t_uint64 *arena_used, t_uint64 *arena_resets);
 #else
 static inline void mips_jit_init(void) {}
+static inline void mips_jit_free_all(void) {}
 static inline void mips_jit_invalidate_all(void) {}
 static inline void mips_jit_invalidate_gen(void) {}
 static inline void mips_jit_invalidate_phys(t_uint64 pa, t_uint64 len) { (void)pa; (void)len; }
