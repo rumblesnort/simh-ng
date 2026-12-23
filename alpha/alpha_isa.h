@@ -38,6 +38,7 @@ void  alpha_pic_reset (ALPHA_PIC_CTX *ctx);
 void  alpha_pic_eval_irq (ALPHA_PIC_CTX *ctx);
 void  alpha_pic_set_irq (ALPHA_PIC_CTX *ctx, uint32 irq, t_bool active);
 uint8 alpha_pic_iack (ALPHA_PIC_CTX *ctx);
+uint8 alpha_pic_iack_irq (ALPHA_PIC_CTX *ctx);
 uint8 alpha_pic_rd (ALPHA_PIC_CTX *ctx, uint32 c, uint32 a);
 void  alpha_pic_wr (ALPHA_PIC_CTX *ctx, uint32 c, uint32 a, uint8 v);
 

@@ -267,7 +267,7 @@ static ALPHA_PIC_CTX clipper_pic = { { { 0 }, { 0 } }, { 0, 0 }, clipper_pic_out
 
 static void isa_eval_pic (void) { alpha_pic_eval_irq (&clipper_pic); }
 void isa_set_irq_ext (uint32 irq, t_bool active) { alpha_pic_set_irq (&clipper_pic, irq, active); }
-static uint32 isa_pic_iack (void) { return (uint32) alpha_pic_iack (&clipper_pic); }
+static uint32 isa_pic_iack (void) { return (uint32) alpha_pic_iack_irq (&clipper_pic); }
 
 static t_stat isa_reset (DEVICE *dptr)
 {

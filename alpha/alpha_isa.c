@@ -75,6 +75,31 @@ for (i = 0; i < 8u; i++) {
 return 0x0Fu;
 }
 
+/*
+ * Return raw ISA IRQ number (0..15, spurious 7) without applying PC/AT ICW2
+ * vector offsets (0x08/0x70) or clearing IRR/setting ISR. Used by Clipper
+ * Tsunami PCI0 IACK where EV6 OpenVMS PALcode (vms_intr_isa) masks the
+ * returned value with 0x0F to compute SCB vector 0x800 + (irq << 4).
+ */
+uint8 alpha_pic_iack_irq (ALPHA_PIC_CTX *ctx)
+{
+uint8 pend0 = (uint8) (ctx->chip[0].irr & ~ctx->chip[0].imr);
+uint32 i;
+for (i = 0; i < 8u; i++) {
+    if (pend0 & (1u << i)) {
+        if (i == 2u) {
+            uint8 pend1 = (uint8) (ctx->chip[1].irr & ~ctx->chip[1].imr);
+            uint32 j;
+            for (j = 0; j < 8u; j++) {
+                if (pend1 & (1u << j)) return (uint8) (8u + j);
+                }
+            }
+        return (uint8) i;
+        }
+    }
+return 7u;
+}
+
 uint8 alpha_pic_rd (ALPHA_PIC_CTX *ctx, uint32 c, uint32 a)
 {
 c &= 1u;
