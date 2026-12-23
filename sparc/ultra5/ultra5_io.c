@@ -1383,12 +1383,16 @@ t_bool ultra5_dma_copy_to_guest(uint32 dma_addr, const uint8 *src, uint32 len)
         uint32 chunk = len - off;
         uint32 page_rem = 0x2000u - (cur & 0x1FFFu);
         t_uint64 pa = 0;
-        uint32 i;
         if (chunk > page_rem) chunk = page_rem;
         if (!ultra5_iommu_translate(cur, &pa))
             return FALSE;
-        for (i = 0; i < chunk; i++)
-            sparc_phys_write(pa + i, 1, src[off + i]);
+        if (sparc_mem != NULL && pa + (t_uint64)chunk <= sparc_mem_size) {
+            memcpy(sparc_mem + pa, src + off, chunk);
+        } else {
+            uint32 i;
+            for (i = 0; i < chunk; i++)
+                sparc_phys_write(pa + i, 1, src[off + i]);
+        }
         sparc_jit_invalidate_phys(pa, chunk);
         off += chunk;
     }
@@ -1403,14 +1407,18 @@ t_bool ultra5_dma_copy_from_guest(uint32 dma_addr, uint8 *dst, uint32 len)
         uint32 chunk = len - off;
         uint32 page_rem = 0x2000u - (cur & 0x1FFFu);
         t_uint64 pa = 0;
-        uint32 i;
         if (chunk > page_rem) chunk = page_rem;
         if (!ultra5_iommu_translate(cur, &pa))
             return FALSE;
-        for (i = 0; i < chunk; i++) {
-            t_uint64 b = 0;
-            sparc_phys_read(pa + i, 1, &b);
-            dst[off + i] = (uint8)b;
+        if (sparc_mem != NULL && pa + (t_uint64)chunk <= sparc_mem_size) {
+            memcpy(dst + off, sparc_mem + pa, chunk);
+        } else {
+            uint32 i;
+            for (i = 0; i < chunk; i++) {
+                t_uint64 b = 0;
+                sparc_phys_read(pa + i, 1, &b);
+                dst[off + i] = (uint8)b;
+            }
         }
         off += chunk;
     }
