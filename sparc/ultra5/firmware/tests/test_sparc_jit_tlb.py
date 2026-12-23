@@ -389,6 +389,82 @@ alias_fn:
     assert parse_reg(out, "G1") == 47, f"G1={parse_reg(out, 'G1')}"
     print("[PASS] jit_alias_smc_exclusion")
 
+    # 7. CWP-independent JIT blocks + inline SAVE/RESTORE + spill bailout
+    cwp_src = """
+    .org 0x1FFF0000020
+    wrpr    %g0, 0x14, %pstate
+    wrpr    %g0, 0, %tl
+    sethi   %hi(0x1FFF0000), %g5
+    sllx    %g5, 12, %g5
+    wrpr    %g5, 0, %tba
+    wrpr    %g0, 0, %cwp
+    wrpr    %g0, 6, %cansave
+    wrpr    %g0, 0, %canrestore
+    wrpr    %g0, 7, %cleanwin
+    wrpr    %g0, 0, %otherwin
+
+    ! Copy window-test function into RAM at 0x00100000
+    set     0x00100000, %g5
+    sethi   %hi(0x1FFF0000), %g6
+    sllx    %g6, 12, %g6
+    set     cwp_fn, %g7
+    or      %g7, %g6, %g7
+    mov     0, %g4
+cwp_copy:
+    lduw    [%g7 + %g4], %o0
+    stw     %o0, [%g5 + %g4]
+    add     %g4, 4, %g4
+    cmp     %g4, 32
+    bl      cwp_copy
+    nop
+
+    ! Warm up and execute at multiple CWPs (20 calls at rotating CWP)
+    set     0x00100100, %g6
+    stw     %g0, [%g6]
+    mov     0, %g1
+    mov     0, %g3                  ! spill trap counter
+    mov     20, %g2
+cwp_lp:
+    mov     %g2, %o0
+    jmpl    [%g5], %o7
+    nop
+    add     %g1, %o0, %g1
+    save    %g0, 0, %g0             ! rotate CWP forward for next call
+    subcc   %g2, 1, %g2
+    bne     cwp_lp
+    nop
+
+    ! Record final sum in G1, spill trap count in G3
+    set     0x00100100, %g6
+    lduw    [%g6], %g3
+    mov     1, %g2
+    hcall   2
+
+cwp_fn:
+    save    %g0, 0, %g0
+    add     %i0, 3, %l0
+    add     %l0, 2, %i0
+    restore %g0, 0, %g0
+    retl
+    nop
+    nop
+    nop
+
+    ! TT_SPILL_0N = 0x80 * 32 = 0x1000 (count spill in RAM since PSTATE.AG=1)
+    .org 0x1FFF0001000
+    set     0x00100100, %g6
+    lduw    [%g6], %g7
+    add     %g7, 1, %g7
+    stw     %g7, [%g6]
+    saved
+    retry
+"""
+    out = run_asm(args.simh, cwp_src)
+    # Sum of (k + 5) for k = 1..20 is 210 + 100 = 310
+    assert parse_reg(out, "G1") == 310, f"G1={parse_reg(out, 'G1')}"
+    assert parse_reg(out, "G3") > 0, f"Expected spill bailouts, got G3={parse_reg(out, 'G3')}"
+    print("[PASS] jit_cwp_save_restore")
+
     print("All SPARC JIT/TLB/CPU tests PASSED.")
 
 
