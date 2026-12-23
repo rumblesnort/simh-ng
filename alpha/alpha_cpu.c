@@ -130,6 +130,7 @@
 
 extern uint32 ev5_ipl;
 extern uint32 itlb_cm;
+extern uint32 dtlb_cm, dtlb_asn, dtlb_spage;
 
 #define UNIT_V_CONH     (UNIT_V_UF + 0)                 /* halt to console */
 #define UNIT_V_MSIZE    (UNIT_V_UF + 1)
@@ -651,6 +652,8 @@ while (reason == 0) {
         (sim_interval > (int32) ALPHA_JIT_MAX_INSNS)) {
         ALPHA_JIT_CTX jctx;
         uint32 jn;
+        uint32 kseg_sp = (dtlb_cm == MODE_K) ? (dtlb_spage & 7u) : 0u;
+        uint16 mode_ctx = (uint16) ((itlb_cm & 3u) | ((dtlb_cm & 3u) << 2) | (kseg_sp << 4));
         jctx.r = R;
         jctx.pc = PC;
         jctx.ram_size_bytes = (t_uint64) MEMSIZE;
@@ -659,6 +662,9 @@ while (reason == 0) {
         jctx.utlb_gen = alpha_utlb_dgen;
         jctx.budget = (sim_interval > (int32) ALPHA_JIT_CHAIN_BUDGET)
                       ? (int32) ALPHA_JIT_CHAIN_BUDGET : sim_interval;
+        jctx.utlb_tag = ALPHA_UTLB_TAG (dtlb_asn, dtlb_cm, 0u);
+        jctx.kseg_spage = kseg_sp;
+        jctx.ram_base = (uint8 *) M;
         jctx.utlb_read = alpha_utlb_read;
         jctx.utlb_write = alpha_utlb_write;
         jctx.ifetch_ppage_base = alpha_ifetch_page.ppage_base;
@@ -666,11 +672,12 @@ while (reason == 0) {
         jctx.ifetch_valid = alpha_ifetch_page.valid;
         jctx.ifetch_gen = alpha_ifetch_page.gen;
         jctx.ifetch_vpage_base = alpha_ifetch_page.vpage_base;
-        jn = alpha_jit_exec (&jctx, PC, (uint16) itlb_cm,
+        jn = alpha_jit_exec (&jctx, PC, mode_ctx,
                              alpha_ifetch_page.host_page,
                              alpha_ifetch_page.ppage_base);
         if (jn > 0u) {
             PC = jctx.pc;
+            lock_flag = jctx.lock_flag;
             alpha_ifetch_page.valid = jctx.ifetch_valid;
             sim_interval -= (int32) jn;
             pcc_l += pcc_enb * jn;

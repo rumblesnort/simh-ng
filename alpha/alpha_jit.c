@@ -593,6 +593,13 @@ switch (op) {
             default:
                 return FALSE;
             }
+    case OP_IMUL:
+        return (fnc == 0x00u || fnc == 0x20u || fnc == 0x30u);
+    case OP_MISC:
+        {
+            uint32 mdsp = (uint32) I_GETMDSP (ir);
+            return (mdsp == 0x4000u || mdsp == 0x4400u); /* MB / WMB (no-op on UP) */
+        }
     case OP_LDBU: case OP_LDWU: case OP_STB: case OP_STW:
         if (!(amask & AMASK_BWX))
             return FALSE;
@@ -600,6 +607,8 @@ switch (op) {
         return TRUE;
     case OP_LDL: case OP_LDQ: case OP_LDQ_U:
     case OP_STL: case OP_STQ: case OP_STQ_U:
+    case OP_LDL_L: case OP_LDQ_L:
+    case OP_STL_C: case OP_STQ_C:
         *is_mem = TRUE;
         return TRUE;
     default:
@@ -607,22 +616,38 @@ switch (op) {
     }
 }
 
-static void emit_mem_op (JIT_CTX *j, uint32 ir, t_uint64 pc, uint32 executed)
+static void emit_mem_op (JIT_CTX *j, uint32 ir, t_uint64 pc, uint32 executed,
+                         uint32 kseg_spage)
 {
 uint32 op = I_GETOP (ir);
 uint32 ra = I_GETRA (ir);
 uint32 rb = I_GETRB (ir);
 t_uint64 dsp = I_GETMDSP (ir);
 t_int64 simm = (t_int64) SEXT_MDSP (dsp);
-t_bool is_store = (op == OP_STB || op == OP_STW || op == OP_STL || op == OP_STQ || op == OP_STQ_U);
+t_bool is_ll = (op == OP_LDL_L || op == OP_LDQ_L);
+t_bool is_sc = (op == OP_STL_C || op == OP_STQ_C);
+t_bool is_store = (op == OP_STB || op == OP_STW || op == OP_STL || op == OP_STQ ||
+                   op == OP_STQ_U || is_sc);
 t_bool is_unaligned_q = (op == OP_LDQ_U || op == OP_STQ_U);
 uint32 width = (op == OP_LDBU || op == OP_STB) ? 1u :
                (op == OP_LDWU || op == OP_STW) ? 2u :
-               (op == OP_LDL  || op == OP_STL) ? 4u : 8u;
+               (op == OP_LDL  || op == OP_STL || op == OP_LDL_L || op == OP_STL_C) ? 4u : 8u;
 uint32 base_reg = guest_read (j, rb, A64_X9);
 uint32 x_va = A64_X10;
 uint32 x_hp = A64_X11;
 uint32 x_pa = A64_X12;
+uint32 sc_fail_pos = 0xFFFFFFFFu;
+uint32 kseg_hit_patches[3];
+uint32 kseg_hit_count = 0;
+
+if (is_sc) {
+    /* UP ST*_C: if lock_flag == 0, skip store and write 0 to Ra.
+       Keep lock_flag set until after translation/SMC checks succeed so
+       a bailout into the C interpreter sees the original lock_flag. */
+    emit_ldr32_off (j, A64_X14, A64_X19, (uint32) offsetof (ALPHA_JIT_CTX, lock_flag));
+    sc_fail_pos = j->len;
+    emit32 (j, 0x34000000u | A64_X14); /* cbz w14, sc_fail */
+    }
 
 if (rb == 31u) {
     emit_mov_imm64 (j, x_va, (t_uint64) simm);
@@ -643,6 +668,107 @@ else if (width > 1u) {
     emit_bail_bcond (j, A64_COND_NE, pc, executed);
     }
 
+/* Zero-uTLB kernel KSEG fast path (SPEN_43 / SPEN_48 / SPEN_32).
+   mode_ctx encodes kseg_spage = 0 whenever dtlb_cm != MODE_K. */
+if (kseg_spage != 0u) {
+    uint32 sp_next[3];
+    uint32 sp_next_cnt = 0;
+    if (kseg_spage & 2u) { /* SPEN_43: 0xFFFFFC0000000000..0xFFFFFDFFFFFFFFFF */
+        emit32 (j, 0xD369FC00u | (x_va << 5) | A64_X13); /* lsr x13, x_va, #41 */
+        emit_mov_imm64 (j, A64_X14, 0x7FFFFEULL);
+        emit32 (j, 0xEB000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
+        sp_next[sp_next_cnt] = j->len;
+        emit32 (j, 0x54000000u | A64_COND_NE); /* b.ne next_sp */
+        emit_mov_imm64 (j, A64_X14, 0x000000FFFFFFFFFFULL);
+        emit32 (j, 0x8A000000u | (A64_X14 << 16) | (x_va << 5) | x_pa);
+        kseg_hit_patches[kseg_hit_count++] = j->len;
+        emit32 (j, 0x14000000u); /* b kseg_check_ram */
+        {
+            uint32 dst = j->len;
+            int32 d = (int32) (dst - sp_next[sp_next_cnt]);
+            j->buf[sp_next[sp_next_cnt]] |= (((uint32) d & 0x7FFFFu) << 5);
+        }
+        sp_next_cnt++;
+        }
+    if (kseg_spage & 4u) { /* SPEN_48: EV6 48-bit superpage */
+        emit32 (j, 0xD36EFC00u | (x_va << 5) | A64_X13); /* lsr x13, x_va, #46 */
+        emit_mov_imm64 (j, A64_X14, 0x3FFFEULL);
+        emit32 (j, 0xEB000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
+        sp_next[sp_next_cnt] = j->len;
+        emit32 (j, 0x54000000u | A64_COND_NE);
+        emit_mov_imm64 (j, A64_X14, 0x00000FFFFFFFFFFFULL);
+        emit32 (j, 0x8A000000u | (A64_X14 << 16) | (x_va << 5) | x_pa);
+        kseg_hit_patches[kseg_hit_count++] = j->len;
+        emit32 (j, 0x14000000u);
+        {
+            uint32 dst = j->len;
+            int32 d = (int32) (dst - sp_next[sp_next_cnt]);
+            j->buf[sp_next[sp_next_cnt]] |= (((uint32) d & 0x7FFFFu) << 5);
+        }
+        sp_next_cnt++;
+        }
+    if (kseg_spage & 1u) { /* SPEN_32: 0xFFFFFFFF80000000..0xFFFFFFFFBFFFFFFF */
+        emit32 (j, 0xD35EFC00u | (x_va << 5) | A64_X13); /* lsr x13, x_va, #30 */
+        emit_mov_imm64 (j, A64_X14, 0x00000003FFFFFFFEULL);
+        emit32 (j, 0xEB000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
+        sp_next[sp_next_cnt] = j->len;
+        emit32 (j, 0x54000000u | A64_COND_NE);
+        emit_mov_imm64 (j, A64_X14, 0x000000003FFFFFFFULL);
+        emit32 (j, 0x8A000000u | (A64_X14 << 16) | (x_va << 5) | x_pa);
+        kseg_hit_patches[kseg_hit_count++] = j->len;
+        emit32 (j, 0x14000000u);
+        {
+            uint32 dst = j->len;
+            int32 d = (int32) (dst - sp_next[sp_next_cnt]);
+            j->buf[sp_next[sp_next_cnt]] |= (((uint32) d & 0x7FFFFu) << 5);
+        }
+        sp_next_cnt++;
+        }
+    /* Fallthrough: not a KSEG address -> skip to uTLB lookup */
+    {
+        uint32 skip_to_utlb = j->len;
+        emit32 (j, 0x14000000u);
+        uint32 kseg_check = j->len;
+        for (uint32 ki = 0; ki < kseg_hit_count; ki++)
+            j->buf[kseg_hit_patches[ki]] |= ((kseg_check - kseg_hit_patches[ki]) & 0x3FFFFFFu);
+        /* Verify RAM-backed PA (also guarantees EV6 KSEG VA[40]==0) */
+        emit_ldr64_off (j, A64_X14, A64_X19, (uint32) offsetof (ALPHA_JIT_CTX, ram_size_bytes));
+        emit32 (j, 0xEB000000u | (A64_X14 << 16) | (x_pa << 5) | A64_XZR);
+        emit_bail_bcond (j, A64_COND_CS, pc, executed); /* b.hs bail (MMIO / OOB) */
+        if (is_store) {
+            /* Alias-safe KSEG store SMC check against jit_code_bitmap */
+            emit32 (j, 0xD34DFC00u | (x_pa << 5) | A64_X13); /* lsr x13, x_pa, #13 (page #) */
+            emit_mov_imm64 (j, A64_X14, (t_uint64) JIT_BITMAP_PAGES);
+            emit32 (j, 0xEB000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
+            uint32 bm_skip = j->len;
+            emit32 (j, 0x54000000u | A64_COND_CS); /* b.hs bm_ok */
+            emit_mov_imm64 (j, A64_X15, (t_uint64) (uintptr_t) jit_code_bitmap);
+            emit32 (j, 0xD346FC00u | (A64_X13 << 5) | A64_X14); /* lsr x14, x13, #6 (word idx) */
+            emit32 (j, 0xF86E79EEu); /* ldr x14, [x15, x14, lsl #3] */
+            emit32 (j, 0x9AC025CEu | (A64_X13 << 16)); /* lsr x14, x14, x13 (mod 64) */
+            emit32 (j, 0xF24001DFu); /* tst x14, #1 */
+            emit_bail_bcond (j, A64_COND_NE, pc, executed); /* code page -> bail */
+            {
+                uint32 dst = j->len;
+                int32 d = (int32) (dst - bm_skip);
+                j->buf[bm_skip] |= (((uint32) d & 0x7FFFFu) << 5);
+            }
+            }
+        emit_ldr64_off (j, A64_X14, A64_X19, (uint32) offsetof (ALPHA_JIT_CTX, ram_base));
+        emit32 (j, 0x8B000000u | (x_pa << 16) | (A64_X14 << 5) | x_hp);
+        kseg_hit_patches[0] = j->len;
+        emit32 (j, 0x14000000u); /* b do_mem_op */
+        kseg_hit_count = 1;
+        {
+            uint32 dst = j->len;
+            j->buf[skip_to_utlb] |= ((dst - skip_to_utlb) & 0x3FFFFFFu);
+        }
+        }
+    }
+else {
+    kseg_hit_count = 0;
+    }
+
 /* uTLB lookup: idx = (va >> 13) & ALPHA_UTLB_MASK */
 emit_ldr64_off (j, A64_X15, A64_X19,
                 is_store ? (uint32) offsetof (ALPHA_JIT_CTX, utlb_write)
@@ -654,6 +780,25 @@ emit_ldr32_off (j, A64_X13, A64_X15, (uint32) offsetof (ALPHA_UTLB_ENTRY, gen));
 emit_ldr32_off (j, A64_X14, A64_X19, (uint32) offsetof (ALPHA_JIT_CTX, utlb_gen));
 emit32 (j, 0x6B000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
 emit_bail_bcond (j, A64_COND_NE, pc, executed);
+
+/* Verify (cm, asn) or global (ASM/KSEG) tag in ALPHA_UTLB_ENTRY.pad */
+emit_ldr32_off (j, A64_X13, A64_X15, (uint32) offsetof (ALPHA_UTLB_ENTRY, pad));
+emit_ldr32_off (j, A64_X14, A64_X19, (uint32) offsetof (ALPHA_JIT_CTX, utlb_tag));
+emit32 (j, 0x4A000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_X14); /* eor w14, w13, w14 */
+emit32 (j, 0x721805DFu); /* tst w14, #0x300 (cm bits 9:8 must match) */
+emit_bail_bcond (j, A64_COND_NE, pc, executed);
+emit32 (j, 0x721605BFu); /* tst w13, #0xC00 (ASM | KSEG?) */
+{
+    uint32 global_ok = j->len;
+    emit32 (j, 0x54000000u | A64_COND_NE); /* b.ne tag_ok */
+    emit32 (j, 0x72001DDFu); /* tst w14, #0xFF (asn bits 7:0 must match) */
+    emit_bail_bcond (j, A64_COND_NE, pc, executed);
+    {
+        uint32 dst = j->len;
+        int32 d = (int32) (dst - global_ok);
+        j->buf[global_ok] |= (((uint32) d & 0x7FFFFu) << 5);
+    }
+}
 
 emit_mov_imm64 (j, A64_X14, ~ALPHA_PAGE_MASK);
 emit32 (j, 0x8A000000u | (A64_X14 << 16) | (x_va << 5) | A64_X13);
@@ -667,18 +812,47 @@ emit_bail_bcond (j, A64_COND_EQ, pc, executed);
 
 emit32 (j, 0x92403000u | (x_va << 5) | A64_X14); /* AND x14, x_va, #0x1FFF */
 emit32 (j, 0x8B000000u | (A64_X14 << 16) | (A64_X13 << 5) | x_hp);
-(void) x_pa;
+
+if (kseg_hit_count > 0u) {
+    uint32 dst = j->len;
+    j->buf[kseg_hit_patches[0]] |= ((dst - kseg_hit_patches[0]) & 0x3FFFFFFu);
+    }
 
 if (is_store) {
     /* Alias-safe SMC exclusion: pages in jit_code_bitmap (including the
        current ifetch page once compiled) have host_page == NULL in
-       alpha_utlb_write, so stores to code pages already bailed out above
-       into Write* -> alpha_ifetch_check_store_pa(). */
+       alpha_utlb_write (and are checked above on KSEG stores), so stores
+       to code pages already bailed out into Write* -> alpha_ifetch_check_store_pa(). */
     uint32 src = guest_read (j, ra, A64_X9);
     if (width == 1u)      emit32 (j, 0x39000000u | (x_hp << 5) | src);
     else if (width == 2u) emit32 (j, 0x79000000u | (x_hp << 5) | src);
     else if (width == 4u) emit32 (j, 0xB9000000u | (x_hp << 5) | src);
     else                  emit32 (j, 0xF9000000u | (x_hp << 5) | src);
+    if (is_sc) {
+        emit_str32_off (j, A64_XZR, A64_X19, (uint32) offsetof (ALPHA_JIT_CTX, lock_flag));
+        if (ra != 31u) {
+            uint32 dst = guest_write_reg (j, ra, A64_X9);
+            emit32 (j, 0xD2800020u | dst); /* mov xd, #1 */
+            guest_commit (j, ra, dst);
+            }
+        uint32 sc_done_pos = j->len;
+        emit32 (j, 0x14000000u); /* b sc_done */
+        {
+            uint32 fail_dst = j->len;
+            int32 d = (int32) (fail_dst - sc_fail_pos);
+            j->buf[sc_fail_pos] |= (((uint32) d & 0x7FFFFu) << 5);
+        }
+        emit_str32_off (j, A64_XZR, A64_X19, (uint32) offsetof (ALPHA_JIT_CTX, lock_flag));
+        if (ra != 31u) {
+            uint32 dst = guest_write_reg (j, ra, A64_X9);
+            emit32 (j, 0xD2800000u | dst); /* mov xd, #0 */
+            guest_commit (j, ra, dst);
+            }
+        {
+            uint32 done_dst = j->len;
+            j->buf[sc_done_pos] |= ((done_dst - sc_done_pos) & 0x3FFFFFFu);
+        }
+        }
     }
 else if (ra != 31u) {
     uint32 dst = guest_write_reg (j, ra, A64_X9);
@@ -692,6 +866,10 @@ else if (ra != 31u) {
         emit32 (j, 0xF9400000u | (x_hp << 5) | dst);
         }
     guest_commit (j, ra, dst);
+    if (is_ll) {
+        emit32 (j, 0x5280002Eu); /* mov w14, #1 */
+        emit_str32_off (j, A64_X14, A64_X19, (uint32) offsetof (ALPHA_JIT_CTX, lock_flag));
+        }
     }
 }
 
@@ -713,6 +891,9 @@ if (op == OP_LDA || op == OP_LDAH) {
     guest_commit (j, ra, d);
     return;
     }
+
+if (op == OP_MISC)
+    return; /* MB / WMB: no-op on uniprocessor */
 
 if (rc == 31u) return;
 
@@ -875,6 +1056,21 @@ if (rc == 31u) return;
             default: break;
             }
         }
+    else if (op == OP_IMUL) {
+        switch (fnc) {
+            case 0x00: /* MULL */
+                emit32 (j, 0x1B007C00u | (s2 << 16) | (s1 << 5) | d);
+                emit32 (j, 0x93407C00u | (d << 5) | d); /* SXTW Xd, Wd */
+                break;
+            case 0x20: /* MULQ */
+                emit32 (j, 0x9B007C00u | (s2 << 16) | (s1 << 5) | d);
+                break;
+            case 0x30: /* UMULH */
+                emit32 (j, 0x9BC07C00u | (s2 << 16) | (s1 << 5) | d);
+                break;
+            default: break;
+            }
+        }
     guest_commit (j, rc, d);
 }
 }
@@ -974,7 +1170,7 @@ for (uint32 i = 0; i < body; i++) {
     uint32 ir = insns[i];
     t_bool mem = FALSE;
     is_supported_insn (ir, ctx->arch_mask, &mem);
-    if (mem) emit_mem_op (&j, ir, start_pc + (t_uint64) i * 4ULL, i);
+    if (mem) emit_mem_op (&j, ir, start_pc + (t_uint64) i * 4ULL, i, ctx->kseg_spage);
     else     emit_alu_op (&j, ir);
     }
 

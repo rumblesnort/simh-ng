@@ -185,7 +185,10 @@ uint32 vpn, sext;
 t_uint64 pa;
 TLBENT found;
 
-if (ev6_kseg_trans (va, itlb_spage, itlb_cm, &pa)) return pa;
+if (ev6_kseg_trans (va, itlb_spage, itlb_cm, &pa)) {
+    alpha_last_i_utlb_flags = ALPHA_UTLB_KSEG;
+    return pa;
+    }
 sext = VA_GETSEXT (va);
 if ((sext != 0) && (sext != VA_M_SEXT)) ABORT1 (va, EXC_BVA + EXC_E);
 vpn = VA_GETVPN (va);
@@ -193,6 +196,7 @@ if (!tlb_lookup (itlb, &i_mini_tlb, ITLB_SIZE, vpn, itlb_asn, &found))
     ABORT1 (va, EXC_TBM + EXC_E);
 if ((found.pte & cm_eacc) != cm_eacc)
     ABORT1 (va, mm_exc (cm_eacc & ~found.pte) | EXC_E);
+alpha_last_i_utlb_flags = (found.pte & PTE_ASM) ? ALPHA_UTLB_ASM : 0u;
 return PHYS_ADDR (found.pfn | (vpn & found.gh_mask), va);
 }
 
@@ -202,7 +206,10 @@ uint32 vpn, sext;
 t_uint64 pa;
 TLBENT found;
 
-if (ev6_kseg_trans (va, dtlb_spage, dtlb_cm, &pa)) return pa;
+if (ev6_kseg_trans (va, dtlb_spage, dtlb_cm, &pa)) {
+    alpha_last_d_utlb_flags = ALPHA_UTLB_KSEG;
+    return pa;
+    }
 sext = VA_GETSEXT (va);
 if ((sext != 0) && (sext != VA_M_SEXT)) ABORT1 (va, EXC_BVA + ((macc & PTE_FOW) ? EXC_W : EXC_R));
 vpn = VA_GETVPN (va);
@@ -210,6 +217,7 @@ if (!tlb_lookup (dtlb, &d_mini_tlb, DTLB_SIZE, vpn, dtlb_asn, &found))
     ABORT1 (va, EXC_TBM + ((macc & PTE_FOW) ? EXC_W : EXC_R));
 if ((found.pte & macc) != macc)
     ABORT1 (va, mm_exc (macc & ~found.pte) | ((macc & PTE_FOW) ? EXC_W : EXC_R));
+alpha_last_d_utlb_flags = (found.pte & PTE_ASM) ? ALPHA_UTLB_ASM : 0u;
 return PHYS_ADDR (found.pfn | (vpn & found.gh_mask), va);
 }
 
@@ -333,13 +341,12 @@ cm_eacc = ACC_E (itlb_cm);
 cm_racc = ACC_R (dtlb_cm);
 cm_wacc = ACC_W (dtlb_cm);
 cm_macc = ACC_M (dtlb_cm);
-alpha_utlb_flush_i ();
-alpha_utlb_flush_d ();
+alpha_ifetch_page.valid = 0u;
 return dtlb_cm;
 }
 
-void itlb_set_cm (uint32 cm) { itlb_cm = cm & 3; cm_eacc = ACC_E (itlb_cm); alpha_utlb_flush_i (); }
-void dtlb_set_cm (uint32 cm) { dtlb_cm = cm & 3; cm_racc = ACC_R (dtlb_cm); cm_wacc = ACC_W (dtlb_cm); cm_macc = ACC_M (dtlb_cm); alpha_utlb_flush_d (); }
+void itlb_set_cm (uint32 cm) { itlb_cm = cm & 3; cm_eacc = ACC_E (itlb_cm); alpha_ifetch_page.valid = 0u; }
+void dtlb_set_cm (uint32 cm) { dtlb_cm = cm & 3; cm_racc = ACC_R (dtlb_cm); cm_wacc = ACC_W (dtlb_cm); cm_macc = ACC_M (dtlb_cm); }
 
 t_bool dtlb_lookup_cons (uint32 vpn, uint32 *pfn_out)
 {
@@ -381,7 +388,7 @@ do {
 
 return SCPE_OK;
 }
-void itlb_set_asn (uint32 asn) { itlb_asn = asn & ((1u << ITB_ASN_WIDTH) - 1); tlb_inval (&i_mini_tlb); alpha_utlb_flush_i (); }
-void dtlb_set_asn (uint32 asn) { dtlb_asn = asn & ((1u << DTB_ASN_WIDTH) - 1); tlb_inval (&d_mini_tlb); alpha_utlb_flush_d (); }
+void itlb_set_asn (uint32 asn) { itlb_asn = asn & ((1u << ITB_ASN_WIDTH) - 1); tlb_inval (&i_mini_tlb); alpha_ifetch_page.valid = 0u; }
+void dtlb_set_asn (uint32 asn) { dtlb_asn = asn & ((1u << DTB_ASN_WIDTH) - 1); tlb_inval (&d_mini_tlb); }
 void itlb_set_spage (uint32 sp) { itlb_spage = sp & 7; alpha_utlb_flush_i (); }
 void dtlb_set_spage (uint32 sp) { dtlb_spage = sp & 7; alpha_utlb_flush_d (); }

@@ -159,16 +159,19 @@ if ((va_sext != 0) && (va_sext != VA_M_SEXT))           /* invalid virt addr? */
     ABORT1 (va, EXC_BVA + EXC_E);
 if ((itlb_spage & SPEN_43) && VPN_GETSP43 (vpn) == 2) { /* 43b superpage? */
     if (itlb_cm != MODE_K) ABORT1 (va, EXC_ACV + EXC_E);
+    alpha_last_i_utlb_flags = ALPHA_UTLB_KSEG;
     return (va & SP43_MASK);
     }
 if ((itlb_spage & SPEN_32) && (VPN_GETSP32 (vpn) == 0x1FFE)) {
     if (itlb_cm != MODE_K) ABORT1 (va, EXC_ACV + EXC_E);
+    alpha_last_i_utlb_flags = ALPHA_UTLB_KSEG;
     return (va & SP32_MASK);                            /* 32b superpage? */
     }
 if (!(tlbp = itlb_lookup (vpn)))                        /* lookup vpn; miss? */
     ABORT1 (va, EXC_TBM + EXC_E);                       /* abort reference */
 if (cm_eacc & ~tlbp->pte)                               /* check access */
     ABORT1 (va, mm_exc (cm_eacc & ~tlbp->pte) | EXC_E);
+alpha_last_i_utlb_flags = (tlbp->pte & PTE_ASM) ? ALPHA_UTLB_ASM : 0u;
 return PHYS_ADDR (tlbp->pfn, va);                       /* return phys addr */
 }
 
@@ -182,16 +185,19 @@ if ((va_sext != 0) && (va_sext != VA_M_SEXT))           /* invalid virt addr? */
     ABORT1 (va, EXC_BVA + MM_RW (acc));
 if ((dtlb_spage & SPEN_43) && (VPN_GETSP43 (vpn) == 2)) {
     if (dtlb_cm != MODE_K) ABORT1 (va, EXC_ACV + MM_RW (acc));
+    alpha_last_d_utlb_flags = ALPHA_UTLB_KSEG;
     return (va & SP43_MASK);                            /* 43b superpage? */
     }
 if ((dtlb_spage & SPEN_32) && (VPN_GETSP32 (vpn) == 0x1FFE)) {
     if (dtlb_cm != MODE_K) ABORT1 (va, EXC_ACV + MM_RW (acc));
+    alpha_last_d_utlb_flags = ALPHA_UTLB_KSEG;
     return (va & SP32_MASK);                            /* 32b superpage? */
     }
 if (!(tlbp = dtlb_lookup (vpn)))                        /* lookup vpn; miss? */
     ABORT1 (va, EXC_TBM + MM_RW (acc));                 /* abort reference */
 if (acc & ~tlbp->pte)                                   /* check access */
     ABORT1 (va, mm_exc (acc & ~tlbp->pte) | MM_RW (acc));
+alpha_last_d_utlb_flags = (tlbp->pte & PTE_ASM) ? ALPHA_UTLB_ASM : 0u;
 return PHYS_ADDR (tlbp->pfn, va);                       /* return phys addr */
 }
 
@@ -453,7 +459,7 @@ for (i = 0; i < ITLB_SIZE; i++) {
     if (itlb[i].pte & PTE_ASM) itlb[i].asn = asn;
     }
 tlb_inval (&i_mini_tlb);
-alpha_utlb_flush_i ();
+alpha_ifetch_page.valid = 0u;
 return;
 } 
 
@@ -466,7 +472,6 @@ for (i = 0; i < DTLB_SIZE; i++) {
     if (dtlb[i].pte & PTE_ASM) dtlb[i].asn = asn;
     }
 tlb_inval (&d_mini_tlb);
-alpha_utlb_flush_d ();
 return;
 }
 
@@ -492,7 +497,7 @@ void itlb_set_cm (uint32 mode)
 {
 itlb_cm = mode;
 cm_eacc = ACC_E (mode);
-alpha_utlb_flush_i ();
+alpha_ifetch_page.valid = 0u;
 return;
 }
 
@@ -501,7 +506,6 @@ void dtlb_set_cm (uint32 mode)
 dtlb_cm = mode;
 cm_racc = ACC_R (mode);
 cm_wacc = ACC_W (mode);
-alpha_utlb_flush_d ();
 return;
 }
 

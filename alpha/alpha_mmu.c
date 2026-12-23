@@ -57,18 +57,21 @@ extern t_uint64 *M;
 extern t_uint64 p1;
 extern uint32 pal_mode, dmapen;
 extern uint32 cm_eacc, cm_racc, cm_wacc;
+extern uint32 itlb_asn, dtlb_asn, itlb_cm, dtlb_cm;
 extern jmp_buf save_env;
 extern UNIT cpu_unit;
 
-/* PERF [Portable C: macOS ARM64, Linux ARM64, Linux x86_64]: 256-entry
+/* PERF [Portable C: macOS ARM64, Linux ARM64, Linux x86_64]: 1024-entry
    direct-mapped micro-TLB + 8 KB ifetch_page cache with generation-counter
-   invalidation. */
+   invalidation and (asn, cm, ASM/KSEG) tagging in pad. */
 ALPHA_UTLB_ENTRY alpha_utlb_ifetch[ALPHA_UTLB_SIZE];
 ALPHA_UTLB_ENTRY alpha_utlb_read[ALPHA_UTLB_SIZE];
 ALPHA_UTLB_ENTRY alpha_utlb_write[ALPHA_UTLB_SIZE];
 ALPHA_IFETCH_PAGE alpha_ifetch_page;
 uint32 alpha_utlb_igen = 1u;
 uint32 alpha_utlb_dgen = 1u;
+uint32 alpha_last_i_utlb_flags = 0u;
+uint32 alpha_last_d_utlb_flags = 0u;
 
 void alpha_utlb_flush_i (void)
 {
@@ -146,9 +149,10 @@ uint32 idx = (uint32) ((va >> ALPHA_PAGE_SHIFT) & ALPHA_UTLB_MASK);
 ALPHA_UTLB_ENTRY *e = &tbl[idx];
 t_uint64 pa, ppage;
 
-if ((e->gen == alpha_utlb_dgen) && (e->vpn_tag == vpage))
+if (ALPHA_UTLB_MATCH (e, alpha_utlb_dgen, dtlb_asn, dtlb_cm, vpage))
     return e->phys_page | (va & ALPHA_PAGE_MASK);
 
+alpha_last_d_utlb_flags = 0u;
 pa = trans_d (va, acc);
 ppage = pa & ~ALPHA_PAGE_MASK;
 e->vpn_tag = vpage;
@@ -158,6 +162,7 @@ if (ADDR_IS_MEM (ppage) && ((ppage + ALPHA_PAGE_SIZE) <= MEMSIZE) &&
     e->host_page = (uint8 *) M + ppage;
 else
     e->host_page = NULL;
+e->pad = ALPHA_UTLB_TAG (dtlb_asn, dtlb_cm, alpha_last_d_utlb_flags);
 e->gen = alpha_utlb_dgen;
 return pa;
 }
@@ -243,17 +248,19 @@ if (!pal_mode) {
     vpage = va & ~ALPHA_PAGE_MASK;
     uint32 idx = (uint32) ((va >> ALPHA_PAGE_SHIFT) & ALPHA_UTLB_MASK);
     ALPHA_UTLB_ENTRY *e = &alpha_utlb_ifetch[idx];
-    if ((e->gen == alpha_utlb_igen) && (e->vpn_tag == vpage)) {
+    if (ALPHA_UTLB_MATCH (e, alpha_utlb_igen, itlb_asn, itlb_cm, vpage)) {
         ppage = e->phys_page;
         pa = ppage | (va & ALPHA_PAGE_MASK);
         }
     else {
+        alpha_last_i_utlb_flags = 0u;
         pa = trans_i (va);
         ppage = pa & ~ALPHA_PAGE_MASK;
         e->vpn_tag = vpage;
         e->phys_page = ppage;
         e->host_page = (ADDR_IS_MEM (ppage) && ((ppage + ALPHA_PAGE_SIZE) <= MEMSIZE))
             ? ((uint8 *) M + ppage) : NULL;
+        e->pad = ALPHA_UTLB_TAG (itlb_asn, itlb_cm, alpha_last_i_utlb_flags);
         e->gen = alpha_utlb_igen;
         }
     }

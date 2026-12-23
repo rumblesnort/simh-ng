@@ -490,12 +490,22 @@ enum opcodes {
 #define ALPHA_PAGE_SIZE  8192ULL
 #define ALPHA_PAGE_MASK  (ALPHA_PAGE_SIZE - 1ULL)
 
+#define ALPHA_UTLB_ASM       (1u << 10)
+#define ALPHA_UTLB_KSEG      (1u << 11)
+#define ALPHA_UTLB_GLOBAL    (ALPHA_UTLB_ASM | ALPHA_UTLB_KSEG)
+#define ALPHA_UTLB_TAG(asn, cm, flg) \
+    (((uint32)(asn) & 0xFFu) | (((uint32)(cm) & 3u) << 8) | (uint32)(flg))
+#define ALPHA_UTLB_MATCH(e, cur_gen, cur_asn, cur_cm, vpage) \
+    (((e)->gen == (cur_gen)) && ((e)->vpn_tag == (vpage)) && \
+     ((((e)->pad >> 8) & 3u) == ((uint32)(cur_cm) & 3u)) && \
+     (((e)->pad & ALPHA_UTLB_GLOBAL) || (((e)->pad & 0xFFu) == ((uint32)(cur_asn) & 0xFFu))))
+
 typedef struct {
     t_uint64 vpn_tag;                                   /* VA & ~ALPHA_PAGE_MASK */
     t_uint64 phys_page;                                 /* PA & ~ALPHA_PAGE_MASK */
     uint8   *host_page;                                 /* (uint8 *)M + phys_page, or NULL */
     uint32   gen;                                       /* matches alpha_utlb_igen / dgen */
-    uint32   pad;
+    uint32   pad;                                       /* [7:0]=asn, [9:8]=cm, [10]=ASM, [11]=KSEG */
 } ALPHA_UTLB_ENTRY;
 
 typedef struct {
@@ -511,6 +521,8 @@ extern UNIT cpu_unit;
 extern uint32 alpha_irq_dirty;
 extern uint32 alpha_utlb_igen;
 extern uint32 alpha_utlb_dgen;
+extern uint32 alpha_last_i_utlb_flags;
+extern uint32 alpha_last_d_utlb_flags;
 extern ALPHA_UTLB_ENTRY alpha_utlb_ifetch[ALPHA_UTLB_SIZE];
 extern ALPHA_UTLB_ENTRY alpha_utlb_read[ALPHA_UTLB_SIZE];
 extern ALPHA_UTLB_ENTRY alpha_utlb_write[ALPHA_UTLB_SIZE];

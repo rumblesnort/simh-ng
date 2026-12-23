@@ -52,6 +52,9 @@ typedef struct {
     uint32   lock_flag;
     uint32   utlb_gen;
     int32    budget;
+    uint32   utlb_tag;
+    uint32   kseg_spage;
+    uint8   *ram_base;
     void    *utlb_read;
     void    *utlb_write;
     t_uint64 ifetch_ppage_base;
