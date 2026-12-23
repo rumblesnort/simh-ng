@@ -180,6 +180,17 @@ typedef struct x86_fpu_state {
 #define CR4_PSE             (1u << 4)
 #define CR4_PAE             (1u << 5)
 
+/* Software TLB for fast linear->host-RAM translation (interpreter & ARM64 JIT) */
+#define X86_TLB_BITS        12u
+#define X86_TLB_ENTRIES     (1u << X86_TLB_BITS)   /* 4096 direct-mapped entries */
+#define X86_TLB_MASK        (X86_TLB_ENTRIES - 1u)
+
+typedef struct x86_tlb_entry {
+    uint32 tag;             /* (lin & ~0xFFF) | (cpl3 ? 2 : 0) | 1; 0 = invalid */
+    uint32 paddr_base;      /* physical 4 KB page base */
+    uint8 *host_base;       /* x86_sys.mem + paddr_base (direct RAM pages only) */
+} X86_TLB_ENTRY;
+
 /* Per-CPU state (Dual Pentium Pro SMP) */
 typedef struct x86_cpu_ctx {
     uint32 apic_id;         /* 0 = BSP, 1 = AP */
@@ -189,6 +200,10 @@ typedef struct x86_cpu_ctx {
     X86_SEG_CACHE segc[6];  /* Hidden descriptor cache */
     uint32 eip;
     uint32 eflags;
+    uint32 step_eip;        /* EIP at start of current insn (for #PF/#GP recovery) */
+    uint32 step_esp;        /* ESP at start of current insn (for #PF/#GP recovery) */
+    X86_TLB_ENTRY *tlb_rd;  /* Per-CPU 4096-entry read TLB (direct RAM pages) */
+    X86_TLB_ENTRY *tlb_wr;  /* Per-CPU 4096-entry write TLB (non-code RAM pages) */
     uint32 cr0, cr2, cr3, cr4;
     uint32 dr[8];
     X86_DTR gdtr, idtr;
@@ -230,7 +245,7 @@ extern void   x86_register_periph (const X86_PERIPH_OPS *ops);
 /* Chipset / memory / I/O functions (x86_chipset.c) */
 extern t_stat x86_chipset_init (void);
 extern void   x86_chipset_reset (void);
-extern t_stat x86_chipset_tick (void);
+extern t_stat x86_chipset_tick (uint32 steps);
 
 extern uint8  x86_phys_rd8  (uint32 paddr);
 extern uint16 x86_phys_rd16 (uint32 paddr);
@@ -256,6 +271,15 @@ extern void   x86_lapic_send_ipi (uint32 icr_lo, uint32 icr_hi);
 extern void   x86_ap_startup (uint32 apic_id, uint8 sipi_vec);
 extern void   x86_ap_init (uint32 apic_id);
 extern void   x86_request_reset (void);
+extern void   x86_tlb_flush_all (void);
+extern void   x86_tlb_flush_wr (void);
+extern t_bool x86_jit_translate_code (X86_CPU_CTX *ctx, uint32 lin, uint32 *out_pa);
+extern uint8  x86_jit_mem_rd8  (uint32 lin);
+extern uint16 x86_jit_mem_rd16 (uint32 lin);
+extern uint32 x86_jit_mem_rd32 (uint32 lin);
+extern void   x86_jit_mem_wr8  (uint32 lin, uint8 val);
+extern void   x86_jit_mem_wr16 (uint32 lin, uint16 val);
+extern void   x86_jit_mem_wr32 (uint32 lin, uint32 val);
 
 extern void   x86_ne2000_register (void);
 extern void   x86_ne2000_poll (void);

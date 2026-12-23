@@ -1773,9 +1773,17 @@ void x86_mp_build_tables (void)
 /* =========================================================================
  * Physical memory & I/O dispatch with thin peripheral callbacks
  * ========================================================================= */
+static inline t_bool phys_is_direct_ram (uint32 paddr, uint32 size)
+{
+    return (paddr + size <= 0x000A0000u) ||
+           (paddr >= 0x00100000u && (paddr + size) <= x86_sys.mem_size);
+}
+
 uint8 x86_phys_rd8 (uint32 paddr)
 {
     paddr &= x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
+    if (phys_is_direct_ram (paddr, 1u))
+        return x86_sys.mem[paddr];
     if (paddr >= X86_LAPIC_BASE && paddr < (X86_LAPIC_BASE + X86_LAPIC_SIZE)) {
         uint32 v = lapic_rd32 (paddr - X86_LAPIC_BASE);
         return (uint8)(v >> ((paddr & 3u) * 8u));
@@ -1798,6 +1806,16 @@ uint8 x86_phys_rd8 (uint32 paddr)
 
 uint16 x86_phys_rd16 (uint32 paddr)
 {
+    uint32 a = paddr & (x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF);
+    if (phys_is_direct_ram (a, 2u)) {
+#if X86_HOST_LITTLE_ENDIAN
+        uint16 v;
+        memcpy (&v, x86_sys.mem + a, 2u);
+        return v;
+#else
+        return (uint16)x86_sys.mem[a] | ((uint16)x86_sys.mem[a + 1u] << 8);
+#endif
+    }
     uint8 lo = x86_phys_rd8 (paddr);
     uint8 hi = x86_phys_rd8 (paddr + 1u);
     return (uint16)lo | ((uint16)hi << 8);
@@ -1805,15 +1823,25 @@ uint16 x86_phys_rd16 (uint32 paddr)
 
 uint32 x86_phys_rd32 (uint32 paddr)
 {
-    paddr &= x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
-    if (paddr >= X86_LAPIC_BASE && paddr < (X86_LAPIC_BASE + X86_LAPIC_SIZE))
-        return lapic_rd32 (paddr - X86_LAPIC_BASE);
-    if (paddr >= X86_IOAPIC_BASE && paddr < (X86_IOAPIC_BASE + X86_IOAPIC_SIZE))
-        return ioapic_rd32 (paddr - X86_IOAPIC_BASE);
-    if (paddr >= 0xC0000u) {
+    uint32 a = paddr & (x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF);
+    if (phys_is_direct_ram (a, 4u)) {
+#if X86_HOST_LITTLE_ENDIAN
+        uint32 v;
+        memcpy (&v, x86_sys.mem + a, 4u);
+        return v;
+#else
+        return (uint32)x86_sys.mem[a] | ((uint32)x86_sys.mem[a + 1u] << 8) |
+               ((uint32)x86_sys.mem[a + 2u] << 16) | ((uint32)x86_sys.mem[a + 3u] << 24);
+#endif
+    }
+    if (a >= X86_LAPIC_BASE && a < (X86_LAPIC_BASE + X86_LAPIC_SIZE))
+        return lapic_rd32 (a - X86_LAPIC_BASE);
+    if (a >= X86_IOAPIC_BASE && a < (X86_IOAPIC_BASE + X86_IOAPIC_SIZE))
+        return ioapic_rd32 (a - X86_IOAPIC_BASE);
+    if (a >= 0xC0000u) {
         for (int i = 0; i < x86_periph_count; i++) {
             uint32 v = 0;
-            if (x86_periphs[i]->mem_rd && x86_periphs[i]->mem_rd (paddr, 4, &v))
+            if (x86_periphs[i]->mem_rd && x86_periphs[i]->mem_rd (a, 4, &v))
                 return v;
         }
     }
@@ -1823,6 +1851,11 @@ uint32 x86_phys_rd32 (uint32 paddr)
 void x86_phys_wr8 (uint32 paddr, uint8 val)
 {
     paddr &= x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
+    if (phys_is_direct_ram (paddr, 1u)) {
+        x86_sys.mem[paddr] = val;
+        x86_jit_invalidate_phys (paddr);
+        return;
+    }
     for (int i = 0; i < x86_periph_count; i++) {
         if (x86_periphs[i]->mem_wr && x86_periphs[i]->mem_wr (paddr, val, 1))
             return;
@@ -1838,24 +1871,51 @@ void x86_phys_wr8 (uint32 paddr, uint8 val)
 
 void x86_phys_wr16 (uint32 paddr, uint16 val)
 {
+    uint32 a = paddr & (x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF);
+    if (phys_is_direct_ram (a, 2u)) {
+#if X86_HOST_LITTLE_ENDIAN
+        memcpy (x86_sys.mem + a, &val, 2u);
+#else
+        x86_sys.mem[a]      = (uint8)(val & 0xFFu);
+        x86_sys.mem[a + 1u] = (uint8)(val >> 8);
+#endif
+        x86_jit_invalidate_phys (a);
+        if ((a & 0xFFFu) == 0xFFFu)
+            x86_jit_invalidate_phys (a + 1u);
+        return;
+    }
     x86_phys_wr8 (paddr, (uint8)(val & 0xFFu));
     x86_phys_wr8 (paddr + 1u, (uint8)(val >> 8));
 }
 
 void x86_phys_wr32 (uint32 paddr, uint32 val)
 {
-    paddr &= x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
-    if (paddr >= X86_LAPIC_BASE && paddr < (X86_LAPIC_BASE + X86_LAPIC_SIZE)) {
-        lapic_wr32 (paddr - X86_LAPIC_BASE, val);
+    uint32 a = paddr & (x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF);
+    if (phys_is_direct_ram (a, 4u)) {
+#if X86_HOST_LITTLE_ENDIAN
+        memcpy (x86_sys.mem + a, &val, 4u);
+#else
+        x86_sys.mem[a]      = (uint8)(val & 0xFFu);
+        x86_sys.mem[a + 1u] = (uint8)((val >> 8) & 0xFFu);
+        x86_sys.mem[a + 2u] = (uint8)((val >> 16) & 0xFFu);
+        x86_sys.mem[a + 3u] = (uint8)(val >> 24);
+#endif
+        x86_jit_invalidate_phys (a);
+        if ((a & 0xFFFu) > 0xFFCu)
+            x86_jit_invalidate_phys (a + 3u);
         return;
     }
-    if (paddr >= X86_IOAPIC_BASE && paddr < (X86_IOAPIC_BASE + X86_IOAPIC_SIZE)) {
-        ioapic_wr32 (paddr - X86_IOAPIC_BASE, val);
+    if (a >= X86_LAPIC_BASE && a < (X86_LAPIC_BASE + X86_LAPIC_SIZE)) {
+        lapic_wr32 (a - X86_LAPIC_BASE, val);
         return;
     }
-    if (paddr >= 0xC0000u) {
+    if (a >= X86_IOAPIC_BASE && a < (X86_IOAPIC_BASE + X86_IOAPIC_SIZE)) {
+        ioapic_wr32 (a - X86_IOAPIC_BASE, val);
+        return;
+    }
+    if (a >= 0xC0000u) {
         for (int i = 0; i < x86_periph_count; i++) {
-            if (x86_periphs[i]->mem_wr && x86_periphs[i]->mem_wr (paddr, val, 4))
+            if (x86_periphs[i]->mem_wr && x86_periphs[i]->mem_wr (a, val, 4))
                 return;
         }
     }
@@ -2089,7 +2149,11 @@ void x86_io_wr8 (uint16 port, uint8 val)
         return;
     }
     if (port == 0x92) {
-        x86_sys.a20_enabled = (val & 0x02u) != 0;
+        t_bool new_a20 = (val & 0x02u) != 0;
+        if (new_a20 != x86_sys.a20_enabled) {
+            x86_sys.a20_enabled = new_a20;
+            x86_tlb_flush_all ();
+        }
         if (val & 0x01u)
             x86_request_reset ();   /* [IBM-PS2] Fast CPU reset (System Control Port A bit 0) */
         return;
@@ -2275,19 +2339,23 @@ void x86_chipset_reset (void)
     }
 }
 
-t_stat x86_chipset_tick (void)
+t_stat x86_chipset_tick (uint32 steps)
 {
     static uint32 div = 0;
     static uint32 kdiv = 0;
-    if (++kdiv >= 4000u) {
-        kdiv = 0;
+    if (steps == 0)
+        steps = 1u;
+    kdiv += steps;
+    if (kdiv >= 4000u) {
+        kdiv %= 4000u;
         t_stat st = x86_vga_poll ();
         if (st != SCPE_OK)
             return st;
         x86_ne2000_poll ();
     }
-    if (++div >= 50000u) {
-        div = 0;
+    div += steps;
+    if (div >= 50000u) {
+        div %= 50000u;
         x86_pic_set_irq (0, TRUE);  /* PIT IRQ 0 heartbeat (~18.2 Hz target) */
     }
     return SCPE_OK;

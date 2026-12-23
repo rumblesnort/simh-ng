@@ -397,8 +397,12 @@ static t_bool vga_kbd_io_wr8 (uint16 port, uint8 b)
             kbd.pending_cmd = 0;
             kbd_update_irqs ();
         } else if (kbd.pending_cmd == 0xD1u) {
+            t_bool new_a20 = (b & 0x02u) != 0;
             kbd.out_port = b;
-            x86_sys.a20_enabled = (b & 0x02u) != 0;
+            if (new_a20 != x86_sys.a20_enabled) {
+                x86_sys.a20_enabled = new_a20;
+                x86_tlb_flush_all ();
+            }
             kbd.pending_cmd = 0;
         } else if (kbd.pending_cmd == 0xD3u) {
             kbd_q_push (b, TRUE);
@@ -787,6 +791,10 @@ t_stat x86_vga_set_type (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
             p++;
         } else if (*p == '\\' && (p[1] == 'i' || p[1] == 'I')) {
             kbd_pace_push (0x4Du); kbd_pace_push (0xCDu);   /* Right arrow */
+            p++;
+        } else if (*p == '\\' && (p[1] == 'c' || p[1] == 'C')) {
+            kbd_pace_push (0x1Du); kbd_pace_push (0x01u);   /* Ctrl+Esc (Start Menu) */
+            kbd_pace_push (0x81u); kbd_pace_push (0x9Du);
             p++;
         } else if (*p == '\\' && (p[1] == 'a' || p[1] == 'A') && p[2]) {
             uint8 sc = ascii_to_xt ((uint8)p[2]) & 0x7Fu;

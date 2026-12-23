@@ -31,11 +31,35 @@ static int32  x86_seg_ovr = -1;
 static int32  x86_rep = 0;          /* 0 = none, 1 = REP/REPE, 2 = REPNE */
 static t_bool x86_op32 = FALSE;     /* 0x66 operand-size override */
 static t_bool x86_addr32 = FALSE;   /* 0x67 address-size override */
-static uint32 x86_step_eip = 0;     /* EIP at start of current instruction (for faults) */
-static uint32 x86_step_esp = 0;     /* ESP at start of current instruction (for faults) */
+#define x86_step_eip (x86_cur.step_eip)
+#define x86_step_esp (x86_cur.step_esp)
 static jmp_buf x86_fault_jb;        /* Unwind target when an exception aborts x86_step() */
 static t_bool  x86_in_step = FALSE;
 static t_bool  x86_reset_pending = FALSE; /* i8042 0xFE / port 0x92 bit 0 warm CPU reset */
+
+/* Per-CPU 4096-entry direct-mapped Software TLB (read + write tables) */
+static struct {
+    X86_TLB_ENTRY rd[X86_TLB_ENTRIES];
+    X86_TLB_ENTRY wr[X86_TLB_ENTRIES];
+} x86_tlbs[X86_MAX_CPUS];
+
+void x86_tlb_flush_all (void)
+{
+    memset (x86_tlbs, 0, sizeof (x86_tlbs));
+}
+
+void x86_tlb_flush_wr (void)
+{
+    for (uint32 i = 0; i < X86_MAX_CPUS; i++)
+        memset (x86_tlbs[i].wr, 0, sizeof (x86_tlbs[i].wr));
+}
+
+static inline void x86_tlb_invlpg (uint32 lin)
+{
+    uint32 idx = (lin >> 12) & X86_TLB_MASK;
+    x86_tlbs[x86_cur_cpu].rd[idx].tag = 0u;
+    x86_tlbs[x86_cur_cpu].wr[idx].tag = 0u;
+}
 
 void x86_request_reset (void)
 {
@@ -147,16 +171,72 @@ static inline uint32 seg_addr_chk (int seg_idx, uint32 off, uint32 size)
     return x86_cur.segc[seg_idx].base + off;
 }
 
-static inline uint8 x86_lin_rd8 (uint32 lin)
+static inline uint32 tlb_make_tag (uint32 lin)
+{
+    uint32 uflag = (!x86_sup_access && x86_cpl () == 3u) ? 2u : 0u;
+    return (lin & 0xFFFFF000u) | uflag | 1u;
+}
+
+static inline t_bool tlb_is_direct_ram_page (uint32 pa_base)
+{
+    return (pa_base < 0x000A0000u) ||
+           (pa_base >= 0x00100000u && (pa_base + 0x1000u) <= x86_sys.mem_size);
+}
+
+static uint8 *x86_tlb_lookup_slow (uint32 lin, t_bool is_write, uint32 *out_pa)
 {
     uint32 pa = lin;
-    if (!lin_to_phys (lin, FALSE, &pa))
-        return 0xFFu;
+    if (!lin_to_phys (lin, is_write, &pa))
+        return NULL;
+    pa &= x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
+    *out_pa = pa;
+    uint32 pa_base = pa & 0xFFFFF000u;
+    if (!tlb_is_direct_ram_page (pa_base))
+        return NULL;
+    if (is_write && x86_jit_page_is_code (pa_base))
+        return NULL;
+    uint32 idx = (lin >> 12) & X86_TLB_MASK;
+    X86_TLB_ENTRY *e = is_write ? &x86_cur.tlb_wr[idx] : &x86_cur.tlb_rd[idx];
+    e->paddr_base = pa_base;
+    e->host_base  = x86_sys.mem + pa_base;
+    e->tag        = tlb_make_tag (lin);
+    return e->host_base;
+}
+
+static inline uint8 x86_lin_rd8 (uint32 lin)
+{
+    uint32 idx = (lin >> 12) & X86_TLB_MASK;
+    X86_TLB_ENTRY *e = &x86_cur.tlb_rd[idx];
+    if (e->tag == tlb_make_tag (lin))
+        return e->host_base[lin & 0xFFFu];
+    uint32 pa = 0;
+    uint8 *hp = x86_tlb_lookup_slow (lin, FALSE, &pa);
+    if (hp)
+        return hp[lin & 0xFFFu];
     return x86_phys_rd8 (pa);
 }
 
 static inline uint16 x86_lin_rd16 (uint32 lin)
 {
+    if ((lin & 0xFFFu) <= 0xFFEu) {
+        uint32 idx = (lin >> 12) & X86_TLB_MASK;
+        X86_TLB_ENTRY *e = &x86_cur.tlb_rd[idx];
+        uint8 *hp = (e->tag == tlb_make_tag (lin)) ? e->host_base : NULL;
+        uint32 pa = 0;
+        if (!hp)
+            hp = x86_tlb_lookup_slow (lin, FALSE, &pa);
+        if (hp) {
+#if X86_HOST_LITTLE_ENDIAN
+            uint16 v;
+            memcpy (&v, hp + (lin & 0xFFFu), 2u);
+            return v;
+#else
+            uint32 o = lin & 0xFFFu;
+            return (uint16)hp[o] | ((uint16)hp[o + 1u] << 8);
+#endif
+        }
+        return x86_phys_rd16 (pa);
+    }
     uint8 lo = x86_lin_rd8 (lin);
     uint8 hi = x86_lin_rd8 (lin + 1u);
     return (uint16)lo | ((uint16)hi << 8);
@@ -198,6 +278,26 @@ static t_bool v86_check_io (uint16 port, uint32 size)
 
 static inline uint32 x86_lin_rd32 (uint32 lin)
 {
+    if ((lin & 0xFFFu) <= 0xFFCu) {
+        uint32 idx = (lin >> 12) & X86_TLB_MASK;
+        X86_TLB_ENTRY *e = &x86_cur.tlb_rd[idx];
+        uint8 *hp = (e->tag == tlb_make_tag (lin)) ? e->host_base : NULL;
+        uint32 pa = 0;
+        if (!hp)
+            hp = x86_tlb_lookup_slow (lin, FALSE, &pa);
+        if (hp) {
+#if X86_HOST_LITTLE_ENDIAN
+            uint32 v;
+            memcpy (&v, hp + (lin & 0xFFFu), 4u);
+            return v;
+#else
+            uint32 o = lin & 0xFFFu;
+            return (uint32)hp[o] | ((uint32)hp[o + 1u] << 8) |
+                   ((uint32)hp[o + 2u] << 16) | ((uint32)hp[o + 3u] << 24);
+#endif
+        }
+        return x86_phys_rd32 (pa);
+    }
     uint16 lo = x86_lin_rd16 (lin);
     uint16 hi = x86_lin_rd16 (lin + 2u);
     return (uint32)lo | ((uint32)hi << 16);
@@ -205,22 +305,113 @@ static inline uint32 x86_lin_rd32 (uint32 lin)
 
 static inline void x86_lin_wr8 (uint32 lin, uint8 val)
 {
-    uint32 pa = lin;
-    if (!lin_to_phys (lin, TRUE, &pa))
+    uint32 idx = (lin >> 12) & X86_TLB_MASK;
+    X86_TLB_ENTRY *e = &x86_cur.tlb_wr[idx];
+    if (e->tag == tlb_make_tag (lin)) {
+        e->host_base[lin & 0xFFFu] = val;
         return;
+    }
+    uint32 pa = 0;
+    uint8 *hp = x86_tlb_lookup_slow (lin, TRUE, &pa);
+    if (hp) {
+        hp[lin & 0xFFFu] = val;
+        return;
+    }
     x86_phys_wr8 (pa, val);
 }
 
 static inline void x86_lin_wr16 (uint32 lin, uint16 val)
 {
+    if ((lin & 0xFFFu) <= 0xFFEu) {
+        uint32 idx = (lin >> 12) & X86_TLB_MASK;
+        X86_TLB_ENTRY *e = &x86_cur.tlb_wr[idx];
+        uint8 *hp = (e->tag == tlb_make_tag (lin)) ? e->host_base : NULL;
+        uint32 pa = 0;
+        if (!hp)
+            hp = x86_tlb_lookup_slow (lin, TRUE, &pa);
+        if (hp) {
+#if X86_HOST_LITTLE_ENDIAN
+            memcpy (hp + (lin & 0xFFFu), &val, 2u);
+#else
+            uint32 o = lin & 0xFFFu;
+            hp[o]      = (uint8)(val & 0xFFu);
+            hp[o + 1u] = (uint8)(val >> 8);
+#endif
+            return;
+        }
+        x86_phys_wr16 (pa, val);
+        return;
+    }
     x86_lin_wr8 (lin, (uint8)(val & 0xFFu));
     x86_lin_wr8 (lin + 1u, (uint8)(val >> 8));
 }
 
 static inline void x86_lin_wr32 (uint32 lin, uint32 val)
 {
+    if ((lin & 0xFFFu) <= 0xFFCu) {
+        uint32 idx = (lin >> 12) & X86_TLB_MASK;
+        X86_TLB_ENTRY *e = &x86_cur.tlb_wr[idx];
+        uint8 *hp = (e->tag == tlb_make_tag (lin)) ? e->host_base : NULL;
+        uint32 pa = 0;
+        if (!hp)
+            hp = x86_tlb_lookup_slow (lin, TRUE, &pa);
+        if (hp) {
+#if X86_HOST_LITTLE_ENDIAN
+            memcpy (hp + (lin & 0xFFFu), &val, 4u);
+#else
+            uint32 o = lin & 0xFFFu;
+            hp[o]      = (uint8)(val & 0xFFu);
+            hp[o + 1u] = (uint8)((val >> 8) & 0xFFu);
+            hp[o + 2u] = (uint8)((val >> 16) & 0xFFu);
+            hp[o + 3u] = (uint8)(val >> 24);
+#endif
+            return;
+        }
+        x86_phys_wr32 (pa, val);
+        return;
+    }
     x86_lin_wr16 (lin, (uint16)(val & 0xFFFFu));
     x86_lin_wr16 (lin + 2u, (uint16)(val >> 16));
+}
+
+/* Slow-path linear memory helpers callable from ARM64 JIT blocks on TLB miss */
+uint8  x86_jit_mem_rd8  (uint32 lin) { return x86_lin_rd8  (lin); }
+uint16 x86_jit_mem_rd16 (uint32 lin) { return x86_lin_rd16 (lin); }
+uint32 x86_jit_mem_rd32 (uint32 lin) { return x86_lin_rd32 (lin); }
+void   x86_jit_mem_wr8  (uint32 lin, uint8  val) { x86_lin_wr8  (lin, val); }
+void   x86_jit_mem_wr16 (uint32 lin, uint16 val) { x86_lin_wr16 (lin, val); }
+void   x86_jit_mem_wr32 (uint32 lin, uint32 val) { x86_lin_wr32 (lin, val); }
+
+/* Non-faulting linear->physical translation probe for JIT code fetch */
+t_bool x86_jit_translate_code (X86_CPU_CTX *ctx, uint32 lin, uint32 *out_pa)
+{
+    uint32 a20 = x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
+    if (!(ctx->cr0 & CR0_PG)) {
+        *out_pa = lin & a20;
+        return TRUE;
+    }
+    uint8 cpl = ((ctx->cr0 & CR0_PE) && !(ctx->eflags & FL_VM) &&
+                 (ctx->segc[SEG_CS].access & 0x08u)) ? (uint8)(ctx->seg[SEG_CS] & 3u) : 0u;
+    uint32 pd_base = ctx->cr3 & 0xFFFFF000u;
+    uint32 pdi = (lin >> 22) & 0x3FFu;
+    uint32 pde = x86_phys_rd32 (pd_base + pdi * 4u);
+    if (!(pde & 1u))
+        return FALSE;
+    if ((ctx->cr4 & CR4_PSE) && (pde & (1u << 7))) {
+        if (cpl == 3u && !(pde & 4u))
+            return FALSE;
+        *out_pa = ((pde & 0xFFC00000u) | (lin & 0x003FFFFFu)) & a20;
+        return TRUE;
+    }
+    uint32 pt_base = pde & 0xFFFFF000u;
+    uint32 pti = (lin >> 12) & 0x3FFu;
+    uint32 pte = x86_phys_rd32 (pt_base + pti * 4u);
+    if (!(pte & 1u))
+        return FALSE;
+    if (cpl == 3u && (!(pde & 4u) || !(pte & 4u)))
+        return FALSE;
+    *out_pa = ((pte & 0xFFFFF000u) | (lin & 0x00000FFFu)) & a20;
+    return TRUE;
 }
 
 static inline uint8 fetch_u8 (void)
@@ -1782,11 +1973,14 @@ static t_stat x86_exec_0f (void)
         case 6: { /* LMSW (cannot clear CR0.PE once set) */
             uint16 msw = rd_rm16 (modrm, NULL);
             x86_cur.cr0 = (x86_cur.cr0 & 0xFFFF0000u) | msw | (x86_cur.cr0 & CR0_PE);
+            x86_tlb_flush_all ();
             break;
         }
         case 7: { /* INVLPG (does not fault on segment limit) */
-            uint32 dummy_off = 0;
-            (void)ea_calc (modrm, NULL, &dummy_off);
+            uint16 s = 0;
+            uint32 off = 0;
+            uint32 lin = ea_calc (modrm, &s, &off);
+            x86_tlb_invlpg (lin);
             break;
         }
         default:
@@ -1898,10 +2092,10 @@ static t_stat x86_exec_0f (void)
         int reg = modrm & 7;
         int cr  = (modrm >> 3) & 7;
         switch (cr) {
-        case 0: x86_cur.cr0 = x86_cur.er[reg]; break;
+        case 0: x86_cur.cr0 = x86_cur.er[reg]; x86_tlb_flush_all (); break;
         case 2: x86_cur.cr2 = x86_cur.er[reg]; break;
-        case 3: x86_cur.cr3 = x86_cur.er[reg]; break;
-        case 4: x86_cur.cr4 = x86_cur.er[reg]; break;
+        case 3: x86_cur.cr3 = x86_cur.er[reg]; x86_tlb_flush_all (); break;
+        case 4: x86_cur.cr4 = x86_cur.er[reg]; x86_tlb_flush_all (); break;
         default: break;
         }
         return SCPE_OK;
@@ -3535,6 +3729,9 @@ void x86_ap_init (uint32 apic_id)
     uint32 saved_cpu = x86_cur_cpu;
     memset (ap, 0, sizeof (*ap));
     ap->apic_id = apic_id;
+    ap->tlb_rd  = x86_tlbs[apic_id].rd;
+    ap->tlb_wr  = x86_tlbs[apic_id].wr;
+    memset (&x86_tlbs[apic_id], 0, sizeof (x86_tlbs[apic_id]));
     ap->active  = FALSE;                        /* WAIT-FOR-SIPI */
     ap->seg[SEG_CS] = 0xFFFFu;
     ap->eip = 0x0000u;
@@ -3594,12 +3791,25 @@ void x86_lapic_send_ipi (uint32 icr_lo, uint32 icr_hi)
 
 t_stat sim_instr (void)
 {
-    t_stat reason = SCPE_OK;
+    volatile t_stat reason = SCPE_OK;
+    volatile uint32 last_steps = 1u;
 
     if (x86_sys.mem == NULL) {
         reason = x86_chipset_init ();
         if (reason != SCPE_OK)
             return reason;
+    }
+
+    /* Hoist setjmp() outside the hot instruction loop so normal execution pays
+     * zero per-instruction setjmp/sigmask overhead; #PF/#GP/#UD unwind cleanly
+     * via longjmp(x86_fault_jb, 1) and resume at the top of the dispatch loop. */
+    if (setjmp (x86_fault_jb) != 0) {
+        x86_in_step = FALSE;
+        x86_cur.insn_count++;
+        x86_cur.tsc++;
+        x86_cur_cpu = 0;
+        last_steps = 1u;
+        reason = SCPE_OK;
     }
 
     while (reason == SCPE_OK) {
@@ -3608,11 +3818,12 @@ t_stat sim_instr (void)
             if (reason != SCPE_OK)
                 break;
         }
-        sim_interval--;
+        sim_interval -= (int32)last_steps;
 
-        reason = x86_chipset_tick ();
+        reason = x86_chipset_tick (last_steps);
         if (reason != SCPE_OK)
             break;
+        last_steps = 1u;
 
         if (x86_reset_pending) {
             /* [IBM-PS2] Guest-initiated warm CPU reset (i8042 0x64<-0xFE or port 0x92 bit 0).
@@ -3635,9 +3846,11 @@ t_stat sim_instr (void)
              * Honor Intel SDM Vol. 3 §6.8.3 1-instruction shadow after MOV SS,
              * POP SS, and STI so DOS/Win16 stack switches (MOV SS; MOV SP) never
              * take an IRQ with a mismatched SS:SP pair. */
+            t_bool had_shadow = FALSE;
             if (c == 0) {
                 if (x86_irq_shadow) {
                     x86_irq_shadow = FALSE;
+                    had_shadow = TRUE;
                 } else if ((x86_cur.eflags & FL_IF) && x86_pic_has_irq ()) {
                     uint8 vec = x86_pic_ack_irq ();
                     if (vec != 0xFFu)
@@ -3667,21 +3880,21 @@ t_stat sim_instr (void)
                 break;
             }
 
-            if (!sim_brk_summ && x86_jit_enabled) {
+            if (!sim_brk_summ && x86_jit_enabled && !had_shadow) {
+                x86_in_step = TRUE;
                 uint32 jn = x86_jit_try_exec (&x86_cur);
+                x86_in_step = FALSE;
                 if (jn > 0) {
                     x86_cur.insn_count += jn;
                     x86_cur.tsc += jn;
+                    if (jn > last_steps)
+                        last_steps = jn;
                     continue;
                 }
             }
 
-            t_stat st;
             x86_in_step = TRUE;
-            if (setjmp (x86_fault_jb) == 0)
-                st = x86_step ();
-            else
-                st = SCPE_OK;
+            t_stat st = x86_step ();
             x86_in_step = FALSE;
             x86_cur.insn_count++;
             x86_cur.tsc++;
@@ -3723,8 +3936,11 @@ t_stat x86_cpu_reset (DEVICE *dptr)
     x86_sup_access = FALSE;
     x86_reset_pending = FALSE;
     memset (x86_cpus, 0, sizeof (x86_cpus));
+    x86_tlb_flush_all ();
     for (uint32 i = 0; i < X86_MAX_CPUS; i++) {
         x86_cpus[i].apic_id = i;
+        x86_cpus[i].tlb_rd  = x86_tlbs[i].rd;
+        x86_cpus[i].tlb_wr  = x86_tlbs[i].wr;
         x86_cpus[i].active = (i == 0);
         x86_cpus[i].seg[SEG_CS] = 0xFFFFu;
         x86_cpus[i].eip = 0x0000u;
