@@ -492,7 +492,7 @@ typedef struct {
     t_uint64 vpn_tag;                                   /* VA & ~ALPHA_PAGE_MASK */
     t_uint64 phys_page;                                 /* PA & ~ALPHA_PAGE_MASK */
     uint8   *host_page;                                 /* (uint8 *)M + phys_page, or NULL */
-    uint32   gen;                                       /* matches alpha_utlb_gen */
+    uint32   gen;                                       /* matches alpha_utlb_igen / dgen */
     uint32   pad;
 } ALPHA_UTLB_ENTRY;
 
@@ -500,20 +500,25 @@ typedef struct {
     t_uint64 vpage_base;                                /* VA & ~ALPHA_PAGE_MASK */
     t_uint64 ppage_base;                                /* PA & ~ALPHA_PAGE_MASK */
     const uint8 *host_page;                             /* (const uint8 *)M + ppage_base */
-    uint32   gen;                                       /* matches alpha_utlb_gen */
+    uint32   gen;                                       /* matches alpha_utlb_igen */
     uint32   valid;                                     /* 1 if populated */
 } ALPHA_IFETCH_PAGE;
 
 extern t_uint64 *M;
 extern UNIT cpu_unit;
 extern uint32 alpha_irq_dirty;
-extern uint32 alpha_utlb_gen;
+extern uint32 alpha_utlb_igen;
+extern uint32 alpha_utlb_dgen;
 extern ALPHA_UTLB_ENTRY alpha_utlb_ifetch[ALPHA_UTLB_SIZE];
 extern ALPHA_UTLB_ENTRY alpha_utlb_read[ALPHA_UTLB_SIZE];
 extern ALPHA_UTLB_ENTRY alpha_utlb_write[ALPHA_UTLB_SIZE];
 extern ALPHA_IFETCH_PAGE alpha_ifetch_page;
 
 void alpha_utlb_flush (void);
+void alpha_utlb_flush_i (void);
+void alpha_utlb_flush_d (void);
+void alpha_utlb_inval_i_va (t_uint64 va, uint32 gh_mask);
+void alpha_utlb_inval_d_va (t_uint64 va, uint32 gh_mask);
 uint32 ReadI_slow (t_uint64 va);
 
 #include "alpha_jit.h"
@@ -545,7 +550,7 @@ static inline uint32 ReadI (t_uint64 va)
 {
 va &= ~((t_uint64) 3);
 if (alpha_ifetch_page.valid &&
-    (alpha_ifetch_page.gen == alpha_utlb_gen) &&
+    (alpha_ifetch_page.gen == alpha_utlb_igen) &&
     ((va & ~ALPHA_PAGE_MASK) == alpha_ifetch_page.vpage_base)) {
 #if ALPHA_HOST_LITTLE_ENDIAN
     uint32 insn;

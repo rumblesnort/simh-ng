@@ -33,8 +33,8 @@
 /* PERF [ARM64 JIT: macOS Apple Silicon + Linux AArch64]: Optional ARM64
    basic-block JIT prototype. Compiles hot non-PAL basic blocks (LDA/LDAH,
    non-trapping IALU, ILOG, ISHFT, utlb-backed aligned little-endian
-   loads/stores, and block-terminating branches) with 8 KB page SMC bitmap
-   invalidation. Disabled by default (ALPHA_JIT_ENABLE=0). */
+   loads/stores, and block-terminating branches) with 8 KB page write-TLB SMC
+   exclusion. Enabled by default on ARM64 (ALPHA_JIT_ENABLE=1). */
 
 #if ALPHA_HAS_ARM64_JIT
 
@@ -164,6 +164,14 @@ jit_stat_invals++;
 jit_gen++;
 if (jit_gen == 0u)
     alpha_jit_invalidate_all ();
+}
+
+t_bool alpha_jit_is_code_page (t_uint64 ppage)
+{
+t_uint64 p = ppage >> ALPHA_PAGE_SHIFT;
+if (p >= JIT_BITMAP_PAGES)
+    return FALSE;
+return (jit_code_bitmap[p >> 6] & (1ULL << (p & 63u))) != 0ULL;
 }
 
 void alpha_jit_invalidate_phys (t_uint64 pa, t_uint64 len)
@@ -494,41 +502,18 @@ emit_bail_bcond (j, A64_COND_EQ, pc, executed);
 
 emit32 (j, 0x92403000u | (x_va << 5) | A64_X14); /* AND x14, x_va, #0x1FFF */
 emit32 (j, 0x8B000000u | (A64_X14 << 16) | (A64_X13 << 5) | x_hp);
-emit_ldr64_off (j, A64_X13, A64_X15, (uint32) offsetof (ALPHA_UTLB_ENTRY, phys_page));
-emit32 (j, 0x8B000000u | (A64_X14 << 16) | (A64_X13 << 5) | x_pa);
+(void) x_pa;
 
 if (is_store) {
-    /* Check SMC bitmap */
-    emit32 (j, 0xD34DFC00u | (x_pa << 5) | A64_X13); /* LSR x13, x_pa, #13 */
-    emit_mov_imm64 (j, A64_X14, (t_uint64) JIT_BITMAP_PAGES);
-    emit32 (j, 0xEB000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
-    emit_bail_bcond (j, A64_COND_CS, pc, executed);
-    emit_mov_imm64 (j, A64_X14, (t_uint64) (uintptr_t) jit_code_bitmap);
-    emit32 (j, 0xD346FC00u | (A64_X13 << 5) | A64_X15);
-    emit32 (j, 0xF8607800u | (A64_X15 << 16) | (A64_X14 << 5) | A64_X14);
-    emit32 (j, 0x9AC02400u | (A64_X13 << 16) | (A64_X14 << 5) | A64_X14);
-    emit32 (j, 0xF240001Fu | (A64_X14 << 5));
-    emit_bail_bcond (j, A64_COND_NE, pc, executed);
-
-    /* Invalidate ifetch_valid if store hits current ifetch page */
-    emit_mov_imm64 (j, A64_X14, ~ALPHA_PAGE_MASK);
-    emit32 (j, 0x8A000000u | (A64_X14 << 16) | (x_pa << 5) | A64_X13);
-    emit_ldr64_off (j, A64_X14, A64_X19, (uint32) offsetof (ALPHA_JIT_CTX, ifetch_ppage_base));
-    emit32 (j, 0xEB000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
-    {
-        uint32 skip = j->len;
-        emit32 (j, 0x54000000u | A64_COND_NE);
-        emit_str32_off (j, A64_XZR, A64_X19, (uint32) offsetof (ALPHA_JIT_CTX, ifetch_valid));
-        j->buf[skip] |= ((j->len - skip) & 0x7FFFFu) << 5;
-    }
-
-    {
-        uint32 src = guest_read (j, ra, A64_X9);
-        if (width == 1u)      emit32 (j, 0x39000000u | (x_hp << 5) | src);
-        else if (width == 2u) emit32 (j, 0x79000000u | (x_hp << 5) | src);
-        else if (width == 4u) emit32 (j, 0xB9000000u | (x_hp << 5) | src);
-        else                  emit32 (j, 0xF9000000u | (x_hp << 5) | src);
-    }
+    /* Alias-safe SMC exclusion: pages in jit_code_bitmap (including the
+       current ifetch page once compiled) have host_page == NULL in
+       alpha_utlb_write, so stores to code pages already bailed out above
+       into Write* -> alpha_ifetch_check_store_pa(). */
+    uint32 src = guest_read (j, ra, A64_X9);
+    if (width == 1u)      emit32 (j, 0x39000000u | (x_hp << 5) | src);
+    else if (width == 2u) emit32 (j, 0x79000000u | (x_hp << 5) | src);
+    else if (width == 4u) emit32 (j, 0xB9000000u | (x_hp << 5) | src);
+    else                  emit32 (j, 0xF9000000u | (x_hp << 5) | src);
     }
 else if (ra != 31u) {
     uint32 dst = guest_write_reg (j, ra, A64_X9);
@@ -942,8 +927,15 @@ if (j.overflow) {
     jit_arena_used += bytes;
     {
         t_uint64 pg = ppage >> ALPHA_PAGE_SHIFT;
-        if (pg < JIT_BITMAP_PAGES)
-            jit_code_bitmap[pg >> 6] |= (1ULL << (pg & 63u));
+        if (pg < JIT_BITMAP_PAGES) {
+            t_uint64 bit = 1ULL << (pg & 63u);
+            if ((jit_code_bitmap[pg >> 6] & bit) == 0ULL) {
+                /* Cold 0 -> 1 transition: bump dgen once so no pre-existing
+                   writable alias (e.g., kernel KSEG) stays cached in utlb_write. */
+                jit_code_bitmap[pg >> 6] |= bit;
+                alpha_utlb_flush_d ();
+                }
+            }
     }
     jit_stat_compiled++;
     return (alpha_jit_fn) (void *) j.buf;

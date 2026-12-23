@@ -67,18 +67,75 @@ ALPHA_UTLB_ENTRY alpha_utlb_ifetch[ALPHA_UTLB_SIZE];
 ALPHA_UTLB_ENTRY alpha_utlb_read[ALPHA_UTLB_SIZE];
 ALPHA_UTLB_ENTRY alpha_utlb_write[ALPHA_UTLB_SIZE];
 ALPHA_IFETCH_PAGE alpha_ifetch_page;
-uint32 alpha_utlb_gen = 1u;
+uint32 alpha_utlb_igen = 1u;
+uint32 alpha_utlb_dgen = 1u;
 
-void alpha_utlb_flush (void)
+void alpha_utlb_flush_i (void)
 {
-alpha_utlb_gen++;
-if (alpha_utlb_gen == 0u) {
-    alpha_utlb_gen = 1u;
+alpha_utlb_igen++;
+if (alpha_utlb_igen == 0u) {
+    alpha_utlb_igen = 1u;
     memset (alpha_utlb_ifetch, 0, sizeof (alpha_utlb_ifetch));
+    }
+alpha_ifetch_page.valid = 0u;
+}
+
+void alpha_utlb_flush_d (void)
+{
+alpha_utlb_dgen++;
+if (alpha_utlb_dgen == 0u) {
+    alpha_utlb_dgen = 1u;
     memset (alpha_utlb_read, 0, sizeof (alpha_utlb_read));
     memset (alpha_utlb_write, 0, sizeof (alpha_utlb_write));
     }
-alpha_ifetch_page.valid = 0u;
+}
+
+void alpha_utlb_flush (void)
+{
+alpha_utlb_flush_i ();
+alpha_utlb_flush_d ();
+}
+
+/* Targeted GH-aware invalidation: walks 1 << (3 * gh) pages for GH 0..2
+   (1/8/64 entries); falls back to generation bump for GH=3 (512 pages / 4 MB). */
+void alpha_utlb_inval_i_va (t_uint64 va, uint32 gh_mask)
+{
+t_uint64 base = (va >> ALPHA_PAGE_SHIFT) & ~((t_uint64) gh_mask);
+uint32 count = gh_mask + 1u;
+uint32 k;
+
+if (count >= 512u || count >= ALPHA_UTLB_SIZE) {
+    alpha_utlb_flush_i ();
+    return;
+    }
+for (k = 0; k < count; k++) {
+    t_uint64 vp = (base + (t_uint64) k) << ALPHA_PAGE_SHIFT;
+    uint32 idx = (uint32) ((base + (t_uint64) k) & ALPHA_UTLB_MASK);
+    if (alpha_utlb_ifetch[idx].vpn_tag == vp)
+        alpha_utlb_ifetch[idx].gen = 0u;
+    if (alpha_ifetch_page.valid && (alpha_ifetch_page.vpage_base == vp))
+        alpha_ifetch_page.valid = 0u;
+    }
+}
+
+void alpha_utlb_inval_d_va (t_uint64 va, uint32 gh_mask)
+{
+t_uint64 base = (va >> ALPHA_PAGE_SHIFT) & ~((t_uint64) gh_mask);
+uint32 count = gh_mask + 1u;
+uint32 k;
+
+if (count >= 512u || count >= ALPHA_UTLB_SIZE) {
+    alpha_utlb_flush_d ();
+    return;
+    }
+for (k = 0; k < count; k++) {
+    t_uint64 vp = (base + (t_uint64) k) << ALPHA_PAGE_SHIFT;
+    uint32 idx = (uint32) ((base + (t_uint64) k) & ALPHA_UTLB_MASK);
+    if (alpha_utlb_read[idx].vpn_tag == vp)
+        alpha_utlb_read[idx].gen = 0u;
+    if (alpha_utlb_write[idx].vpn_tag == vp)
+        alpha_utlb_write[idx].gen = 0u;
+    }
 }
 
 static inline t_uint64 alpha_utlb_translate_d (t_uint64 va, uint32 acc,
@@ -89,16 +146,19 @@ uint32 idx = (uint32) ((va >> ALPHA_PAGE_SHIFT) & ALPHA_UTLB_MASK);
 ALPHA_UTLB_ENTRY *e = &tbl[idx];
 t_uint64 pa, ppage;
 
-if ((e->gen == alpha_utlb_gen) && (e->vpn_tag == vpage))
+if ((e->gen == alpha_utlb_dgen) && (e->vpn_tag == vpage))
     return e->phys_page | (va & ALPHA_PAGE_MASK);
 
 pa = trans_d (va, acc);
 ppage = pa & ~ALPHA_PAGE_MASK;
 e->vpn_tag = vpage;
 e->phys_page = ppage;
-e->host_page = (ADDR_IS_MEM (ppage) && ((ppage + ALPHA_PAGE_SIZE) <= MEMSIZE))
-    ? ((uint8 *) M + ppage) : NULL;
-e->gen = alpha_utlb_gen;
+if (ADDR_IS_MEM (ppage) && ((ppage + ALPHA_PAGE_SIZE) <= MEMSIZE) &&
+    !((tbl == alpha_utlb_write) && alpha_jit_is_code_page (ppage)))
+    e->host_page = (uint8 *) M + ppage;
+else
+    e->host_page = NULL;
+e->gen = alpha_utlb_dgen;
 return pa;
 }
 
@@ -183,7 +243,7 @@ if (!pal_mode) {
     vpage = va & ~ALPHA_PAGE_MASK;
     uint32 idx = (uint32) ((va >> ALPHA_PAGE_SHIFT) & ALPHA_UTLB_MASK);
     ALPHA_UTLB_ENTRY *e = &alpha_utlb_ifetch[idx];
-    if ((e->gen == alpha_utlb_gen) && (e->vpn_tag == vpage)) {
+    if ((e->gen == alpha_utlb_igen) && (e->vpn_tag == vpage)) {
         ppage = e->phys_page;
         pa = ppage | (va & ALPHA_PAGE_MASK);
         }
@@ -194,7 +254,7 @@ if (!pal_mode) {
         e->phys_page = ppage;
         e->host_page = (ADDR_IS_MEM (ppage) && ((ppage + ALPHA_PAGE_SIZE) <= MEMSIZE))
             ? ((uint8 *) M + ppage) : NULL;
-        e->gen = alpha_utlb_gen;
+        e->gen = alpha_utlb_igen;
         }
     }
 else {
@@ -207,7 +267,7 @@ if (ADDR_IS_MEM (ppage) && ((ppage + ALPHA_PAGE_SIZE) <= MEMSIZE)) {
     alpha_ifetch_page.vpage_base = vpage;
     alpha_ifetch_page.ppage_base = ppage;
     alpha_ifetch_page.host_page = (const uint8 *) M + ppage;
-    alpha_ifetch_page.gen = alpha_utlb_gen;
+    alpha_ifetch_page.gen = alpha_utlb_igen;
     alpha_ifetch_page.valid = 1u;
     }
 return (uint32) ReadPL (pa);

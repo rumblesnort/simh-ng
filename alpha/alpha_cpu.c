@@ -599,7 +599,7 @@ while (reason == 0) {
 
 #if ALPHA_HAS_ARM64_JIT
     if (!pal_mode && dmapen && !tracing && !sim_brk_summ &&
-        alpha_ifetch_page.valid && (alpha_ifetch_page.gen == alpha_utlb_gen) &&
+        alpha_ifetch_page.valid && (alpha_ifetch_page.gen == alpha_utlb_igen) &&
         ((PC & ~ALPHA_PAGE_MASK) == alpha_ifetch_page.vpage_base) &&
         (sim_interval > (int32) ALPHA_JIT_MAX_INSNS)) {
         ALPHA_JIT_CTX jctx;
@@ -609,7 +609,7 @@ while (reason == 0) {
         jctx.ram_size_bytes = (t_uint64) MEMSIZE;
         jctx.arch_mask = arch_mask;
         jctx.lock_flag = lock_flag;
-        jctx.utlb_gen = alpha_utlb_gen;
+        jctx.utlb_gen = alpha_utlb_dgen;
         jctx.pad = 0u;
         jctx.utlb_read = alpha_utlb_read;
         jctx.utlb_write = alpha_utlb_write;

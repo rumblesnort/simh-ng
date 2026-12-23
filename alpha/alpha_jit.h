@@ -64,6 +64,7 @@ void alpha_jit_init (void);
 void alpha_jit_invalidate_all (void);
 void alpha_jit_invalidate_gen (void);
 void alpha_jit_invalidate_phys (t_uint64 pa, t_uint64 len);
+t_bool alpha_jit_is_code_page (t_uint64 ppage);
 uint32 alpha_jit_exec (ALPHA_JIT_CTX *ctx, t_uint64 pc, uint16 mode_ctx,
                        const uint8 *hpage, t_uint64 ppage);
 void alpha_jit_stats (t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
@@ -78,6 +79,11 @@ static inline void alpha_jit_invalidate_phys (t_uint64 pa, t_uint64 len)
 {
     (void) pa;
     (void) len;
+}
+static inline t_bool alpha_jit_is_code_page (t_uint64 ppage)
+{
+    (void) ppage;
+    return FALSE;
 }
 static inline uint32 alpha_jit_exec (ALPHA_JIT_CTX *ctx, t_uint64 pc, uint16 mode_ctx,
                                      const uint8 *hpage, t_uint64 ppage)
