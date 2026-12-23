@@ -112,8 +112,9 @@ static const uint32 pin_gpr[8] = {
 #define A64_GT   12u
 #define A64_LE   13u
 
-#define JIT_ARENA_SIZE   (16u * 1024u * 1024u)
-#define JIT_CACHE_SIZE   65536u
+#define JIT_ARENA_SIZE   (32u * 1024u * 1024u)
+#define JIT_CACHE_SETS   32768u
+#define JIT_CACHE_WAYS   2u
 #define JIT_HOT_THRESH   12u
 #define JIT_MAX_INSNS    64u
 #define JIT_MAX_EMIT     2048u
@@ -139,7 +140,7 @@ typedef struct {
 static uint8 *jit_arena = NULL;
 static uint32 jit_arena_used = 0;
 static uint32 jit_gen = 1u;
-static X86_JIT_SLOT jit_cache[JIT_CACHE_SIZE];
+static X86_JIT_SLOT jit_cache[JIT_CACHE_SETS][JIT_CACHE_WAYS];
 static t_uint64 jit_code_bitmap[JIT_BITMAP_WORDS];
 static t_uint64 jit_page_lines[JIT_BITMAP_PAGES]; /* 64-byte code line mask per 4 KB page */
 static uint32   jit_page_gen[JIT_BITMAP_PAGES];
@@ -3505,6 +3506,48 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
     return slot->fn (ctx);
 }
 
+/* 2-way set-associative probe to eliminate direct-mapped hash thrashing */
+static inline X86_JIT_SLOT *jit_cache_probe (
+    uint32 set_idx, uint32 start_pa, uint32 start_eip,
+    uint32 flags_key, uint32 cur_pg, int check_pg_idx, int *do_compile)
+{
+    X86_JIT_SLOT *ways = jit_cache[set_idx];
+    for (uint32 w = 0; w < JIT_CACHE_WAYS; w++) {
+        X86_JIT_SLOT *slot = &ways[w];
+        if (slot->gen == jit_gen &&
+            slot->start_pa == start_pa &&
+            slot->start_eip == start_eip &&
+            slot->flags_key == flags_key) {
+            if (slot->fn != NULL) {
+                uint32 pg_ok = check_pg_idx
+                    ? (slot->page_idx >= JIT_BITMAP_PAGES || jit_page_gen[slot->page_idx] == slot->page_gen)
+                    : (jit_page_gen[cur_pg] == slot->page_gen);
+                if (pg_ok) {
+                    *do_compile = 0;
+                    return slot;
+                }
+            }
+            if (++slot->hits >= JIT_HOT_THRESH) {
+                slot->hits = 0;
+                *do_compile = 1;
+                return slot;
+            }
+            return NULL;
+        }
+    }
+    uint32 v = (ways[0].gen != jit_gen || ways[0].fn == NULL) ? 0u
+             : ((ways[1].gen != jit_gen || ways[1].fn == NULL) ? 1u
+                : (uint32)(jit_stat_exec & 1u));
+    X86_JIT_SLOT *slot = &ways[v];
+    slot->start_pa  = start_pa;
+    slot->start_eip = start_eip;
+    slot->flags_key = flags_key;
+    slot->gen       = jit_gen;
+    slot->hits      = 1;
+    slot->fn        = NULL;
+    return NULL;
+}
+
 /* =========================================================================
  * Runtime Dispatch Entry
  * ========================================================================= */
@@ -3549,35 +3592,18 @@ uint32 x86_jit_try_exec (X86_CPU_CTX *ctx)
             jit_page_smc[pg] = 0;
         }
         uint32 flags_key = 8u | cpl3;
-        uint32 idx = ((start_pa >> 2) ^ (start_eip * 2654435761u)) & (JIT_CACHE_SIZE - 1u);
-        X86_JIT_SLOT *slot = &jit_cache[idx];
-
-        if (slot->fn != NULL && slot->gen == jit_gen &&
-            slot->start_pa == start_pa && slot->start_eip == start_eip &&
-            slot->flags_key == flags_key && jit_page_gen[pg] == slot->page_gen) {
-            uint32 executed = slot->fn (ctx);
-            jit_stat_exec++;
-            jit_stat_insns += executed;
-            return executed;
-        }
-        if (slot->start_pa == start_pa && slot->start_eip == start_eip &&
-            slot->flags_key == flags_key && slot->gen == jit_gen) {
-            if (++slot->hits >= JIT_HOT_THRESH) {
-                slot->hits = 0;
-                uint32 executed = jit_compile_pm32 (ctx, slot, start_pa, start_eip, flags_key);
-                if (executed > 0) {
-                    jit_stat_exec++;
-                    jit_stat_insns += executed;
-                }
-                return executed;
+        uint32 set_idx = ((start_pa >> 2) ^ (start_eip * 2654435761u)) & (JIT_CACHE_SETS - 1u);
+        int do_compile = 0;
+        X86_JIT_SLOT *slot = jit_cache_probe (set_idx, start_pa, start_eip, flags_key, pg, 0, &do_compile);
+        if (slot != NULL) {
+            uint32 executed = do_compile
+                ? jit_compile_pm32 (ctx, slot, start_pa, start_eip, flags_key)
+                : slot->fn (ctx);
+            if (executed > 0) {
+                jit_stat_exec++;
+                jit_stat_insns += executed;
             }
-        } else {
-            slot->start_pa  = start_pa;
-            slot->start_eip = start_eip;
-            slot->flags_key = flags_key;
-            slot->gen       = jit_gen;
-            slot->hits      = 1;
-            slot->fn        = NULL;
+            return executed;
         }
         return 0;
     }
@@ -3607,35 +3633,18 @@ uint32 x86_jit_try_exec (X86_CPU_CTX *ctx)
             jit_page_smc[pg] = 0;
         }
         uint32 flags_key = 0x10u | cpl3;
-        uint32 idx = ((start_pa >> 2) ^ (lin_pc * 2654435761u)) & (JIT_CACHE_SIZE - 1u);
-        X86_JIT_SLOT *slot = &jit_cache[idx];
-
-        if (slot->fn != NULL && slot->gen == jit_gen &&
-            slot->start_pa == start_pa && slot->start_eip == lin_pc &&
-            slot->flags_key == flags_key && jit_page_gen[pg] == slot->page_gen) {
-            uint32 executed = slot->fn (ctx);
-            jit_stat_exec++;
-            jit_stat_insns += executed;
-            return executed;
-        }
-        if (slot->start_pa == start_pa && slot->start_eip == lin_pc &&
-            slot->flags_key == flags_key && slot->gen == jit_gen) {
-            if (++slot->hits >= JIT_HOT_THRESH) {
-                slot->hits = 0;
-                uint32 executed = jit_compile_pm16 (ctx, slot, start_pa, lin_pc, flags_key);
-                if (executed > 0) {
-                    jit_stat_exec++;
-                    jit_stat_insns += executed;
-                }
-                return executed;
+        uint32 set_idx = ((start_pa >> 2) ^ (lin_pc * 2654435761u)) & (JIT_CACHE_SETS - 1u);
+        int do_compile = 0;
+        X86_JIT_SLOT *slot = jit_cache_probe (set_idx, start_pa, lin_pc, flags_key, pg, 0, &do_compile);
+        if (slot != NULL) {
+            uint32 executed = do_compile
+                ? jit_compile_pm16 (ctx, slot, start_pa, lin_pc, flags_key)
+                : slot->fn (ctx);
+            if (executed > 0) {
+                jit_stat_exec++;
+                jit_stat_insns += executed;
             }
-        } else {
-            slot->start_pa  = start_pa;
-            slot->start_eip = lin_pc;
-            slot->flags_key = flags_key;
-            slot->gen       = jit_gen;
-            slot->hits      = 1;
-            slot->fn        = NULL;
+            return executed;
         }
         return 0;
     }
@@ -3657,37 +3666,18 @@ uint32 x86_jit_try_exec (X86_CPU_CTX *ctx)
         jit_page_smc[pg0] = 0;
     }
     uint32 flags_key = (ctx->cr0 & CR0_PE) | (x86_sys.a20_enabled ? 2u : 0u);
-    uint32 idx = ((cs_base >> 4) ^ (start_eip * 2654435761u)) & (JIT_CACHE_SIZE - 1u);
-    X86_JIT_SLOT *slot = &jit_cache[idx];
-
-    if (slot->fn != NULL && slot->gen == jit_gen &&
-        slot->start_pa == cs_base && slot->start_eip == start_eip &&
-        slot->flags_key == flags_key &&
-        (slot->page_idx >= JIT_BITMAP_PAGES || jit_page_gen[slot->page_idx] == slot->page_gen)) {
-        uint32 executed = slot->fn (ctx);
-        jit_stat_exec++;
-        jit_stat_insns += executed;
-        return executed;
-    }
-
-    if (slot->start_pa == cs_base && slot->start_eip == start_eip &&
-        slot->flags_key == flags_key && slot->gen == jit_gen) {
-        if (++slot->hits >= JIT_HOT_THRESH) {
-            slot->hits = 0;
-            uint32 executed = jit_compile_rm16 (ctx, slot, cs_base, start_eip, flags_key);
-            if (executed > 0) {
-                jit_stat_exec++;
-                jit_stat_insns += executed;
-            }
-            return executed;
+    uint32 set_idx = ((cs_base >> 4) ^ (start_eip * 2654435761u)) & (JIT_CACHE_SETS - 1u);
+    int do_compile = 0;
+    X86_JIT_SLOT *slot = jit_cache_probe (set_idx, cs_base, start_eip, flags_key, pg0, 1, &do_compile);
+    if (slot != NULL) {
+        uint32 executed = do_compile
+            ? jit_compile_rm16 (ctx, slot, cs_base, start_eip, flags_key)
+            : slot->fn (ctx);
+        if (executed > 0) {
+            jit_stat_exec++;
+            jit_stat_insns += executed;
         }
-    } else {
-        slot->start_pa  = cs_base;
-        slot->start_eip = start_eip;
-        slot->flags_key = flags_key;
-        slot->gen       = jit_gen;
-        slot->hits      = 1;
-        slot->fn        = NULL;
+        return executed;
     }
     return 0;
 }

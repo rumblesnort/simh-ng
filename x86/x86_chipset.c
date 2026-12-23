@@ -2567,11 +2567,14 @@ t_stat x86_chipset_tick (uint32 steps)
     }
 
     /*
-     * Workaround (Windows 95 OSR 2.5 NDIS.VXD fast-CPU calibration):
+     * Workaround (Windows 95 OSR 2.5 NDIS.VXD fast-CPU calibration & NT 4.0 HAL):
      * Pure wall-clock 18.2 Hz PIT IRQ 0 lets >2M JIT instructions run between
      * ticks, overflowing NDIS.VXD's calibration loop ("While initializing device
      * NDIS: Windows protection error"). Cap max instructions between IRQ 0
      * ticks at 200,000 while keeping CLOCK_MONOTONIC pacing for timers/audio.
+     * Note for Wave 2 HLT idle sleep & NT 4.0: idle HLT sleep must wake on
+     * x86_next_pit_ns without advancing pit_steps, and NT 4.0's HAL stall
+     * calibration (HalpCalibrateStallExecution) relies on monotonic PIT ticks.
      */
     static uint32 pit_steps = 0;
     pit_steps += 2048u;
