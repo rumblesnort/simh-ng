@@ -36,6 +36,11 @@
 
 #include "mips_defs.h"
 #include "mips_jit.h"
+#include "mips_async_io.h"
+#if MIPS_HAS_PTHREAD
+#include <errno.h>
+#include <time.h>
+#endif
 
 #if defined(MIPS_BIG_ENDIAN)
 #define MIPS_LANE4(va)  (3u - ((uint32)(va) & 3u))
@@ -54,7 +59,72 @@ uint32 mips_cur_cpu = 0;
 pthread_mutex_t mips_bus_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t mips_llsc_lock = PTHREAD_MUTEX_INITIALIZER;
 _Atomic t_uint64 mips_ll_active_mask = 0ULL;
+
+static pthread_mutex_t mips_idle_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t mips_idle_cv = PTHREAD_COND_INITIALIZER;
+static _Atomic uint32 mips_idle_seq = 0u;
 #endif
+
+static t_uint64 idle_last_pc[MIPS_MAX_CPUS];
+static uint32 idle_jit_streak[MIPS_MAX_CPUS];
+static uint32 idle_interp_streak[MIPS_MAX_CPUS];
+static uint32 idle_store_epoch[MIPS_MAX_CPUS];
+static uint32 idle_last_store_epoch[MIPS_MAX_CPUS];
+
+void mips_idle_wake(void)
+{
+#if MIPS_HAS_PTHREAD
+    pthread_mutex_lock(&mips_idle_lock);
+    atomic_fetch_add_explicit(&mips_idle_seq, 1u, memory_order_release);
+    pthread_cond_broadcast(&mips_idle_cv);
+    pthread_mutex_unlock(&mips_idle_lock);
+#endif
+}
+
+static void mips_idle_park(MIPS_CPU *c, uint32 max_us)
+{
+#if MIPS_HAS_PTHREAD
+    uint32 seq_before;
+    struct timespec ts;
+    uint32 wait_us = max_us;
+
+    if (!sim_idle_enab)
+        return;
+    if (wait_us < 200u)
+        wait_us = 200u;
+    if (wait_us > 5000u)
+        wait_us = 5000u;
+
+    /* Respect CP0_COMPARE deadline so guest timers do not stall */
+    if (c->compare_armed && !c->is_r3000) {
+        uint32 cdelta = (uint32)c->cp0[CP0_COMPARE] - (uint32)c->cp0[CP0_COUNT];
+        uint32 cmp_us;
+        if (cdelta == 0u)
+            return;
+        cmp_us = cdelta / 100u;
+        if (cmp_us < 200u)
+            cmp_us = 200u;
+        if (cmp_us < wait_us)
+            wait_us = cmp_us;
+    }
+
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += (long)wait_us * 1000L;
+    while (ts.tv_nsec >= 1000000000L) {
+        ts.tv_nsec -= 1000000000L;
+        ts.tv_sec += 1;
+    }
+
+    seq_before = atomic_load_explicit(&mips_idle_seq, memory_order_acquire);
+    pthread_mutex_lock(&mips_idle_lock);
+    if (atomic_load_explicit(&mips_idle_seq, memory_order_acquire) == seq_before)
+        (void)pthread_cond_timedwait(&mips_idle_cv, &mips_idle_lock, &ts);
+    pthread_mutex_unlock(&mips_idle_lock);
+#else
+    (void)c;
+    (void)max_us;
+#endif
+}
 
 void mips_llsc_clear_pa(t_uint64 pa)
 {
@@ -293,6 +363,7 @@ void mips_irq_set(uint32 cpu_id, uint32 ip_bit)
     if (cpu_id < MIPS_MAX_CPUS) {
         mips_cpu[cpu_id].hw_irq |= ip_bit;
         mips_cpu[cpu_id].cp0[CP0_CAUSE] |= (ip_bit & CAUSE_IP_MASK);
+        mips_idle_wake();
     }
 }
 
@@ -350,6 +421,7 @@ void mips_smp_stop_cpu(uint32 cpu_id)
     if (cpu_id < MIPS_MAX_CPUS) {
         mips_cpu[cpu_id].cpu_active = FALSE;
         mips_cpu[cpu_id].halted = FALSE;
+        mips_idle_wake();
     }
 }
 
@@ -698,6 +770,8 @@ static t_bool mem_read_v(MIPS_CPU *c, t_uint64 va, uint32 width, t_uint64 *val)
 
 static inline void llsc_note_store_pa(MIPS_CPU *c, t_uint64 pa)
 {
+    if (c->cpu_id < MIPS_MAX_CPUS)
+        idle_store_epoch[c->cpu_id]++;
     if (mips_ncpus > 1u) {
         mips_llsc_clear_pa(pa);
     } else if (c->ll_bit && (pa & ~3ULL) == (c->ll_addr & ~3ULL)) {
@@ -908,6 +982,20 @@ t_stat sim_instr(void)
             if (jit_budget >= MIPS_JIT_MAX_INSNS) {
                 uint32 jn = mips_jit_exec(c, jit_mode_ctx(c), jit_budget);
                 if (jn > 0u) {
+                    if (sim_idle_enab && c->cpu_id < MIPS_MAX_CPUS) {
+                        uint32 id = c->cpu_id;
+                        if (c->pc == idle_last_pc[id] &&
+                            idle_store_epoch[id] == idle_last_store_epoch[id]) {
+                            if (++idle_jit_streak[id] >= 6u) {
+                                idle_jit_streak[id] = 0u;
+                                mips_idle_park(c, 4000u);
+                            }
+                        } else {
+                            idle_last_pc[id] = c->pc;
+                            idle_last_store_epoch[id] = idle_store_epoch[id];
+                            idle_jit_streak[id] = 0u;
+                        }
+                    }
                     uint32 adv = jn - 1u;
                     if (adv > 0u) {
                         if (!c->is_r3000) {
@@ -934,6 +1022,26 @@ t_stat sim_instr(void)
             if (pc & 3ULL) {
                 mips_exception(c, EXC_ADEL, pc, FALSE, FALSE, 0);
                 continue;
+            }
+            if (sim_idle_enab && c->cpu_id < MIPS_MAX_CPUS) {
+                uint32 id = c->cpu_id;
+                if (idle_store_epoch[id] == idle_last_store_epoch[id]) {
+                    if (pc == idle_last_pc[id]) {
+                        if (++idle_interp_streak[id] >= 256u) {
+                            idle_interp_streak[id] = 0u;
+                            mips_idle_park(c, 4000u);
+                        }
+                    } else if (pc < idle_last_pc[id] && (idle_last_pc[id] - pc) <= 64ULL) {
+                        if (++idle_interp_streak[id] >= 512u) {
+                            idle_interp_streak[id] = 0u;
+                            mips_idle_park(c, 4000u);
+                        }
+                    }
+                } else {
+                    idle_last_store_epoch[id] = idle_store_epoch[id];
+                    idle_interp_streak[id] = 0u;
+                }
+                idle_last_pc[id] = pc;
             }
             {
                 t_uint64 vpage = c->is_r3000 ? (t_uint64)((uint32)pc & 0xFFFFF000u) : (pc & ~0xFFFULL);

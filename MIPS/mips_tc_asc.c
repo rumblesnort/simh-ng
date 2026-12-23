@@ -40,6 +40,7 @@
 */
 
 #include "mips_defs.h"
+#include "mips_async_io.h"
 #include "mips_rzdev.h"
 
 extern void mips_tc_irq_set(uint32 slot);
@@ -207,6 +208,21 @@ static uint8 rzb_fifo_rd(void)
         rzb_fifo_c--;
     }
     return val;
+}
+
+typedef struct {
+    t_bool is_write;
+    uint32 len;
+    uint32 xfer;
+} RZB_AIO_CTX;
+
+static void rzb_aio_work(void *ctx)
+{
+    RZB_AIO_CTX *a = (RZB_AIO_CTX *)ctx;
+    if (a->is_write)
+        a->xfer = scsi_write(&rzb_bus, rzb_buf, a->len);
+    else
+        a->xfer = scsi_read(&rzb_bus, rzb_buf, a->len);
 }
 
 static void rzb_pmaz_to_sram(const uint8 *buf, uint32 len)
@@ -411,9 +427,15 @@ static void rzb_cmd(uint32 cmd)
     case 0x10: /* Transfer Information */
         if (rzb_bus.phase == SCSI_DATI) {
             if (use_dma) {
+                RZB_AIO_CTX aio;
                 len = (rzb_txi == 0) ? 65536u : rzb_txi;
                 if (len > RZB_MAXFR) len = RZB_MAXFR;
-                xfer = scsi_read(&rzb_bus, rzb_buf, len);
+                aio.is_write = FALSE;
+                aio.len = len;
+                aio.xfer = 0u;
+                mips_async_io_submit_work(rzb_aio_work, NULL, &aio);
+                mips_async_io_wait_all();
+                xfer = aio.xfer;
                 if (xfer > 0)
                     rzb_pmaz_to_sram(rzb_buf, xfer);
                 rzb_txc = (len > xfer) ? (len - xfer) : 0u;
@@ -426,10 +448,16 @@ static void rzb_cmd(uint32 cmd)
             rzb_set_int(INT_BUSSV);
         } else if (rzb_bus.phase == SCSI_DATO) {
             if (use_dma) {
+                RZB_AIO_CTX aio;
                 len = (rzb_txi == 0) ? 65536u : rzb_txi;
                 if (len > RZB_MAXFR) len = RZB_MAXFR;
                 rzb_pmaz_from_sram(rzb_buf, len);
-                xfer = scsi_write(&rzb_bus, rzb_buf, len);
+                aio.is_write = TRUE;
+                aio.len = len;
+                aio.xfer = 0u;
+                mips_async_io_submit_work(rzb_aio_work, NULL, &aio);
+                mips_async_io_wait_all();
+                xfer = aio.xfer;
                 rzb_txc = (len > xfer) ? (len - xfer) : 0u;
                 if (rzb_txc == 0) rzb_stat |= STS_TC;
             } else {

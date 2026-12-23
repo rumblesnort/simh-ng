@@ -37,6 +37,7 @@
 */
 
 #include "ip22_defs.h"
+#include "mips_async_io.h"
 #include "mips_rzdev.h"
 
 #define WDSC_NUM_BUSES      2
@@ -339,6 +340,21 @@ status_phase:
     wdsc_raise_irq(bus, 0x16u); /* Select-and-transfer complete */
 }
 
+typedef struct {
+    t_bool is_write;
+    uint32 want;
+    uint32 xfer_len;
+} WDSC_AIO_CTX;
+
+static void wdsc_aio_work(void *ctx)
+{
+    WDSC_AIO_CTX *a = (WDSC_AIO_CTX *)ctx;
+    if (a->is_write)
+        a->xfer_len = scsi_write(&wdsc_scsi_bus, wdsc_xfer_buf, a->want);
+    else
+        a->xfer_len = scsi_read(&wdsc_scsi_bus, wdsc_xfer_buf, a->want);
+}
+
 static void wdsc_complete_dma_xfer(uint32 bus)
 {
     WDSC_CTRL *w = &wdsc[bus];
@@ -349,16 +365,23 @@ static void wdsc_complete_dma_xfer(uint32 bus)
 
     w->dma_pending = 0u;
     if (phase == SCSI_DATI) {
-        xfer_len = scsi_read(&wdsc_scsi_bus, wdsc_xfer_buf, want);
+        WDSC_AIO_CTX aio = { FALSE, want, 0u };
+        mips_async_io_submit_work(wdsc_aio_work, NULL, &aio);
+        mips_async_io_wait_all();
+        xfer_len = aio.xfer_len;
         if (xfer_len > 0)
             wdsc_hpc3_dma_xfer(bus, TRUE, wdsc_xfer_buf, NULL, xfer_len);
     } else if (phase == SCSI_DATO) {
+        WDSC_AIO_CTX aio = { TRUE, want, 0u };
         if (want > 0)
             wdsc_hpc3_dma_xfer(bus, FALSE, NULL, wdsc_xfer_buf, want);
-        xfer_len = scsi_write(&wdsc_scsi_bus, wdsc_xfer_buf, want);
+        mips_async_io_submit_work(wdsc_aio_work, NULL, &aio);
+        mips_async_io_wait_all();
+        xfer_len = aio.xfer_len;
     }
     wdsc_set_tc(w, (tc > xfer_len) ? (tc - xfer_len) : 0u);
     w->ctrl &= ~(HPC3_DMACTRL_ACTIVE | HPC3_DMACTRL_FLUSH | (1u << 7));
+    /* DMA buffer is committed and mips_ifetch_invalidate_phys() has already run */
     wdsc_raise_irq(bus, (uint8)(0x18u | (wdsc_scsi_bus.phase & 7u)));
 }
 
