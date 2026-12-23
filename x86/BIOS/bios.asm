@@ -407,7 +407,7 @@ begin_memory_test:
 	int 0x13
 	jc .try_cd
 	cmp word [es:0x7DFE], 0xAA55
-	jne .try_hdd
+	jne .try_cd
 	cmp word [es:0x7C00], 0x0000	; Skip data-only boot sector with no boot code
 	jne .boot_loaded
 .try_cd:

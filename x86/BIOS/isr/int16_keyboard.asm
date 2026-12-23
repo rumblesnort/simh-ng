@@ -37,10 +37,7 @@ keyb_get:
 	cmp ax, [keybuf_head]
 	jne .have_key
 	sti
-	push cx
-	mov cx, 8
-	loop $
-	pop cx
+	hlt				; Park vCPU until keyboard/timer IRQ wakes it
 	cli
 	jmp keyb_get
 .have_key:

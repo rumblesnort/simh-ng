@@ -12,10 +12,44 @@
  */
 
 #include "x86_defs.h"
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+/* Strict lock ordering: x86_mem_lock -> x86_apic_lock -> x86_io_lock (never reverse).
+ * x86_io_lock is recursive so internal device->PIC/DMA callbacks never deadlock. */
+static pthread_mutex_t x86_apic_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t x86_io_lock;
+static pthread_once_t  x86_io_lock_once = PTHREAD_ONCE_INIT;
+static pthread_cond_t  x86_io_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t       x86_io_thread;
+static t_bool          x86_io_running = FALSE;
+static _Atomic t_bool  x86_io_stop_flag = FALSE;
+static _Atomic int32   x86_io_stop_reason = SCPE_OK;
+
+static void x86_io_lock_init_fn (void)
+{
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init (&attr);
+    pthread_mutexattr_settype (&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init (&x86_io_lock, &attr);
+    pthread_mutexattr_destroy (&attr);
+}
+
+static inline void x86_io_lock_acquire (void)
+{
+    pthread_once (&x86_io_lock_once, x86_io_lock_init_fn);
+    pthread_mutex_lock (&x86_io_lock);
+}
+
+static inline void x86_io_lock_release (void)
+{
+    pthread_mutex_unlock (&x86_io_lock);
+}
 
 #define X86_MAX_PERIPHS     16
 static const X86_PERIPH_OPS *x86_periphs[X86_MAX_PERIPHS];
@@ -62,6 +96,7 @@ void x86_pic_set_irq (uint32 irq, t_bool level)
         return;
     if (level)
         lapic_try_route_irq (irq);
+    x86_io_lock_acquire ();
     PIC8259 *p = &pic[irq >> 3];
     uint8 bit = (uint8)(1u << (irq & 7u));
     if (level)
@@ -74,6 +109,9 @@ void x86_pic_set_irq (uint32 irq, t_bool level)
         else
             pic[0].irr &= (uint8)~(1u << 2);
     }
+    x86_io_lock_release ();
+    if (level)
+        x86_cpu_wake (0u);
 }
 
 t_bool x86_pic_has_irq (X86_CPU_CTX *ctx)
@@ -82,15 +120,20 @@ t_bool x86_pic_has_irq (X86_CPU_CTX *ctx)
         return TRUE;
     if (ctx->apic_id != 0u)
         return FALSE;
+    x86_io_lock_acquire ();
     uint8 pend = (uint8)(pic[0].irr & ~pic[0].imr);
+    t_bool res = FALSE;
     for (int i = 0; i < 8; i++) {
         uint8 bit = (uint8)(1u << i);
         if (pic[0].isr & bit)
-            return FALSE;       /* Higher or equal priority IRQ still in service */
-        if (pend & bit)
-            return TRUE;
+            break;              /* Higher or equal priority IRQ still in service */
+        if (pend & bit) {
+            res = TRUE;
+            break;
+        }
     }
-    return FALSE;
+    x86_io_lock_release ();
+    return res;
 }
 
 uint8 x86_pic_ack_irq (X86_CPU_CTX *ctx)
@@ -100,25 +143,28 @@ uint8 x86_pic_ack_irq (X86_CPU_CTX *ctx)
         return apic_vec;
     if (ctx->apic_id != 0u)
         return 0xFFu;
+    x86_io_lock_acquire ();
     uint8 pend = (uint8)(pic[0].irr & ~pic[0].imr);
+    uint8 out_vec = 0xFFu;
     for (int i = 0; i < 8; i++) {
         uint8 bit = (uint8)(1u << i);
         if (pic[0].isr & bit)
-            return 0xFFu;       /* Higher or equal priority IRQ still in service */
+            break;              /* Higher or equal priority IRQ still in service */
         if (pend & bit) {
             if (i == 2) {
                 uint8 spend = (uint8)(pic[1].irr & ~pic[1].imr);
                 for (int j = 0; j < 8; j++) {
                     uint8 sbit = (uint8)(1u << j);
                     if (pic[1].isr & sbit)
-                        return 0xFFu;
+                        goto done_ack;
                     if (spend & sbit) {
                         pic[1].irr &= (uint8)~sbit;
                         pic[1].isr |= sbit;
                         if ((pic[1].irr & (uint8)~pic[1].imr & (uint8)~pic[1].isr) == 0)
                             pic[0].irr &= (uint8)~(1u << 2);
                         pic[0].isr |= (1u << 2);
-                        return (uint8)(pic[1].vec_base + j);
+                        out_vec = (uint8)(pic[1].vec_base + j);
+                        goto done_ack;
                     }
                 }
                 pic[0].irr &= (uint8)~(1u << 2);
@@ -126,10 +172,13 @@ uint8 x86_pic_ack_irq (X86_CPU_CTX *ctx)
             }
             pic[0].irr &= (uint8)~bit;
             pic[0].isr |= bit;
-            return (uint8)(pic[0].vec_base + i);
+            out_vec = (uint8)(pic[0].vec_base + i);
+            break;
         }
     }
-    return 0xFFu;
+done_ack:
+    x86_io_lock_release ();
+    return out_vec;
 }
 
 static uint8 pic_rd (int idx, uint16 off)
@@ -1787,7 +1836,7 @@ static uint32 lapic_svr[X86_MAX_CPUS];
 static uint32 lapic_icr_lo[X86_MAX_CPUS];
 static uint32 lapic_icr_hi[X86_MAX_CPUS];
 static uint32 lapic_tpr[X86_MAX_CPUS];
-static uint32 lapic_irr[X86_MAX_CPUS][8];
+static _Atomic uint32 lapic_irr[X86_MAX_CPUS][8];
 static uint32 lapic_isr[X86_MAX_CPUS][8];
 
 static uint32 ioapic_sel = 0;
@@ -1807,95 +1856,138 @@ static int lapic_highest_bit (const uint32 words[8])
     return -1;
 }
 
-static void lapic_raise_vec (uint32 cpu, uint8 vec)
+static int lapic_highest_atomic_bit (const _Atomic uint32 words[8])
+{
+    for (int w = 7; w >= 0; w--) {
+        uint32 v = atomic_load_explicit (&words[w], memory_order_acquire);
+        if (v) {
+            for (int b = 31; b >= 0; b--) {
+                if (v & (1u << b))
+                    return (w << 5) | b;
+            }
+        }
+    }
+    return -1;
+}
+
+void x86_lapic_raise_vec (uint32 cpu, uint8 vec)
 {
     if (cpu >= X86_MAX_CPUS || vec < 0x10u)
         return;
-    lapic_irr[cpu][vec >> 5] |= (1u << (vec & 31u));
+    atomic_fetch_or_explicit (&lapic_irr[cpu][vec >> 5], (1u << (vec & 31u)), memory_order_release);
+    x86_cpu_wake (cpu);
 }
 
 static void lapic_try_route_irq (uint32 irq)
 {
-    if (irq >= 24u || (lapic_svr[0] & 0x100u) == 0u)
+    pthread_mutex_lock (&x86_apic_lock);
+    if (irq >= 24u || (lapic_svr[0] & 0x100u) == 0u) {
+        pthread_mutex_unlock (&x86_apic_lock);
         return;
+    }
     uint32 lo = ioapic_redir[irq * 2u];
-    if (lo & (1u << 16))
+    if (lo & (1u << 16)) {
+        pthread_mutex_unlock (&x86_apic_lock);
         return; /* masked in I/O APIC */
+    }
     uint8 vec = (uint8)(lo & 0xFFu);
+    uint32 dst_id = ioapic_redir[irq * 2u + 1u] >> 24;
     sim_debug (IDE_DBG_APIC, &ide_dev, "IOAPIC irq=%u -> vec=%02X dst=%02X svr=%08X\n",
-               irq, vec, (unsigned)(ioapic_redir[irq * 2u + 1u] >> 24), lapic_svr[0]);
+               irq, vec, (unsigned)dst_id, lapic_svr[0]);
+    pthread_mutex_unlock (&x86_apic_lock);
     if (vec < 0x10u)
         return;
-    uint32 dst_id = ioapic_redir[irq * 2u + 1u] >> 24;
     if (dst_id == 0xFFu) {
         for (uint32 c = 0; c < x86_sys.ncpus; c++)
-            lapic_raise_vec (c, vec);
+            x86_lapic_raise_vec (c, vec);
     } else if (dst_id < x86_sys.ncpus) {
-        lapic_raise_vec (dst_id, vec);
+        x86_lapic_raise_vec (dst_id, vec);
     } else {
-        lapic_raise_vec (0u, vec);
+        x86_lapic_raise_vec (0u, vec);
     }
 }
 
 static t_bool lapic_has_pending_irq (const X86_CPU_CTX *ctx)
 {
     uint32 cpu = ctx ? ctx->apic_id : 0u;
-    if (cpu >= X86_MAX_CPUS || (lapic_svr[cpu] & 0x100u) == 0u)
+    if (cpu >= X86_MAX_CPUS)
         return FALSE;
-    int irr_top = lapic_highest_bit (lapic_irr[cpu]);
+    int irr_top = lapic_highest_atomic_bit (lapic_irr[cpu]);
     if (irr_top < 0x10)
         return FALSE;
-    int isr_top = lapic_highest_bit (lapic_isr[cpu]);
-    int tpr_prio = (int)(lapic_tpr[cpu] & 0xF0u);
-    if ((irr_top & 0xF0) <= tpr_prio)
-        return FALSE;
-    if (isr_top >= 0 && (irr_top & 0xF0) <= (isr_top & 0xF0))
-        return FALSE;
-    return TRUE;
+    pthread_mutex_lock (&x86_apic_lock);
+    t_bool ok = FALSE;
+    if ((lapic_svr[cpu] & 0x100u) != 0u) {
+        int isr_top = lapic_highest_bit (lapic_isr[cpu]);
+        int tpr_prio = (int)(lapic_tpr[cpu] & 0xF0u);
+        if ((irr_top & 0xF0) > tpr_prio &&
+            (isr_top < 0 || (irr_top & 0xF0) > (isr_top & 0xF0)))
+            ok = TRUE;
+    }
+    pthread_mutex_unlock (&x86_apic_lock);
+    return ok;
 }
 
 static uint8 lapic_ack_pending_irq (X86_CPU_CTX *ctx)
 {
-    if (!lapic_has_pending_irq (ctx))
+    uint32 cpu = ctx ? ctx->apic_id : 0u;
+    if (cpu >= X86_MAX_CPUS)
         return 0xFFu;
-    uint32 cpu = ctx->apic_id;
-    int vec = lapic_highest_bit (lapic_irr[cpu]);
-    if (vec < 0x10)
-        return 0xFFu;
-    lapic_irr[cpu][vec >> 5] &= ~(1u << (vec & 31));
-    lapic_isr[cpu][vec >> 5] |=  (1u << (vec & 31));
-    return (uint8)vec;
+    pthread_mutex_lock (&x86_apic_lock);
+    uint8 out = 0xFFu;
+    if ((lapic_svr[cpu] & 0x100u) != 0u) {
+        int vec = lapic_highest_atomic_bit (lapic_irr[cpu]);
+        if (vec >= 0x10) {
+            int isr_top = lapic_highest_bit (lapic_isr[cpu]);
+            int tpr_prio = (int)(lapic_tpr[cpu] & 0xF0u);
+            if ((vec & 0xF0) > tpr_prio &&
+                (isr_top < 0 || (vec & 0xF0) > (isr_top & 0xF0))) {
+                atomic_fetch_and_explicit (&lapic_irr[cpu][vec >> 5], ~(1u << (vec & 31)), memory_order_acq_rel);
+                lapic_isr[cpu][vec >> 5] |= (1u << (vec & 31));
+                out = (uint8)vec;
+            }
+        }
+    }
+    pthread_mutex_unlock (&x86_apic_lock);
+    return out;
 }
 
 static uint32 lapic_rd32 (const X86_CPU_CTX *ctx, uint32 off)
 {
     uint32 cpu = ctx ? ctx->apic_id : 0u;
     if (cpu >= X86_MAX_CPUS) cpu = 0u;
+    if ((off & 0xF00u) == 0x200u) {
+        uint32 idx = ((off & 0xFFu) >> 4) & 7u;
+        return atomic_load_explicit (&lapic_irr[cpu][idx], memory_order_acquire);
+    }
+    pthread_mutex_lock (&x86_apic_lock);
+    uint32 v = 0u;
     switch (off & 0xFF0u) {
-    case 0x020: return cpu << 24;               /* LAPIC ID */
-    case 0x030: return 0x00040011u;             /* P6 version: 0x11, 5 LVT entries */
-    case 0x080: return lapic_tpr[cpu];          /* Task Priority */
-    case 0x0A0: return 0u;                      /* Processor Priority (simplified) */
-    case 0x0F0: return lapic_svr[cpu];          /* Spurious Interrupt Vector */
-    case 0x300: return lapic_icr_lo[cpu] & ~(1u << 12); /* Delivery idle */
-    case 0x310: return lapic_icr_hi[cpu];
+    case 0x020: v = cpu << 24; break;           /* LAPIC ID */
+    case 0x030: v = 0x00040011u; break;         /* P6 version: 0x11, 5 LVT entries */
+    case 0x080: v = lapic_tpr[cpu]; break;      /* Task Priority */
+    case 0x0A0: v = 0u; break;                  /* Processor Priority (simplified) */
+    case 0x0F0: v = lapic_svr[cpu]; break;      /* Spurious Interrupt Vector */
+    case 0x300: v = lapic_icr_lo[cpu] & ~(1u << 12); break; /* Delivery idle */
+    case 0x310: v = lapic_icr_hi[cpu]; break;
     default:
         if ((off & 0xF00u) == 0x100u) {
             uint32 idx = ((off & 0xFFu) >> 4) & 7u;
-            return lapic_isr[cpu][idx];
+            v = lapic_isr[cpu][idx];
         }
-        if ((off & 0xF00u) == 0x200u) {
-            uint32 idx = ((off & 0xFFu) >> 4) & 7u;
-            return lapic_irr[cpu][idx];
-        }
-        return 0u;
+        break;
     }
+    pthread_mutex_unlock (&x86_apic_lock);
+    return v;
 }
 
 static void lapic_wr32 (X86_CPU_CTX *ctx, uint32 off, uint32 val)
 {
     uint32 cpu = ctx ? ctx->apic_id : 0u;
     if (cpu >= X86_MAX_CPUS) cpu = 0u;
+    t_bool send_ipi = FALSE;
+    uint32 icr_hi = 0u;
+    pthread_mutex_lock (&x86_apic_lock);
     switch (off & 0xFF0u) {
     case 0x080:
         lapic_tpr[cpu] = val;
@@ -1912,7 +2004,8 @@ static void lapic_wr32 (X86_CPU_CTX *ctx, uint32 off, uint32 val)
         break;
     case 0x300:
         lapic_icr_lo[cpu] = val;
-        x86_lapic_send_ipi (ctx, val, lapic_icr_hi[cpu]);
+        icr_hi = lapic_icr_hi[cpu];
+        send_ipi = TRUE;
         break;
     case 0x310:
         lapic_icr_hi[cpu] = val;
@@ -1920,28 +2013,35 @@ static void lapic_wr32 (X86_CPU_CTX *ctx, uint32 off, uint32 val)
     default:
         break;
     }
+    pthread_mutex_unlock (&x86_apic_lock);
+    if (send_ipi)
+        x86_lapic_send_ipi (ctx, val, icr_hi);
 }
 
 static uint32 ioapic_rd32 (uint32 off)
 {
+    uint32 v = 0u;
+    pthread_mutex_lock (&x86_apic_lock);
     if ((off & 0xFFu) == 0x00u)
-        return ioapic_sel;
-    if ((off & 0xFFu) == 0x10u) {
+        v = ioapic_sel;
+    else if ((off & 0xFFu) == 0x10u) {
         switch (ioapic_sel & 0xFFu) {
-        case 0x00: return ioapic_id;
-        case 0x01: return 0x00170011u;          /* 82093AA: ver 0x11, 24 entries */
-        case 0x02: return ioapic_id;            /* Arbitration ID */
+        case 0x00: v = ioapic_id; break;
+        case 0x01: v = 0x00170011u; break;      /* 82093AA: ver 0x11, 24 entries */
+        case 0x02: v = ioapic_id; break;        /* Arbitration ID */
         default:
             if (ioapic_sel >= 0x10u && ioapic_sel < 0x40u)
-                return ioapic_redir[ioapic_sel - 0x10u];
-            return 0u;
+                v = ioapic_redir[ioapic_sel - 0x10u];
+            break;
         }
     }
-    return 0u;
+    pthread_mutex_unlock (&x86_apic_lock);
+    return v;
 }
 
 static void ioapic_wr32 (uint32 off, uint32 val)
 {
+    pthread_mutex_lock (&x86_apic_lock);
     if ((off & 0xFFu) == 0x00u) {
         ioapic_sel = val & 0xFFu;
     } else if ((off & 0xFFu) == 0x10u) {
@@ -1958,6 +2058,7 @@ static void ioapic_wr32 (uint32 off, uint32 val)
             break;
         }
     }
+    pthread_mutex_unlock (&x86_apic_lock);
 }
 
 /* =========================================================================
@@ -2091,6 +2192,34 @@ static inline t_bool phys_is_direct_ram (uint32 paddr, uint32 size)
            (paddr >= 0x00100000u && (paddr + size) <= x86_sys.mem_size);
 }
 
+static t_bool periph_mmio_rd (uint32 addr, uint32 size, uint32 *out_v)
+{
+    x86_io_lock_acquire ();
+    for (int i = 0; i < x86_periph_count; i++) {
+        uint32 v = 0;
+        if (x86_periphs[i]->mem_rd && x86_periphs[i]->mem_rd (addr, size, &v)) {
+            *out_v = v;
+            x86_io_lock_release ();
+            return TRUE;
+        }
+    }
+    x86_io_lock_release ();
+    return FALSE;
+}
+
+static t_bool periph_mmio_wr (uint32 addr, uint32 val, uint32 size)
+{
+    x86_io_lock_acquire ();
+    for (int i = 0; i < x86_periph_count; i++) {
+        if (x86_periphs[i]->mem_wr && x86_periphs[i]->mem_wr (addr, val, size)) {
+            x86_io_lock_release ();
+            return TRUE;
+        }
+    }
+    x86_io_lock_release ();
+    return FALSE;
+}
+
 uint8 x86_cpu_phys_rd8 (X86_CPU_CTX *ctx, uint32 paddr)
 {
     paddr &= x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
@@ -2104,9 +2233,9 @@ uint8 x86_cpu_phys_rd8 (X86_CPU_CTX *ctx, uint32 paddr)
         uint32 v = ioapic_rd32 (paddr - X86_IOAPIC_BASE);
         return (uint8)(v >> ((paddr & 3u) * 8u));
     }
-    for (int i = 0; i < x86_periph_count; i++) {
+    {
         uint32 v = 0;
-        if (x86_periphs[i]->mem_rd && x86_periphs[i]->mem_rd (paddr, 1, &v))
+        if (periph_mmio_rd (paddr, 1u, &v))
             return (uint8)v;
     }
     if (x86_sys.rom_size && paddr >= x86_sys.rom_base && paddr < X86_ROM_TOP)
@@ -2134,11 +2263,9 @@ uint16 x86_cpu_phys_rd16 (X86_CPU_CTX *ctx, uint32 paddr)
 #endif
     }
     if (a >= 0xA0000u) {
-        for (int i = 0; i < x86_periph_count; i++) {
-            uint32 v = 0;
-            if (x86_periphs[i]->mem_rd && x86_periphs[i]->mem_rd (a, 2, &v))
-                return (uint16)(v & 0xFFFFu);
-        }
+        uint32 v = 0;
+        if (periph_mmio_rd (a, 2u, &v))
+            return (uint16)(v & 0xFFFFu);
     }
     uint8 lo = x86_cpu_phys_rd8 (ctx, paddr);
     uint8 hi = x86_cpu_phys_rd8 (ctx, paddr + 1u);
@@ -2168,11 +2295,9 @@ uint32 x86_cpu_phys_rd32 (X86_CPU_CTX *ctx, uint32 paddr)
     if (a >= X86_IOAPIC_BASE && a < (X86_IOAPIC_BASE + X86_IOAPIC_SIZE))
         return ioapic_rd32 (a - X86_IOAPIC_BASE);
     if (a >= 0xA0000u) {
-        for (int i = 0; i < x86_periph_count; i++) {
-            uint32 v = 0;
-            if (x86_periphs[i]->mem_rd && x86_periphs[i]->mem_rd (a, 4, &v))
-                return v;
-        }
+        uint32 v = 0;
+        if (periph_mmio_rd (a, 4u, &v))
+            return v;
     }
     return (uint32)x86_cpu_phys_rd16 (ctx, paddr) | ((uint32)x86_cpu_phys_rd16 (ctx, paddr + 2u) << 16);
 }
@@ -2190,10 +2315,8 @@ void x86_phys_wr8 (uint32 paddr, uint8 val)
         x86_jit_invalidate_phys (paddr);
         return;
     }
-    for (int i = 0; i < x86_periph_count; i++) {
-        if (x86_periphs[i]->mem_wr && x86_periphs[i]->mem_wr (paddr, val, 1))
-            return;
-    }
+    if (periph_mmio_wr (paddr, val, 1u))
+        return;
     /* BIOS ROM is read-only */
     if (x86_sys.rom_size && paddr >= x86_sys.rom_base && paddr < X86_ROM_TOP)
         return;
@@ -2218,12 +2341,8 @@ void x86_phys_wr16 (uint32 paddr, uint16 val)
             x86_jit_invalidate_phys (a + 1u);
         return;
     }
-    if (a >= 0xA0000u) {
-        for (int i = 0; i < x86_periph_count; i++) {
-            if (x86_periphs[i]->mem_wr && x86_periphs[i]->mem_wr (a, (uint32)val, 2))
-                return;
-        }
-    }
+    if (a >= 0xA0000u && periph_mmio_wr (a, (uint32)val, 2u))
+        return;
     x86_phys_wr8 (paddr, (uint8)(val & 0xFFu));
     x86_phys_wr8 (paddr + 1u, (uint8)(val >> 8));
 }
@@ -2265,12 +2384,8 @@ void x86_cpu_phys_wr32 (X86_CPU_CTX *ctx, uint32 paddr, uint32 val)
         ioapic_wr32 (a - X86_IOAPIC_BASE, val);
         return;
     }
-    if (a >= 0xA0000u) {
-        for (int i = 0; i < x86_periph_count; i++) {
-            if (x86_periphs[i]->mem_wr && x86_periphs[i]->mem_wr (a, val, 4))
-                return;
-        }
-    }
+    if (a >= 0xA0000u && periph_mmio_wr (a, val, 4u))
+        return;
     x86_phys_wr16 (paddr, (uint16)(val & 0xFFFFu));
     x86_phys_wr16 (paddr + 2u, (uint16)(val >> 16));
 }
@@ -2280,7 +2395,17 @@ void x86_phys_wr32 (uint32 paddr, uint32 val)
     x86_cpu_phys_wr32 (&x86_cpus[0], paddr, val);
 }
 
+static uint8 x86_io_rd8_impl (uint16 port);
+
 uint8 x86_io_rd8 (uint16 port)
+{
+    x86_io_lock_acquire ();
+    uint8 v = x86_io_rd8_impl (port);
+    x86_io_lock_release ();
+    return v;
+}
+
+static uint8 x86_io_rd8_impl (uint16 port)
 {
     for (int i = 0; i < x86_periph_count; i++) {
         uint32 v = 0;
@@ -2368,16 +2493,27 @@ uint8 x86_io_rd8 (uint16 port)
 
 uint16 x86_io_rd16 (uint16 port)
 {
+    x86_io_lock_acquire ();
+    uint16 res = 0u;
     for (int i = 0; i < x86_periph_count; i++) {
         uint32 v = 0;
-        if (x86_periphs[i]->io_rd && x86_periphs[i]->io_rd (port, 2, &v))
-            return (uint16)v;
+        if (x86_periphs[i]->io_rd && x86_periphs[i]->io_rd (port, 2, &v)) {
+            res = (uint16)v;
+            goto done;
+        }
     }
-    if (port == 0x1F0)
-        return ide_data_rd16 (0);
-    if (port == 0x170)
-        return ide_data_rd16 (1);
-    return (uint16)x86_io_rd8 (port) | ((uint16)x86_io_rd8 ((uint16)(port + 1)) << 8);
+    if (port == 0x1F0) {
+        res = ide_data_rd16 (0);
+        goto done;
+    }
+    if (port == 0x170) {
+        res = ide_data_rd16 (1);
+        goto done;
+    }
+    res = (uint16)x86_io_rd8_impl (port) | ((uint16)x86_io_rd8_impl ((uint16)(port + 1)) << 8);
+done:
+    x86_io_lock_release ();
+    return res;
 }
 
 /* =========================================================================
@@ -2500,10 +2636,22 @@ static void x86_io_wr32_impl (uint16 port, uint32 val)
 
 uint32 x86_io_rd32 (uint16 port)
 {
-    return x86_io_rd32_impl (port);
+    x86_io_lock_acquire ();
+    uint32 v = x86_io_rd32_impl (port);
+    x86_io_lock_release ();
+    return v;
 }
 
+static void x86_io_wr8_impl (uint16 port, uint8 val);
+
 void x86_io_wr8 (uint16 port, uint8 val)
+{
+    x86_io_lock_acquire ();
+    x86_io_wr8_impl (port, val);
+    x86_io_lock_release ();
+}
+
+static void x86_io_wr8_impl (uint16 port, uint8 val)
 {
     for (int i = 0; i < x86_periph_count; i++) {
         if (x86_periphs[i]->io_wr && x86_periphs[i]->io_wr (port, val, 1))
@@ -2620,25 +2768,33 @@ void x86_io_wr8 (uint16 port, uint8 val)
 
 void x86_io_wr16 (uint16 port, uint16 val)
 {
+    x86_io_lock_acquire ();
     for (int i = 0; i < x86_periph_count; i++) {
-        if (x86_periphs[i]->io_wr && x86_periphs[i]->io_wr (port, val, 2))
+        if (x86_periphs[i]->io_wr && x86_periphs[i]->io_wr (port, val, 2)) {
+            x86_io_lock_release ();
             return;
+        }
     }
     if (port == 0x1F0) {
         ide_data_wr16 (0, val);
+        x86_io_lock_release ();
         return;
     }
     if (port == 0x170) {
         ide_data_wr16 (1, val);
+        x86_io_lock_release ();
         return;
     }
-    x86_io_wr8 (port, (uint8)(val & 0xFFu));
-    x86_io_wr8 ((uint16)(port + 1), (uint8)(val >> 8));
+    x86_io_wr8_impl (port, (uint8)(val & 0xFFu));
+    x86_io_wr8_impl ((uint16)(port + 1), (uint8)(val >> 8));
+    x86_io_lock_release ();
 }
 
 void x86_io_wr32 (uint16 port, uint32 val)
 {
+    x86_io_lock_acquire ();
     x86_io_wr32_impl (port, val);
+    x86_io_lock_release ();
 }
 
 /* =========================================================================
@@ -2743,19 +2899,17 @@ void x86_chipset_reset (void)
     dma1_reset ();
     fd_reset (&fd_dev);
     ide_reset (&ide_dev);
-    memset (lapic_svr, 0, sizeof (lapic_svr));
     memset (lapic_icr_lo, 0, sizeof (lapic_icr_lo));
     memset (lapic_icr_hi, 0, sizeof (lapic_icr_hi));
     memset (lapic_tpr, 0, sizeof (lapic_tpr));
     memset (ioapic_redir, 0, sizeof (ioapic_redir));
     ioapic_sel = 0;
     ioapic_id = 0x02000000u;
-    lapic_svr[0] = 0x000001FFu;
-    lapic_svr[1] = 0x000001FFu;
-    memset (lapic_irr, 0, sizeof (lapic_irr));
+    memset ((void *)lapic_irr, 0, sizeof (lapic_irr));
     memset (lapic_isr, 0, sizeof (lapic_isr));
     memset (lapic_svr, 0, sizeof (lapic_svr));
-    memset (lapic_tpr, 0, sizeof (lapic_tpr));
+    lapic_svr[0] = 0x000001FFu;
+    lapic_svr[1] = 0x000001FFu;
     for (uint32 i = 0; i < 24u; i++) {
         ioapic_redir[i * 2u]      = (1u << 16); /* [82093AA] masked on reset */
         ioapic_redir[i * 2u + 1u] = 0u;
@@ -2771,74 +2925,142 @@ void x86_chipset_reset (void)
     }
 }
 
-t_stat x86_chipset_tick (uint32 steps)
-{
-    /* Pace PIT IRQ 0 and device polling by CLOCK_MONOTONIC wall-clock deadlines
-     * so faster ARM64 JIT blocks never overdrive guest timers or SB16 audio,
-     * gated by a lightweight 2048-step counter to avoid syscall overhead. */
-    static uint32 step_gate = 0;
-    if (steps == 0)
-        steps = 1u;
-    step_gate += steps;
-    if (step_gate < 2048u)
-        return SCPE_OK;
-    step_gate = 0;
+static pthread_mutex_t x86_io_wait_mu = PTHREAD_MUTEX_INITIALIZER;
 
+static void *x86_io_thread_fn (void *arg)
+{
+    (void)arg;
     t_uint64 now_ns = x86_monotonic_ns ();
-    if (x86_next_poll_ns == 0)
+    if (x86_next_poll_ns == 0ull)
         x86_next_poll_ns = now_ns;
-    if (x86_next_pit_ns == 0)
+    if (x86_next_pit_ns == 0ull)
         x86_next_pit_ns = now_ns;
 
-    if (now_ns >= x86_next_poll_ns) {
-        x86_next_poll_ns = now_ns + 1000000ull; /* 1 ms poll cadence */
-        t_stat st = x86_vga_poll ();
-        if (st != SCPE_OK)
-            return st;
-        x86_ne2000_poll ();
-        x86_sb16_poll ();
-    }
+    while (!atomic_load_explicit (&x86_io_stop_flag, memory_order_acquire)) {
+        now_ns = x86_monotonic_ns ();
 
-    /* [MC146818] RTC Periodic Interrupt (IRQ 8) for Windows NT 4.0 HAL calibration */
-    if (cmos_ram[0x0Bu] & 0x40u) {
-        t_uint64 rtc_p = cmos_rtc_period_ns ();
-        if (rtc_p > 0ull) {
-            if (x86_next_rtc_ns == 0ull)
-                x86_next_rtc_ns = now_ns + rtc_p;
-            if (now_ns >= x86_next_rtc_ns) {
-                x86_next_rtc_ns += rtc_p;
-                if (x86_next_rtc_ns + rtc_p * 4ull < now_ns)
-                    x86_next_rtc_ns = now_ns + rtc_p;
-                cmos_ram[0x0Cu] |= 0xC0u; /* IRQF | PF */
-                x86_pic_set_irq (8, TRUE);
+        if (now_ns >= x86_next_poll_ns) {
+            x86_io_lock_acquire ();
+            t_stat st = x86_vga_poll ();
+            if (st != SCPE_OK) {
+                x86_io_lock_release ();
+                atomic_store_explicit (&x86_io_stop_reason, (int32)st, memory_order_release);
+                x86_cpu_wake (0u);
+                x86_cpu_wake (1u);
+                break;
             }
+            x86_ne2000_poll ();
+            x86_sb16_poll ();
+            x86_io_lock_release ();
+            x86_next_poll_ns = x86_monotonic_ns () + 2000000ull; /* 2 ms poll cadence */
         }
-    } else {
-        x86_next_rtc_ns = 0ull;
+
+        x86_io_lock_acquire ();
+        now_ns = x86_monotonic_ns ();
+        if (cmos_ram[0x0Bu] & 0x40u) {
+            t_uint64 rtc_p = cmos_rtc_period_ns ();
+            if (rtc_p > 0ull) {
+                if (x86_next_rtc_ns == 0ull)
+                    x86_next_rtc_ns = now_ns + rtc_p;
+                if (now_ns >= x86_next_rtc_ns) {
+                    x86_next_rtc_ns += rtc_p;
+                    if (x86_next_rtc_ns + rtc_p * 4ull < now_ns)
+                        x86_next_rtc_ns = now_ns + rtc_p;
+                    cmos_ram[0x0Cu] |= 0xC0u; /* IRQF | PF */
+                    x86_pic_set_irq (8, TRUE);
+                }
+            }
+        } else {
+            x86_next_rtc_ns = 0ull;
+        }
+
+        uint32 reload = pit.reload[0] ? (uint32)pit.reload[0] : 65536u;
+        t_uint64 period_ns = ((t_uint64)reload * 1000000000ull) / 1193182ull;
+        if (period_ns < 1000000ull)
+            period_ns = 1000000ull;
+        if (now_ns >= x86_next_pit_ns) {
+            x86_next_pit_ns += period_ns;
+            if (x86_next_pit_ns + period_ns * 4ull < now_ns)
+                x86_next_pit_ns = now_ns + period_ns;
+            x86_pic_set_irq (0, TRUE);
+        }
+        x86_io_lock_release ();
+
+        t_uint64 next_ns = x86_next_poll_ns;
+        if (x86_next_pit_ns < next_ns)
+            next_ns = x86_next_pit_ns;
+        if (x86_next_rtc_ns != 0ull && x86_next_rtc_ns < next_ns)
+            next_ns = x86_next_rtc_ns;
+
+        now_ns = x86_monotonic_ns ();
+        t_uint64 wait_ns = (next_ns > now_ns) ? (next_ns - now_ns) : 500000ull;
+        if (wait_ns > 5000000ull)
+            wait_ns = 5000000ull;
+
+        pthread_mutex_lock (&x86_io_wait_mu);
+        if (!atomic_load_explicit (&x86_io_stop_flag, memory_order_acquire)) {
+            struct timespec ts;
+            clock_gettime (CLOCK_REALTIME, &ts);
+            t_uint64 abs_ns = (t_uint64)ts.tv_sec * 1000000000ull + (t_uint64)ts.tv_nsec + wait_ns;
+            ts.tv_sec  = (time_t)(abs_ns / 1000000000ull);
+            ts.tv_nsec = (long)(abs_ns % 1000000000ull);
+            pthread_cond_timedwait (&x86_io_cond, &x86_io_wait_mu, &ts);
+        }
+        pthread_mutex_unlock (&x86_io_wait_mu);
     }
+    return NULL;
+}
+
+t_stat x86_io_start (void)
+{
+    if (x86_io_running)
+        return SCPE_OK;
+    atomic_store_explicit (&x86_io_stop_flag, FALSE, memory_order_release);
+    atomic_store_explicit (&x86_io_stop_reason, (int32)SCPE_OK, memory_order_release);
+    if (pthread_create (&x86_io_thread, NULL, x86_io_thread_fn, NULL) != 0)
+        return SCPE_IERR;
+    x86_io_running = TRUE;
+    return SCPE_OK;
+}
+
+void x86_io_stop_and_join (void)
+{
+    if (!x86_io_running)
+        return;
+    atomic_store_explicit (&x86_io_stop_flag, TRUE, memory_order_release);
+    pthread_mutex_lock (&x86_io_wait_mu);
+    pthread_cond_signal (&x86_io_cond);
+    pthread_mutex_unlock (&x86_io_wait_mu);
+    pthread_join (x86_io_thread, NULL);
+    x86_io_running = FALSE;
+}
+
+t_stat x86_io_poll_stop_reason (void)
+{
+    return (t_stat)atomic_load_explicit (&x86_io_stop_reason, memory_order_acquire);
+}
+
+t_stat x86_chipset_tick (uint32 steps)
+{
+    t_stat stop_st = x86_io_poll_stop_reason ();
+    if (stop_st != SCPE_OK)
+        return stop_st;
 
     /*
      * Workaround (Windows 95 OSR 2.5 NDIS.VXD fast-CPU calibration & NT 4.0 HAL):
      * Pure wall-clock 18.2 Hz PIT IRQ 0 lets >2M JIT instructions run between
      * ticks, overflowing NDIS.VXD's calibration loop ("While initializing device
      * NDIS: Windows protection error"). Cap max instructions between IRQ 0
-     * ticks at 200,000 while keeping CLOCK_MONOTONIC pacing for timers/audio.
-     * Note for Wave 2 HLT idle sleep & NT 4.0: idle HLT sleep must wake on
-     * x86_next_pit_ns without advancing pit_steps, and NT 4.0's HAL stall
-     * calibration (HalpCalibrateStallExecution) relies on monotonic PIT ticks.
+     * ticks at 200,000 while the dedicated monotonic I/O thread drives wall-clock
+     * PIT/RTC/VGA/SLiRP/SB16 deadlines and wakes halted vCPUs.
      */
     static uint32 pit_steps = 0;
-    pit_steps += 2048u;
-    uint32 reload = pit.reload[0] ? (uint32)pit.reload[0] : 65536u;
-    t_uint64 period_ns = ((t_uint64)reload * 1000000000ull) / 1193182ull;
-    if (period_ns < 1000000ull)
-        period_ns = 1000000ull; /* clamp >= 1 ms to prevent host IRQ storms */
-    if (now_ns >= x86_next_pit_ns || pit_steps >= 200000u) {
+    if (steps == 0)
+        steps = 1u;
+    pit_steps += steps;
+    if (pit_steps >= 200000u) {
         pit_steps = 0;
-        x86_next_pit_ns += period_ns;
-        if (x86_next_pit_ns + period_ns * 4ull < now_ns)
-            x86_next_pit_ns = now_ns + period_ns;
-        x86_pic_set_irq (0, TRUE);  /* PIT IRQ 0 heartbeat (18.2 Hz default) */
+        x86_pic_set_irq (0, TRUE);
     }
     return SCPE_OK;
 }

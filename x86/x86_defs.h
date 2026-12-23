@@ -26,6 +26,7 @@
 #include "sim_defs.h"
 #include "sim_disk.h"
 #include "x86_caps.h"
+#include <pthread.h>
 #include <setjmp.h>
 #include <stdatomic.h>
 
@@ -231,6 +232,9 @@ typedef struct x86_cpu_ctx {
     jmp_buf fault_jb;
     _Atomic uint32 tlb_flush_all_req;
     _Atomic uint32 tlb_flush_wr_req;
+    pthread_mutex_t wake_mu;
+    pthread_cond_t  wake_cv;
+    _Atomic uint32  wake_seq;
 } X86_CPU_CTX;
 
 /* Shared system state */
@@ -287,6 +291,11 @@ extern uint8  x86_pic_ack_irq (X86_CPU_CTX *ctx);
 extern t_stat x86_load_bios_file (const char *path);
 extern void   x86_mp_build_tables (void);
 extern void   x86_lapic_send_ipi (X86_CPU_CTX *ctx, uint32 icr_lo, uint32 icr_hi);
+extern void   x86_lapic_raise_vec (uint32 cpu, uint8 vec);
+extern void   x86_cpu_wake (uint32 cpu_id);
+extern t_stat x86_io_start (void);
+extern void   x86_io_stop_and_join (void);
+extern t_stat x86_io_poll_stop_reason (void);
 extern void   x86_ap_startup (uint32 apic_id, uint8 sipi_vec);
 extern void   x86_ap_init (uint32 apic_id);
 extern void   x86_request_reset (void);

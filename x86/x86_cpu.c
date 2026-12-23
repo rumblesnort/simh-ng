@@ -23,6 +23,51 @@
 #include <pthread.h>
 #include <setjmp.h>
 #include <string.h>
+#include <time.h>
+
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    _Atomic uint32  seq;
+} x86_wake[X86_MAX_CPUS] = {
+    { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0u },
+    { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0u }
+};
+
+static _Atomic t_bool x86_smp_stop = FALSE;
+static _Atomic int32  x86_ap_stop_reason = SCPE_OK;
+static _Atomic t_bool x86_ap_online = FALSE;
+
+void x86_cpu_wake (uint32 cpu_id)
+{
+    if (cpu_id >= X86_MAX_CPUS)
+        return;
+    atomic_fetch_add_explicit (&x86_wake[cpu_id].seq, 1u, memory_order_acq_rel);
+    pthread_mutex_lock (&x86_wake[cpu_id].mu);
+    pthread_cond_signal (&x86_wake[cpu_id].cv);
+    pthread_mutex_unlock (&x86_wake[cpu_id].mu);
+}
+
+static void x86_cpu_wait_hlt (X86_CPU_CTX *ctx, t_uint64 max_wait_ns)
+{
+    uint32 cpu = ctx->apic_id;
+    uint32 seq = atomic_load_explicit (&x86_wake[cpu].seq, memory_order_acquire);
+    if (x86_pic_has_irq (ctx) ||
+        x86_io_poll_stop_reason () != SCPE_OK ||
+        atomic_load_explicit (&x86_smp_stop, memory_order_acquire))
+        return;
+    pthread_mutex_lock (&x86_wake[cpu].mu);
+    if (atomic_load_explicit (&x86_wake[cpu].seq, memory_order_acquire) == seq &&
+        !atomic_load_explicit (&x86_smp_stop, memory_order_acquire)) {
+        struct timespec ts;
+        clock_gettime (CLOCK_REALTIME, &ts);
+        t_uint64 abs_ns = (t_uint64)ts.tv_sec * 1000000000ull + (t_uint64)ts.tv_nsec + max_wait_ns;
+        ts.tv_sec  = (time_t)(abs_ns / 1000000000ull);
+        ts.tv_nsec = (long)(abs_ns % 1000000000ull);
+        pthread_cond_timedwait (&x86_wake[cpu].cv, &x86_wake[cpu].mu, &ts);
+    }
+    pthread_mutex_unlock (&x86_wake[cpu].mu);
+}
 
 X86_SYS x86_sys;
 X86_CPU_CTX x86_cpus[X86_MAX_CPUS];
@@ -4125,6 +4170,7 @@ void x86_ap_init (uint32 apic_id)
 {
     if (apic_id == 0 || apic_id >= x86_sys.ncpus)
         return;
+    atomic_store_explicit (&x86_ap_online, FALSE, memory_order_release);
     X86_CPU_CTX *ap = &x86_cpus[apic_id];
     memset (ap, 0, sizeof (*ap));
     ap->apic_id = apic_id;
@@ -4161,6 +4207,8 @@ void x86_ap_startup (uint32 apic_id, uint8 sipi_vec)
     ap->eip = 0x0000u;
     ap->halted = FALSE;
     ap->active = TRUE;
+    atomic_store_explicit (&x86_ap_online, TRUE, memory_order_release);
+    x86_cpu_wake (apic_id);
 }
 
 void x86_lapic_send_ipi (X86_CPU_CTX *ctx, uint32 icr_lo, uint32 icr_hi)
@@ -4177,21 +4225,107 @@ void x86_lapic_send_ipi (X86_CPU_CTX *ctx, uint32 icr_lo, uint32 icr_hi)
         else if (shorthand == 1) match = (i == ctx->apic_id); /* self */
         else                     match = (x86_cpus[i].apic_id == dst_id);
 
-        if (!match || i == 0)
+        if (!match)
             continue;
         if (deliv == 5) {                                   /* INIT */
-            x86_ap_init (i);
+            if (i != 0)
+                x86_ap_init (i);
         } else if (deliv == 6) {                            /* STARTUP (SIPI) */
-            x86_ap_startup (i, vec);
+            if (i != 0)
+                x86_ap_startup (i, vec);
+        } else if (deliv == 0 || deliv == 1) {              /* Fixed / Lowest Priority IPI */
+            x86_lapic_raise_vec (i, vec);
         }
     }
+}
+
+static void *x86_ap_thread_fn (void *arg)
+{
+    (void)arg;
+    X86_CPU_CTX *ap = &x86_cpus[1];
+
+    if (setjmp (ap->fault_jb) != 0) {
+        ap->in_step = FALSE;
+        ap->insn_count++;
+        ap->tsc++;
+    }
+
+    while (!atomic_load_explicit (&x86_smp_stop, memory_order_acquire)) {
+        if (!atomic_load_explicit (&x86_ap_online, memory_order_acquire)) {
+            uint32 seq = atomic_load_explicit (&x86_wake[1].seq, memory_order_acquire);
+            pthread_mutex_lock (&x86_wake[1].mu);
+            if (!atomic_load_explicit (&x86_ap_online, memory_order_acquire) &&
+                !atomic_load_explicit (&x86_smp_stop, memory_order_acquire) &&
+                atomic_load_explicit (&x86_wake[1].seq, memory_order_acquire) == seq) {
+                struct timespec ts;
+                clock_gettime (CLOCK_REALTIME, &ts);
+                t_uint64 abs_ns = (t_uint64)ts.tv_sec * 1000000000ull + (t_uint64)ts.tv_nsec + 5000000ull;
+                ts.tv_sec  = (time_t)(abs_ns / 1000000000ull);
+                ts.tv_nsec = (long)(abs_ns % 1000000000ull);
+                pthread_cond_timedwait (&x86_wake[1].cv, &x86_wake[1].mu, &ts);
+            }
+            pthread_mutex_unlock (&x86_wake[1].mu);
+            continue;
+        }
+
+        if (atomic_exchange_explicit (&ap->tlb_flush_all_req, 0u, memory_order_acquire))
+            x86_tlb_flush_all (ap);
+        else if (atomic_exchange_explicit (&ap->tlb_flush_wr_req, 0u, memory_order_acquire))
+            x86_tlb_flush_wr (ap);
+
+        t_bool had_shadow = FALSE;
+        if (ap->irq_shadow) {
+            ap->irq_shadow = FALSE;
+            had_shadow = TRUE;
+        } else if ((ap->eflags & FL_IF) && x86_pic_has_irq (ap)) {
+            uint8 vec = x86_pic_ack_irq (ap);
+            if (vec != 0xFFu)
+                x86_intr (ap, vec);
+        }
+
+        if (ap->halted) {
+            if (!(ap->eflags & FL_IF)) {
+                atomic_store_explicit (&x86_ap_online, FALSE, memory_order_release);
+                ap->active = FALSE;
+                continue;
+            }
+            x86_cpu_wait_hlt (ap, 5000000ull);
+            continue;
+        }
+
+        if (x86_jit_enabled && !had_shadow) {
+            ap->in_step = TRUE;
+            uint32 jn = x86_jit_try_exec (ap);
+            ap->in_step = FALSE;
+            if (jn > 0) {
+                ap->insn_count += jn;
+                ap->tsc += jn;
+                continue;
+            }
+        }
+
+        ap->in_step = TRUE;
+        t_stat st = x86_step (ap);
+        ap->in_step = FALSE;
+        ap->insn_count++;
+        ap->tsc++;
+        if (st != SCPE_OK && st != STOP_HALT) {
+            atomic_store_explicit (&x86_ap_stop_reason, (int32)st, memory_order_release);
+            atomic_store_explicit (&x86_smp_stop, TRUE, memory_order_release);
+            x86_cpu_wake (0u);
+            break;
+        }
+    }
+    return NULL;
 }
 
 t_stat sim_instr (void)
 {
     volatile t_stat reason = SCPE_OK;
     volatile uint32 last_steps = 1u;
-    X86_CPU_CTX *volatile cur_ctx = &x86_cpus[0];
+    X86_CPU_CTX *ctx = &x86_cpus[0];
+    pthread_t ap_thread;
+    t_bool ap_started = FALSE;
 
     if (x86_sys.mem == NULL) {
         reason = x86_chipset_init ();
@@ -4199,18 +4333,40 @@ t_stat sim_instr (void)
             return reason;
     }
 
+    atomic_store_explicit (&x86_smp_stop, FALSE, memory_order_release);
+    atomic_store_explicit (&x86_ap_stop_reason, (int32)SCPE_OK, memory_order_release);
+    atomic_store_explicit (&x86_ap_online, x86_cpus[1].active, memory_order_release);
+
+    reason = x86_io_start ();
+    if (reason != SCPE_OK)
+        return reason;
+
+    if (x86_sys.ncpus > 1u) {
+        if (pthread_create (&ap_thread, NULL, x86_ap_thread_fn, NULL) != 0) {
+            x86_io_stop_and_join ();
+            return SCPE_IERR;
+        }
+        ap_started = TRUE;
+    }
+
     /* Hoist setjmp() outside the hot instruction loop so normal execution pays
      * zero per-instruction setjmp/sigmask overhead; #PF/#GP/#UD unwind cleanly
      * via longjmp(ctx->fault_jb, 1) and resume at the top of the dispatch loop. */
-    if (setjmp (cur_ctx->fault_jb) != 0) {
-        cur_ctx->in_step = FALSE;
-        cur_ctx->insn_count++;
-        cur_ctx->tsc++;
+    if (setjmp (ctx->fault_jb) != 0) {
+        ctx->in_step = FALSE;
+        ctx->insn_count++;
+        ctx->tsc++;
         last_steps = 1u;
         reason = SCPE_OK;
     }
 
     while (reason == SCPE_OK) {
+        t_stat ap_st = (t_stat)atomic_load_explicit (&x86_ap_stop_reason, memory_order_acquire);
+        if (ap_st != SCPE_OK) {
+            reason = ap_st;
+            break;
+        }
+
         if (sim_interval <= 0) {
             reason = sim_process_event ();
             if (reason != SCPE_OK)
@@ -4223,108 +4379,114 @@ t_stat sim_instr (void)
             break;
         last_steps = 1u;
 
-        if (x86_reset_pending) {
+        if (atomic_load_explicit (&x86_reset_pending, memory_order_acquire)) {
             /* [IBM-PS2] Guest-initiated warm CPU reset (i8042 0x64<-0xFE or port 0x92 bit 0).
              * Scrub guest RAM (BIOS ROM lives in separate x86_sys.rom) like POST memory
              * init so Windows 95 HIMEM.SYS never sees stale VDISK/VMM signatures after Restart. */
-            x86_reset_pending = FALSE;
+            atomic_store_explicit (&x86_smp_stop, TRUE, memory_order_release);
+            x86_cpu_wake (1u);
+            if (ap_started) {
+                pthread_join (ap_thread, NULL);
+                ap_started = FALSE;
+            }
+            atomic_store_explicit (&x86_reset_pending, FALSE, memory_order_release);
             if (x86_sys.mem && x86_sys.mem_size > 0)
                 memset (x86_sys.mem, 0, x86_sys.mem_size);
             x86_cpu_reset (&cpu_dev);
+            atomic_store_explicit (&x86_smp_stop, FALSE, memory_order_release);
+            atomic_store_explicit (&x86_ap_online, FALSE, memory_order_release);
+            if (x86_sys.ncpus > 1u &&
+                pthread_create (&ap_thread, NULL, x86_ap_thread_fn, NULL) == 0)
+                ap_started = TRUE;
             continue;
         }
 
-        t_bool any_active = FALSE;
-        for (uint32 c = 0; c < x86_sys.ncpus; c++) {
-            X86_CPU_CTX *ctx = &x86_cpus[c];
-            cur_ctx = ctx;
-            if (!ctx->active)
-                continue;
-            if (atomic_exchange_explicit (&ctx->tlb_flush_all_req, 0u, memory_order_acquire))
-                x86_tlb_flush_all (ctx);
-            else if (atomic_exchange_explicit (&ctx->tlb_flush_wr_req, 0u, memory_order_acquire))
-                x86_tlb_flush_wr (ctx);
+        if (atomic_exchange_explicit (&ctx->tlb_flush_all_req, 0u, memory_order_acquire))
+            x86_tlb_flush_all (ctx);
+        else if (atomic_exchange_explicit (&ctx->tlb_flush_wr_req, 0u, memory_order_acquire))
+            x86_tlb_flush_wr (ctx);
 
-            /* External 8259 PIC interrupts route to BSP (CPU0) and wake HLT.
-             * Honor Intel SDM Vol. 3 §6.8.3 1-instruction shadow after MOV SS,
-             * POP SS, and STI so DOS/Win16 stack switches (MOV SS; MOV SP) never
-             * take an IRQ with a mismatched SS:SP pair. */
-            t_bool had_shadow = FALSE;
-            if (c == 0) {
-                if (ctx->irq_shadow) {
-                    ctx->irq_shadow = FALSE;
-                    had_shadow = TRUE;
-                } else if ((ctx->eflags & FL_IF) && x86_pic_has_irq (ctx)) {
-                    uint8 vec = x86_pic_ack_irq (ctx);
-                    if (vec != 0xFFu)
-                        x86_intr (ctx, vec);
-                }
-            }
+        /* External 8259 PIC interrupts route to BSP (CPU0) and wake HLT.
+         * Honor Intel SDM Vol. 3 §6.8.3 1-instruction shadow after MOV SS,
+         * POP SS, and STI so DOS/Win16 stack switches (MOV SS; MOV SP) never
+         * take an IRQ with a mismatched SS:SP pair. */
+        t_bool had_shadow = FALSE;
+        if (ctx->irq_shadow) {
+            ctx->irq_shadow = FALSE;
+            had_shadow = TRUE;
+        } else if ((ctx->eflags & FL_IF) && x86_pic_has_irq (ctx)) {
+            uint8 vec = x86_pic_ack_irq (ctx);
+            if (vec != 0xFFu)
+                x86_intr (ctx, vec);
+        }
 
-            if (ctx->halted) {
-                /* HLT with IF=1 waits for the next interrupt instead of stopping SIMH */
-                if (ctx->eflags & FL_IF)
-                    any_active = TRUE;
-                continue;
-            }
-            any_active = TRUE;
-
-            if (sim_brk_summ && sim_brk_test (seg_addr (ctx, SEG_CS, ctx->eip), SWMASK ('E'))) {
-                reason = STOP_IBKPT;
+        if (ctx->halted) {
+            if (!(ctx->eflags & FL_IF)) {
+                reason = STOP_HALT;
                 break;
             }
+            x86_cpu_wait_hlt (ctx, 5000000ull);
+            last_steps = 10000u;
+            continue;
+        }
 
-            if (c == 0 && ctx->insn_count > 10u && !(ctx->cr0 & CR0_PE) &&
-                seg_addr (ctx, SEG_CS, ctx->eip) == 0xFFFF0u) {
-                /* [IBM-AT] Guest warm reboot via real-mode JMP FAR F000:FFF0 / FFFF:0000
-                 * (used by Windows 95 Start -> Restart and DOS Ctrl+Alt+Del). Trigger full
-                 * platform reset + RAM scrub so HIMEM.SYS does not detect stale VDISK state. */
-                x86_request_reset ();
-                break;
-            }
+        if (sim_brk_summ && sim_brk_test (seg_addr (ctx, SEG_CS, ctx->eip), SWMASK ('E'))) {
+            reason = STOP_IBKPT;
+            break;
+        }
 
-            if (!sim_brk_summ && x86_jit_enabled && !had_shadow) {
-                ctx->in_step = TRUE;
-                uint32 jn = x86_jit_try_exec (ctx);
-                ctx->in_step = FALSE;
-                if (jn > 0) {
-                    ctx->insn_count += jn;
-                    ctx->tsc += jn;
-                    if (jn > last_steps)
-                        last_steps = jn;
-                    continue;
-                }
-            }
+        if (ctx->insn_count > 10u && !(ctx->cr0 & CR0_PE) &&
+            seg_addr (ctx, SEG_CS, ctx->eip) == 0xFFFF0u) {
+            /* [IBM-AT] Guest warm reboot via real-mode JMP FAR F000:FFF0 / FFFF:0000
+             * (used by Windows 95 Start -> Restart and DOS Ctrl+Alt+Del). Trigger full
+             * platform reset + RAM scrub so HIMEM.SYS does not detect stale VDISK state. */
+            x86_request_reset ();
+            continue;
+        }
 
+        if (!sim_brk_summ && x86_jit_enabled && !had_shadow) {
             ctx->in_step = TRUE;
-            t_stat st = x86_step (ctx);
+            uint32 jn = x86_jit_try_exec (ctx);
             ctx->in_step = FALSE;
-            ctx->insn_count++;
-            ctx->tsc++;
-            if (st == STOP_INVOP) {
-                uint32 lin = seg_addr (ctx, SEG_CS, ctx->step_eip);
-                fprintf (stderr, "[STOP_INVOP] CS=%04X(base=%08X):EIP=%08X CR0=%08X CR3=%08X bytes=",
-                         ctx->seg[SEG_CS], ctx->segc[SEG_CS].base, ctx->step_eip,
-                         ctx->cr0, ctx->cr3);
-                for (uint32 k = 0; k < 8u; k++) {
-                    uint32 pa = lin + k;
-                    if (lin_to_phys (ctx, lin + k, FALSE, &pa))
-                        fprintf (stderr, "%02X ", x86_cpu_phys_rd8 (ctx, pa));
-                    else
-                        fprintf (stderr, "?? ");
-                }
-                fprintf (stderr, "\n");
-            }
-            if (st != SCPE_OK && st != STOP_HALT) {
-                reason = st;
-                break;
+            if (jn > 0) {
+                ctx->insn_count += jn;
+                ctx->tsc += jn;
+                if (jn > last_steps)
+                    last_steps = jn;
+                continue;
             }
         }
-        if (!any_active && reason == SCPE_OK) {
-            reason = STOP_HALT;
+
+        ctx->in_step = TRUE;
+        t_stat st = x86_step (ctx);
+        ctx->in_step = FALSE;
+        ctx->insn_count++;
+        ctx->tsc++;
+        if (st == STOP_INVOP) {
+            uint32 lin = seg_addr (ctx, SEG_CS, ctx->step_eip);
+            fprintf (stderr, "[STOP_INVOP] CS=%04X(base=%08X):EIP=%08X CR0=%08X CR3=%08X bytes=",
+                     ctx->seg[SEG_CS], ctx->segc[SEG_CS].base, ctx->step_eip,
+                     ctx->cr0, ctx->cr3);
+            for (uint32 k = 0; k < 8u; k++) {
+                uint32 pa = lin + k;
+                if (lin_to_phys (ctx, lin + k, FALSE, &pa))
+                    fprintf (stderr, "%02X ", x86_cpu_phys_rd8 (ctx, pa));
+                else
+                    fprintf (stderr, "?? ");
+            }
+            fprintf (stderr, "\n");
+        }
+        if (st != SCPE_OK && st != STOP_HALT) {
+            reason = st;
             break;
         }
     }
+
+    atomic_store_explicit (&x86_smp_stop, TRUE, memory_order_release);
+    x86_cpu_wake (1u);
+    if (ap_started)
+        pthread_join (ap_thread, NULL);
+    x86_io_stop_and_join ();
     return reason;
 }
 

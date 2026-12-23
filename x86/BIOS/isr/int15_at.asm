@@ -7,6 +7,8 @@
 int15:
 	cmp ah, 0x24
 	je int15_a20
+	cmp ax, 0x5305
+	je int15_apm_idle
 	cmp ah, 0x88
 	je int15_memsize
 	cmp ah, 0xC0
@@ -180,4 +182,11 @@ int15_system_config:
 	db 0
 	db 0
 	db 0
+
+; APM 1.1 CPU Idle (INT 15h AX=5305h): park vCPU until next IRQ
+int15_apm_idle:
+	sti
+	hlt
+	clc
+	jmp iret_carry
 
