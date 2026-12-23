@@ -449,6 +449,45 @@ const ALPHA_CPUTAB alpha_cpu_tab[ALPHA_MOD_MAX] = {
     };
 #endif
 
+uint32 alpha_jit_enab = ALPHA_HAS_ARM64_JIT ? 1u : 0u;
+
+static t_stat cpu_set_jit (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+(void) uptr; (void) val; (void) cptr; (void) desc;
+#if ALPHA_HAS_ARM64_JIT
+alpha_jit_enab = 1u;
+return SCPE_OK;
+#else
+return SCPE_NOFNC;
+#endif
+}
+
+static t_stat cpu_clr_jit (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+(void) uptr; (void) val; (void) cptr; (void) desc;
+alpha_jit_enab = 0u;
+return SCPE_OK;
+}
+
+static t_stat cpu_show_jit (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+(void) uptr; (void) val; (void) desc;
+#if ALPHA_HAS_ARM64_JIT
+{
+    t_uint64 compiled, execs, insns, invals, resets;
+    alpha_jit_stats (&compiled, &execs, &insns, &invals, &resets);
+    fprintf (st, "jit=%s (utlb=%u, compiled=%llu, exec=%llu, insns=%llu, invals=%llu, arena_resets=%llu)",
+             alpha_jit_enab ? "on" : "off", (unsigned) ALPHA_UTLB_SIZE,
+             (unsigned long long) compiled, (unsigned long long) execs,
+             (unsigned long long) insns, (unsigned long long) invals,
+             (unsigned long long) resets);
+}
+#else
+fprintf (st, "jit=unavailable (portable C fallback, utlb=%u)", (unsigned) ALPHA_UTLB_SIZE);
+#endif
+return SCPE_OK;
+}
+
 MTAB cpu_mod[] = {
     { MTAB_XTD|MTAB_VDV, 0, "MODEL", NULL,
       NULL, &cpu_show_model, NULL, "Display CPU and platform model" },
@@ -496,6 +535,10 @@ MTAB cpu_mod[] = {
       "Display/enable idle detection" },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "NOIDLE", &sim_clr_idle, NULL, NULL,
       "Disable idle detection" },
+    { MTAB_XTD|MTAB_VDV, 0, "JIT", "JIT", &cpu_set_jit, &cpu_show_jit, NULL,
+      "Display/enable ARM64 JIT" },
+    { MTAB_XTD|MTAB_VDV, 0, NULL, "NOJIT", &cpu_clr_jit, NULL, NULL,
+      "Disable ARM64 JIT at runtime" },
     { MTAB_XTD|MTAB_VDV|MTAB_NMO|MTAB_SHP, 0, "VIRTUAL", NULL,
       NULL, &cpu_show_virt },
     { MTAB_XTD|MTAB_VDV|MTAB_NMO|MTAB_SHP, 0, "ITLB", NULL,
@@ -598,7 +641,7 @@ while (reason == 0) {
         continue;
 
 #if ALPHA_HAS_ARM64_JIT
-    if (!pal_mode && dmapen && !tracing && !sim_brk_summ &&
+    if (alpha_jit_enab && !pal_mode && dmapen && !tracing && !sim_brk_summ &&
         alpha_ifetch_page.valid && (alpha_ifetch_page.gen == alpha_utlb_igen) &&
         ((PC & ~ALPHA_PAGE_MASK) == alpha_ifetch_page.vpage_base) &&
         (sim_interval > (int32) ALPHA_JIT_MAX_INSNS)) {
@@ -2328,11 +2371,13 @@ if (first)
 fprintf (st, ")");
 #if ALPHA_HAS_ARM64_JIT
 {
-    t_uint64 compiled, execs, insns, invals;
-    alpha_jit_stats (&compiled, &execs, &insns, &invals);
-    fprintf (st, ", jit=on (compiled=%llu, exec=%llu, insns=%llu, invals=%llu)",
+    t_uint64 compiled, execs, insns, invals, resets;
+    alpha_jit_stats (&compiled, &execs, &insns, &invals, &resets);
+    fprintf (st, ", jit=%s (utlb=%u, compiled=%llu, exec=%llu, insns=%llu, invals=%llu, arena_resets=%llu)",
+             alpha_jit_enab ? "on" : "off", (unsigned) ALPHA_UTLB_SIZE,
              (unsigned long long) compiled, (unsigned long long) execs,
-             (unsigned long long) insns, (unsigned long long) invals);
+             (unsigned long long) insns, (unsigned long long) invals,
+             (unsigned long long) resets);
 }
 #endif
 return SCPE_OK;

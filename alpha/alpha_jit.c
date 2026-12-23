@@ -49,6 +49,21 @@
 #endif
 
 typedef char alpha_utlb_sz_check[(sizeof (ALPHA_UTLB_ENTRY) == 32) ? 1 : -1];
+typedef char alpha_utlb_pow2_check[((ALPHA_UTLB_SIZE & (ALPHA_UTLB_SIZE - 1u)) == 0u) ? 1 : -1];
+
+#if ALPHA_UTLB_SIZE == 256u
+#define ALPHA_UTLB_IDX_IMMS 20u
+#elif ALPHA_UTLB_SIZE == 512u
+#define ALPHA_UTLB_IDX_IMMS 21u
+#elif ALPHA_UTLB_SIZE == 1024u
+#define ALPHA_UTLB_IDX_IMMS 22u
+#elif ALPHA_UTLB_SIZE == 2048u
+#define ALPHA_UTLB_IDX_IMMS 23u
+#elif ALPHA_UTLB_SIZE == 4096u
+#define ALPHA_UTLB_IDX_IMMS 24u
+#else
+#error "Unsupported ALPHA_UTLB_SIZE for ARM64 JIT UBFM mask"
+#endif
 
 #define A64_X0   0u
 #define A64_X9   9u
@@ -97,6 +112,7 @@ static t_uint64 jit_stat_compiled = 0;
 static t_uint64 jit_stat_exec = 0;
 static t_uint64 jit_stat_insns = 0;
 static t_uint64 jit_stat_invals = 0;
+static t_uint64 jit_stat_arena_resets = 0;
 
 static void jit_write_begin (void *start, size_t len)
 {
@@ -210,12 +226,14 @@ for (p = p0; p <= p1; p++)
 }
 
 void alpha_jit_stats (t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
-                      t_uint64 *insns_exec, t_uint64 *invals)
+                      t_uint64 *insns_exec, t_uint64 *invals,
+                      t_uint64 *arena_resets)
 {
 if (blocks_compiled) *blocks_compiled = jit_stat_compiled;
 if (blocks_exec)     *blocks_exec     = jit_stat_exec;
 if (insns_exec)      *insns_exec      = jit_stat_insns;
 if (invals)          *invals          = jit_stat_invals;
+if (arena_resets)    *arena_resets    = jit_stat_arena_resets;
 }
 
 typedef struct {
@@ -478,11 +496,11 @@ else if (width > 1u) {
     emit_bail_bcond (j, A64_COND_NE, pc, executed);
     }
 
-/* uTLB lookup: idx = (va >> 13) & 0xFF */
+/* uTLB lookup: idx = (va >> 13) & ALPHA_UTLB_MASK */
 emit_ldr64_off (j, A64_X15, A64_X19,
                 is_store ? (uint32) offsetof (ALPHA_JIT_CTX, utlb_write)
                          : (uint32) offsetof (ALPHA_JIT_CTX, utlb_read));
-emit32 (j, 0xD34D5000u | (x_va << 5) | A64_X14); /* UBFM x14, x_va, #13, #20 */
+emit32 (j, 0xD34D0000u | (ALPHA_UTLB_IDX_IMMS << 10) | (x_va << 5) | A64_X14); /* UBFM x14, x_va, #13, #imms */
 emit32 (j, 0xD37BE800u | (A64_X14 << 5) | A64_X14); /* LSL x14, x14, #5 (* 32) */
 emit32 (j, 0x8B000000u | (A64_X14 << 16) | (A64_X15 << 5) | A64_X15);
 emit_ldr32_off (j, A64_X13, A64_X15, (uint32) offsetof (ALPHA_UTLB_ENTRY, gen));
@@ -729,6 +747,7 @@ JIT_CTX j;
 if (jit_arena == NULL)
     return NULL;
 if (jit_arena_used + 8192u > ALPHA_JIT_CODE_SIZE) {
+    jit_stat_arena_resets++;
     alpha_jit_invalidate_all ();
     if (jit_arena_used + 8192u > ALPHA_JIT_CODE_SIZE)
         return NULL;

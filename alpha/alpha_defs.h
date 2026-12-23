@@ -482,7 +482,9 @@ enum opcodes {
    direct-mapped micro-TLB and 8 KB instruction-fetch page cache, plus true
    static inline physical RAM fast paths (ReadPB..WritePQ, ReadI). */
 
-#define ALPHA_UTLB_SIZE  256u
+#ifndef ALPHA_UTLB_SIZE
+#define ALPHA_UTLB_SIZE  1024u
+#endif
 #define ALPHA_UTLB_MASK  (ALPHA_UTLB_SIZE - 1u)
 #define ALPHA_PAGE_SHIFT 13u
 #define ALPHA_PAGE_SIZE  8192ULL

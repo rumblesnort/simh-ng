@@ -68,7 +68,8 @@ t_bool alpha_jit_is_code_page (t_uint64 ppage);
 uint32 alpha_jit_exec (ALPHA_JIT_CTX *ctx, t_uint64 pc, uint16 mode_ctx,
                        const uint8 *hpage, t_uint64 ppage);
 void alpha_jit_stats (t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
-                      t_uint64 *insns_exec, t_uint64 *invals);
+                      t_uint64 *insns_exec, t_uint64 *invals,
+                      t_uint64 *arena_resets);
 
 #else
 
@@ -96,12 +97,14 @@ static inline uint32 alpha_jit_exec (ALPHA_JIT_CTX *ctx, t_uint64 pc, uint16 mod
     return 0u;
 }
 static inline void alpha_jit_stats (t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
-                                    t_uint64 *insns_exec, t_uint64 *invals)
+                                    t_uint64 *insns_exec, t_uint64 *invals,
+                                    t_uint64 *arena_resets)
 {
     if (blocks_compiled) *blocks_compiled = 0;
     if (blocks_exec)     *blocks_exec     = 0;
     if (insns_exec)      *insns_exec      = 0;
     if (invals)          *invals          = 0;
+    if (arena_resets)    *arena_resets    = 0;
 }
 
 #endif /* ALPHA_HAS_ARM64_JIT */
