@@ -497,8 +497,10 @@ uint32 off = (fnc & 0x3F) << 6;
 if (pal_mode && (fnc == 0)) return STOP_HALT;
 if (fnc & 0x80) return ev5_palent (PC, PALO_CALLUNPR + off);
 if (!pal_mode && (itlb_cm != MODE_K)) ABORT (EXC_RSVI);
-if ((pal_type != PAL_NT) && (fnc == 0x3E) && sim_idle_enab && !pal_eval_intr (1))
-    sim_idle (TMR_CLK, 0);
+if ((pal_type != PAL_NT) && (fnc == 0x3E) && sim_idle_enab && !pal_eval_intr (1)) {
+    alpha_smp_idle_wait (alpha_smp_cur_vcpu (), 1000u);
+    sim_interval = 0;
+    }
 if ((pal_type != PAL_NT) && (fnc == 0x09) && ((R[16] == 0x43) || (R[25] == 0x43434200ULL)) && srm_try_ccb ())
     return SCPE_OK;
 return ev5_palent (PC, PALO_CALLPR + off);

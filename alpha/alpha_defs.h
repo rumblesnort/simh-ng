@@ -602,7 +602,8 @@ t_bool WriteIO (t_uint64 pa, t_uint64 val, uint32 lnt);
    alpha_irq_dirty = 1u. */
 static inline t_uint64 ReadPB (t_uint64 pa)
 {
-t_uint64 val;
+t_uint64 val = 0;
+t_bool ok;
 if (ADDR_IS_MEM (pa)) {
 #if ALPHA_HOST_LITTLE_ENDIAN
     return (t_uint64) ((const uint8 *) M)[pa];
@@ -612,13 +613,21 @@ if (ADDR_IS_MEM (pa)) {
 #endif
     }
 alpha_irq_dirty = 1u;
-if (ReadIO (pa, &val, L_BYTE)) return val;
-return 0;
+if (alpha_ncpus > 1u) {
+    pthread_mutex_lock (&alpha_io_lock);
+    ok = ReadIO (pa, &val, L_BYTE);
+    pthread_mutex_unlock (&alpha_io_lock);
+    }
+else {
+    ok = ReadIO (pa, &val, L_BYTE);
+    }
+return ok ? val : 0;
 }
 
 static inline t_uint64 ReadPW (t_uint64 pa)
 {
-t_uint64 val;
+t_uint64 val = 0;
+t_bool ok;
 if (ADDR_IS_MEM (pa)) {
 #if ALPHA_HOST_LITTLE_ENDIAN
     uint16 v;
@@ -630,13 +639,21 @@ if (ADDR_IS_MEM (pa)) {
 #endif
     }
 alpha_irq_dirty = 1u;
-if (ReadIO (pa, &val, L_WORD)) return val;
-return 0;
+if (alpha_ncpus > 1u) {
+    pthread_mutex_lock (&alpha_io_lock);
+    ok = ReadIO (pa, &val, L_WORD);
+    pthread_mutex_unlock (&alpha_io_lock);
+    }
+else {
+    ok = ReadIO (pa, &val, L_WORD);
+    }
+return ok ? val : 0;
 }
 
 static inline t_uint64 ReadPL (t_uint64 pa)
 {
-t_uint64 val;
+t_uint64 val = 0;
+t_bool ok;
 if (ADDR_IS_MEM (pa)) {
 #if ALPHA_HOST_LITTLE_ENDIAN
     uint32 v;
@@ -648,17 +665,32 @@ if (ADDR_IS_MEM (pa)) {
 #endif
     }
 alpha_irq_dirty = 1u;
-if (ReadIO (pa, &val, L_LONG)) return val;
-return 0;
+if (alpha_ncpus > 1u) {
+    pthread_mutex_lock (&alpha_io_lock);
+    ok = ReadIO (pa, &val, L_LONG);
+    pthread_mutex_unlock (&alpha_io_lock);
+    }
+else {
+    ok = ReadIO (pa, &val, L_LONG);
+    }
+return ok ? val : 0;
 }
 
 static inline t_uint64 ReadPQ (t_uint64 pa)
 {
-t_uint64 val;
+t_uint64 val = 0;
+t_bool ok;
 if (ADDR_IS_MEM (pa)) return M[pa >> 3];
 alpha_irq_dirty = 1u;
-if (ReadIO (pa, &val, L_QUAD)) return val;
-return 0;
+if (alpha_ncpus > 1u) {
+    pthread_mutex_lock (&alpha_io_lock);
+    ok = ReadIO (pa, &val, L_QUAD);
+    pthread_mutex_unlock (&alpha_io_lock);
+    }
+else {
+    ok = ReadIO (pa, &val, L_QUAD);
+    }
+return ok ? val : 0;
 }
 
 static inline void WritePB (t_uint64 pa, t_uint64 dat)
@@ -676,7 +708,14 @@ if (ADDR_IS_MEM (pa)) {
     }
 else {
     alpha_irq_dirty = 1u;
-    WriteIO (pa, dat, L_BYTE);
+    if (alpha_ncpus > 1u) {
+        pthread_mutex_lock (&alpha_io_lock);
+        WriteIO (pa, dat, L_BYTE);
+        pthread_mutex_unlock (&alpha_io_lock);
+        }
+    else {
+        WriteIO (pa, dat, L_BYTE);
+        }
     }
 }
 
@@ -696,7 +735,14 @@ if (ADDR_IS_MEM (pa)) {
     }
 else {
     alpha_irq_dirty = 1u;
-    WriteIO (pa, dat, L_WORD);
+    if (alpha_ncpus > 1u) {
+        pthread_mutex_lock (&alpha_io_lock);
+        WriteIO (pa, dat, L_WORD);
+        pthread_mutex_unlock (&alpha_io_lock);
+        }
+    else {
+        WriteIO (pa, dat, L_WORD);
+        }
     }
 }
 
@@ -716,7 +762,14 @@ if (ADDR_IS_MEM (pa)) {
     }
 else {
     alpha_irq_dirty = 1u;
-    WriteIO (pa, dat, L_LONG);
+    if (alpha_ncpus > 1u) {
+        pthread_mutex_lock (&alpha_io_lock);
+        WriteIO (pa, dat, L_LONG);
+        pthread_mutex_unlock (&alpha_io_lock);
+        }
+    else {
+        WriteIO (pa, dat, L_LONG);
+        }
     }
 }
 
@@ -728,7 +781,14 @@ if (ADDR_IS_MEM (pa)) {
     }
 else {
     alpha_irq_dirty = 1u;
-    WriteIO (pa, dat, L_QUAD);
+    if (alpha_ncpus > 1u) {
+        pthread_mutex_lock (&alpha_io_lock);
+        WriteIO (pa, dat, L_QUAD);
+        pthread_mutex_unlock (&alpha_io_lock);
+        }
+    else {
+        WriteIO (pa, dat, L_QUAD);
+        }
     }
 }
 uint32 mmu_set_cm (uint32 mode);

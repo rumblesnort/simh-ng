@@ -504,8 +504,10 @@ extern t_bool srm_try_ccb (void);
 t_stat pal_proc_inst (uint32 fnc)
 {
 if (pal_mode && (fnc == 0)) return STOP_HALT;
-if ((fnc == 0x3Eu) && sim_idle_enab && !pal_eval_intr (1))
-    sim_idle (TMR_CLK, 0);
+if ((fnc == 0x3Eu) && sim_idle_enab && !pal_eval_intr (1)) {
+    alpha_smp_idle_wait (alpha_smp_cur_vcpu (), 1000u);
+    sim_interval = 0;
+    }
 if ((fnc == 0x09u) && srm_try_ccb ()) return SCPE_OK;
 if ((fnc & 0xFFu) < 0x80u) {
     if (itlb_cm != MODE_K && !pal_mode) return ev6_palent (PC - 4, PALO_RSVI);

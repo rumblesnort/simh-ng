@@ -140,4 +140,20 @@ static inline void alpha_smp_clear_llsc_pa (t_uint64 pa, t_uint64 len)
     pthread_mutex_unlock (&alpha_llsc_lock.lock);
 }
 
+/* Phase 3B: Secondary vCPU lifecycle, cond_timedwait idle parking, async I/O */
+#define ALPHA_AIO_QUEUE_MAX     64u
+typedef void (*alpha_aio_fn)(void *arg);
+
+extern uint32 alpha_aio_enab;
+
+void alpha_smp_start_secondaries (void);
+void alpha_smp_stop_secondaries (void);
+void alpha_smp_idle_wait (ALPHA_VCPU *vcpu, uint32 max_us);
+void alpha_smp_wake_cpu (uint32 cpu_id);
+void alpha_smp_wake_all_idle (void);
+
+t_bool alpha_aio_submit (alpha_aio_fn fn, void *arg);
+void   alpha_aio_drain (void);
+void   alpha_aio_shutdown (void);
+
 #endif /* ALPHA_SMP_H_ */

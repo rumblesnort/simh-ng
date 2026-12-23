@@ -470,6 +470,28 @@ alpha_jit_enab = 0u;
 return SCPE_OK;
 }
 
+static t_stat cpu_set_ncpus (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+t_stat r;
+uint32 n;
+(void) uptr; (void) val; (void) desc;
+if (cptr == NULL)
+    return SCPE_ARG;
+n = (uint32) get_uint (cptr, 10, ALPHA_MAX_CPUS, &r);
+if (r != SCPE_OK || n == 0u || n > ALPHA_MAX_CPUS)
+    return SCPE_ARG;
+alpha_smp_stop_secondaries ();
+alpha_ncpus = n;
+return SCPE_OK;
+}
+
+static t_stat cpu_show_ncpus (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+(void) uptr; (void) val; (void) desc;
+fprintf (st, "ncpus=%u", alpha_ncpus);
+return SCPE_OK;
+}
+
 static t_stat cpu_show_jit (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
 (void) uptr; (void) val; (void) desc;
@@ -540,6 +562,8 @@ MTAB cpu_mod[] = {
       "Display/enable idle detection" },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "NOIDLE", &sim_clr_idle, NULL, NULL,
       "Disable idle detection" },
+    { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, "NCPUS", "NCPUS", &cpu_set_ncpus, &cpu_show_ncpus, NULL,
+      "Set/display number of Alpha vCPUs (1-4)" },
     { MTAB_XTD|MTAB_VDV, 0, "JIT", "JIT", &cpu_set_jit, &cpu_show_jit, NULL,
       "Display/enable ARM64 JIT" },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "NOJIT", &cpu_clr_jit, NULL, NULL,
@@ -602,6 +626,9 @@ t_bool idle_loop_wr = FALSE;
 t_uint64 idle_jit_pc = 0;
 uint32 idle_jit_cnt = 0;
 ALPHA_VCPU *cur_vcpu = alpha_smp_cur_vcpu ();
+
+if (alpha_ncpus > 1u)
+    alpha_smp_start_secondaries ();
 
 while (reason == 0) {
 
@@ -703,7 +730,8 @@ while (reason == 0) {
                         }
                     else if (memcmp (R, idle_snap_r, sizeof (idle_snap_r)) == 0) {
                         if (++idle_jit_cnt >= 8u) {
-                            sim_idle (TMR_CLK, 0);
+                            alpha_smp_idle_wait (cur_vcpu, 1000u);
+                            sim_interval = 0;
                             intr_summ = pal_eval_intr (1);
                             alpha_irq_dirty = 0u;
                             idle_jit_cnt = 0u;
@@ -2026,7 +2054,8 @@ while (reason == 0) {
                         }
                     else if (memcmp (R, idle_snap_r, sizeof (idle_snap_r)) == 0) {
                         if (++idle_loop_cnt >= 512u) {
-                            sim_idle (TMR_CLK, 0);
+                            alpha_smp_idle_wait (cur_vcpu, 1000u);
+                            sim_interval = 0;
                             intr_summ = pal_eval_intr (1);
                             alpha_irq_dirty = 0u;
                             idle_loop_cnt = 0;
@@ -2060,6 +2089,8 @@ while (reason == 0) {
         }
     }                                                   /* end while */
 }
+alpha_smp_stop_secondaries ();
+alpha_aio_drain ();
 pcc_l = pcc_l & M32;
 pcq_r->qptr = pcq_p;                                    /* update pc q ptr */
 pc_align = ((uint32) PC) & 3;                           /* separate PC<1:0> */
@@ -2173,6 +2204,8 @@ trap_summ = 0;
 trap_mask = 0;
 if (M == NULL) M = (t_uint64 *) calloc (((uint32) MEMSIZE) >> 3, sizeof (t_uint64));
 if (M == NULL) return SCPE_MEM;
+alpha_smp_stop_secondaries ();
+alpha_aio_drain ();
 alpha_smp_reset_all ();
 alpha_utlb_flush ();
 alpha_jit_init ();
@@ -2239,6 +2272,8 @@ t_uint64 *nM = NULL;
 for (i = val; i < MEMSIZE; i = i + 8) mc = mc | M[i >> 3];
 if ((mc != 0) && !get_yn ("Really truncate memory [N]?", FALSE))
     return SCPE_OK;
+alpha_smp_stop_secondaries ();
+alpha_aio_drain ();
 nM = (t_uint64 *) calloc (val >> 3, sizeof (t_uint64));
 if (nM == NULL) return SCPE_MEM;
 clim = (uint32) ((((uint32) val) < MEMSIZE)? val: MEMSIZE);

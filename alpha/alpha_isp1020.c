@@ -57,10 +57,13 @@ void alpha_isp_eval_irq (ALPHA_ISP_CTX *ctx)
 t_bool act = ((ctx->icr & 0x0002u) != 0) && ((ctx->isr & 0x800Cu) != 0);
 if (ctx->ops.set_pci_irq)
     ctx->ops.set_pci_irq (ctx->cfg[0x3C], ctx->default_irq, &ctx->asserted_irq, act);
+if (act)
+    alpha_smp_wake_all_idle ();
 }
 
 void alpha_isp_reset (ALPHA_ISP_CTX *ctx)
 {
+alpha_aio_drain ();
 ctx->cfg0 = 0;
 ctx->cfg1 = 0;
 ctx->icr = 0;
@@ -666,6 +669,14 @@ ctx->isr |= 0x800Cu;
 alpha_isp_eval_irq (ctx);
 }
 
+static void isp_run_req_queue_async (void *arg)
+{
+ALPHA_ISP_CTX *ctx = (ALPHA_ISP_CTX *) arg;
+pthread_mutex_lock (&alpha_io_lock);
+isp_run_req_queue (ctx);
+pthread_mutex_unlock (&alpha_io_lock);
+}
+
 void alpha_isp_reg_wr16 (ALPHA_ISP_CTX *ctx, uint32 off, uint16 val)
 {
 off &= 0xFEu;
@@ -690,7 +701,10 @@ switch (off) {
     case 0x78u:
         if (ctx->req_len > 0u && val < ctx->req_len) {
             ctx->req_in = val;
-            isp_run_req_queue (ctx);
+            if (alpha_ncpus > 1u && alpha_aio_enab)
+                alpha_aio_submit (isp_run_req_queue_async, ctx);
+            else
+                isp_run_req_queue (ctx);
             }
         else ctx->mbox[4] = val;
         break;

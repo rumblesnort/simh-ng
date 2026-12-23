@@ -6,9 +6,12 @@
 /* alpha_smp.c: Per-vCPU state encapsulation, lock hierarchy, and SMP helpers */
 
 #include "alpha_defs.h"
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 uint32 alpha_ncpus = 1u;
+uint32 alpha_aio_enab = 1u;
 ALPHA_VCPU alpha_vcpus[ALPHA_MAX_CPUS];
 _Thread_local ALPHA_VCPU *alpha_cur_vcpu = NULL;
 
@@ -295,4 +298,217 @@ pthread_mutex_unlock (&alpha_llsc_lock.lock);
 if (ok)
     alpha_ifetch_check_store_pa (pa, 8u);
 return ok ? 1ULL : 0ULL;
+}
+
+/* =========================================================================
+   Phase 3B: cond_timedwait idle parking, secondary vCPU threads, async I/O
+   ========================================================================= */
+
+static void alpha_add_timespec_us (struct timespec *ts, uint32 us)
+{
+ts->tv_nsec += (long) us * 1000L;
+while (ts->tv_nsec >= 1000000000L) {
+    ts->tv_sec += 1;
+    ts->tv_nsec -= 1000000000L;
+    }
+}
+
+void alpha_smp_idle_wait (ALPHA_VCPU *vcpu, uint32 max_us)
+{
+uint32 snap_seq;
+struct timespec ts;
+
+if (vcpu == NULL)
+    return;
+if (max_us == 0u)
+    max_us = 1000u;
+
+snap_seq = atomic_load_explicit (&vcpu->idle_wake_seq, memory_order_acquire);
+pthread_mutex_lock (&vcpu->idle_mtx);
+if (!atomic_load_explicit (&vcpu->cpu_astop, memory_order_acquire) &&
+    !atomic_load_explicit (&vcpu->ipi_pending, memory_order_acquire) &&
+    atomic_load_explicit (&vcpu->idle_wake_seq, memory_order_acquire) == snap_seq) {
+    atomic_store_explicit (&vcpu->idle_sleeping, 1u, memory_order_release);
+    clock_gettime (CLOCK_REALTIME, &ts);
+    alpha_add_timespec_us (&ts, max_us);
+    pthread_cond_timedwait (&vcpu->idle_cv, &vcpu->idle_mtx, &ts);
+    atomic_store_explicit (&vcpu->idle_sleeping, 0u, memory_order_release);
+    }
+pthread_mutex_unlock (&vcpu->idle_mtx);
+}
+
+void alpha_smp_wake_cpu (uint32 cpu_id)
+{
+ALPHA_VCPU *v;
+if (cpu_id >= ALPHA_MAX_CPUS)
+    return;
+v = &alpha_vcpus[cpu_id];
+atomic_fetch_add_explicit (&v->idle_wake_seq, 1u, memory_order_release);
+if (atomic_load_explicit (&v->idle_sleeping, memory_order_acquire)) {
+    pthread_mutex_lock (&v->idle_mtx);
+    pthread_cond_signal (&v->idle_cv);
+    pthread_mutex_unlock (&v->idle_mtx);
+    }
+}
+
+void alpha_smp_wake_all_idle (void)
+{
+uint32 i;
+for (i = 0; i < alpha_ncpus && i < ALPHA_MAX_CPUS; i++)
+    alpha_smp_wake_cpu (i);
+}
+
+static void *alpha_smp_secondary_entry (void *arg)
+{
+ALPHA_VCPU *v = (ALPHA_VCPU *) arg;
+alpha_cur_vcpu = v;
+
+while (!atomic_load_explicit (&v->cpu_astop, memory_order_acquire)) {
+    alpha_smp_drain_pending (v);
+    if (atomic_exchange_explicit (&v->ipi_pending, 0u, memory_order_acq_rel)) {
+        /* Handle cross-CPU IPI wakeup on secondary vCPU */
+        v->started = 1u;
+        }
+    alpha_smp_idle_wait (v, 5000u);
+    }
+alpha_smp_drain_pending (v);
+return NULL;
+}
+
+void alpha_smp_start_secondaries (void)
+{
+uint32 i;
+alpha_smp_init ();
+for (i = 1u; i < alpha_ncpus && i < ALPHA_MAX_CPUS; i++) {
+    ALPHA_VCPU *v = &alpha_vcpus[i];
+    if (v->thread_alive)
+        continue;
+    atomic_store_explicit (&v->cpu_astop, 0u, memory_order_release);
+    if (pthread_create (&v->thread, NULL, alpha_smp_secondary_entry, v) == 0)
+        v->thread_alive = 1u;
+    }
+}
+
+void alpha_smp_stop_secondaries (void)
+{
+uint32 i;
+for (i = 1u; i < ALPHA_MAX_CPUS; i++) {
+    ALPHA_VCPU *v = &alpha_vcpus[i];
+    if (!v->thread_alive)
+        continue;
+    atomic_store_explicit (&v->cpu_astop, 1u, memory_order_release);
+    pthread_mutex_lock (&v->idle_mtx);
+    pthread_cond_broadcast (&v->idle_cv);
+    pthread_mutex_unlock (&v->idle_mtx);
+    pthread_join (v->thread, NULL);
+    v->thread_alive = 0u;
+    atomic_store_explicit (&v->cpu_astop, 0u, memory_order_release);
+    }
+}
+
+/* Dedicated async storage/network I/O worker thread */
+typedef struct {
+    alpha_aio_fn fn;
+    void        *arg;
+} ALPHA_AIO_ITEM;
+
+static pthread_mutex_t alpha_aio_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  alpha_aio_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  alpha_aio_done_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t       alpha_aio_thread;
+static uint32          alpha_aio_started = 0u;
+static uint32          alpha_aio_stop = 0u;
+static uint32          alpha_aio_busy = 0u;
+static uint32          alpha_aio_head = 0u;
+static uint32          alpha_aio_tail = 0u;
+static uint32          alpha_aio_count = 0u;
+static ALPHA_AIO_ITEM  alpha_aio_q[ALPHA_AIO_QUEUE_MAX];
+
+static void *alpha_aio_worker (void *unused)
+{
+(void) unused;
+for (;;) {
+    ALPHA_AIO_ITEM item;
+    pthread_mutex_lock (&alpha_aio_mtx);
+    while (alpha_aio_count == 0u && !alpha_aio_stop)
+        pthread_cond_wait (&alpha_aio_cv, &alpha_aio_mtx);
+    if (alpha_aio_count == 0u && alpha_aio_stop) {
+        pthread_mutex_unlock (&alpha_aio_mtx);
+        break;
+        }
+    item = alpha_aio_q[alpha_aio_tail];
+    alpha_aio_tail = (alpha_aio_tail + 1u) % ALPHA_AIO_QUEUE_MAX;
+    alpha_aio_count--;
+    alpha_aio_busy = 1u;
+    pthread_mutex_unlock (&alpha_aio_mtx);
+
+    if (item.fn != NULL)
+        item.fn (item.arg);
+
+    pthread_mutex_lock (&alpha_aio_mtx);
+    alpha_aio_busy = 0u;
+    if (alpha_aio_count == 0u)
+        pthread_cond_broadcast (&alpha_aio_done_cv);
+    pthread_mutex_unlock (&alpha_aio_mtx);
+    }
+return NULL;
+}
+
+static void alpha_aio_ensure_started (void)
+{
+if (!alpha_aio_started) {
+    alpha_aio_stop = 0u;
+    if (pthread_create (&alpha_aio_thread, NULL, alpha_aio_worker, NULL) == 0) {
+        alpha_aio_started = 1u;
+        atexit (alpha_aio_shutdown);
+        }
+    }
+}
+
+t_bool alpha_aio_submit (alpha_aio_fn fn, void *arg)
+{
+if (!alpha_aio_enab || fn == NULL) {
+    if (fn != NULL)
+        fn (arg);
+    return TRUE;
+    }
+pthread_mutex_lock (&alpha_aio_mtx);
+alpha_aio_ensure_started ();
+if (!alpha_aio_started || alpha_aio_count >= ALPHA_AIO_QUEUE_MAX) {
+    pthread_mutex_unlock (&alpha_aio_mtx);
+    fn (arg);
+    return FALSE;
+    }
+alpha_aio_q[alpha_aio_head].fn = fn;
+alpha_aio_q[alpha_aio_head].arg = arg;
+alpha_aio_head = (alpha_aio_head + 1u) % ALPHA_AIO_QUEUE_MAX;
+alpha_aio_count++;
+pthread_cond_signal (&alpha_aio_cv);
+pthread_mutex_unlock (&alpha_aio_mtx);
+return TRUE;
+}
+
+void alpha_aio_drain (void)
+{
+pthread_mutex_lock (&alpha_aio_mtx);
+while (alpha_aio_count > 0u || alpha_aio_busy)
+    pthread_cond_wait (&alpha_aio_done_cv, &alpha_aio_mtx);
+pthread_mutex_unlock (&alpha_aio_mtx);
+}
+
+void alpha_aio_shutdown (void)
+{
+pthread_t tid;
+uint32 joined = 0u;
+pthread_mutex_lock (&alpha_aio_mtx);
+if (alpha_aio_started) {
+    alpha_aio_stop = 1u;
+    tid = alpha_aio_thread;
+    alpha_aio_started = 0u;
+    pthread_cond_broadcast (&alpha_aio_cv);
+    joined = 1u;
+    }
+pthread_mutex_unlock (&alpha_aio_mtx);
+if (joined)
+    pthread_join (tid, NULL);
 }
