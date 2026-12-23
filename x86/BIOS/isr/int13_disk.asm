@@ -320,11 +320,13 @@ int13_get_type:
 	mov ah, 3
 	mov cx, 0x000F ; 504 MB
 	mov dx, 0xC000
-	jmp int13_success
+	clc
+	jmp iret_carry
 
 int13_15_floppy:
 	mov ah, 1
-	jmp int13_success
+	clc
+	jmp iret_carry
 
 ; int13_calc_lba
 ; Convert CHS to LBA
@@ -466,7 +468,10 @@ int13_eltorito_status:
 	cmp al, 0x01
 	jne int13_no_command
 	cmp dl, 0xE0
+	je .ok
+	cmp dl, 0x7F			; [ELTORITO] §5.3: 7Fh queries booted CD
 	jne int13_no_drive
+.ok:
 	push cx
 	push bx
 	mov bx, si
@@ -479,6 +484,7 @@ int13_eltorito_status:
 	mov byte [bx + 0], 0x13		; packet size = 19
 	mov byte [bx + 1], 0x00		; no emulation
 	mov byte [bx + 2], 0xE0		; drive number
+	mov byte [bx + 8], 0x01		; ATAPI device 1 (Primary Slave)
 	pop bx
 	pop cx
 	jmp int13_success

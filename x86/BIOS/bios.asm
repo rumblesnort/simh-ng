@@ -394,7 +394,9 @@ begin_memory_test:
 	int 0x13
 	jc .try_hdd
 	cmp word [es:0x7DFE], 0xAA55
-	je .boot_loaded
+	jne .try_hdd
+	cmp word [es:0x7C00], 0x0000	; Skip data-only boot sector with no boot code
+	jne .boot_loaded
 .try_hdd:
 	xor ax, ax
 	mov es, ax
@@ -405,7 +407,9 @@ begin_memory_test:
 	int 0x13
 	jc .try_cd
 	cmp word [es:0x7DFE], 0xAA55
-	je .boot_loaded
+	jne .try_hdd
+	cmp word [es:0x7C00], 0x0000	; Skip data-only boot sector with no boot code
+	jne .boot_loaded
 .try_cd:
 	; El Torito CD-ROM boot (DL=0xE0) using scratch segment 0x0800
 	mov ax, 0x0800
