@@ -108,4 +108,13 @@
 #define SPARC_HAS_ARM64_JIT 0
 #endif
 
+/* Dual RW/RX memfd W^X alias mapping on Linux ARM64 (eliminates per-block mprotect) */
+#ifndef SPARC_JIT_USE_MEMFD
+#if SPARC_HAS_ARM64_JIT && SPARC_OS_LINUX
+#define SPARC_JIT_USE_MEMFD 1
+#else
+#define SPARC_JIT_USE_MEMFD 0
+#endif
+#endif
+
 #endif /* _SPARC_CAPS_H_ */

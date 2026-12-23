@@ -46,7 +46,16 @@
 #include <libkern/OSCacheControl.h>
 #endif
 
+#if SPARC_JIT_USE_MEMFD
+#include <fcntl.h>
+#include <sys/syscall.h>
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+#endif
+
 typedef char sparc_utlb_sz_check[(sizeof(SPARC_UTLB_ENTRY) == 32) ? 1 : -1];
+typedef char sparc_utlb_dbits_check[(SPARC_UTLB_D_BITS >= 1u && SPARC_UTLB_D_BITS <= 16u) ? 1 : -1];
 
 /*
  * ARM64 register conventions for SPARC JIT blocks:
@@ -103,6 +112,11 @@ typedef struct {
 } SPARC_JIT_SLOT;
 
 static uint8 *jit_arena = NULL;
+static uint8 *jit_arena_rw = NULL;
+#if SPARC_JIT_USE_MEMFD
+static int jit_memfd = -1;
+static t_bool jit_using_memfd = FALSE;
+#endif
 static uint32 jit_arena_used = 0;
 static uint32 jit_gen = 1u;
 static SPARC_JIT_SLOT jit_cache[SPARC_JIT_CACHE_SIZE];
@@ -114,31 +128,44 @@ static t_uint64 jit_stat_insns = 0;
 static t_uint64 jit_stat_invals = 0;
 static t_uint64 jit_stat_arena_resets = 0;
 
-static void jit_write_begin(void *start, size_t len)
+static void jit_write_begin(void *rx_start, size_t len)
 {
 #if SPARC_OS_APPLE
-    (void)start;
+    (void)rx_start;
     (void)len;
     pthread_jit_write_protect_np(0);
 #elif SPARC_OS_LINUX
+#if SPARC_JIT_USE_MEMFD
+    if (jit_using_memfd) {
+        (void)rx_start;
+        (void)len;
+        return; /* Write directly via jit_arena_rw alias; zero mprotect() syscalls! */
+    }
+#endif
     uintptr_t ps = (uintptr_t)sysconf(_SC_PAGESIZE);
-    uintptr_t a0 = (uintptr_t)start & ~(ps - 1u);
-    uintptr_t a1 = ((uintptr_t)start + len + ps - 1u) & ~(ps - 1u);
+    uintptr_t a0 = (uintptr_t)rx_start & ~(ps - 1u);
+    uintptr_t a1 = ((uintptr_t)rx_start + len + ps - 1u) & ~(ps - 1u);
     mprotect((void *)a0, (size_t)(a1 - a0), PROT_READ | PROT_WRITE);
 #endif
 }
 
-static void jit_write_end(void *start, size_t len)
+static void jit_write_end(void *rx_start, size_t len)
 {
 #if SPARC_OS_APPLE
     pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(start, len);
+    sys_icache_invalidate(rx_start, len);
 #elif SPARC_OS_LINUX
+#if SPARC_JIT_USE_MEMFD
+    if (jit_using_memfd) {
+        __builtin___clear_cache((char *)rx_start, (char *)rx_start + len);
+        return;
+    }
+#endif
     uintptr_t ps = (uintptr_t)sysconf(_SC_PAGESIZE);
-    uintptr_t a0 = (uintptr_t)start & ~(ps - 1u);
-    uintptr_t a1 = ((uintptr_t)start + len + ps - 1u) & ~(ps - 1u);
+    uintptr_t a0 = (uintptr_t)rx_start & ~(ps - 1u);
+    uintptr_t a1 = ((uintptr_t)rx_start + len + ps - 1u) & ~(ps - 1u);
     mprotect((void *)a0, (size_t)(a1 - a0), PROT_READ | PROT_EXEC);
-    __builtin___clear_cache((char *)start, (char *)start + len);
+    __builtin___clear_cache((char *)rx_start, (char *)rx_start + len);
 #endif
 }
 
@@ -149,13 +176,44 @@ void sparc_jit_init(void)
         jit_arena = (uint8 *)mmap(NULL, SPARC_JIT_CODE_SIZE,
                                   PROT_READ | PROT_WRITE | PROT_EXEC,
                                   MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+        jit_arena_rw = jit_arena;
 #elif SPARC_OS_LINUX
-        jit_arena = (uint8 *)mmap(NULL, SPARC_JIT_CODE_SIZE,
-                                  PROT_READ | PROT_WRITE,
-                                  MAP_PRIVATE | MAP_ANON, -1, 0);
+#if SPARC_JIT_USE_MEMFD && defined(__NR_memfd_create)
+        {
+            int fd = (int)syscall(__NR_memfd_create, "sparc_jit", MFD_CLOEXEC);
+            if (fd >= 0 && ftruncate(fd, (off_t)SPARC_JIT_CODE_SIZE) == 0) {
+                uint8 *rw = (uint8 *)mmap(NULL, SPARC_JIT_CODE_SIZE,
+                                          PROT_READ | PROT_WRITE,
+                                          MAP_SHARED, fd, 0);
+                uint8 *rx = (uint8 *)mmap(NULL, SPARC_JIT_CODE_SIZE,
+                                          PROT_READ | PROT_EXEC,
+                                          MAP_SHARED, fd, 0);
+                if (rw != MAP_FAILED && rx != MAP_FAILED) {
+                    jit_memfd = fd;
+                    jit_arena_rw = rw;
+                    jit_arena = rx;
+                    jit_using_memfd = TRUE;
+                } else {
+                    if (rw != MAP_FAILED) munmap(rw, SPARC_JIT_CODE_SIZE);
+                    if (rx != MAP_FAILED) munmap(rx, SPARC_JIT_CODE_SIZE);
+                    close(fd);
+                }
+            } else if (fd >= 0) {
+                close(fd);
+            }
+        }
 #endif
-        if (jit_arena == MAP_FAILED)
+        if (jit_arena == NULL) {
+            jit_arena = (uint8 *)mmap(NULL, SPARC_JIT_CODE_SIZE,
+                                      PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANON, -1, 0);
+            jit_arena_rw = jit_arena;
+        }
+#endif
+        if (jit_arena == MAP_FAILED) {
             jit_arena = NULL;
+            jit_arena_rw = NULL;
+        }
     }
     jit_arena_used = 0;
     jit_gen = 1u;
@@ -774,7 +832,7 @@ static void emit_mem_op(JIT_CTX *j, uint16 ctx_key, uint32 insn, t_uint64 pc,
 
     /* Inline uTLB lookup (load utlb_dgen into x13 before x14 is used for uTLB entry ptr) */
     emit_ldr32_off(j, A64_X13, A64_X19, (uint32)offsetof(SPARC_CPU, utlb_dgen));
-    emit32(j, 0xD34D5149u); /* ubfx x9, x10, #13, #8 -> uidx */
+    emit32(j, 0xD34D0149u | ((13u + SPARC_UTLB_D_BITS - 1u) << 10)); /* ubfx x9, x10, #13, #SPARC_UTLB_D_BITS */
     emit_add_imm(j, A64_X14, A64_X19,
                  is_store ? (uint32)offsetof(SPARC_CPU, utlb_write[0])
                           : (uint32)offsetof(SPARC_CPU, utlb_read[0]));
@@ -998,10 +1056,11 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
     uint32 gbank = (cpu->pstate & PSTATE_IG) ? 3u :
                    (cpu->pstate & PSTATE_MG) ? 2u :
                    (cpu->pstate & PSTATE_AG) ? 1u : 0u;
-    uint32 *code_dst;
+    uint32 *code_dst_rx;
+    uint32 *code_dst_rw;
     uint32 max_insns = SPARC_JIT_MAX_INSNS;
 
-    if (jit_arena == NULL)
+    if (jit_arena == NULL || jit_arena_rw == NULL)
         return NULL;
     if (jit_arena_used + 8192u > SPARC_JIT_CODE_SIZE) {
         jit_stat_arena_resets++;
@@ -1052,8 +1111,9 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
         return NULL;
 
     memset(&j, 0, sizeof(j));
-    code_dst = (uint32 *)(jit_arena + jit_arena_used);
-    j.buf = code_dst;
+    code_dst_rx = (uint32 *)(jit_arena + jit_arena_used);
+    code_dst_rw = (uint32 *)(jit_arena_rw + jit_arena_used);
+    j.buf = code_dst_rw;
     j.cap = (SPARC_JIT_CODE_SIZE - jit_arena_used) / 4u;
     j.cwp = cwp;
     j.gbank = gbank;
@@ -1074,7 +1134,7 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
         j.mapped_mask |= (1u << best_r);
     }
 
-    jit_write_begin(code_dst, 8192u);
+    jit_write_begin(code_dst_rx, 8192u);
 
     /* Prologue: save x19..x30, sp -= 112 */
     emit32(&j, 0xA9B97BFDu); /* stp x29, x30, [sp, #-112]! */
@@ -1130,11 +1190,11 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
     }
 
     if (j.overflow) {
-        jit_write_end(code_dst, 4u);
+        jit_write_end(code_dst_rx, 4u);
         return NULL;
     }
 
-    jit_write_end(code_dst, (size_t)j.len * 4u);
+    jit_write_end(code_dst_rx, (size_t)j.len * 4u);
     jit_arena_used += ((j.len * 4u) + 15u) & ~15u;
     jit_stat_compiled++;
 
@@ -1150,7 +1210,7 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
     }
     if (code_bytes_out != NULL)
         *code_bytes_out = (uint8)(n * 4u);
-    return (sparc_jit_fn)(uintptr_t)code_dst;
+    return (sparc_jit_fn)(uintptr_t)code_dst_rx;
 }
 
 uint32 sparc_jit_exec(SPARC_CPU *cpu)

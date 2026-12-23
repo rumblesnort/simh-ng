@@ -59,8 +59,16 @@
 #define SPARC_PAGE_SHIFT    13u
 #define SPARC_PAGE_SIZE     8192u
 #define SPARC_PAGE_MASK     0x1FFFULL
-#define SPARC_UTLB_SIZE     256u
-#define SPARC_UTLB_MASK     (SPARC_UTLB_SIZE - 1u)
+#ifndef SPARC_UTLB_I_BITS
+#define SPARC_UTLB_I_BITS   10u
+#endif
+#ifndef SPARC_UTLB_D_BITS
+#define SPARC_UTLB_D_BITS   11u
+#endif
+#define SPARC_UTLB_I_SIZE   (1u << SPARC_UTLB_I_BITS)
+#define SPARC_UTLB_I_MASK   (SPARC_UTLB_I_SIZE - 1u)
+#define SPARC_UTLB_D_SIZE   (1u << SPARC_UTLB_D_BITS)
+#define SPARC_UTLB_D_MASK   (SPARC_UTLB_D_SIZE - 1u)
 #define TMR_CLK             0
 
 /* Instruction field extraction [SPARCV9 Ch. 6] */
@@ -363,9 +371,9 @@ typedef struct {
     uint32   utlb_igen;
     uint32   utlb_dgen;
     SPARC_IFETCH_PAGE ifetch_page;
-    SPARC_UTLB_ENTRY  utlb_ifetch[SPARC_UTLB_SIZE];
-    SPARC_UTLB_ENTRY  utlb_read[SPARC_UTLB_SIZE];
-    SPARC_UTLB_ENTRY  utlb_write[SPARC_UTLB_SIZE];
+    SPARC_UTLB_ENTRY  utlb_ifetch[SPARC_UTLB_I_SIZE];
+    SPARC_UTLB_ENTRY  utlb_read[SPARC_UTLB_D_SIZE];
+    SPARC_UTLB_ENTRY  utlb_write[SPARC_UTLB_D_SIZE];
 } SPARC_CPU;
 
 extern SPARC_CPU sparc_cpu;

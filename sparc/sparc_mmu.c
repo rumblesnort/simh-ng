@@ -455,7 +455,7 @@ void sparc_utlb_invalidate(SPARC_CPU *cpu)
 static SIM_INLINE void utlb_evict_va_i(SPARC_CPU *cpu, t_uint64 va)
 {
     t_uint64 vpage = va & ~SPARC_PAGE_MASK;
-    uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_MASK);
+    uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_I_MASK);
     if (cpu->ifetch_page.valid && cpu->ifetch_page.vpage_base == vpage)
         cpu->ifetch_page.valid = 0;
     if (cpu->utlb_ifetch[uidx].vpn_tag == vpage)
@@ -465,7 +465,7 @@ static SIM_INLINE void utlb_evict_va_i(SPARC_CPU *cpu, t_uint64 va)
 static SIM_INLINE void utlb_evict_va_d(SPARC_CPU *cpu, t_uint64 va)
 {
     t_uint64 vpage = va & ~SPARC_PAGE_MASK;
-    uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_MASK);
+    uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_D_MASK);
     if (cpu->utlb_read[uidx].vpn_tag == vpage)
         cpu->utlb_read[uidx].gen = 0u;
     if (cpu->utlb_write[uidx].vpn_tag == vpage)
@@ -481,7 +481,7 @@ void sparc_utlb_evict_write_phys(SPARC_CPU *cpu, t_uint64 ppage)
 {
     uint32 i;
     ppage &= ~SPARC_PAGE_MASK;
-    for (i = 0; i < SPARC_UTLB_SIZE; i++) {
+    for (i = 0; i < SPARC_UTLB_D_SIZE; i++) {
         if (cpu->utlb_write[i].gen != 0u && cpu->utlb_write[i].phys_page == ppage)
             cpu->utlb_write[i].gen = 0u;
     }
@@ -523,7 +523,7 @@ t_bool sparc_ifetch_fast(SPARC_CPU *cpu, t_uint64 va, uint32 *insn_out)
         return TRUE;
     }
     {
-        uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_MASK);
+        uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_I_MASK);
         const SPARC_UTLB_ENTRY *u = &cpu->utlb_ifetch[uidx];
         if (u->gen == cpu->utlb_igen && u->ctx_key == key && u->vpn_tag == vpage && u->host_page != NULL) {
             cpu->ifetch_page.vpage_base = vpage;
@@ -548,7 +548,7 @@ t_bool sparc_ifetch_fast(SPARC_CPU *cpu, t_uint64 va, uint32 *insn_out)
         hp = sparc_phys_host_ptr(ppage);
         if (hp != NULL) {
 #if SPARC_FAST_TLB
-            uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_MASK);
+            uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_I_MASK);
             SPARC_UTLB_ENTRY *u = &cpu->utlb_ifetch[uidx];
             u->vpn_tag = vpage;
             u->host_page = (uint8 *)(uintptr_t)hp;
@@ -674,7 +674,7 @@ t_bool sparc_asi_load(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_ui
         uint16 key = sparc_dmmu_ctx_key(cpu, ctx, cle);
         t_uint64 vpage = va & ~SPARC_PAGE_MASK;
         uint32 off = (uint32)(va & SPARC_PAGE_MASK);
-        uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_MASK);
+        uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_D_MASK);
         const SPARC_UTLB_ENTRY *u = &cpu->utlb_read[uidx];
         if (u->gen == cpu->utlb_dgen && u->ctx_key == key && u->vpn_tag == vpage &&
             u->host_page != NULL && off + size <= SPARC_PAGE_SIZE) {
@@ -707,7 +707,7 @@ t_bool sparc_asi_load(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_ui
         (pa & SPARC_PAGE_MASK) + size <= SPARC_PAGE_SIZE) {
         uint32 ctx = (asi == ASI_N || cpu->tl > 0) ? 0u : (uint32)(cpu->dmmu.primary_ctx & 0x1FFFu);
         t_bool cle = (cpu->pstate & PSTATE_CLE) != 0;
-        uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_MASK);
+        uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_D_MASK);
         SPARC_UTLB_ENTRY *u = &cpu->utlb_read[uidx];
         u->vpn_tag = va & ~SPARC_PAGE_MASK;
         u->phys_page = pa & ~SPARC_PAGE_MASK;
@@ -832,7 +832,7 @@ t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_u
         uint16 key = sparc_dmmu_ctx_key(cpu, ctx, cle);
         t_uint64 vpage = va & ~SPARC_PAGE_MASK;
         uint32 off = (uint32)(va & SPARC_PAGE_MASK);
-        uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_MASK);
+        uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_D_MASK);
         const SPARC_UTLB_ENTRY *u = &cpu->utlb_write[uidx];
         /* Code pages are excluded from utlb_write (alias-safe SMC exclusion). */
         if (u->gen == cpu->utlb_dgen && u->ctx_key == key && u->vpn_tag == vpage &&
@@ -864,7 +864,7 @@ t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_u
         !sparc_jit_is_code_page(pa & ~SPARC_PAGE_MASK)) {
         uint32 ctx = (asi == ASI_N || cpu->tl > 0) ? 0u : (uint32)(cpu->dmmu.primary_ctx & 0x1FFFu);
         t_bool cle = (cpu->pstate & PSTATE_CLE) != 0;
-        uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_MASK);
+        uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_D_MASK);
         SPARC_UTLB_ENTRY *u = &cpu->utlb_write[uidx];
         u->vpn_tag = va & ~SPARC_PAGE_MASK;
         u->phys_page = pa & ~SPARC_PAGE_MASK;
