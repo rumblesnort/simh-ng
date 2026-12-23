@@ -264,6 +264,7 @@ typedef struct {
     uint8 r3k_icache[65536];
     uint32 r3k_dtag[16384];
     uint32 r3k_itag[16384];
+    uint32 scache_tags[65536]; /* 1 MB R4400SC secondary cache tags (min 16B line) */
     MIPS_TLB_ENTRY tlb[MIPS_TLB_ENTRIES];
     uint32 cpu_id;
     struct MIPS_JIT_STATE *jit;

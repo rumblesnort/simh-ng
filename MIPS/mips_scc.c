@@ -353,7 +353,32 @@ uint32 mips_scc_read(uint32 chip, uint32 offset)
             }
             scc_update_irq(chip & 1u);
         } else if (ptr == 2 && ch_idx == 0) {
-            val = s->ch[1].wr[2];
+            /* [Z8530] Ch B RR2 returns modified interrupt vector when RR3 has pending IRQs */
+            uint8 rr3 = s->ch[1].rr[3];
+            uint8 mod = 0x06u; /* default: no pending (011 << 1) */
+            if (rr3 & 0x20u)      mod = 0x0Cu; /* Ch A RX */
+            else if (rr3 & 0x10u) mod = 0x08u; /* Ch A TX */
+            else if (rr3 & 0x08u) mod = 0x0Au; /* Ch A Ext/Stat */
+            else if (rr3 & 0x04u) mod = 0x04u; /* Ch B RX */
+            else if (rr3 & 0x02u) mod = 0x00u; /* Ch B TX */
+            else if (rr3 & 0x01u) mod = 0x02u; /* Ch B Ext/Stat */
+#if defined(MIPS_MACH_NEWS5000) || defined(MIPS_MACH_NEWS3400)
+            val = (uint8)((s->ch[1].wr[2] & ~0x0Eu) | mod);
+#else
+            if (s->ch[1].wr[9] & 0x01u) /* VIS: Vector Includes Status */
+                val = (uint8)((s->ch[1].wr[2] & ~0x0Eu) | mod);
+            else
+                val = s->ch[1].wr[2];
+#endif
+        } else if (ptr == 3 && ch_idx == 1) {
+#if defined(MIPS_MACH_NEWS5000)
+            extern t_bool news5000_escc_fifo_mode(void);
+            /* [NEWSOS421] When NEWS-OS enables APbus FIFO mode (BE960004 & 0x3C),
+             * RX/TX are serviced via esccf_async_fifo_rint/xint, not direct RR3. */
+            val = news5000_escc_fifo_mode() ? 0u : c->rr[ptr];
+#else
+            val = c->rr[ptr];
+#endif
         } else {
             val = c->rr[ptr];
         }
@@ -364,6 +389,28 @@ uint32 mips_scc_read(uint32 chip, uint32 offset)
     if ((offset & 3u) == 1u)
         return val;
     return ((uint32)val << 8);
+}
+
+uint32 mips_scc_rx_avail(uint32 chip, uint32 ch_idx)
+{
+    SCC_CHAN *c = &scc[chip & 1u].ch[ch_idx & 1u];
+    return c->rx_count;
+}
+
+int32 mips_scc_rx_pop(uint32 chip, uint32 ch_idx)
+{
+    SCC_CHIP *s = &scc[chip & 1u];
+    SCC_CHAN *c = &s->ch[ch_idx & 1u];
+    int32 val = -1;
+    if (c->rx_count > 0) {
+        val = (int32)c->rx_fifo[c->rx_head];
+        c->rx_head = (c->rx_head + 1) % SCC_RX_FIFO_SIZE;
+        c->rx_count--;
+        if (c->rx_count == 0)
+            c->rr[0] &= ~0x01;
+        scc_update_irq(chip & 1u);
+    }
+    return val;
 }
 
 void mips_scc_write(uint32 chip, uint32 offset, uint32 data)

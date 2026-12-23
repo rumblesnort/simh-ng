@@ -45,6 +45,8 @@
 extern UNIT cpu_unit;
 extern uint32 mips_scc_read(uint32 chip, uint32 offset);
 extern void mips_scc_write(uint32 chip, uint32 offset, uint32 data);
+extern uint32 mips_scc_rx_avail(uint32 chip, uint32 ch_idx);
+extern int32 mips_scc_rx_pop(uint32 chip, uint32 ch_idx);
 extern uint32 news5000_dmac3_read(uint32 off);
 extern void news5000_dmac3_write(uint32 off, uint32 val);
 extern uint32 news5000_dmac3_map_read(uint32 off);
@@ -62,6 +64,7 @@ extern void news5000_sonic_sram_write(uint32 off, uint32 width, uint32 val);
 #define NEWS5000_SCC0_IRQ   (1u << 6)
 #define NEWS5000_INT0_SPIFI 0x0001u
 #define NEWS5000_INT0_SONIC 0x0002u
+#define NEWS5000_INT0_SCC   0x0002u
 #define NEWS5000_INT1_SCC   0x0002u
 
 static uint8 *news5000_ram = NULL;
@@ -71,7 +74,23 @@ static uint8 news5000_rom[NEWS5000_ROM_SIZE];
 static uint32 news5000_inten[6];
 static uint32 news5000_intst[6];
 static uint32 news5000_apbus_irq[64];
+/* [NEWSOS421] SB I/F (0x14000000), MB I/F (0x14400000), FB I/F (0x14900000) */
+static uint32 news5000_sbif[64];
+static uint32 news5000_mbif[64];
+static uint32 news5000_fbif[64];
+static uint32 news5000_escc_dmac[64]; /* [NEWSOS421] esccf0 DMAC PA 0x1E880000 */
+static uint32 news5000_escc_fifo[16384]; /* [NEWSOS421] esccf0 64KB FIFO RAM PA 0x1E980000..0x1E9FFFFF */
+static uint32 news5000_escc_ctl[8]; /* [NEWSOS421] esccf0 control regs PA 0x1E970000..0x1E97001F */
+static uint32 news5000_escc_apfifo[4][16]; /* [NEWSOS421] esccf0 APbus FIFO ctl PA 0x1E900000..0x1E93FFFF (64B/ch) */
+static uint32 news5000_escc_istat = 0;    /* [NEWSOS421] esccf0 intr status PA 0x1E960000 */
+static uint32 news5000_escc_imask = 0;    /* [NEWSOS421] esccf0 intr mask PA 0x1E960004 */
+
+t_bool news5000_escc_fifo_mode(void)
+{
+    return (news5000_escc_imask & 0x3Cu) != 0u;
+}
 static uint8 news5000_led = 0;
+static uint32 news5000_led_panel[8]; /* [NEWSOS421] set_led_stat PA 0x1F3F0000..0x1F3F001F */
 static uint8 news5000_idrom[128];
 static uint8 news5000_nvram[2048];
 static uint32 news5000_freerun_last = 0;
@@ -154,7 +173,12 @@ static void news5000_build_tables(void)
     /* Static APbus ROM Device Table (_sip, apdev[0..4], apctl[0..4], strings,
        and apcall_stub) now lives in MIPS/news/firmware/news5000_rom.S at
        0xBFC20000. Only patch the dynamic host RAM size field in _sip+0x28. */
+    /* [NEWSOS421] _sip+0x2C = reserved top-of-RAM (64 KB), _sip+0x30 = avail mem */
     rom_be_store32(0x20028u, (uint32)news5000_ram_size);
+    rom_be_store32(0x2002Cu, 0x00010000u);
+    rom_be_store32(0x20030u, (news5000_ram_size > 0x00010000u)
+                                 ? (uint32)(news5000_ram_size - 0x00010000u)
+                                 : (uint32)news5000_ram_size);
 
     /* NetBSD/newsmips bootinfo at PA 0x00000200.
        Kept in C because direct kernel boots ("LOAD <elf>; GO") jump straight
@@ -226,6 +250,12 @@ static t_stat news5000_reset(DEVICE *dptr)
     memset(news5000_inten, 0, sizeof(news5000_inten));
     memset(news5000_intst, 0, sizeof(news5000_intst));
     memset(news5000_apbus_irq, 0, sizeof(news5000_apbus_irq));
+    memset(news5000_sbif, 0, sizeof(news5000_sbif));
+    memset(news5000_mbif, 0, sizeof(news5000_mbif));
+    memset(news5000_fbif, 0, sizeof(news5000_fbif));
+    memset(news5000_escc_apfifo, 0, sizeof(news5000_escc_apfifo));
+    news5000_escc_istat = 0;
+    news5000_escc_imask = 0;
     news5000_led = 0;
     news5000_freerun_t0 = sim_os_msec();
     news5000_freerun_last = 0;
@@ -278,15 +308,21 @@ void news5000_sonic_irq_clr(void)
 
 void ioasic_irq_set(uint32 bit)
 {
-    if (bit & NEWS5000_SCC0_IRQ)
-        news5000_intst[1] |= NEWS5000_INT1_SCC;
+    if (bit & NEWS5000_SCC0_IRQ) {
+        if (news5000_escc_fifo_mode())
+            news5000_intst[0] |= NEWS5000_INT0_SCC;
+        else
+            news5000_intst[1] |= NEWS5000_INT1_SCC;
+    }
     news5000_update_irqs();
 }
 
 void ioasic_irq_clr(uint32 bit)
 {
-    if (bit & NEWS5000_SCC0_IRQ)
+    if (bit & NEWS5000_SCC0_IRQ) {
+        news5000_intst[0] &= ~NEWS5000_INT0_SCC;
         news5000_intst[1] &= ~NEWS5000_INT1_SCC;
+    }
     news5000_update_irqs();
 }
 
@@ -352,7 +388,25 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
         return TRUE;
     }
 
-    if (pa >= 0x14C20000ULL && pa < 0x14C21000ULL) {
+    if (pa >= 0x14000000ULL && pa < 0x14000100ULL) {
+        uint32 idx = (uint32)((pa - 0x14000000ULL) >> 2) & 0x3Fu;
+        *val = news5000_sbif[idx];
+        return TRUE;
+    }
+
+    if (pa >= 0x14400000ULL && pa < 0x14400100ULL) {
+        uint32 idx = (uint32)((pa - 0x14400000ULL) >> 2) & 0x3Fu;
+        *val = news5000_mbif[idx];
+        return TRUE;
+    }
+
+    if (pa >= 0x14900000ULL && pa < 0x14900100ULL) {
+        uint32 idx = (uint32)((pa - 0x14900000ULL) >> 2) & 0x3Fu;
+        *val = news5000_fbif[idx];
+        return TRUE;
+    }
+
+    if (pa >= 0x14C20000ULL && pa < 0x14C40000ULL) {
         *val = news5000_dmac3_map_read((uint32)(pa - 0x14C20000ULL));
         return TRUE;
     }
@@ -377,8 +431,9 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
         return TRUE;
     }
 
-    if (pa >= 0x1E400000ULL && pa < 0x1E400100ULL) {
-        *val = news5000_dmac3_read((uint32)(pa - 0x1E400000ULL));
+    if ((pa >= 0x1E400000ULL && pa < 0x1E400100ULL) ||
+        (pa >= 0x1E780000ULL && pa < 0x1E780100ULL)) {
+        *val = news5000_dmac3_read((uint32)(pa & 0xFFu));
         return TRUE;
     }
 
@@ -387,9 +442,39 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
         return TRUE;
     }
 
-    /* ESCC Z85230 (PA 0x1E900000..0x1E96FFFF) */
-    if (pa >= 0x1E900000ULL && pa < 0x1E970000ULL) {
-        if (pa >= 0x1E940000ULL && pa < 0x1E940010ULL) {
+    if (pa >= 0x1E880000ULL && pa < 0x1E880100ULL) {
+        *val = news5000_escc_dmac[((pa - 0x1E880000ULL) >> 2) & 0x3Fu];
+        return TRUE;
+    }
+
+    /* ESCC Z85230 (PA 0x1E900000..0x1E97FFFF) */
+    if (pa >= 0x1E900000ULL && pa < 0x1E980000ULL) {
+        if (pa < 0x1E940000ULL) {
+            uint32 ch = (uint32)((pa - 0x1E900000ULL) >> 16) & 3u;
+            uint32 off = (uint32)(pa & 0x3Fu);
+            if (ch == 3u && off == 0x30u) {
+                /* [NEWSOS421] Ch A RX FIFO byte count (esccf_async_fifo_rint) */
+                *val = mips_scc_rx_avail(0, 1u);
+                return TRUE;
+            }
+            if (ch == 3u && off >= 0x34u && off < 0x38u) {
+                /* [NEWSOS421] Ch A RX FIFO byte data port */
+                int32 c = mips_scc_rx_pop(0, 1u);
+                *val = (c >= 0) ? (uint32)(c & 0xFF) : 0u;
+                if (mips_scc_rx_avail(0, 1u) == 0u)
+                    news5000_escc_apfifo[3][7] &= ~1u;
+                return TRUE;
+            }
+            if (ch == 3u && off == 0x1Cu) {
+                uint32 st = news5000_escc_apfifo[3][7];
+                if (mips_scc_rx_avail(0, 1u) > 0u)
+                    st |= 1u;
+                *val = st;
+                return TRUE;
+            }
+            *val = news5000_escc_apfifo[ch][off >> 2];
+            return TRUE;
+        } else if (pa >= 0x1E940000ULL && pa < 0x1E940010ULL) {
             uint32 off = (uint32)(pa - 0x1E940000ULL);
             if (off == 3u || (off == 0u && width == 4u)) { *val = mips_scc_read(0, 0x01u) & 0xFFu; return TRUE; }
             if (off == 7u || (off == 4u && width == 4u)) { *val = mips_scc_read(0, 0x05u) & 0xFFu; return TRUE; }
@@ -397,14 +482,36 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
             uint32 off = (uint32)(pa - 0x1E950000ULL);
             if (off == 3u || (off == 0u && width == 4u)) { *val = mips_scc_read(0, 0x09u) & 0xFFu; return TRUE; }
             if (off == 7u || (off == 4u && width == 4u)) { *val = mips_scc_read(0, 0x0Du) & 0xFFu; return TRUE; }
+        } else if (pa >= 0x1E960000ULL && pa < 0x1E960008ULL) {
+            if ((pa & 4ULL) == 0ULL) {
+                /* [NEWSOS421] BE960000 holds gasint/modem bits (0x28/0x14) and direct
+                 * Z8530 IRQ bits (0x03). FIFO RX/TX interrupts go via level-0 esccf_intrl(). */
+                uint32 live = news5000_escc_istat;
+                if (!news5000_escc_fifo_mode() && (news5000_intst[1] & NEWS5000_INT1_SCC))
+                    live |= 0x02u;
+                *val = live;
+            } else {
+                *val = news5000_escc_imask;
+            }
+            return TRUE;
+        } else if (pa >= 0x1E970000ULL && pa < 0x1E970020ULL) {
+            *val = news5000_escc_ctl[((pa - 0x1E970000ULL) >> 2) & 7u];
+            return TRUE;
         }
         *val = 0;
         return TRUE;
     }
 
-    /* MK48T02 RTC/NVRAM (PA 0x1F200000..0x1F201FFF) */
-    if (pa >= 0x1F200000ULL && pa < 0x1F202000ULL) {
-        uint32 idx = (uint32)((pa - 0x1F200000ULL) >> 2);
+    if (pa >= 0x1E980000ULL && pa < 0x1EA00000ULL) {
+        *val = news5000_escc_fifo[((pa - 0x1E980000ULL) >> 2) & 0x3FFFu];
+        return TRUE;
+    }
+
+    /* MK48T02 RTC/NVRAM (PA 0x1F200000..0x1F201FFF, NEWS-OS alias 0x1F880000..0x1F881FFF) */
+    if ((pa >= 0x1F200000ULL && pa < 0x1F202000ULL) ||
+        (pa >= 0x1F880000ULL && pa < 0x1F882000ULL)) {
+        uint32 base = (pa >= 0x1F880000ULL) ? 0x1F880000u : 0x1F200000u;
+        uint32 idx = (uint32)((pa - base) >> 2);
         *val = mk48t02_read(idx);
         return TRUE;
     }
@@ -423,7 +530,28 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
         return TRUE;
     }
 
+    /* [NEWSOS421] Power/battery & console-enable status register (PA 0x1F3E0000..0x1F3E000F):
+     * Bits [14:13] (mask 0x6000) are read by 0x800D5C44:
+     *   0x0000 -> returns 2, causing esccf RX (0x8011C3F8) to discard all input
+     *   0x4000 -> returns 1
+     *   0x2000 -> returns 0 (normal unlocked/active console, no battery warning) */
+    if (pa >= 0x1F3E0000ULL && pa < 0x1F3E0010ULL) {
+        *val = 0x2000u;
+        return TRUE;
+    }
+
+    /* [NEWSOS421] Front-panel LEDs (PA 0x1F3F0000..0x1F3F001F) */
+    if (pa >= 0x1F3F0000ULL && pa < 0x1F3F0020ULL) {
+        *val = news5000_led_panel[((pa - 0x1F3F0000ULL) >> 2) & 7u];
+        return TRUE;
+    }
+
     if (pa >= 0x1F520000ULL && pa < 0x1F520010ULL) {
+        *val = 0;
+        return TRUE;
+    }
+
+    if (pa >= 0x1F4E0000ULL && pa < 0x1F4E0100ULL) {
         *val = 0;
         return TRUE;
     }
@@ -494,7 +622,25 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
         return TRUE;
     }
 
-    if (pa >= 0x14C20000ULL && pa < 0x14C21000ULL) {
+    if (pa >= 0x14000000ULL && pa < 0x14000100ULL) {
+        uint32 idx = (uint32)((pa - 0x14000000ULL) >> 2) & 0x3Fu;
+        news5000_sbif[idx] = (uint32)val;
+        return TRUE;
+    }
+
+    if (pa >= 0x14400000ULL && pa < 0x14400100ULL) {
+        uint32 idx = (uint32)((pa - 0x14400000ULL) >> 2) & 0x3Fu;
+        news5000_mbif[idx] = (uint32)val;
+        return TRUE;
+    }
+
+    if (pa >= 0x14900000ULL && pa < 0x14900100ULL) {
+        uint32 idx = (uint32)((pa - 0x14900000ULL) >> 2) & 0x3Fu;
+        news5000_fbif[idx] = (uint32)val;
+        return TRUE;
+    }
+
+    if (pa >= 0x14C20000ULL && pa < 0x14C40000ULL) {
         news5000_dmac3_map_write((uint32)(pa - 0x14C20000ULL), (uint32)val);
         return TRUE;
     }
@@ -517,8 +663,9 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
     if (pa >= 0x1E100000ULL && pa < 0x1E100010ULL)
         return TRUE;
 
-    if (pa >= 0x1E400000ULL && pa < 0x1E400100ULL) {
-        news5000_dmac3_write((uint32)(pa - 0x1E400000ULL), (uint32)val);
+    if ((pa >= 0x1E400000ULL && pa < 0x1E400100ULL) ||
+        (pa >= 0x1E780000ULL && pa < 0x1E780100ULL)) {
+        news5000_dmac3_write((uint32)(pa & 0xFFu), (uint32)val);
         return TRUE;
     }
 
@@ -527,8 +674,34 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
         return TRUE;
     }
 
-    if (pa >= 0x1E900000ULL && pa < 0x1E970000ULL) {
-        if (pa >= 0x1E940000ULL && pa < 0x1E940010ULL) {
+    if (pa >= 0x1E880000ULL && pa < 0x1E880100ULL) {
+        news5000_escc_dmac[((pa - 0x1E880000ULL) >> 2) & 0x3Fu] = (uint32)val;
+        return TRUE;
+    }
+
+    if (pa >= 0x1E900000ULL && pa < 0x1E980000ULL) {
+        if (pa < 0x1E940000ULL) {
+            uint32 ch = (uint32)((pa - 0x1E900000ULL) >> 16) & 3u;
+            uint32 off = (uint32)(pa & 0x3Fu);
+            if (ch == 2u && off >= 0x34u && off < 0x38u) {
+                /* [NEWSOS421] Ch A TX FIFO byte data port (esccf_async_start) */
+                sim_putchar((int32)(val & 0xFFu));
+                return TRUE;
+            }
+            news5000_escc_apfifo[ch][off >> 2] = (uint32)val;
+            if (ch == 2u && off == 0x20u && (val & 1u)) {
+                /* [NEWSOS421] Ch A TX start -> signal immediate TX FIFO completion on level 0 */
+                news5000_escc_apfifo[2][7] |= 1u;
+                news5000_intst[0] |= NEWS5000_INT0_SCC;
+                news5000_update_irqs();
+            } else if (ch == 2u && (off == 0x0Cu || off == 0x18u) && !(val & 1u)) {
+                news5000_escc_apfifo[2][7] &= ~1u;
+                if (mips_scc_rx_avail(0, 1u) == 0u) {
+                    news5000_intst[0] &= ~NEWS5000_INT0_SCC;
+                    news5000_update_irqs();
+                }
+            }
+        } else if (pa >= 0x1E940000ULL && pa < 0x1E940010ULL) {
             uint32 off = (uint32)(pa - 0x1E940000ULL);
             if (off == 3u || (off == 0u && width == 4u)) mips_scc_write(0, 0x01u, (uint32)(val & 0xFFu));
             else if (off == 7u || (off == 4u && width == 4u)) mips_scc_write(0, 0x05u, (uint32)(val & 0xFFu));
@@ -537,17 +710,39 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
             if (off == 3u || (off == 0u && width == 4u)) mips_scc_write(0, 0x09u, (uint32)(val & 0xFFu));
             else if (off == 4u && width == 4u) mips_scc_write(0, 0x0Du, (uint32)(val & 0xFFu));
             else if (off == 7u) mips_scc_write(0, 0x0Du, (uint32)(val & 0xFFu));
+        } else if (pa >= 0x1E960000ULL && pa < 0x1E960008ULL) {
+            if ((pa & 4ULL) == 0ULL)
+                news5000_escc_istat &= ~(uint32)val;
+            else
+                news5000_escc_imask = (uint32)val;
+        } else if (pa >= 0x1E970000ULL && pa < 0x1E970020ULL) {
+            news5000_escc_ctl[((pa - 0x1E970000ULL) >> 2) & 7u] = (uint32)val;
         }
         return TRUE;
     }
 
-    if (pa >= 0x1F200000ULL && pa < 0x1F202000ULL) {
-        uint32 idx = (uint32)((pa - 0x1F200000ULL) >> 2) & 0x7FFu;
+    if (pa >= 0x1E980000ULL && pa < 0x1EA00000ULL) {
+        news5000_escc_fifo[((pa - 0x1E980000ULL) >> 2) & 0x3FFFu] = (uint32)val;
+        return TRUE;
+    }
+
+    if ((pa >= 0x1F200000ULL && pa < 0x1F202000ULL) ||
+        (pa >= 0x1F880000ULL && pa < 0x1F882000ULL)) {
+        uint32 base = (pa >= 0x1F880000ULL) ? 0x1F880000u : 0x1F200000u;
+        uint32 idx = (uint32)((pa - base) >> 2) & 0x7FFu;
         news5000_nvram[idx] = (uint8)val;
         return TRUE;
     }
 
+    if (pa >= 0x1F3F0000ULL && pa < 0x1F3F0020ULL) {
+        news5000_led_panel[((pa - 0x1F3F0000ULL) >> 2) & 7u] = (uint32)val;
+        return TRUE;
+    }
+
     if (pa >= 0x1F520000ULL && pa < 0x1F520010ULL)
+        return TRUE;
+
+    if (pa >= 0x1F4E0000ULL && pa < 0x1F4E0100ULL)
         return TRUE;
 
     if (pa >= 0x1F700000ULL && pa < 0x1F700010ULL)

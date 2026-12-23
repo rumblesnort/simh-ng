@@ -1514,6 +1514,11 @@ fetch_done:;
                                             (c->gpr[rt] & (CAUSE_IP0 | CAUSE_IP1));
                     } else if (rd == CP0_PRID || rd == CP0_RANDOM) {
                         /* read-only */
+                    } else if (rd == CP0_CONFIG && !c->is_r3000) {
+                        /* [R4400UM] §4.3: Config hardware fields (IC/DC/IB/DB/SC/BE/etc.)
+                           are read-only; software may only update CU (bit 3) and K0 (bits 2:0). */
+                        c->cp0[CP0_CONFIG] = (c->cp0[CP0_CONFIG] & ~0x0FULL) |
+                                             (c->gpr[rt] & 0x0FULL);
                     } else {
                         t_uint64 old_val = c->cp0[rd];
                         c->cp0[rd] = c->gpr[rt];
@@ -1820,8 +1825,16 @@ fetch_done:;
                     c->ifetch_page.valid = FALSE;
                 }
             } else if (cache_sel == 3u) {
-                if (cop == 4u) { /* Hit_Invalidate_SD */
-                    t_uint64 va = c->gpr[rs] + (t_uint64)simm;
+                /* [R4400UM] §4.5: Secondary cache (1 MB, line size 16..128B via Config.SB) */
+                uint32 sb_shift = 4u + (uint32)((c->cp0[CP0_CONFIG] >> 22) & 3u);
+                uint32 scache_lines = (1u << 20) >> sb_shift;
+                t_uint64 va = c->gpr[rs] + (t_uint64)simm;
+                uint32 idx = ((uint32)va >> sb_shift) & (scache_lines - 1u);
+                if (cop == 1u) { /* Index_Load_Tag_SD */
+                    c->cp0[CP0_TAGLO] = (t_uint64)c->scache_tags[idx];
+                } else if (cop == 2u) { /* Index_Store_Tag_SD */
+                    c->scache_tags[idx] = (uint32)c->cp0[CP0_TAGLO];
+                } else if (cop == 4u) { /* Hit_Invalidate_SD */
                     t_uint64 pa = 0;
                     uint32 exc = 0;
                     t_bool rf = FALSE, xt = FALSE;

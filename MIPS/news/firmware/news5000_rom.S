@@ -323,6 +323,8 @@ _sip:
     .word   0x00000000          # +0x20
     .word   0x00000000          # +0x24
     .word   0x04000000          # +0x28: default memsize (64MB, patched by C for host SET CPU)
+    .word   0x00010000          # +0x2C: reserved top-of-RAM (64KB)
+    .word   0x03FF0000          # +0x30: avail memsize (memsize - reserved)
 
 # apdev[0]: esccf -> apctl[0] (0xBE900000)
 .org 0xBFC20100
@@ -370,12 +372,81 @@ _sip:
     .asciiz "spifi"
 .org 0xBFC20450
     .asciiz "sonic"
+.org 0xBFC20460
+    .asciiz "scsi(0,6,0)"
 
-# Minimal apcall return stub at 0xBFC20500
+# APcall entry at 0xBFC20500
+# ABI: $a0 = cmd, $a1 = fd, $a2 = buf, $a3 = count
+#   cmd 3 (APCALL_READ):  read count bytes from ESCC into buf
+#   cmd 4 (APCALL_WRITE): write count bytes from buf to ESCC
 .org 0xBFC20500
 apcall_stub:
+    li      $t0, 4
+    beq     $a0, $t0, apcall_write
+    nop
+    li      $t0, 3
+    beq     $a0, $t0, apcall_read
+    nop
     jr      $ra
     addu    $v0, $zero, $zero
+
+apcall_write:
+    addiu   $sp, $sp, -24
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    sw      $s1, 8($sp)
+    sw      $s2, 12($sp)
+    move    $s0, $a2
+    move    $s1, $a3
+    li      $s2, 0
+apw_lp:
+    beq     $s2, $s1, apw_done
+    nop
+    addu    $t0, $s0, $s2
+    lbu     $a0, 0($t0)
+    jal     prom_putchar
+    nop
+    addiu   $s2, $s2, 1
+    b       apw_lp
+    nop
+apw_done:
+    move    $v0, $s2
+    lw      $ra, 0($sp)
+    lw      $s0, 4($sp)
+    lw      $s1, 8($sp)
+    lw      $s2, 12($sp)
+    addiu   $sp, $sp, 24
+    jr      $ra
+    nop
+
+apcall_read:
+    addiu   $sp, $sp, -24
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    sw      $s1, 8($sp)
+    sw      $s2, 12($sp)
+    move    $s0, $a2
+    move    $s1, $a3
+    li      $s2, 0
+apr_lp:
+    beq     $s2, $s1, apr_done
+    nop
+    jal     prom_getchar
+    nop
+    addu    $t0, $s0, $s2
+    sb      $v0, 0($t0)
+    addiu   $s2, $s2, 1
+    b       apr_lp
+    nop
+apr_done:
+    move    $v0, $s2
+    lw      $ra, 0($sp)
+    lw      $s0, 4($sp)
+    lw      $s1, 8($sp)
+    lw      $s2, 12($sp)
+    addiu   $sp, $sp, 24
+    jr      $ra
+    nop
 
 # apdev[3]: spifi -> apctl[3] (0xBE800000)
 .org 0xBFC20600

@@ -72,6 +72,7 @@ static uint32 spifi_init_status = 0;
 static uint32 spifi_config = SPIFI_HOST_ID;
 static uint32 spifi_data_xfer = 0;
 static uint32 spifi_select_reg = 0;
+static uint32 spifi_select_cmd = 0; /* [NEWSOS421] reg 0x54 (select/cmd) readback on timeout */
 static uint32 spifi_autodata = 0;
 static uint32 spifi_loopdata = 0;
 static uint32 spifi_icond = 0;
@@ -280,6 +281,7 @@ uint32 news5000_dmac3_read(uint32 off)
 
 void news5000_dmac3_write(uint32 off, uint32 val)
 {
+    sim_debug(SCSI_DBG_BUS, &rz_dev, "DMAC3 WR off=0x%02X val=0x%08X\n", off & 0xFFu, val);
     switch (off & 0xFFu) {
     case 0x00u:
         if (val & 0x04u) {
@@ -316,6 +318,8 @@ void news5000_dmac3_write(uint32 off, uint32 val)
 uint32 news5000_dmac3_map_read(uint32 off)
 {
     uint32 entry = (off >> 3) & 0x1FFu;
+    if (off >= 0x1000u)
+        return 0;
     if ((off & 7u) == 4u)
         return dmac3_map[entry];
     return 0;
@@ -324,47 +328,56 @@ uint32 news5000_dmac3_map_read(uint32 off)
 void news5000_dmac3_map_write(uint32 off, uint32 val)
 {
     uint32 entry = (off >> 3) & 0x1FFu;
+    if (off >= 0x1000u)
+        return;
     if ((off & 7u) == 4u)
         dmac3_map[entry] = val;
 }
 
 uint32 news5000_spifi_read(uint32 off)
 {
-    off &= 0xFFFu;
+    uint32 r = 0;
+    off &= 0xFFCu; /* [NEWSOS421] spifi_read_reg uses byte access at reg+3 */
     if (off >= 0x200u && off < 0x400u) {
         uint32 slot = ((off - 0x200u) >> 6) & 7u;
         uint32 idx = ((off - 0x200u) >> 2) & 15u;
-        return spifi_cmbuf[slot][idx];
+        r = spifi_cmbuf[slot][idx];
+        sim_debug(SCSI_DBG_BUS, &rz_dev, "SPIFI CMBUF RD slot=%u idx=%u -> 0x%02X\n", slot, idx, r);
+        return r;
     }
     switch (off) {
-    case 0x00u: return spifi_spstat;
-    case 0x04u: return spifi_cmlen;
-    case 0x08u: return spifi_cmdpage;
-    case 0x0Cu: return spifi_cnt_hi;
-    case 0x10u: return spifi_cnt_mid;
-    case 0x14u: return spifi_cnt_lo;
-    case 0x24u: return spifi_intr_reg & 0xFFu;
-    case 0x28u: return spifi_imask;
-    case 0x2Cu: return spifi_prctrl;
-    case 0x30u: return (spifi_bus.phase & 7u) << 3;
-    case 0x34u: return spifi_init_status;
-    case 0x38u: return 0; /* fifoctrl: FIFO empty */
-    case 0x40u: return spifi_config;
-    case 0x44u: return spifi_data_xfer;
-    case 0x4Cu: return spifi_select_reg;
-    case 0x5Cu: return spifi_autodata;
-    case 0x60u: return spifi_loopdata;
-    case 0x7Cu: return spifi_icond;
-    case 0x80u: return spifi_fastwide;
-    case 0x84u: return spifi_exctrl;
-    case 0x88u: return spifi_reg88;
-    default:    return 0;
+    case 0x00u: r = spifi_spstat; break;
+    case 0x04u: r = spifi_cmlen; break;
+    case 0x08u: r = spifi_cmdpage; break;
+    case 0x0Cu: r = spifi_cnt_hi; break;
+    case 0x10u: r = spifi_cnt_mid; break;
+    case 0x14u: r = spifi_cnt_lo; break;
+    case 0x24u: r = spifi_intr_reg & 0xFFu; break;
+    case 0x28u: r = spifi_imask; break;
+    case 0x2Cu: r = spifi_prctrl; break;
+    case 0x30u: r = (spifi_bus.phase & 7u) << 3; break;
+    case 0x34u: r = spifi_init_status; break;
+    case 0x38u: r = 0; break; /* fifoctrl: FIFO empty */
+    case 0x40u: r = spifi_config; break;
+    case 0x44u: r = spifi_data_xfer; break;
+    case 0x4Cu: r = spifi_select_reg; break;
+    case 0x54u: r = spifi_select_cmd; break;
+    case 0x5Cu: r = spifi_autodata; break;
+    case 0x60u: r = spifi_loopdata; break;
+    case 0x7Cu: r = spifi_icond; break;
+    case 0x80u: r = spifi_fastwide; break;
+    case 0x84u: r = spifi_exctrl; break;
+    case 0x88u: r = spifi_reg88; break;
+    default:    r = 0; break;
     }
+    sim_debug(SCSI_DBG_BUS, &rz_dev, "SPIFI RD off=0x%03X -> 0x%08X\n", off, r);
+    return r;
 }
 
 void news5000_spifi_write(uint32 off, uint32 val)
 {
-    off &= 0xFFFu;
+    off &= 0xFFCu; /* [NEWSOS421] spifi_write_reg uses byte access at reg+3 */
+    sim_debug(SCSI_DBG_BUS, &rz_dev, "SPIFI WR off=0x%03X val=0x%08X\n", off, val);
     if (off >= 0x200u && off < 0x400u) {
         uint32 slot = ((off - 0x200u) >> 6) & 7u;
         uint32 idx = ((off - 0x200u) >> 2) & 15u;
@@ -385,11 +398,16 @@ void news5000_spifi_write(uint32 off, uint32 val)
     case 0x38u: break;
     case 0x40u: spifi_config = val; break;
     case 0x44u: spifi_data_xfer = val; break;
-    case 0x4Cu: spifi_select_reg = val; break;
+    case 0x4Cu:
+        /* [NEWSOS421] reg 0x4C (PRSEL): write-1-to-set bits (FCOMP clears completed target bit) */
+        spifi_select_reg |= (val & 0xFFu);
+        break;
     case 0x54u: {
         uint32 host_id = spifi_config & 7u;
         uint32 tid = (val >> 4) & 7u;
+        spifi_select_cmd = val & 0xFFu;
         spifi_cur_tgt = tid;
+        spifi_cmdpage = tid & 7u; /* [NEWSOS421] reg 0x08 (cmdpage) reflects selected target ID */
         if (tid == host_id || !scsi_arbitrate(&spifi_bus, host_id)) {
             spifi_intr_reg |= 0x08u; /* timeout */
             sim_activate(&rz_unit[8], 20);
@@ -430,31 +448,58 @@ void news5000_spifi_write(uint32 off, uint32 val)
             uint32 total = ((spifi_cnt_hi & 0xFFu) << 16) |
                            ((spifi_cnt_mid & 0xFFu) << 8) |
                            (spifi_cnt_lo & 0xFFu);
-            uint32 xfer = dmac3_len;
-            uint32 k;
-            if (xfer > total) xfer = total;
-            if (xfer > sizeof(spifi_dma_buf)) xfer = sizeof(spifi_dma_buf);
-            if (cmd == 0x01u) {
-                uint32 got = scsi_read(&spifi_bus, spifi_dma_buf, xfer);
-                for (k = 0; k < got; k++) {
-                    uint32 va = dmac3_addr + k;
-                    uint32 pte = dmac3_map[(va >> 12) & 0x1FFu];
-                    t_uint64 pa = ((t_uint64)(pte & 0x000FFFFFu) << 12) | (va & 0xFFFu);
-                    mips_phys_write(pa, 1, spifi_dma_buf[k]);
+            uint32 rem = dmac3_len;
+            if (rem > total) rem = total;
+            while (rem > 0) {
+                uint32 chunk = rem;
+                uint32 k;
+                if (chunk > sizeof(spifi_dma_buf)) chunk = sizeof(spifi_dma_buf);
+                if (cmd == 0x01u) {
+                    uint32 got = scsi_read(&spifi_bus, spifi_dma_buf, chunk);
+                    if (got == 0)
+                        break;
+                    for (k = 0; k < got; k++) {
+                        uint32 va = dmac3_addr + k;
+                        uint32 pte = dmac3_map[(va >> 12) & 0x1FFu];
+                        t_uint64 pa;
+                        /* [NEWSOS421] NEWS-OS passes KSEG0/KSEG1 addresses directly when the
+                         * corresponding DMAC3 map slot is unpopulated (0). */
+                        if (pte == 0 && (va & 0xC0000000u) == 0x80000000u)
+                            pa = (t_uint64)(va & 0x1FFFFFFFu);
+                        else
+                            pa = ((t_uint64)(pte & 0x000FFFFFu) << 12) | (va & 0xFFFu);
+                        mips_phys_write(pa, 1, spifi_dma_buf[k]);
+                    }
+                    dmac3_addr += got;
+                    dmac3_len -= got;
+                    total -= got;
+                    rem -= got;
+                    if (got < chunk)
+                        break;
+                } else {
+                    uint32 put;
+                    for (k = 0; k < chunk; k++) {
+                        uint32 va = dmac3_addr + k;
+                        uint32 pte = dmac3_map[(va >> 12) & 0x1FFu];
+                        t_uint64 pa;
+                        t_uint64 v = 0;
+                        if (pte == 0 && (va & 0xC0000000u) == 0x80000000u)
+                            pa = (t_uint64)(va & 0x1FFFFFFFu);
+                        else
+                            pa = ((t_uint64)(pte & 0x000FFFFFu) << 12) | (va & 0xFFFu);
+                        mips_phys_read(pa, 1, &v);
+                        spifi_dma_buf[k] = (uint8)v;
+                    }
+                    put = scsi_write(&spifi_bus, spifi_dma_buf, chunk);
+                    if (put == 0)
+                        break;
+                    dmac3_addr += put;
+                    dmac3_len -= put;
+                    total -= put;
+                    rem -= put;
+                    if (put < chunk)
+                        break;
                 }
-                total -= got;
-            } else {
-                uint32 put;
-                for (k = 0; k < xfer; k++) {
-                    uint32 va = dmac3_addr + k;
-                    uint32 pte = dmac3_map[(va >> 12) & 0x1FFu];
-                    t_uint64 pa = ((t_uint64)(pte & 0x000FFFFFu) << 12) | (va & 0xFFFu);
-                    t_uint64 v = 0;
-                    mips_phys_read(pa, 1, &v);
-                    spifi_dma_buf[k] = (uint8)v;
-                }
-                put = scsi_write(&spifi_bus, spifi_dma_buf, xfer);
-                total -= put;
             }
             spifi_cnt_hi = (total >> 16) & 0xFFu;
             spifi_cnt_mid = (total >> 8) & 0xFFu;
@@ -470,6 +515,7 @@ void news5000_spifi_write(uint32 off, uint32 val)
                 scsi_read(&spifi_bus, &msg, 1);
             spifi_cmbuf[spifi_cur_tgt & 7u][15] = sts;
             scsi_release(&spifi_bus);
+            spifi_select_reg &= ~(1u << (spifi_cur_tgt & 7u)); /* [NEWSOS421] signal completed target in reg 0x4C */
             spifi_intr_reg |= 0x80u; /* INTR_FCOMP */
             sim_activate(&rz_unit[8], 20);
         } else if (cmd == 0x04u) { /* Abort */
