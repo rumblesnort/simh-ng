@@ -209,6 +209,67 @@ wlp:
     assert parse_reg(out, "G4") == 0x9A004754, f"G4={parse_reg(out, 'G4'):#x}"
     print("[PASS] m64_and_hme_pci_mmio")
 
+    # 5. CMD646 MRDMODE (BAR4+0x01 <-> PCI cfg 0x71) aliasing, INT_BLOCK_CH0, W1C clear
+    with tempfile.NamedTemporaryFile(suffix=".dsk") as dsk:
+        dsk.write(b"\x00" * (16 * 512))
+        dsk.flush()
+        mrdmode_src = """
+    .org 0x1FFF0000020
+    wrpr    %g0, 0x14, %pstate
+    ! PCI cfg 1:3.0 (CMD646) base: 0x1FE01011800
+    sethi   %hi(0x1FE01000), %l0
+    sllx    %l0, 12, %l0
+    set     0x00011800, %l1
+    add     %l0, %l1, %l0
+    ! PCI I/O base: 0x1FE02000000
+    sethi   %hi(0x1FE02000), %l2
+    sllx    %l2, 12, %l2
+    ! Enable Sabre IMR for IDE (INO 0x1C -> slot 7 at 0x1FE00000C38), clear ICR at 0x14E0
+    sethi   %hi(0x1FE00000), %l3
+    sllx    %l3, 12, %l3
+    set     0x0C38, %l4
+    set     0x800007DC, %l5
+    srl     %l5, 0, %l5
+    stxa    %l5, [%l3 + %l4] 0x14
+    set     0x14E0, %l4
+    stxa    %g0, [%l3 + %l4] 0x14
+    ! Write 0x10 (INT_BLOCK_CH0) to BAR4+0x01 (0xC001) and verify PCI cfg 0x71 mirrors it
+    set     0xC001, %l4
+    mov     0x10, %l5
+    stba    %l5, [%l2 + %l4] 0x14
+    mov     0x71, %l6
+    lduba   [%l0 + %l6] 0x14, %g1   ! expect 0x10
+    ! Issue SET FEATURES (0xEF) on ch0 with nIEN=0 while INT_BLOCK_CH0=1
+    add     %l2, 0x3F6, %l6
+    mov     0x08, %l5
+    stba    %l5, [%l6] 0x14
+    add     %l2, 0x1F0, %l6
+    mov     0xE0, %l5
+    mov     6, %o1
+    stba    %l5, [%l6 + %o1] 0x14
+    mov     0xEF, %l5
+    mov     7, %o1
+    stba    %l5, [%l6 + %o1] 0x14
+    ! Verify CFR (0x50) bit 2 latched (0x04) while Sabre ICR (0x14E0) stayed IDLE (0x0)
+    mov     0x50, %l6
+    lduba   [%l0 + %l6] 0x14, %g2   ! expect 0x04
+    set     0x14E0, %l6
+    ldxa    [%l3 + %l6] 0x14, %g3   ! expect 0x00 (masked, no PCI IRQ delivered)
+    ! Clear CFR bit 2 (W1C) and unmask MRDMODE via BAR4+0x01 = 0x00 -> must read 0x00
+    mov     0x50, %l6
+    mov     0x04, %l5
+    stba    %l5, [%l0 + %l6] 0x14
+    stba    %g0, [%l2 + %l4] 0x14
+    lduba   [%l2 + %l4] 0x14, %g4   ! expect 0x00
+    hcall   2
+"""
+        out = run_asm(args.simh, mrdmode_src, [f"attach ide0 {dsk.name}"])
+        assert parse_reg(out, "G1") == 0x10, f"G1={parse_reg(out, 'G1'):#x}"
+        assert (parse_reg(out, "G2") & 0x04) == 0x04, f"G2={parse_reg(out, 'G2'):#x}"
+        assert (parse_reg(out, "G3") & 0x03) == 0x00, f"G3={parse_reg(out, 'G3'):#x}"
+        assert parse_reg(out, "G4") == 0x00, f"G4={parse_reg(out, 'G4'):#x}"
+        print("[PASS] cmd646_mrdmode_int_block")
+
     print("All Ultra 5 hardware tests PASSED.")
 
 

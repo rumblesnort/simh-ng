@@ -1320,15 +1320,24 @@ static void ide_build_identify(int ch, int drv, t_bool atapi)
 static void ide_raise_irq(int ch)
 {
     const char *it = getenv("SPARC_IDE_TRACE");
-    sabre.pci_cfg[32 + 3][0][0x50] |= (ch == 0) ? 0x04u : 0x00u;
-    sabre.pci_cfg[32 + 3][0][0x57] |= (ch == 1) ? 0x10u : 0x00u;
-    sabre.pci_cfg[32 + 3][0][0x71] |= (ch == 0) ? 0x04u : 0x08u;
-    if (!(ide_ch.devctl[ch] & 0x02u))
+    uint8 *c = sabre.pci_cfg[32 + 3][0];
+    /*
+     * [CMD646] MRDMODE (PCI cfg 0x71 / BAR4 + 0x01): bit 4 (INT_BLOCK_CH0) and
+     * bit 5 (INT_BLOCK_CH1) mask the respective channel's interrupt from driving
+     * PCI INTA# while still latching the status bits in CFR (0x50), ARTTIM23
+     * (0x57), and MRDMODE (0x71). Solaris 10 uata sets INT_BLOCK_CH0/CH1 before
+     * polling CFR/ARTTIM23 for SET FEATURES completion.
+     */
+    uint8 blk_mask = (ch == 0) ? 0x10u : 0x20u;
+    c[0x50] |= (ch == 0) ? 0x04u : 0x00u;
+    c[0x57] |= (ch == 1) ? 0x10u : 0x00u;
+    c[0x71] |= (ch == 0) ? 0x04u : 0x08u;
+    if (!(ide_ch.devctl[ch] & 0x02u) && !(c[0x71] & blk_mask))
         ultra5_set_irq(U5_INO_IDE, TRUE);
     ide_ch.bm_stat[ch] |= 0x04u; /* Interrupt bit */
     if (it && it[0] && it[0] != '0') {
-        fprintf(stderr, "[IDE-IRQ ch=%d] devctl=0x%02x imr=0x%llx icr=0x%llx pstate=0x%x pil=%u tl=%u irx=0x%llx pend=%08x:%08x\n",
-                ch, ide_ch.devctl[ch],
+        fprintf(stderr, "[IDE-IRQ ch=%d] devctl=0x%02x c71=0x%02x imr=0x%llx icr=0x%llx pstate=0x%x pil=%u tl=%u irx=0x%llx pend=%08x:%08x\n",
+                ch, ide_ch.devctl[ch], c[0x71],
                 (unsigned long long)sabre.imr[U5_INO_IDE],
                 (unsigned long long)sabre.icr[U5_INO_IDE],
                 sparc_cpu.pstate, sparc_cpu.pil, sparc_cpu.tl,
@@ -1336,6 +1345,18 @@ static void ide_raise_irq(int ch)
                 sabre.irq_pending[0], sabre.irq_pending[1]);
         fflush(stderr);
     }
+}
+
+/* [CMD646] MRDMODE (PCI cfg 0x71 / BAR4 + 0x01): bits 2..3 W1C intr status, bits 4..5 intr block */
+static void ide_mrdmode_write(uint8 b)
+{
+    uint8 *c = sabre.pci_cfg[32 + 3][0];
+    if (b & 0x04u) c[0x50] &= ~0x04u;
+    if (b & 0x08u) c[0x57] &= ~0x10u;
+    c[0x71] = (uint8)((c[0x71] & 0x0Cu & ~(b & 0x0Cu)) | (b & ~0x0Cu));
+    if (((c[0x71] & 0x04u) == 0u || (c[0x71] & 0x10u) != 0u) &&
+        ((c[0x71] & 0x08u) == 0u || (c[0x71] & 0x20u) != 0u))
+        ultra5_set_irq(U5_INO_IDE, FALSE);
 }
 
 static t_bool u5_io_trace(void)
@@ -2024,8 +2045,12 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
         else if (port >= 0xC000 && port <= 0xC00F) {
             int ch = (port >= 0xC008) ? 1 : 0;
             uint32 r = port & 7u;
+            const uint8 *c = sabre.pci_cfg[32 + 3][0];
+            /* [CMD646] BAR4+0x01 aliases PCI cfg 0x71 (MRDMODE); +0x03/+0x0B alias 0x73/0x7B (UDIDETCR0/1) */
             if (r == 0u) res = ide_ch.bm_cmd[ch];
+            else if (r == 1u) res = (ch == 0) ? c[0x71] : c[0x79];
             else if (r == 2u) res = ide_ch.bm_stat[ch];
+            else if (r == 3u) res = c[ch ? 0x7B : 0x73];
             else if (r == 4u && size == 4u) {
                 uint32 v = ide_ch.bm_prdt[ch];
                 res = ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | ((v >> 24) & 0xFFu);
@@ -2272,18 +2297,14 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                     if (bus == 1 && dev == 3 && fn == 0) {
                         if (r == 0x50) {
                             if (b & 0x04u) c[0x71] &= ~0x04u;
-                            c[0x50] = (c[0x50] & ~(b & 0x04u)) | (b & ~0x04u);
+                            c[0x50] = (uint8)((c[0x50] & 0x04u & ~(b & 0x04u)) | (b & ~0x04u));
                             continue;
                         } else if (r == 0x57) {
                             if (b & 0x10u) c[0x71] &= ~0x08u;
-                            c[0x57] = (c[0x57] & ~(b & 0x10u)) | (b & ~0x10u);
+                            c[0x57] = (uint8)((c[0x57] & 0x10u & ~(b & 0x10u)) | (b & ~0x10u));
                             continue;
                         } else if (r == 0x71) {
-                            if (b & 0x04u) c[0x50] &= ~0x04u;
-                            if (b & 0x08u) c[0x57] &= ~0x10u;
-                            c[0x71] = (c[0x71] & ~(b & 0x0Cu)) | (b & ~0x0Cu);
-                            if ((c[0x71] & 0x0Cu) == 0u)
-                                ultra5_set_irq(U5_INO_IDE, FALSE);
+                            ide_mrdmode_write(b);
                             continue;
                         }
                     }
@@ -2329,11 +2350,18 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
         if (port >= 0xC000 && port <= 0xC00F) {
             int ch = (port >= 0xC008) ? 1 : 0;
             uint32 r = port & 7u;
+            uint8 *c = sabre.pci_cfg[32 + 3][0];
+            /* [CMD646] BAR4+0x01 aliases PCI cfg 0x71 (MRDMODE); +0x03/+0x0B alias 0x73/0x7B (UDIDETCR0/1) */
             if (r == 0u) {
                 ide_ch.bm_cmd[ch] = (uint8)val;
                 if (val & 0x01u) ide_bmdma_exec(ch);
+            } else if (r == 1u) {
+                if (ch == 0) ide_mrdmode_write((uint8)val);
+                else c[0x79] = (uint8)val;
             } else if (r == 2u) {
                 ide_ch.bm_stat[ch] &= ~(uint8)(val & 0x06u);
+            } else if (r == 3u) {
+                c[ch ? 0x7B : 0x73] = (uint8)val;
             } else if (r == 4u && size == 4u) {
                 uint32 v = (uint32)val;
                 ide_ch.bm_prdt[ch] = ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | ((v >> 24) & 0xFFu);
