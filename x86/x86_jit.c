@@ -3673,6 +3673,7 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
     uint32 eflags_off = (uint32)offsetof (X86_CPU_CTX, eflags);
     uint32 eip_off = (uint32)offsetof (X86_CPU_CTX, eip);
     uint32 uflag_valid = ((flags_key & 4u) ? 2u : 0u) | 1u;
+    uint32 seg_ok = (flags_key >> 8) & 0x3Fu;
     t_bool term_wrote_eip = FALSE;
 
     em_enter (&em_s, uflag_valid);
@@ -3760,6 +3761,7 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
 
         /* PUSH r16 (0x50..0x57) */
         if (op >= 0x50u && op <= 0x57u && seg_ovr == -1) {
+            if (!(seg_ok & (1u << SEG_SS))) break;
             int r = op & 7;
             em_ldrh_w (&em_s, A64_W9, A64_X19, reg_off16 (REG_SP));
             em_sub_w_imm (&em_s, A64_W9, A64_W9, 2u);
@@ -3779,6 +3781,7 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
 
         /* POP r16 (0x58..0x5F) */
         if (op >= 0x58u && op <= 0x5Fu && seg_ovr == -1) {
+            if (!(seg_ok & (1u << SEG_SS))) break;
             int r = op & 7;
             em_ldrh_w (&em_s, A64_W9, A64_X19, reg_off16 (REG_SP));
             emit_seg_add (&em_s, SEG_SS);
@@ -3799,6 +3802,10 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             uint32 noff = op_off + 1u;
             MODRM16 m;
             if (!decode_modrm16 (page_ptr, &noff, &m)) break;
+            if (m.is_mem) {
+                int s = (seg_ovr != -1) ? seg_ovr : m.default_seg;
+                if (!(seg_ok & (1u << s))) break;
+            }
             if (op == 0x88u) {
                 em_ldrb_w (&em_s, A64_W10, A64_X19, reg_off8 (m.reg));
                 if (m.is_mem) {
@@ -3828,6 +3835,10 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             uint32 noff = op_off + 1u;
             MODRM16 m;
             if (!decode_modrm16 (page_ptr, &noff, &m)) break;
+            if (m.is_mem) {
+                int s = (seg_ovr != -1) ? seg_ovr : m.default_seg;
+                if (!(seg_ok & (1u << s))) break;
+            }
             if (op == 0x89u) {
                 em_ldrh_w (&em_s, A64_W10, A64_X19, reg_off16 (m.reg));
                 if (m.is_mem) {
@@ -3871,6 +3882,10 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             uint32 noff = op_off + 1u;
             MODRM16 m;
             if (!decode_modrm16 (page_ptr, &noff, &m) || m.reg != 0) break;
+            if (m.is_mem) {
+                int s = (seg_ovr != -1) ? seg_ovr : m.default_seg;
+                if (!(seg_ok & (1u << s))) break;
+            }
             uint32 sz = (op == 0xC6u) ? 1u : 2u;
             if (noff + sz > 0x1000u) break;
             uint32 imm = (sz == 1u)
@@ -3898,6 +3913,10 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             uint32 noff = op_off + 1u;
             MODRM16 m;
             if (!decode_modrm16 (page_ptr, &noff, &m)) break;
+            if (m.is_mem) {
+                int s = (seg_ovr != -1) ? seg_ovr : m.default_seg;
+                if (!(seg_ok & (1u << s))) break;
+            }
             int aop = (op >> 3) & 7;
             t_bool dst_is_rm = ((op & 7u) == 1u);
             if (dst_is_rm) {
@@ -3948,6 +3967,10 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             uint32 noff = op_off + 1u;
             MODRM16 m;
             if (!decode_modrm16 (page_ptr, &noff, &m)) break;
+            if (m.is_mem) {
+                int s = (seg_ovr != -1) ? seg_ovr : m.default_seg;
+                if (!(seg_ok & (1u << s))) break;
+            }
             uint32 isz = (op == 0x81u) ? 2u : 1u;
             if (noff + isz > 0x1000u) break;
             uint16 imm = (isz == 1u)
@@ -3986,6 +4009,10 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             uint32 noff = op_off + 1u;
             MODRM16 m;
             if (!decode_modrm16 (page_ptr, &noff, &m)) break;
+            if (m.is_mem) {
+                int s = (seg_ovr != -1) ? seg_ovr : m.default_seg;
+                if (!(seg_ok & (1u << s))) break;
+            }
             if (m.is_mem) {
                 emit_ea16_seg (&em_s, &m, seg_ovr);
                 em_tlb_load (&em_s, A64_W2, 2u, insn_ip);
@@ -4044,6 +4071,7 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
 
         /* CALL rel16 (0xE8) */
         if (op == 0xE8u && seg_ovr == -1) {
+            if (!(seg_ok & (1u << SEG_SS))) break;
             if (op_off + 3u > 0x1000u) break;
             int32 disp = (int32)(int16)((uint16)page_ptr[op_off + 1u] | ((uint16)page_ptr[op_off + 2u] << 8));
             uint32 ret_ip = (insn_ip + 3u) & 0xFFFFu;
@@ -4068,6 +4096,7 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
 
         /* RET near (0xC3 / 0xC2 imm16) */
         if ((op == 0xC3u || op == 0xC2u) && seg_ovr == -1) {
+            if (!(seg_ok & (1u << SEG_SS))) break;
             uint32 pop_extra = 0;
             uint32 need = 1u;
             if (op == 0xC2u) {
@@ -4237,7 +4266,8 @@ uint32 x86_jit_try_exec (X86_CPU_CTX *ctx)
     if ((ctx->cr0 & CR0_PE) && !(ctx->eflags & FL_VM) &&
         !ctx->segc[SEG_CS].db32 && !ctx->segc[SEG_SS].db32 &&
         (ctx->segc[SEG_CS].access & 0x08u)) {
-        uint32 lin_pc = ctx->segc[SEG_CS].base + (ctx->eip & 0xFFFFu);
+        uint32 ip16_start = ctx->eip & 0xFFFFu;
+        uint32 lin_pc = ctx->segc[SEG_CS].base + ip16_start;
         uint32 cpl3 = ((ctx->seg[SEG_CS] & 3u) == 3u) ? 4u : 0u;
         uint32 start_pa = 0;
         const X86_TLB_ENTRY *te = &ctx->tlb_rd[(lin_pc >> 12) & (X86_TLB_ENTRIES - 1u)];
@@ -4258,8 +4288,23 @@ uint32 x86_jit_try_exec (X86_CPU_CTX *ctx)
             }
             atomic_store_explicit (&jit_page_smc[pg], 0u, memory_order_relaxed);
         }
-        uint32 flags_key = 0x10u | cpl3;
-        uint32 set_idx = ((start_pa >> 2) ^ (lin_pc * 2654435761u)) & (JIT_CACHE_SETS - 1u);
+        /* Encode 16-bit IP and per-segment non-null/non-expand-down validity in flags_key:
+         * jit_compile_pm16 bakes ip16 immediates into Jcc/JMP/CALL/exit and skips seg_addr_chk,
+         * so two selectors aliasing lin_pc at different CS.base/IP or null/expand-down segments
+         * (e.g. Win95 KRNL386 FS=013F / SETUPX.DLL null ES) must never silently bypass #GP. */
+        uint32 seg_ok = (1u << SEG_CS);
+        if ((ctx->segc[SEG_SS].access & 0x1Cu) != 0x14u)
+            seg_ok |= (1u << SEG_SS);
+        if ((ctx->seg[SEG_DS] & 0xFFFCu) != 0u && (ctx->segc[SEG_DS].access & 0x1Cu) != 0x14u)
+            seg_ok |= (1u << SEG_DS);
+        if ((ctx->seg[SEG_ES] & 0xFFFCu) != 0u && (ctx->segc[SEG_ES].access & 0x1Cu) != 0x14u)
+            seg_ok |= (1u << SEG_ES);
+        if ((ctx->seg[SEG_FS] & 0xFFFCu) != 0u && (ctx->segc[SEG_FS].access & 0x1Cu) != 0x14u)
+            seg_ok |= (1u << SEG_FS);
+        if ((ctx->seg[SEG_GS] & 0xFFFCu) != 0u && (ctx->segc[SEG_GS].access & 0x1Cu) != 0x14u)
+            seg_ok |= (1u << SEG_GS);
+        uint32 flags_key = 0x10u | cpl3 | (seg_ok << 8) | (ip16_start << 16);
+        uint32 set_idx = ((start_pa >> 2) ^ (lin_pc * 2654435761u) ^ (ip16_start << 3)) & (JIT_CACHE_SETS - 1u);
         int do_compile = 0;
         X86_JIT_SLOT *slot = jit_cache_probe (jv, set_idx, start_pa, lin_pc, flags_key, pg, 0, &do_compile);
         if (slot != NULL) {

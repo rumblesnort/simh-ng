@@ -740,12 +740,24 @@ static void s3_pix_trans_wr (uint32 val, uint32 size)
 {
     if (!vga.s3_xfer_active)
         return;
+    uint32 bus = (vga.s3_xfer_cmd >> 9) & 3u;
+    uint32 bus_bytes = (bus == 0u) ? 1u : (bus == 1u) ? 2u : 4u;
+    /* [S3-TRIO64VP] §19.7 / §20.2: A 16- or 32-bit MMIO/IO write to PIX_TRANS
+     * when CMD[10:9] selects a narrower bus width (8- or 16-bit) splits into
+     * sequential little-endian bus-sized transfers so multi-row packed writes
+     * (e.g. Win95 s3mm.drv streaming two 16-bit wide-glyph rows per DWORD) do
+     * not drop the upper bytes and truncate >8px glyphs to half height. */
+    if (size > bus_bytes) {
+        for (uint32 off = 0; off < size && vga.s3_xfer_active; off += bus_bytes) {
+            uint32 chunk = (bus_bytes == 1u) ? ((val >> (off * 8u)) & 0xFFu)
+                                             : ((val >> (off * 8u)) & 0xFFFFu);
+            s3_pix_trans_wr (chunk, bus_bytes);
+        }
+        return;
+    }
     uint32 bpp = s3_bpp_bytes ();
     uint32 pitch = s3_pitch_bytes ();
-    uint32 bus = (vga.s3_xfer_cmd >> 9) & 3u;
     uint32 xbytes = size;
-    if (bus == 0u && xbytes > 1u) xbytes = 1u;
-    else if (bus == 1u && xbytes > 2u) xbytes = 2u;
 
     /* [S3-TRIO64VP] §19.10: PIX_CNTL[7:6] = 10b selects CPU-data monochrome mix */
     t_bool mono = ((vga.s3_pix_cntl & 0x00C0u) == 0x0080u);
