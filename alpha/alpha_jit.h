@@ -33,12 +33,13 @@
 
 #include "alpha_caps.h"
 
-#define ALPHA_JIT_CODE_SIZE  (32u * 1024u * 1024u)
-#define ALPHA_JIT_CACHE_SETS 16384u
-#define ALPHA_JIT_CACHE_WAYS 2u
-#define ALPHA_JIT_CACHE_SIZE (ALPHA_JIT_CACHE_SETS * ALPHA_JIT_CACHE_WAYS)
-#define ALPHA_JIT_HOT_THRESH 64u
-#define ALPHA_JIT_MAX_INSNS  64u
+#define ALPHA_JIT_CODE_SIZE     (64u * 1024u * 1024u)
+#define ALPHA_JIT_CACHE_SETS    16384u
+#define ALPHA_JIT_CACHE_WAYS    2u
+#define ALPHA_JIT_CACHE_SIZE    (ALPHA_JIT_CACHE_SETS * ALPHA_JIT_CACHE_WAYS)
+#define ALPHA_JIT_HOT_THRESH    64u
+#define ALPHA_JIT_MAX_INSNS     64u
+#define ALPHA_JIT_CHAIN_BUDGET  256u
 
 /* PERF [ARM64 JIT: macOS Apple Silicon + Linux AArch64]: Basic-block JIT
    interface with static inline no-op stubs when ALPHA_HAS_ARM64_JIT == 0. */
@@ -50,7 +51,7 @@ typedef struct {
     uint32   arch_mask;
     uint32   lock_flag;
     uint32   utlb_gen;
-    uint32   pad;
+    int32    budget;
     void    *utlb_read;
     void    *utlb_write;
     t_uint64 ifetch_ppage_base;

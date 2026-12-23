@@ -657,7 +657,8 @@ while (reason == 0) {
         jctx.arch_mask = arch_mask;
         jctx.lock_flag = lock_flag;
         jctx.utlb_gen = alpha_utlb_dgen;
-        jctx.pad = 0u;
+        jctx.budget = (sim_interval > (int32) ALPHA_JIT_CHAIN_BUDGET)
+                      ? (int32) ALPHA_JIT_CHAIN_BUDGET : sim_interval;
         jctx.utlb_read = alpha_utlb_read;
         jctx.utlb_write = alpha_utlb_write;
         jctx.ifetch_ppage_base = alpha_ifetch_page.ppage_base;
