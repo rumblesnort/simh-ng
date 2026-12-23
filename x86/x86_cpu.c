@@ -41,6 +41,8 @@ static t_bool  x86_reset_pending = FALSE; /* i8042 0xFE / port 0x92 bit 0 warm C
 static struct {
     X86_TLB_ENTRY rd[X86_TLB_ENTRIES];
     X86_TLB_ENTRY wr[X86_TLB_ENTRIES];
+    t_uint64      nonglob_rd[X86_TLB_ENTRIES / 64u]; /* 512 B dirty bitmap for CR4.PGE */
+    t_uint64      nonglob_wr[X86_TLB_ENTRIES / 64u];
 } x86_tlbs[X86_MAX_CPUS];
 
 void x86_tlb_flush_all (void)
@@ -48,10 +50,41 @@ void x86_tlb_flush_all (void)
     memset (x86_tlbs, 0, sizeof (x86_tlbs));
 }
 
+/* [INTEL-SDM] Vol. 3 §4.10.2.4: MOV CR3 preserves PTE.G=1 entries when CR4.PGE=1 */
+void x86_tlb_flush_nonglobal (void)
+{
+    for (uint32 c = 0; c < X86_MAX_CPUS; c++) {
+        for (uint32 w = 0; w < (X86_TLB_ENTRIES / 64u); w++) {
+            t_uint64 mr = x86_tlbs[c].nonglob_rd[w];
+            if (mr) {
+                uint32 base = w << 6;
+                while (mr) {
+                    uint32 b = (uint32)__builtin_ctzll (mr);
+                    x86_tlbs[c].rd[base + b].tag = 0u;
+                    mr &= mr - 1ull;
+                }
+                x86_tlbs[c].nonglob_rd[w] = 0ull;
+            }
+            t_uint64 mw = x86_tlbs[c].nonglob_wr[w];
+            if (mw) {
+                uint32 base = w << 6;
+                while (mw) {
+                    uint32 b = (uint32)__builtin_ctzll (mw);
+                    x86_tlbs[c].wr[base + b].tag = 0u;
+                    mw &= mw - 1ull;
+                }
+                x86_tlbs[c].nonglob_wr[w] = 0ull;
+            }
+        }
+    }
+}
+
 void x86_tlb_flush_wr (void)
 {
-    for (uint32 i = 0; i < X86_MAX_CPUS; i++)
+    for (uint32 i = 0; i < X86_MAX_CPUS; i++) {
         memset (x86_tlbs[i].wr, 0, sizeof (x86_tlbs[i].wr));
+        memset (x86_tlbs[i].nonglob_wr, 0, sizeof (x86_tlbs[i].nonglob_wr));
+    }
 }
 
 static inline void x86_tlb_invlpg (uint32 lin)
@@ -183,9 +216,12 @@ static inline t_bool tlb_is_direct_ram_page (uint32 pa_base)
            (pa_base >= 0x00100000u && (pa_base + 0x1000u) <= x86_sys.mem_size);
 }
 
+static t_bool x86_tlb_last_global = FALSE;
+
 static uint8 *x86_tlb_lookup_slow (uint32 lin, t_bool is_write, uint32 *out_pa)
 {
     uint32 pa = lin;
+    x86_tlb_last_global = FALSE;
     if (!lin_to_phys (lin, is_write, &pa))
         return NULL;
     pa &= x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
@@ -196,10 +232,20 @@ static uint8 *x86_tlb_lookup_slow (uint32 lin, t_bool is_write, uint32 *out_pa)
     if (is_write && x86_jit_page_is_code (pa_base))
         return NULL;
     uint32 idx = (lin >> 12) & X86_TLB_MASK;
+    uint32 w = idx >> 6;
+    t_uint64 bit = 1ull << (idx & 63u);
+    t_bool is_global = x86_tlb_last_global;
     X86_TLB_ENTRY *e = is_write ? &x86_cur.tlb_wr[idx] : &x86_cur.tlb_rd[idx];
-    e->paddr_base = pa_base;
+    e->paddr_base = pa_base | (is_global ? 1u : 0u);
     e->host_base  = x86_sys.mem + pa_base;
     e->tag        = tlb_make_tag (lin);
+    if (is_write) {
+        if (is_global) x86_tlbs[x86_cur_cpu].nonglob_wr[w] &= ~bit;
+        else           x86_tlbs[x86_cur_cpu].nonglob_wr[w] |= bit;
+    } else {
+        if (is_global) x86_tlbs[x86_cur_cpu].nonglob_rd[w] &= ~bit;
+        else           x86_tlbs[x86_cur_cpu].nonglob_rd[w] |= bit;
+    }
     return e->host_base;
 }
 
@@ -885,6 +931,7 @@ static t_bool lin_to_phys (uint32 lin, t_bool is_write, uint32 *out_pa)
         if (new_pde != pde)
             x86_phys_wr32 (pd_base + pdi * 4u, new_pde);
         *out_pa = (pde & 0xFFC00000u) | (lin & 0x003FFFFFu);
+        x86_tlb_last_global = ((x86_cur.cr4 & CR4_PGE) != 0) && ((pde & (1u << 8)) != 0);
         return TRUE;
     }
     if (!(pde & (1u << 5)))
@@ -907,6 +954,7 @@ static t_bool lin_to_phys (uint32 lin, t_bool is_write, uint32 *out_pa)
     if (new_pte != pte)
         x86_phys_wr32 (pt_base + pti * 4u, new_pte);
     *out_pa = (pte & 0xFFFFF000u) | (lin & 0x00000FFFu);
+    x86_tlb_last_global = ((x86_cur.cr4 & CR4_PGE) != 0) && ((pte & (1u << 8)) != 0);
     return TRUE;
 }
 
@@ -2170,7 +2218,13 @@ static t_stat x86_exec_0f (void)
         switch (cr) {
         case 0: x86_cur.cr0 = x86_cur.er[reg]; x86_tlb_flush_all (); break;
         case 2: x86_cur.cr2 = x86_cur.er[reg]; break;
-        case 3: x86_cur.cr3 = x86_cur.er[reg]; x86_tlb_flush_all (); break;
+        case 3:
+            x86_cur.cr3 = x86_cur.er[reg];
+            if (x86_cur.cr4 & CR4_PGE)
+                x86_tlb_flush_nonglobal ();
+            else
+                x86_tlb_flush_all ();
+            break;
         case 4: x86_cur.cr4 = x86_cur.er[reg]; x86_tlb_flush_all (); break;
         default: break;
         }

@@ -179,6 +179,7 @@ typedef struct x86_fpu_state {
 #define CR0_PG              (1u << 31)
 #define CR4_PSE             (1u << 4)
 #define CR4_PAE             (1u << 5)
+#define CR4_PGE             (1u << 7)
 
 /* Software TLB for fast linear->host-RAM translation (interpreter & ARM64 JIT) */
 #define X86_TLB_BITS        12u
@@ -187,7 +188,7 @@ typedef struct x86_fpu_state {
 
 typedef struct x86_tlb_entry {
     uint32 tag;             /* (lin & ~0xFFF) | (cpl3 ? 2 : 0) | 1; 0 = invalid */
-    uint32 paddr_base;      /* physical 4 KB page base */
+    uint32 paddr_base;      /* physical 4 KB page base; bit 0 = PTE.G (Global) */
     uint8 *host_base;       /* x86_sys.mem + paddr_base (direct RAM pages only) */
 } X86_TLB_ENTRY;
 
@@ -272,6 +273,7 @@ extern void   x86_ap_startup (uint32 apic_id, uint8 sipi_vec);
 extern void   x86_ap_init (uint32 apic_id);
 extern void   x86_request_reset (void);
 extern void   x86_tlb_flush_all (void);
+extern void   x86_tlb_flush_nonglobal (void);
 extern void   x86_tlb_flush_wr (void);
 extern t_bool x86_jit_translate_code (X86_CPU_CTX *ctx, uint32 lin, uint32 *out_pa);
 extern t_bool x86_lin_rd_buf (uint32 lin, uint8 *dst, uint32 len);

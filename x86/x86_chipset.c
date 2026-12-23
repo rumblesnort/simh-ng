@@ -2498,8 +2498,20 @@ t_stat x86_chipset_init (void)
     return SCPE_OK;
 }
 
+static t_uint64 x86_next_poll_ns = 0;
+static t_uint64 x86_next_pit_ns = 0;
+
+static inline t_uint64 x86_monotonic_ns (void)
+{
+    struct timespec ts;
+    clock_gettime (CLOCK_MONOTONIC, &ts);
+    return (t_uint64)ts.tv_sec * 1000000000ull + (t_uint64)ts.tv_nsec;
+}
+
 void x86_chipset_reset (void)
 {
+    x86_next_poll_ns = 0;
+    x86_next_pit_ns = 0;
     pic_reset ();
     pit_reset ();
     cmos_reset ();
@@ -2528,23 +2540,51 @@ void x86_chipset_reset (void)
 
 t_stat x86_chipset_tick (uint32 steps)
 {
-    static uint32 div = 0;
-    static uint32 kdiv = 0;
+    /* Pace PIT IRQ 0 and device polling by CLOCK_MONOTONIC wall-clock deadlines
+     * so faster ARM64 JIT blocks never overdrive guest timers or SB16 audio,
+     * gated by a lightweight 2048-step counter to avoid syscall overhead. */
+    static uint32 step_gate = 0;
     if (steps == 0)
         steps = 1u;
-    kdiv += steps;
-    if (kdiv >= 4000u) {
-        kdiv %= 4000u;
+    step_gate += steps;
+    if (step_gate < 2048u)
+        return SCPE_OK;
+    step_gate = 0;
+
+    t_uint64 now_ns = x86_monotonic_ns ();
+    if (x86_next_poll_ns == 0)
+        x86_next_poll_ns = now_ns;
+    if (x86_next_pit_ns == 0)
+        x86_next_pit_ns = now_ns;
+
+    if (now_ns >= x86_next_poll_ns) {
+        x86_next_poll_ns = now_ns + 1000000ull; /* 1 ms poll cadence */
         t_stat st = x86_vga_poll ();
         if (st != SCPE_OK)
             return st;
         x86_ne2000_poll ();
         x86_sb16_poll ();
     }
-    div += steps;
-    if (div >= 50000u) {
-        div %= 50000u;
-        x86_pic_set_irq (0, TRUE);  /* PIT IRQ 0 heartbeat (~18.2 Hz target) */
+
+    /*
+     * Workaround (Windows 95 OSR 2.5 NDIS.VXD fast-CPU calibration):
+     * Pure wall-clock 18.2 Hz PIT IRQ 0 lets >2M JIT instructions run between
+     * ticks, overflowing NDIS.VXD's calibration loop ("While initializing device
+     * NDIS: Windows protection error"). Cap max instructions between IRQ 0
+     * ticks at 200,000 while keeping CLOCK_MONOTONIC pacing for timers/audio.
+     */
+    static uint32 pit_steps = 0;
+    pit_steps += 2048u;
+    uint32 reload = pit.reload[0] ? (uint32)pit.reload[0] : 65536u;
+    t_uint64 period_ns = ((t_uint64)reload * 1000000000ull) / 1193182ull;
+    if (period_ns < 1000000ull)
+        period_ns = 1000000ull; /* clamp >= 1 ms to prevent host IRQ storms */
+    if (now_ns >= x86_next_pit_ns || pit_steps >= 200000u) {
+        pit_steps = 0;
+        x86_next_pit_ns += period_ns;
+        if (x86_next_pit_ns + period_ns * 4ull < now_ns)
+            x86_next_pit_ns = now_ns + period_ns;
+        x86_pic_set_irq (0, TRUE);  /* PIT IRQ 0 heartbeat (18.2 Hz default) */
     }
     return SCPE_OK;
 }

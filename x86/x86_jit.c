@@ -102,7 +102,8 @@ t_bool x86_jit_enabled = FALSE;
 #define JIT_MAX_EMIT     2048u
 #define JIT_BITMAP_PAGES (64u * 1024u / 4u)   /* 64 MB / 4 KB = 16384 pages */
 #define JIT_BITMAP_WORDS (JIT_BITMAP_PAGES / 64u)
-#define JIT_SMC_LIMIT    4u                   /* quarantine self-modifying pages */
+#define JIT_SMC_LIMIT    8u                   /* cooldown threshold on 64-byte line SMC */
+#define JIT_SMC_COOLDOWN 128u                 /* interpreter hits before re-enabling JIT */
 
 typedef uint32 (*x86_jit_fn)(X86_CPU_CTX *ctx);
 
@@ -123,14 +124,17 @@ static uint32 jit_arena_used = 0;
 static uint32 jit_gen = 1u;
 static X86_JIT_SLOT jit_cache[JIT_CACHE_SIZE];
 static t_uint64 jit_code_bitmap[JIT_BITMAP_WORDS];
+static t_uint64 jit_page_lines[JIT_BITMAP_PAGES]; /* 64-byte code line mask per 4 KB page */
 static uint32   jit_page_gen[JIT_BITMAP_PAGES];
 static uint8    jit_page_smc[JIT_BITMAP_PAGES];
+static uint16   jit_page_cooldown[JIT_BITMAP_PAGES];
 
 static t_uint64 jit_stat_compiled_16 = 0;
 static t_uint64 jit_stat_compiled_32 = 0;
 static t_uint64 jit_stat_exec = 0;
 static t_uint64 jit_stat_insns = 0;
 static t_uint64 jit_stat_invals = 0;
+static t_uint64 jit_stat_arena_resets = 0;
 
 /* Platform W^X transitions + icache coherency */
 static void jit_write_begin (void *start, size_t len)
@@ -177,10 +181,21 @@ static t_stat jit_ensure_arena (void)
     return SCPE_OK;
 }
 
-static inline void jit_mark_page (uint32 paddr)
+static inline void jit_mark_page (uint32 paddr, uint32 len)
 {
     uint32 pg = paddr >> 12;
     if (pg < JIT_BITMAP_PAGES) {
+        uint32 off0 = paddr & 0xFFFu;
+        uint32 off1 = (len > 0u) ? (off0 + len - 1u) : off0;
+        if (off1 > 0xFFFu)
+            off1 = 0xFFFu;
+        uint32 l0 = off0 >> 6;
+        uint32 l1 = off1 >> 6;
+        t_uint64 lmask = 0;
+        for (uint32 l = l0; l <= l1; l++)
+            lmask |= 1ull << l;
+        jit_page_lines[pg] |= lmask;
+
         t_uint64 mask = 1ull << (pg & 63u);
         if ((jit_code_bitmap[pg >> 6] & mask) == 0) {
             jit_code_bitmap[pg >> 6] |= mask;
@@ -204,21 +219,36 @@ void x86_jit_invalidate_phys (uint32 paddr)
     if (pg >= JIT_BITMAP_PAGES)
         return;
     if ((jit_code_bitmap[pg >> 6] & (1ull << (pg & 63u))) != 0) {
+        uint32 off = paddr & 0xFFFu;
+        t_uint64 lbit = 1ull << (off >> 6);
+        t_uint64 lmask = lbit;
+        if ((off & 0x3Fu) >= 61u && (off >> 6) < 63u)
+            lmask |= (lbit << 1); /* cover unaligned 16/32-bit writes crossing 64B line */
+        if ((jit_page_lines[pg] & lmask) == 0)
+            return; /* Non-code 64-byte line on same 4 KB page: no false-sharing SMC */
         jit_page_gen[pg]++;
+        jit_page_lines[pg] &= ~lmask;
         if (jit_page_smc[pg] < 255u)
             jit_page_smc[pg]++;
-        jit_code_bitmap[pg >> 6] &= ~(1ull << (pg & 63u));
+        if (jit_page_smc[pg] >= JIT_SMC_LIMIT)
+            jit_page_cooldown[pg] = JIT_SMC_COOLDOWN;
+        if (jit_page_lines[pg] == 0)
+            jit_code_bitmap[pg >> 6] &= ~(1ull << (pg & 63u));
         jit_stat_invals++;
     }
 }
 
 void x86_jit_flush (void)
 {
+    if (jit_arena_used > 0)
+        jit_stat_arena_resets++;
     jit_gen++;
     jit_arena_used = 0;
     memset (jit_cache, 0, sizeof (jit_cache));
     memset (jit_code_bitmap, 0, sizeof (jit_code_bitmap));
+    memset (jit_page_lines, 0, sizeof (jit_page_lines));
     memset (jit_page_smc, 0, sizeof (jit_page_smc));
+    memset (jit_page_cooldown, 0, sizeof (jit_page_cooldown));
 }
 
 /* =========================================================================
@@ -1296,7 +1326,6 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
     uint32 uflag_valid = ((flags_key & 4u) ? 2u : 0u) | 1u;
     t_bool term_wrote_eip = FALSE;
 
-    jit_mark_page (pa_page);
     em_enter (&em_s, uflag_valid);
     uint32 loop_top_idx = em_s.n;
 
@@ -2336,6 +2365,7 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
     size_t byte_len = (size_t)em_s.n * 4u;
     if (jit_arena_used + byte_len + 16u > JIT_ARENA_SIZE)
         x86_jit_flush ();
+    jit_mark_page (start_pa, off - (start_eip & 0xFFFu));
     uint8 *dst = jit_arena + jit_arena_used;
     jit_write_begin (dst, byte_len);
     memcpy (dst, code_buf, byte_len);
@@ -2394,7 +2424,6 @@ static uint32 jit_compile_rm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
 
     if (pg1 >= JIT_BITMAP_PAGES)
         return 0;
-    jit_mark_page (start_pa);
 
     em_enter (&em_s, 1u);
     uint32 loop_top_idx = em_s.n;
@@ -2542,6 +2571,7 @@ static uint32 jit_compile_rm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
     size_t byte_len = (size_t)em_s.n * 4u;
     if (jit_arena_used + byte_len + 16u > JIT_ARENA_SIZE)
         x86_jit_flush ();
+    jit_mark_page (start_pa, (eip - start_eip) & 0xFFFFu);
     uint8 *dst = jit_arena + jit_arena_used;
     jit_write_begin (dst, byte_len);
     memcpy (dst, code_buf, byte_len);
@@ -2589,15 +2619,20 @@ uint32 x86_jit_try_exec (X86_CPU_CTX *ctx)
         const X86_TLB_ENTRY *te = &ctx->tlb_rd[(start_eip >> 12) & (X86_TLB_ENTRIES - 1u)];
         uint32 want_tag = (start_eip & 0xFFFFF000u) | (cpl3 ? 2u : 0u) | 1u;
         if (te->tag == want_tag) {
-            start_pa = te->paddr_base | (start_eip & 0xFFFu);
+            start_pa = (te->paddr_base & 0xFFFFF000u) | (start_eip & 0xFFFu);
         } else if (!x86_jit_translate_code (ctx, start_eip, &start_pa)) {
             return 0;
         }
         uint32 pg = start_pa >> 12;
         if (pg >= JIT_BITMAP_PAGES || (start_pa >= 0x000A0000u && start_pa < 0x00100000u))
             return 0;
-        if (jit_page_smc[pg] >= JIT_SMC_LIMIT)
-            return 0;
+        if (jit_page_smc[pg] >= JIT_SMC_LIMIT) {
+            if (jit_page_cooldown[pg] > 0) {
+                jit_page_cooldown[pg]--;
+                return 0;
+            }
+            jit_page_smc[pg] = 0;
+        }
         uint32 flags_key = 8u | cpl3;
         uint32 idx = ((start_pa >> 2) ^ (start_eip * 2654435761u)) & (JIT_CACHE_SIZE - 1u);
         X86_JIT_SLOT *slot = &jit_cache[idx];
@@ -2639,8 +2674,15 @@ uint32 x86_jit_try_exec (X86_CPU_CTX *ctx)
     uint32 cs_base   = ctx->segc[SEG_CS].base;
     uint32 start_eip = ctx->eip & 0xFFFFu;
     uint32 pg0 = ((cs_base + start_eip) & (x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF)) >> 12;
-    if (pg0 >= JIT_BITMAP_PAGES || jit_page_smc[pg0] >= JIT_SMC_LIMIT)
+    if (pg0 >= JIT_BITMAP_PAGES)
         return 0;
+    if (jit_page_smc[pg0] >= JIT_SMC_LIMIT) {
+        if (jit_page_cooldown[pg0] > 0) {
+            jit_page_cooldown[pg0]--;
+            return 0;
+        }
+        jit_page_smc[pg0] = 0;
+    }
     uint32 flags_key = (ctx->cr0 & CR0_PE) | (x86_sys.a20_enabled ? 2u : 0u);
     uint32 idx = ((cs_base >> 4) ^ (start_eip * 2654435761u)) & (JIT_CACHE_SIZE - 1u);
     X86_JIT_SLOT *slot = &jit_cache[idx];
@@ -2689,6 +2731,7 @@ t_stat x86_jit_show (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
     fprintf (st, "  insns executed:  %llu / %llu total (%.1f%% JIT)\n",
              (unsigned long long)jit_stat_insns, (unsigned long long)tot, pct);
     fprintf (st, "  SMC invals:      %llu\n", (unsigned long long)jit_stat_invals);
+    fprintf (st, "  arena resets:    %llu\n", (unsigned long long)jit_stat_arena_resets);
     fprintf (st, "  arena used:      %u / %u bytes\n", jit_arena_used, JIT_ARENA_SIZE);
     return SCPE_OK;
 }
