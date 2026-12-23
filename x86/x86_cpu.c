@@ -3658,6 +3658,15 @@ t_stat sim_instr (void)
                 break;
             }
 
+            if (c == 0 && x86_cur.insn_count > 10u && !(x86_cur.cr0 & CR0_PE) &&
+                seg_addr (SEG_CS, x86_cur.eip) == 0xFFFF0u) {
+                /* [IBM-AT] Guest warm reboot via real-mode JMP FAR F000:FFF0 / FFFF:0000
+                 * (used by Windows 95 Start -> Restart and DOS Ctrl+Alt+Del). Trigger full
+                 * platform reset + RAM scrub so HIMEM.SYS does not detect stale VDISK state. */
+                x86_request_reset ();
+                break;
+            }
+
             if (!sim_brk_summ && x86_jit_enabled) {
                 uint32 jn = x86_jit_try_exec (&x86_cur);
                 if (jn > 0) {
