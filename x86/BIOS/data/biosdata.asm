@@ -9,7 +9,7 @@ bios_equip:
 
 	db 0			; 0x12 - OEM codes
 lowram_size:
-	dw 640			; 0x13 - lower RAM size (KB)
+	dw 638			; 0x13 - lower RAM size (KB); reserve 0x9F800..0x9FFFF for FDC bounce + EBDA/MP1.4 table
 	dw 0			; 0x15 - not used
 
 ; Keyboard
