@@ -360,7 +360,8 @@ typedef struct {
     /* Fast-path RAM, uTLB & ifetch cache */
     uint8   *ram_host_base;
     t_uint64 ram_size_bytes;
-    uint32   utlb_gen;
+    uint32   utlb_igen;
+    uint32   utlb_dgen;
     SPARC_IFETCH_PAGE ifetch_page;
     SPARC_UTLB_ENTRY  utlb_ifetch[SPARC_UTLB_SIZE];
     SPARC_UTLB_ENTRY  utlb_read[SPARC_UTLB_SIZE];
@@ -460,6 +461,9 @@ t_bool sparc_dmmu_translate(SPARC_CPU *cpu, t_uint64 va, uint32 asi, t_bool writ
 t_bool sparc_asi_load(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_uint64 *val);
 t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_uint64 val);
 void sparc_utlb_invalidate(SPARC_CPU *cpu);
+void sparc_utlb_invalidate_i(SPARC_CPU *cpu);
+void sparc_utlb_invalidate_d(SPARC_CPU *cpu);
+void sparc_utlb_evict_write_phys(SPARC_CPU *cpu, t_uint64 ppage);
 void sparc_ifetch_invalidate(SPARC_CPU *cpu);
 t_bool sparc_ifetch_fast(SPARC_CPU *cpu, t_uint64 va, uint32 *insn_out);
 uint16 sparc_immu_ctx_key(const SPARC_CPU *cpu);

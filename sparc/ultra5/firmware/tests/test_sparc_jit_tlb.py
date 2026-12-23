@@ -307,6 +307,88 @@ f_eq_ok:
     assert parse_reg(out, "G3") == 0x80, f"G3={parse_reg(out, 'G3'):#x}"
     print("[PASS] fpu_conv_fbfcc_vis")
 
+    # 6. Alias-safe write-TLB SMC exclusion (VA1=RX, VA2=RW -> same PA)
+    alias_src = """
+    .org 0x1FFF0000020
+    wrpr    %g0, 0x14, %pstate
+    ! Copy 4-insn function to PA 0x00100000
+    set     0x00100000, %g5
+    sethi   %hi(0x1FFF0000), %g6
+    sllx    %g6, 12, %g6
+    set     alias_fn, %g7
+    or      %g7, %g6, %g7
+    mov     0, %g4
+al_copy:
+    lduw    [%g7 + %g4], %o0
+    stw     %o0, [%g5 + %g4]
+    add     %g4, 4, %g4
+    cmp     %g4, 16
+    bl      al_copy
+    nop
+    ! Map ITLB VA1 = 0x40000000 -> PA 0x00100000 (G=1, V=1)
+    set     0x40000000, %g5
+    mov     0x30, %g6
+    stxa    %g5, [%g6] 0x50
+    mov     1, %g7
+    sllx    %g7, 63, %g7
+    set     0x00100001, %o0
+    or      %g7, %o0, %o0
+    stxa    %o0, [%g0] 0x54
+    ! Map ITLB for ROM test page (0x1FFF0000000 -> 0x1FFF0000000, P=1, G=1, V=1)
+    sethi   %hi(0x1FFF0000), %o3
+    sllx    %o3, 12, %o3
+    stxa    %o3, [%g6] 0x50
+    or      %o3, 0x05, %o0
+    or      %g7, %o0, %o0
+    stxa    %o0, [%g0] 0x54
+    ! Map DTLB VA2 = 0x40002000 -> PA 0x00100000 (W=1, G=1, V=1)
+    set     0x40002000, %g6
+    mov     0x30, %o1
+    stxa    %g6, [%o1] 0x58
+    set     0x00100003, %o0
+    or      %g7, %o0, %o0
+    stxa    %o0, [%g0] 0x5C
+    ! Enable IM|DM (0x0C) and warm up utlb_write on VA2 BEFORE compiling VA1
+    mov     0x0C, %o2
+    stxa    %o2, [%g0] 0x45
+    ! Execute a dummy store to VA2[128] (same 8 KB page) to populate utlb_write[VA2]
+    stx     %g0, [%g6 + 128]
+    ! Run VA1 40 times so it compiles into the ARM64 JIT and sets bitmap bit (evicting utlb_write[VA2]!)
+    mov     40, %g2
+    mov     0, %g1
+al_lp:
+    jmpl    [%g5], %o7
+    nop
+    subcc   %g2, 1, %g2
+    bne     al_lp
+    nop
+    ! Store via virtual alias VA2 (must NOT hit stale utlb_write; must invalidate VA1 JIT slot!)
+    set     0x82006007, %o0         ! add %g1, 7, %g1
+    stw     %o0, [%g6]
+    ! Insert an unrelated DTLB entry (must not panic or corrupt VA1)
+    stxa    %g0, [%g0] 0x45
+    set     0x50000000, %o3
+    mov     0x30, %o1
+    stxa    %o3, [%o1] 0x58
+    set     0x00102003, %o0
+    or      %g7, %o0, %o0
+    stxa    %o0, [%g0] 0x5C
+    stxa    %o2, [%g0] 0x45
+    ! Run VA1 again: must see patched +7 (40 + 7 = 47)
+    jmpl    [%g5], %o7
+    nop
+    hcall   2
+
+alias_fn:
+    add     %g1, 1, %g1
+    retl
+    nop
+    nop
+"""
+    out = run_asm(args.simh, alias_src)
+    assert parse_reg(out, "G1") == 47, f"G1={parse_reg(out, 'G1')}"
+    print("[PASS] jit_alias_smc_exclusion")
+
     print("All SPARC JIT/TLB/CPU tests PASSED.")
 
 

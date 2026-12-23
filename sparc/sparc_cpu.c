@@ -96,11 +96,12 @@ static t_stat cpu_show_jit(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
     (void)desc;
 #if SPARC_HAS_ARM64_JIT
     {
-        t_uint64 compiled, execs, insns, invals;
-        sparc_jit_stats(&compiled, &execs, &insns, &invals);
-        fprintf(st, "jit=on (compiled=%llu, exec=%llu, insns=%llu, invals=%llu)",
+        t_uint64 compiled, execs, insns, invals, arena_resets;
+        sparc_jit_stats(&compiled, &execs, &insns, &invals, &arena_resets);
+        fprintf(st, "jit=on (compiled=%llu, exec=%llu, insns=%llu, invals=%llu, arena_resets=%llu)",
                 (unsigned long long)compiled, (unsigned long long)execs,
-                (unsigned long long)insns, (unsigned long long)invals);
+                (unsigned long long)insns, (unsigned long long)invals,
+                (unsigned long long)arena_resets);
     }
 #else
     fprintf(st, "jit=off");
@@ -230,7 +231,8 @@ static t_stat cpu_reset(DEVICE *dptr)
     memset(&sparc_cpu, 0, sizeof(sparc_cpu));
     sparc_cpu.ram_host_base = sparc_mem;
     sparc_cpu.ram_size_bytes = sparc_mem_size;
-    sparc_cpu.utlb_gen = 1u;
+    sparc_cpu.utlb_igen = 1u;
+    sparc_cpu.utlb_dgen = 1u;
     sparc_cpu.pc = 0x1FFF0000020ULL;
     sparc_cpu.npc = 0x1FFF0000024ULL;
     sparc_cpu.pstate = PSTATE_PRIV | PSTATE_RED | PSTATE_PEF;
@@ -946,8 +948,8 @@ static void exec_format3_alu(SPARC_CPU *cpu, uint32 insn)
         }
         break;
     }
-    case 0x3B: /* FLUSH */
-        sparc_jit_invalidate_all();
+    case 0x3B: /* FLUSH: RAM stores are already SMC-coherent via write-TLB exclusion */
+        sparc_ifetch_invalidate(cpu);
         break;
     case 0x3C: { /* SAVE */
         t_uint64 sum = a + b;

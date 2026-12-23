@@ -96,7 +96,7 @@ typedef struct {
     uint32       gen;
     uint16       ctx_key;
     uint8        win_key;
-    uint8        pad;
+    uint8        code_bytes; /* compiled guest range length (max 128 bytes) */
     uint16       hits;
     uint16       pad2;
     sparc_jit_fn fn;
@@ -112,6 +112,7 @@ static t_uint64 jit_stat_compiled = 0;
 static t_uint64 jit_stat_exec = 0;
 static t_uint64 jit_stat_insns = 0;
 static t_uint64 jit_stat_invals = 0;
+static t_uint64 jit_stat_arena_resets = 0;
 
 static void jit_write_begin(void *start, size_t len)
 {
@@ -181,10 +182,19 @@ void sparc_jit_invalidate_gen(void)
         sparc_jit_invalidate_all();
 }
 
+t_bool sparc_jit_is_code_page(t_uint64 ppage)
+{
+    t_uint64 p = ppage >> SPARC_PAGE_SHIFT;
+    if (p >= JIT_BITMAP_PAGES)
+        return FALSE;
+    return (jit_code_bitmap[p >> 6] & (1ULL << (p & 63u))) != 0ULL;
+}
+
 void sparc_jit_invalidate_phys(t_uint64 pa, t_uint64 len)
 {
     t_uint64 end, p0, p1, p;
     t_bool hit = FALSE;
+    t_bool any_evicted = FALSE;
     uint32 i;
     if (len == 0)
         return;
@@ -203,27 +213,48 @@ void sparc_jit_invalidate_phys(t_uint64 pa, t_uint64 len)
     }
     if (!hit)
         return;
-    jit_stat_invals++;
+    /* Exact sub-page range invalidation reduces 8 KB false-sharing churn. */
     for (i = 0; i < SPARC_JIT_CACHE_SIZE; i++) {
         if (jit_cache[i].fn != NULL) {
             t_uint64 cp = jit_cache[i].ppage >> SPARC_PAGE_SHIFT;
             if (cp >= p0 && cp <= p1) {
-                jit_cache[i].fn = NULL;
-                jit_cache[i].hits = 0;
+                t_uint64 c_start = jit_cache[i].ppage + (jit_cache[i].start_pc & SPARC_PAGE_MASK);
+                t_uint64 c_end = c_start + (t_uint64)jit_cache[i].code_bytes - 1ULL;
+                if (c_start <= end && c_end >= pa) {
+                    jit_cache[i].fn = NULL;
+                    jit_cache[i].hits = 0;
+                    jit_cache[i].code_bytes = 0;
+                    any_evicted = TRUE;
+                }
             }
         }
     }
-    for (p = p0; p <= p1; p++)
-        jit_code_bitmap[p >> 6] &= ~(1ULL << (p & 63u));
+    if (!any_evicted)
+        return;
+    jit_stat_invals++;
+    /* Only clear jit_code_bitmap[p] once no live compiled slot remains on page p. */
+    for (p = p0; p <= p1; p++) {
+        t_bool still_has_code = FALSE;
+        for (i = 0; i < SPARC_JIT_CACHE_SIZE; i++) {
+            if (jit_cache[i].fn != NULL && (jit_cache[i].ppage >> SPARC_PAGE_SHIFT) == p) {
+                still_has_code = TRUE;
+                break;
+            }
+        }
+        if (!still_has_code)
+            jit_code_bitmap[p >> 6] &= ~(1ULL << (p & 63u));
+    }
 }
 
 void sparc_jit_stats(t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
-                     t_uint64 *insns_exec, t_uint64 *invals)
+                     t_uint64 *insns_exec, t_uint64 *invals,
+                     t_uint64 *arena_resets)
 {
     if (blocks_compiled) *blocks_compiled = jit_stat_compiled;
     if (blocks_exec)     *blocks_exec     = jit_stat_exec;
     if (insns_exec)      *insns_exec      = jit_stat_insns;
     if (invals)          *invals          = jit_stat_invals;
+    if (arena_resets)    *arena_resets    = jit_stat_arena_resets;
 }
 
 /* --- ARM64 Code Emitter --- */
@@ -720,7 +751,6 @@ static void emit_mem_op(JIT_CTX *j, uint16 ctx_key, uint32 insn, t_uint64 pc,
     uint32 rd = SPARC_RD(insn);
     uint32 x_va = A64_X10;
     uint32 x_hp = A64_X11;
-    uint32 x_pa = A64_X12;
     uint32 xa = guest_read(j, rs1, A64_X9);
 
     if (SPARC_I(insn)) {
@@ -742,8 +772,8 @@ static void emit_mem_op(JIT_CTX *j, uint16 ctx_key, uint32 insn, t_uint64 pc,
         emit_bail_bcond(j, A64_COND_NE, pc, executed);
     }
 
-    /* Inline uTLB lookup (load utlb_gen into x13 before x14 is used for uTLB entry ptr) */
-    emit_ldr32_off(j, A64_X13, A64_X19, (uint32)offsetof(SPARC_CPU, utlb_gen));
+    /* Inline uTLB lookup (load utlb_dgen into x13 before x14 is used for uTLB entry ptr) */
+    emit_ldr32_off(j, A64_X13, A64_X19, (uint32)offsetof(SPARC_CPU, utlb_dgen));
     emit32(j, 0xD34D5149u); /* ubfx x9, x10, #13, #8 -> uidx */
     emit_add_imm(j, A64_X14, A64_X19,
                  is_store ? (uint32)offsetof(SPARC_CPU, utlb_write[0])
@@ -775,24 +805,11 @@ static void emit_mem_op(JIT_CTX *j, uint16 ctx_key, uint32 insn, t_uint64 pc,
     emit32(j, 0xEB1F0000u | (x_hp << 5) | A64_XZR);
     emit_bail_bcond(j, A64_COND_EQ, pc, executed);
 
-    if (is_store) {
-        /* Check SMC bitmap on phys_page */
-        emit_ldr64_off(j, x_pa, A64_X14, (uint32)offsetof(SPARC_UTLB_ENTRY, phys_page));
-        emit32(j, 0xD34DFD89u); /* lsr x9, x12, #13 (page idx) */
-        emit_mov_imm64(j, A64_X15, (t_uint64)JIT_BITMAP_PAGES);
-        emit32(j, 0xEB0F013Fu); /* cmp x9, x15 */
-        {
-            uint32 patch_skip = j->len;
-            emit32(j, 0x54000000u | A64_COND_CS);
-            emit_mov_imm64(j, A64_X15, (t_uint64)(uintptr_t)jit_code_bitmap);
-            emit32(j, 0xD346FD2Cu); /* lsr x12, x9, #6 (word idx) */
-            emit32(j, 0xF86C79ECu); /* ldr x12, [x15, x12, lsl #3] */
-            emit32(j, 0x9AC9258Cu); /* lsr x12, x12, x9 (uses low 6 bits of x9) */
-            emit32(j, 0xF240019Fu); /* tst x12, #1 */
-            emit_bail_bcond(j, A64_COND_NE, pc, executed);
-            j->buf[patch_skip] |= ((j->len - patch_skip) & 0x7FFFFu) << 5;
-        }
-    }
+    /*
+     * Write-TLB SMC exclusion: pages with compiled JIT code are never cached
+     * in utlb_write (and all aliasing entries are evicted on 0 -> 1 bitmap
+     * transition), so a utlb_write hit needs zero inline SMC bitmap checks.
+     */
 
     /* x9 = host_page + (va & 0x1FFF) */
     emit32(j, 0x92403149u); /* and x9, x10, #0x1FFF */
@@ -968,7 +985,8 @@ static void emit_branch_or_call(JIT_CTX *j, uint32 insn, uint32 delay_insn, t_bo
 /* --- Block Compiler --- */
 
 static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vpage,
-                                  t_uint64 ppage, uint16 ctx_key, const uint8 *hp)
+                                  t_uint64 ppage, uint16 ctx_key, const uint8 *hp,
+                                  uint8 *code_bytes_out)
 {
     uint32 insns[SPARC_JIT_MAX_INSNS];
     t_bool is_br[SPARC_JIT_MAX_INSNS];
@@ -985,8 +1003,10 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
 
     if (jit_arena == NULL)
         return NULL;
-    if (jit_arena_used + 8192u > SPARC_JIT_CODE_SIZE)
+    if (jit_arena_used + 8192u > SPARC_JIT_CODE_SIZE) {
+        jit_stat_arena_resets++;
         sparc_jit_invalidate_all();
+    }
 
     memset(counts, 0, sizeof(counts));
     memset(is_br, 0, sizeof(is_br));
@@ -1120,9 +1140,16 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
 
     {
         t_uint64 p = ppage >> SPARC_PAGE_SHIFT;
-        if (p < JIT_BITMAP_PAGES)
-            jit_code_bitmap[p >> 6] |= (1ULL << (p & 63u));
+        if (p < JIT_BITMAP_PAGES) {
+            t_uint64 bit = 1ULL << (p & 63u);
+            t_uint64 prev = jit_code_bitmap[p >> 6];
+            jit_code_bitmap[p >> 6] = prev | bit;
+            if ((prev & bit) == 0ULL)
+                sparc_utlb_evict_write_phys(cpu, ppage);
+        }
     }
+    if (code_bytes_out != NULL)
+        *code_bytes_out = (uint8)(n * 4u);
     return (sparc_jit_fn)(uintptr_t)code_dst;
 }
 
@@ -1137,7 +1164,31 @@ uint32 sparc_jit_exec(SPARC_CPU *cpu)
         return 0u;
     t_uint64 pc = cpu->pc;
     t_uint64 vpage = pc & ~SPARC_PAGE_MASK;
+    /*
+     * ctx_key preserves priv (bit 13) and bypass (LSU_IM/LSU_DM/PSTATE.RED, bit 14).
+     * sparc_cpu.c gates JIT entry on PSTATE.CLE == 0, matching D-side bit 15.
+     */
     uint16 ctx_key = sparc_immu_ctx_key(cpu);
+    t_uint64 ppage;
+    const uint8 *hp;
+    if (cpu->ifetch_page.valid &&
+        cpu->ifetch_page.gen == cpu->utlb_igen &&
+        cpu->ifetch_page.ctx_key == ctx_key &&
+        cpu->ifetch_page.vpage_base == vpage) {
+        ppage = cpu->ifetch_page.ppage_base;
+        hp = cpu->ifetch_page.host_page;
+    } else {
+        uint32 insn_dummy = 0;
+        if (!sparc_ifetch_fast(cpu, pc, &insn_dummy))
+            return 0u;
+        if (!cpu->ifetch_page.valid || cpu->ifetch_page.vpage_base != vpage)
+            return 0u;
+        ppage = cpu->ifetch_page.ppage_base;
+        hp = cpu->ifetch_page.host_page;
+    }
+    if (ppage >= cpu->ram_size_bytes || hp == NULL)
+        return 0u;
+
     uint8 gbank = (uint8)((cpu->pstate & PSTATE_IG) ? 3u :
                           (cpu->pstate & PSTATE_MG) ? 2u :
                           (cpu->pstate & PSTATE_AG) ? 1u : 0u);
@@ -1145,8 +1196,9 @@ uint32 sparc_jit_exec(SPARC_CPU *cpu)
     uint32 sidx = (uint32)(((pc >> 2) ^ (pc >> 13)) & (SPARC_JIT_CACHE_SIZE - 1u));
     SPARC_JIT_SLOT *s = &jit_cache[sidx];
 
+    /* Physical-page-keyed lookup: stays hot across TLB refills & context switches. */
     if (s->fn != NULL && s->gen == jit_gen && s->start_pc == pc &&
-        s->ctx_key == ctx_key && s->win_key == win_key) {
+        s->ppage == ppage && s->ctx_key == ctx_key && s->win_key == win_key) {
         uint32 n = s->fn(cpu);
         if (n > 0u) {
             jit_stat_exec++;
@@ -1155,13 +1207,16 @@ uint32 sparc_jit_exec(SPARC_CPU *cpu)
         return n;
     }
 
-    if (s->gen != jit_gen || s->start_pc != pc || s->ctx_key != ctx_key || s->win_key != win_key) {
+    if (s->gen != jit_gen || s->start_pc != pc || s->ppage != ppage ||
+        s->ctx_key != ctx_key || s->win_key != win_key) {
         s->start_pc = pc;
         s->vpage = vpage;
+        s->ppage = ppage;
         s->gen = jit_gen;
         s->ctx_key = ctx_key;
         s->win_key = win_key;
         s->hits = 1u;
+        s->code_bytes = 0u;
         s->fn = NULL;
         return 0u;
     }
@@ -1172,20 +1227,10 @@ uint32 sparc_jit_exec(SPARC_CPU *cpu)
     }
 
     {
-        uint32 insn_dummy = 0;
-        const uint8 *hp;
-        t_uint64 ppage;
-        if (!sparc_ifetch_fast(cpu, pc, &insn_dummy))
-            return 0u;
-        if (!cpu->ifetch_page.valid || cpu->ifetch_page.vpage_base != vpage)
-            return 0u;
-        ppage = cpu->ifetch_page.ppage_base;
-        if (ppage >= cpu->ram_size_bytes)
-            return 0u;
-        hp = cpu->ifetch_page.host_page;
-        s->ppage = ppage;
-        s->fn = compile_block(cpu, pc, vpage, ppage, ctx_key, hp);
+        uint8 code_bytes = 0u;
+        s->fn = compile_block(cpu, pc, vpage, ppage, ctx_key, hp, &code_bytes);
         if (s->fn != NULL) {
+            s->code_bytes = code_bytes;
             uint32 n = s->fn(cpu);
             if (n > 0u) {
                 jit_stat_exec++;
