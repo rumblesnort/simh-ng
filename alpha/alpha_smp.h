@@ -88,6 +88,8 @@ typedef struct ALPHA_VCPU {
     pthread_cond_t   idle_cv;
     _Atomic uint32   idle_sleeping;
     _Atomic uint32   idle_wake_seq;
+    _Atomic uint32   idle_park_us;
+    uint32           uart_empty_polls;
 
     /* Host thread handle (Phase 3B) */
     pthread_t        thread;
@@ -149,6 +151,9 @@ extern uint32 alpha_aio_enab;
 void alpha_smp_start_secondaries (void);
 void alpha_smp_stop_secondaries (void);
 void alpha_smp_idle_wait (ALPHA_VCPU *vcpu, uint32 max_us);
+void alpha_smp_note_uart_poll (uint32 is_empty);
+void alpha_smp_note_uart_activity (void);
+void alpha_smp_check_idle_park (void);
 void alpha_smp_wake_cpu (uint32 cpu_id);
 void alpha_smp_wake_all_idle (void);
 

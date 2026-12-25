@@ -194,7 +194,11 @@ if (is_data) {
 else {
     uint8 r = c->reg_ptr;
     c->reg_ptr = 0;
-    if (r == 0u) return 0x6Cu | ((c->rbr_cnt > 0u) ? 0x01u : 0x00u);
+    if (r == 0u) {
+        uint32 rr0 = 0x6Cu | ((c->rbr_cnt > 0u) ? 0x01u : 0x00u);
+        if ((ch & 3u) == 1u) alpha_smp_note_uart_poll (c->rbr_cnt == 0u);
+        return rr0;
+        }
     if (r == 1u) return 0x01u;
     if (r == 3u) {                                      /* Z85C30 RR3 exists on Channel A (0/2) */
         uint32 base = ch & ~1u;
@@ -212,7 +216,10 @@ static void scc_wr (uint32 ch, uint32 is_data, uint8 v)
 {
 SCC_CH *c = &scc_ch[ch & 3u];
 if (is_data) {
-    if (ch == 1u || ch == 3u) sim_putchar (v);
+    if (ch == 1u || ch == 3u) {
+        alpha_smp_note_uart_activity ();
+        sim_putchar (v);
+        }
     if (c->wr[1] & 0x02u) {                             /* TX interrupt enable (TIE) */
         c->tx_ip = TRUE;
         scc_eval_irq (ch & 3u);
@@ -1721,10 +1728,19 @@ switch (func) {
     case 0x01u:                                         /* CCB_GETC */
         if (scc_ch[1].rbr_cnt > 0u) {
             ret = scc_rd (1u, 1u);
+            alpha_smp_note_uart_activity ();
             }
         else {
             int32 c = sim_poll_kbd ();
-            ret = (c >= SCPE_KFLAG) ? (t_uint64) (c & 0x7Fu) : 0x8000000000000000ULL;
+            if (c >= SCPE_KFLAG) {
+                ret = (t_uint64) (c & 0x7Fu);
+                alpha_smp_note_uart_activity ();
+                }
+            else {
+                ret = 0x8000000000000000ULL;
+                alpha_smp_note_uart_poll (1u);
+                alpha_smp_check_idle_park ();
+                }
             }
         break;
     case 0x02u: {                                       /* CCB_PUTS */

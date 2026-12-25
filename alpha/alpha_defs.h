@@ -621,6 +621,7 @@ if (alpha_ncpus > 1u) {
 else {
     ok = ReadIO (pa, &val, L_BYTE);
     }
+if (sim_idle_enab) alpha_smp_check_idle_park ();
 return ok ? val : 0;
 }
 
@@ -647,6 +648,7 @@ if (alpha_ncpus > 1u) {
 else {
     ok = ReadIO (pa, &val, L_WORD);
     }
+if (sim_idle_enab) alpha_smp_check_idle_park ();
 return ok ? val : 0;
 }
 
@@ -673,6 +675,7 @@ if (alpha_ncpus > 1u) {
 else {
     ok = ReadIO (pa, &val, L_LONG);
     }
+if (sim_idle_enab) alpha_smp_check_idle_park ();
 return ok ? val : 0;
 }
 
@@ -690,6 +693,7 @@ if (alpha_ncpus > 1u) {
 else {
     ok = ReadIO (pa, &val, L_QUAD);
     }
+if (sim_idle_enab) alpha_smp_check_idle_park ();
 return ok ? val : 0;
 }
 

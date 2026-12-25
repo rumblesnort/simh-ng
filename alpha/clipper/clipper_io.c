@@ -874,7 +874,15 @@ if ((pc_val & PA_MASK) != 0x0000000000F00000ULL) return FALSE;
 
 if (ccb_op == 0x01u) {                                  /* CCB_GETC */
     int32 ch = sim_poll_kbd ();
-    R[0] = (ch >= SCPE_KFLAG) ? (t_uint64) (ch & 0xFF) : 0x8000000000000000ULL;
+    if (ch >= SCPE_KFLAG) {
+        R[0] = (t_uint64) (ch & 0xFF);
+        alpha_smp_note_uart_activity ();
+        }
+    else {
+        R[0] = 0x8000000000000000ULL;
+        alpha_smp_note_uart_poll (1u);
+        alpha_smp_check_idle_park ();
+        }
     }
 else if (ccb_op == 0x02u) {                             /* CCB_PUTS */
     t_uint64 va = R[18];
@@ -995,10 +1003,19 @@ ccb_op = (uint32) (R[16] & M32);
 if (ccb_op == 0x01u) {                                  /* CCB_GETC */
     if (uart[0].lsr & 1u) {
         R[0] = (t_uint64) uart_rd (0u, 0u);
+        alpha_smp_note_uart_activity ();
         }
     else {
         int32 ch = sim_poll_kbd ();
-        R[0] = (ch >= SCPE_KFLAG) ? (t_uint64) (ch & 0xFF) : 0x8000000000000000ULL;
+        if (ch >= SCPE_KFLAG) {
+            R[0] = (t_uint64) (ch & 0xFF);
+            alpha_smp_note_uart_activity ();
+            }
+        else {
+            R[0] = 0x8000000000000000ULL;
+            alpha_smp_note_uart_poll (1u);
+            alpha_smp_check_idle_park ();
+            }
         }
     }
 else if (ccb_op == 0x02u) {                             /* CCB_PUTS */

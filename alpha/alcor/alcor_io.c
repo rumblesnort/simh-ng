@@ -833,11 +833,19 @@ if (ccb_op == 0x01u) {                                  /* CCB_GETC */
      */
     if (uart[0].lsr & 0x01u) {
         R[0] = (t_uint64) uart_rd (&uart[0], 0u);
+        alpha_smp_note_uart_activity ();
         }
     else {
         int32 c = sim_poll_kbd ();
-        if (c >= SCPE_KFLAG) R[0] = (t_uint64) (c & 0xFFu);
-        else                 R[0] = 0x8000000000000000ULL;
+        if (c >= SCPE_KFLAG) {
+            R[0] = (t_uint64) (c & 0xFFu);
+            alpha_smp_note_uart_activity ();
+            }
+        else {
+            R[0] = 0x8000000000000000ULL;
+            alpha_smp_note_uart_poll (1u);
+            alpha_smp_check_idle_park ();
+            }
         }
     }
 else if (ccb_op == 0x02u) {                             /* CCB_PUTS */

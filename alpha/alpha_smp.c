@@ -48,6 +48,8 @@ if (!alpha_smp_initialized) {
         atomic_init (&alpha_vcpus[i].inval_overflow, 0u);
         atomic_init (&alpha_vcpus[i].idle_sleeping, 0u);
         atomic_init (&alpha_vcpus[i].idle_wake_seq, 0u);
+        atomic_init (&alpha_vcpus[i].idle_park_us, 0u);
+        alpha_vcpus[i].uart_empty_polls = 0u;
         }
     alpha_smp_initialized = 1u;
     }
@@ -85,6 +87,8 @@ for (i = 0; i < ALPHA_MAX_CPUS; i++) {
     atomic_store_explicit (&v->inval_overflow, 0u, memory_order_release);
     v->inval_head = 0u;
     v->inval_tail = 0u;
+    atomic_store_explicit (&v->idle_park_us, 0u, memory_order_release);
+    v->uart_empty_polls = 0u;
     }
 }
 
@@ -335,6 +339,45 @@ if (!atomic_load_explicit (&vcpu->cpu_astop, memory_order_acquire) &&
     atomic_store_explicit (&vcpu->idle_sleeping, 0u, memory_order_release);
     }
 pthread_mutex_unlock (&vcpu->idle_mtx);
+}
+
+void alpha_smp_note_uart_poll (uint32 is_empty)
+{
+ALPHA_VCPU *v;
+if (!sim_idle_enab)
+    return;
+v = alpha_smp_cur_vcpu ();
+if (!is_empty) {
+    v->uart_empty_polls = 0u;
+    atomic_store_explicit (&v->idle_park_us, 0u, memory_order_release);
+    return;
+    }
+if (v->uart_empty_polls < 8192u)
+    v->uart_empty_polls++;
+if (v->uart_empty_polls >= 4096u)
+    atomic_store_explicit (&v->idle_park_us, 1000u, memory_order_release);
+}
+
+void alpha_smp_note_uart_activity (void)
+{
+ALPHA_VCPU *v = alpha_smp_cur_vcpu ();
+v->uart_empty_polls = 0u;
+atomic_store_explicit (&v->idle_park_us, 0u, memory_order_release);
+alpha_smp_wake_cpu (0u);
+}
+
+void alpha_smp_check_idle_park (void)
+{
+ALPHA_VCPU *v;
+uint32 us;
+if (!sim_idle_enab)
+    return;
+v = alpha_smp_cur_vcpu ();
+us = atomic_exchange_explicit (&v->idle_park_us, 0u, memory_order_acq_rel);
+if (us != 0u) {
+    alpha_smp_idle_wait (v, us);
+    sim_interval = 0;
+    }
 }
 
 void alpha_smp_wake_cpu (uint32 cpu_id)

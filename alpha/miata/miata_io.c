@@ -2138,6 +2138,7 @@ if (u->rx_cnt < UART_RX_FIFO_SZ) {
     }
 u->rbr = u->rx_fifo[u->rx_head];
 u->lsr |= UART_LSR_DR;
+alpha_smp_note_uart_activity ();
 uart_eval_irq (idx);
 }
 
@@ -2181,6 +2182,7 @@ switch (off & 7) {
     case 4:                                             /* MCR */
         return u->mcr;
     case 5:                                             /* LSR */
+        if ((idx & 1) == 0) alpha_smp_note_uart_poll ((u->lsr & UART_LSR_DR) == 0);
         return u->lsr;
     case 6:                                             /* MSR */
         return u->msr;
@@ -2204,6 +2206,7 @@ switch (off & 7) {
             return;
             }
         u->thr = val;
+        if ((idx & 1) == 0) alpha_smp_note_uart_activity ();
         if (u->mcr & 0x10) {                            /* Loopback mode? */
             uart_rx_push (idx, val);
             }

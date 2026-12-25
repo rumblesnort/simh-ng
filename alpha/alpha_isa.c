@@ -245,6 +245,7 @@ if (u->rbr_cnt < ALPHA_UART_RX_FIFO_SZ) {
     u->rbr_cnt++;
     }
 u->lsr |= 0x01u;
+alpha_smp_note_uart_activity ();
 alpha_uart_eval_irq (ctx, u_i);
 }
 
@@ -272,7 +273,10 @@ switch (reg & 7u) {
         return v;
     case 3u: return u->lcr;
     case 4u: return u->mcr;
-    case 5u: return (uint8) (u->lsr | 0x60u);
+    case 5u:
+        v = (uint8) (u->lsr | 0x60u);
+        if (u_i == 0u) alpha_smp_note_uart_poll ((v & 0x01u) == 0u);
+        return v;
     case 6u: return (u->mcr & 0x10u) ? (uint8) ((u->mcr & 0x0Fu) << 4) : u->msr;
     case 7u: return u->scr;
     }
@@ -289,6 +293,7 @@ switch (reg & 7u) {
         if (u->mcr & 0x10u) alpha_uart_rx_push (ctx, u_i, v);
         else if (ctx->tx_char) ctx->tx_char (u_i, v);
         else if (u_i == 0u) sim_putchar (v);
+        if (u_i == 0u) alpha_smp_note_uart_activity ();
         u->lsr |= 0x60u;
         u->thre_int = 0u;
         alpha_uart_eval_irq (ctx, u_i);
