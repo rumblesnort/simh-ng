@@ -4573,19 +4573,20 @@ t_stat sim_instr (void)
         ctx->in_step = FALSE;
         ctx->insn_count++;
         ctx->tsc++;
-        if (st == STOP_INVOP) {
+        if (st == STOP_INVOP && (cpu_dev.dctrl & DBG_CPU_EXC)) {
             uint32 lin = seg_addr (ctx, SEG_CS, ctx->step_eip);
-            fprintf (stderr, "[STOP_INVOP] CS=%04X(base=%08X):EIP=%08X CR0=%08X CR3=%08X bytes=",
-                     ctx->seg[SEG_CS], ctx->segc[SEG_CS].base, ctx->step_eip,
-                     ctx->cr0, ctx->cr3);
+            uint8 b[8] = {0};
             for (uint32 k = 0; k < 8u; k++) {
                 uint32 pa = lin + k;
                 if (lin_to_phys (ctx, lin + k, FALSE, &pa))
-                    fprintf (stderr, "%02X ", x86_cpu_phys_rd8 (ctx, pa));
-                else
-                    fprintf (stderr, "?? ");
+                    b[k] = x86_cpu_phys_rd8 (ctx, pa);
             }
-            fprintf (stderr, "\n");
+            sim_debug (DBG_CPU_EXC, &cpu_dev,
+                       "STOP_INVOP CS=%04X(base=%08X):EIP=%08X CR0=%08X CR3=%08X "
+                       "bytes=%02X %02X %02X %02X %02X %02X %02X %02X\n",
+                       ctx->seg[SEG_CS], ctx->segc[SEG_CS].base, ctx->step_eip,
+                       ctx->cr0, ctx->cr3,
+                       b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
         }
         if (st != SCPE_OK && st != STOP_HALT) {
             reason = st;
@@ -4713,10 +4714,18 @@ static MTAB cpu_mod[] = {
     { 0 }
 };
 
+static const char *cpu_desc (DEVICE *dptr)
+{
+    (void)dptr;
+    return "Dual Intel Pentium Pro 200 (P6 Family 6 Model 1 Stepping 9, Intel 440FX/PIIX3)";
+}
+
 DEVICE cpu_dev = {
     "CPU", &cpu_unit, cpu_reg, cpu_mod,
     1, 16, 32, 1, 16, 8,
     &cpu_ex, &cpu_dep, &x86_cpu_reset,
     &x86_cpu_boot, NULL, NULL,
-    NULL, DEV_DEBUG, 0, cpu_deb
+    NULL, DEV_DEBUG, 0, cpu_deb,
+    NULL, NULL, NULL, NULL, NULL,
+    &cpu_desc
 };

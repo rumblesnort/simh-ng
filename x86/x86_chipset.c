@@ -978,9 +978,9 @@ static void atapi_exec_cdb (int ch, UNIT *u, const uint8 *cdb)
         ide->buf[2] = 0x00u;
         ide->buf[3] = 0x21u;
         ide->buf[4] = 31u;
-        memcpy (ide->buf + 8,  "SIMH-NG ", 8);
-        memcpy (ide->buf + 16, "ATAPI CD-ROM    ", 16);
-        memcpy (ide->buf + 32, "1.0 ", 4);
+        memcpy (ide->buf + 8,  "TOSHIBA ", 8);
+        memcpy (ide->buf + 16, "CD-ROM XM-5702B ", 16);
+        memcpy (ide->buf + 32, "3476", 4);
         atapi_set_data (ch, 36);
         break;
 
@@ -1104,9 +1104,9 @@ static void ide_cmd (int ch, uint8 cmd)
         id[1]  = (uint16)cyl;
         id[3]  = 16u;
         id[6]  = 63u;
-        ide_put_str (id, 10, 10, "SIMH-X86-0001");
-        ide_put_str (id, 23, 4,  "1.0");
-        ide_put_str (id, 27, 20, "SIMH-NG x86 IDE Disk");
+        ide_put_str (id, 10, 10, "WD-WM3241987601");
+        ide_put_str (id, 23, 4,  "12.01A12");
+        ide_put_str (id, 27, 20, "WDC AC2540H");
         id[47] = 0x8001u;
         id[49] = 0x0200u;       /* LBA supported */
         id[53] = 0x0001u;
@@ -1173,9 +1173,9 @@ static void ide_cmd (int ch, uint8 cmd)
         uint16 id[256];
         memset (id, 0, sizeof (id));
         id[0] = 0x8580u;        /* ATAPI CD-ROM, removable */
-        ide_put_str (id, 10, 10, "SIMH-CD-0001");
-        ide_put_str (id, 23, 4,  "1.0");
-        ide_put_str (id, 27, 20, "SIMH-NG ATAPI CD-ROM");
+        ide_put_str (id, 10, 10, "X6120948152");
+        ide_put_str (id, 23, 4,  "3476");
+        ide_put_str (id, 27, 20, "TOSHIBA CD-ROM XM-5702B");
         memcpy (ide->buf, id, 512);
         ide->buf_pos = 0;
         ide->buf_len = 512;
@@ -1258,12 +1258,20 @@ static void ide_data_wr16 (int ch, uint16 v)
     }
 }
 
+static const char *ide_desc (DEVICE *dptr)
+{
+    (void)dptr;
+    return "Intel 82371SB PIIX3 Dual-Channel IDE/ATAPI Controller (0x1F0/0x170)";
+}
+
 DEVICE ide_dev = {
     "IDE", ide_units, NULL, NULL,
     4, 16, 32, 1, 16, 8,
     NULL, NULL, &ide_reset,
     NULL, &ide_attach, &ide_detach,
-    NULL, DEV_DISK | DEV_DEBUG, 0, ide_debug
+    NULL, DEV_DISK | DEV_DEBUG, 0, ide_debug,
+    NULL, NULL, NULL, NULL, NULL,
+    &ide_desc
 };
 
 /* =========================================================================
@@ -1845,12 +1853,20 @@ static void fdc_wr (uint16 port, uint8 val)
     }
 }
 
+static const char *fd_desc (DEVICE *dptr)
+{
+    (void)dptr;
+    return "Intel 82077AA Floppy Disk Controller (1.44 MB 3.5-inch, 0x3F0, IRQ 6, DMA 2)";
+}
+
 DEVICE fd_dev = {
     "FD", fd_units, NULL, NULL,
     1, 16, 32, 1, 16, 8,
     NULL, NULL, &fd_reset,
     NULL, &fd_attach, &fd_detach,
-    NULL, DEV_DISK
+    NULL, DEV_DISK, 0, NULL,
+    NULL, NULL, NULL, NULL, NULL,
+    &fd_desc
 };
 
 /* =========================================================================
@@ -1895,22 +1911,38 @@ static t_stat rom_detach (UNIT *uptr)
     return detach_unit (uptr);
 }
 
+static const char *rom_desc (DEVICE *dptr)
+{
+    (void)dptr;
+    return "System BIOS ROM (64 KB-256 KB, 0xF0000-0xFFFFF)";
+}
+
 DEVICE rom_dev = {
     "ROM", &rom_unit, NULL, NULL,
     1, 16, 20, 1, 16, 8,
     NULL, NULL, NULL,
     NULL, &rom_attach, &rom_detach,
-    NULL, 0
+    NULL, 0, 0, NULL,
+    NULL, NULL, NULL, NULL, NULL,
+    &rom_desc
 };
 
 /* =========================================================================
- * Console / VGA placeholder devices
+ * Console / VGA devices
  * ========================================================================= */
+static const char *tti_desc (DEVICE *dptr)
+{
+    (void)dptr;
+    return "COM1 16550A Serial Console UART (0x3F8, IRQ 4)";
+}
+
 static UNIT tti_unit = { UDATA (NULL, 0, 0) };
 DEVICE tti_dev = {
     "TTI", &tti_unit, NULL, NULL,
     1, 8, 8, 1, 8, 8,
-    NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, NULL,
+    NULL, NULL, NULL, NULL, NULL,
+    &tti_desc
 };
 
 static MTAB vga_mod[] = {
@@ -1934,16 +1966,24 @@ static DEBTAB vga_deb[] = {
 };
 #endif
 
+static const char *vga_desc (DEVICE *dptr)
+{
+    (void)dptr;
+    return "S3 Trio64V+ (86C765) PCI SVGA Adapter (64 MB LFB, 8514/A 2D GE, VBE 2.0)";
+}
+
 static UNIT vga_unit = { UDATA (NULL, 0, 0) };
 DEVICE vga_dev = {
     "VGA", &vga_unit, NULL, vga_mod,
     1, 16, 20, 1, 16, 8,
     NULL, NULL, NULL, NULL, NULL, NULL, NULL,
 #if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
-    DEV_DEBUG, 0, vga_deb
+    DEV_DEBUG, 0, vga_deb,
 #else
-    0
+    0, 0, NULL,
 #endif
+    NULL, NULL, NULL, NULL, NULL,
+    &vga_desc
 };
 
 /* =========================================================================
@@ -2215,8 +2255,8 @@ void x86_mp_build_tables (void)
     memcpy (ct + 0,  "PCMP", 4);
     wr_le16 (ct + 4, 0);                        /* base table length (filled below) */
     ct[6] = 4;                                  /* MP Spec 1.4 */
-    memcpy (ct + 8,  "SIMH-NG ", 8);            /* OEM ID */
-    memcpy (ct + 16, "DUAL PPRO200", 12);       /* Product ID */
+    memcpy (ct + 8,  "INTEL   ", 8);            /* OEM ID */
+    memcpy (ct + 16, "PR440FX     ", 12);       /* Product ID (Intel Providence PR440FX) */
     wr_le16 (ct + 34, 0);                       /* entry count (filled below) */
     wr_le32 (ct + 36, X86_LAPIC_BASE);          /* Local APIC base */
 

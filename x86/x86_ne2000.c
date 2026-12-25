@@ -365,10 +365,18 @@ static MTAB ne_mod[] = {
     { 0 }
 };
 
+static const char *ne_desc (DEVICE *dptr)
+{
+    (void)dptr;
+    return "Novell NE2000 ISA Ethernet Adapter (DP8390, 0x300, IRQ 10)";
+}
+
 DEVICE ne_dev = {
     "NE", &ne_unit, NULL, ne_mod,
     1, 16, 16, 1, 16, 8,
     NULL, NULL, &ne_dev_reset,
     NULL, &ne_attach, &ne_detach,
-    NULL, 0
+    NULL, 0, 0, NULL,
+    NULL, NULL, NULL, NULL, NULL,
+    &ne_desc
 };

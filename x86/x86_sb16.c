@@ -914,7 +914,7 @@ static MTAB sb16_mod[] = {
 static const char *sb16_desc (DEVICE *dptr)
 {
     (void)dptr;
-    return "Sound Blaster 16 ISA audio adapter (0x220, IRQ 5, DMA 1/5)";
+    return "Creative Sound Blaster 16 (CT2230, DSP 4.05, 0x220, IRQ 5, DMA 1/5)";
 }
 
 DEVICE sb16_dev = {
