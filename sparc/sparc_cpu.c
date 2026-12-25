@@ -1380,8 +1380,8 @@ t_stat sim_instr(void)
             (((sparc_cpu.lsu_ctrl & LSU_IM) != 0) == ((sparc_cpu.lsu_ctrl & LSU_DM) != 0)) &&
             sim_interval >= (int32)SPARC_JIT_MAX_INSNS) {
             int32 max_budget = sim_interval;
-            if (max_budget > 1024)
-                max_budget = 1024;
+            if (max_budget > 4096)
+                max_budget = 4096;
             if (!(sparc_cpu.tick_cmpr & (1ULL << 63))) {
                 t_uint64 delta = (sparc_cpu.tick_cmpr - sparc_cpu.tick) & 0x7FFFFFFFFFFFFFFFULL;
                 if (delta <= (t_uint64)SPARC_JIT_MAX_INSNS)
