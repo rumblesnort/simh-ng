@@ -829,11 +829,21 @@ static void ide_load_sig (int ch)
     }
 }
 
+static inline t_bool ide_ch_has_drive (int ch)
+{
+    return ((ide_units[ch * 2].flags & UNIT_ATT) != 0) ||
+           ((ide_units[ch * 2 + 1].flags & UNIT_ATT) != 0);
+}
+
 static void ide_reset_ch (int ch)
 {
     X86_IDE *ide = &ide_ch[ch];
     memset (ide, 0, sizeof (*ide));
     ide_irq_delay[ch] = 0;
+    if (!ide_ch_has_drive (ch)) {
+        ide->status = 0xFFu;
+        return;
+    }
     ide->drive_head = 0xA0u;
     ide->status = IDE_SR_DRDY | IDE_SR_DSC;
     ide_load_sig (ch);
@@ -1077,6 +1087,8 @@ static void ide_cmd (int ch, uint8 cmd)
     sim_debug (IDE_DBG_CMD, &ide_dev, "ch%d dev=%d cmd=%02X att=%d\n",
                ch, dev, cmd, (u->flags & UNIT_ATT) ? 1 : 0);
     if (!(u->flags & UNIT_ATT)) {
+        if (!ide_ch_has_drive (ch))
+            return;             /* floating bus: no drives on channel */
         ide->error = 0x04u;     /* ABRT */
         ide->status = IDE_SR_DRDY | IDE_SR_ERR;
         ide_raise_irq (ch);
@@ -2394,6 +2406,12 @@ void x86_mp_build_tables (void)
 {
     if (!x86_sys.mem || x86_sys.mem_size <= X86_MP_CT_ADDR + 256u)
         return;
+    if (x86_sys.ncpus < 2u) {
+        /* Do not publish an MP 1.4 _MP_ table when configured with a single CPU;
+         * NCPUS=2 builds the full Dual-P6 _MP_ + PCMP configuration table. */
+        memset (x86_sys.mem + X86_MP_FP_ADDR, 0, 16);
+        return;
+    }
 
     /* Build PCMP configuration table at X86_MP_CT_ADDR */
     uint8 *ct = x86_sys.mem + X86_MP_CT_ADDR;
@@ -2764,6 +2782,10 @@ static uint8 x86_io_rd8_impl (uint16 port)
         return x86_sys.a20_enabled ? 0x02u : 0x00u;
     if ((port >= 0x1F0 && port <= 0x1F7) || (port >= 0x170 && port <= 0x177)) {
         int ch = (port >= 0x1F0) ? 0 : 1;
+        if (!ide_ch_has_drive (ch)) {
+            sim_debug (IDE_DBG_REG, &ide_dev, "rd %03X = FF (no drive)\n", port);
+            return 0xFFu;       /* floating bus when channel has no attached drives */
+        }
         uint16 off = (uint16)(port & 7u);
         X86_IDE *ide = &ide_ch[ch];
         uint8 rv = 0xFFu;
@@ -2784,9 +2806,9 @@ static uint8 x86_io_rd8_impl (uint16 port)
         return rv;
     }
     if (port == 0x3F6)
-        return ide_status_view (0, ide_ch[0].status);
+        return ide_ch_has_drive (0) ? ide_status_view (0, ide_ch[0].status) : 0xFFu;
     if (port == 0x376)
-        return ide_status_view (1, ide_ch[1].status);
+        return ide_ch_has_drive (1) ? ide_status_view (1, ide_ch[1].status) : 0xFFu;
     if (port == 0x3F2 || port == 0x3F4 || port == 0x3F5 || port == 0x3F7)
         return fdc_rd (port);
     if (port == 0x3D4)
@@ -2818,11 +2840,11 @@ uint16 x86_io_rd16 (uint16 port)
         }
     }
     if (port == 0x1F0) {
-        res = ide_data_rd16 (0);
+        res = ide_ch_has_drive (0) ? ide_data_rd16 (0) : 0xFFFFu;
         goto done;
     }
     if (port == 0x170) {
-        res = ide_data_rd16 (1);
+        res = ide_ch_has_drive (1) ? ide_data_rd16 (1) : 0xFFFFu;
         goto done;
     }
     res = (uint16)x86_io_rd8_impl (port) | ((uint16)x86_io_rd8_impl ((uint16)(port + 1)) << 8);
@@ -2917,6 +2939,8 @@ static uint32 x86_io_rd32_impl (uint16 port)
     if (port == 0x1F0u || port == 0x170u) {
         /* 32-bit IDE PIO (REP INSD) reads two 16-bit FIFO words from the same data port */
         int ch = (port == 0x1F0u) ? 0 : 1;
+        if (!ide_ch_has_drive (ch))
+            return 0xFFFFFFFFu;
         uint32 lo = (uint32)ide_data_rd16 (ch);
         uint32 hi = (uint32)ide_data_rd16 (ch);
         return lo | (hi << 16);
