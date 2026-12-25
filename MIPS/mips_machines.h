@@ -164,6 +164,18 @@
 #define MIPS_MACH_INITMEM       (64u * 1024u * 1024u)
 #define MIPS_MACH_MAXMEM        (512u * 1024u * 1024u)
 
+#elif defined(MIPS_MACH_MAGNUM)
+/* MIPS Magnum R4000 (R4030 / Jazz, Little-Endian ARC) */
+#define MIPS_MACH_SIM_NAME      "MAGNUM"
+#define MIPS_MACH_BANNER        "MIPS Magnum R4000 (R4030 / Jazz, Little-Endian ARC)"
+#define MIPS_MACH_CPU_BANNER    "MIPS R4000SC/R4400SC Little-Endian + R4010 FPU"
+#define MIPS_MACH_CPU_DESC      "MIPS Magnum R4000 (R4030/Jazz, Little-Endian ARC, NS16550A, DS1287 RTC)"
+#define MIPS_MACH_PRID          0x00000440u
+#define MIPS_MACH_FIR           0x00000500u
+#define MIPS_MACH_IS_R3000      FALSE
+#define MIPS_MACH_INITMEM       (64u * 1024u * 1024u)
+#define MIPS_MACH_MAXMEM        (256u * 1024u * 1024u)
+
 #else
 /* Default: DECsystem 5900/260 (KN05-AA / 3MAX+) */
 #define MIPS_MACH_DS5900        1

@@ -2312,6 +2312,10 @@ IP22D = ${MIPSD}/ip22
 MIPS_IP22_CORE = ${MIPSD}/mips_cpu.c ${MIPSD}/mips_mmu.c ${MIPSD}/mips_fpu.c ${MIPSD}/mips_jit.c ${MIPSD}/mips_async_io.c \
 	${MIPSD}/mips_sys.c ${MIPSD}/mips_scc.c ${MIPSD}/mips_periph.c
 IP22 = ${KN05D}/kn05_syslist.c ${IP22D}/ip22_io.c ${IP22D}/ip22_wdsc.c ${IP22D}/ip22_sq.c ${IP22D}/ip22_newport.c ${SIMHD}/sim_scsi.c ${MIPS_IP22_CORE}
+MAGNUMD = ${MIPSD}/magnum
+MIPS_MAGNUM_CORE = ${MIPSD}/mips_cpu.c ${MIPSD}/mips_mmu.c ${MIPSD}/mips_fpu.c ${MIPSD}/mips_jit.c ${MIPSD}/mips_async_io.c \
+	${MIPSD}/mips_sys.c ${MIPSD}/mips_periph.c
+MAGNUM = ${KN05D}/kn05_syslist.c ${MAGNUMD}/magnum_io.c ${MIPS_MAGNUM_CORE}
 DS5900_OPT = -I ${KN05D} -I ${MIPSD} -DUSE_ADDR64 -DUSE_INT64 ${NETWORK_OPT} ${VIDEO_CCDEFS} ${VIDEO_LDFLAGS} ${AIO_CCDEFS} $(if $(MIPS_JIT_ENABLE),-DMIPS_JIT_ENABLE=$(MIPS_JIT_ENABLE),)
 KN210_OPT = ${DS5900_OPT} -I ${KN210D} -I ${PDP11D} -DVM_VAX
 
@@ -3094,7 +3098,14 @@ ${BIN}ip22${EXE} : ${IP22} ${SIM}
 	${MKDIRBIN}
 	${CC} ${IP22} ${SIM} ${DS5900_OPT} -I ${IP22D} -DMIPS_MACH_IP22 -DMIPS_BIG_ENDIAN ${CC_OUTSPEC} ${LDFLAGS}
 
-mips : ds5900 pmax maxine 3min 3max 3maxplus mipsmate mipsfair isis news5000 ip22
+# MIPS Magnum R4000 (R4030 / Jazz, Little-Endian ARC)
+magnum : ${BIN}magnum${EXE}
+
+${BIN}magnum${EXE} : ${MAGNUM} ${SIM}
+	${MKDIRBIN}
+	${CC} ${MAGNUM} ${SIM} ${DS5900_OPT} -I ${MAGNUMD} -DMIPS_MACH_MAGNUM ${CC_OUTSPEC} ${LDFLAGS}
+
+mips : ds5900 pmax maxine 3min 3max 3maxplus mipsmate mipsfair isis news5000 ip22 magnum
 
 # Sun Ultra 1 (sun4u / UltraSPARC-I, SBus)
 ultra1 : ${BIN}ultra1${EXE}

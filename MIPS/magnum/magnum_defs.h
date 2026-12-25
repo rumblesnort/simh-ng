@@ -1,0 +1,106 @@
+/* magnum_defs.h: MIPS Magnum R4000 (R4030 / Jazz) hardware definitions
+
+   Copyright (c) 2026, Richard Fogle
+   SPDX-License-Identifier: BSD-3-Clause
+
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are met:
+
+   1. Redistributions of source code must retain the above copyright notice,
+      this list of conditions and the following disclaimer.
+   2. Redistributions in binary form must reproduce the above copyright notice,
+      this list of conditions and the following disclaimer in the documentation
+      and/or other materials provided with the distribution.
+   3. Neither the name of the copyright holder nor the names of its
+      contributors may be used to endorse or promote products derived from
+      this software without specific prior written permission.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+   AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+   ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+   LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+   CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+   SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+   INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+   CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+   ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+   POSSIBILITY OF SUCH DAMAGE.
+
+   Clean-Room Sources Cited:
+     [ARC]        Advanced RISC Computing Specification, Version 1.2 (1992)
+     [R4030]      MIPS R4030 / RC4030 System Controller (Jazz) Architecture
+     [R4400UM]    MIPS R4000 Microprocessor User's Manual, 2nd Ed. (Heinrich)
+     [NS16550A]   National Semiconductor PC16550D UART Datasheet
+     [MC146818]   Motorola MC146818A / Dallas DS1287 RTC Datasheet
+     [NETBSD-ARC] NetBSD/arc (sys/arch/arc/jazz/) - factual address/offset
+                  cross-reference only
+*/
+
+#ifndef _MAGNUM_DEFS_H_
+#define _MAGNUM_DEFS_H_ 0
+
+#include "../mips_defs.h"
+
+/* Physical memory map [R4030] [NETBSD-ARC] */
+#define MAGNUM_RAM_BASE         0x00000000ULL
+#define MAGNUM_ROM_BASE         0x1FC00000ULL
+#define MAGNUM_ROM_SIZE         (512u * 1024u)
+
+/* Local I/O physical base (mapped by ARC/NT wired TLB to VA 0xE0000000) */
+#define MAGNUM_IO_PHYS_BASE     0x80000000ULL
+#define MAGNUM_IO_PHYS_SIZE     0x00010000ULL
+
+/* Sub-regions within MAGNUM_IO_PHYS_BASE (64 KB) */
+#define MAGNUM_R4030_OFF        0x0000u   /* R4030 system controller & DMA */
+#define MAGNUM_SONIC_OFF        0x1000u   /* DP83932 SONIC Ethernet */
+#define MAGNUM_SCSI_OFF         0x2000u   /* NCR 53C94 SCSI (ASC) */
+#define MAGNUM_FDC_OFF          0x3000u   /* 82077 / DP8473 Floppy */
+#define MAGNUM_RTC_OFF          0x4000u   /* MC146818 / DS1287 RTC */
+#define MAGNUM_KBD_OFF          0x5000u   /* i8042 PS/2 keyboard / mouse */
+#define MAGNUM_COM1_OFF         0x6000u   /* NS16550A serial port 0 */
+#define MAGNUM_COM2_OFF         0x7000u   /* NS16550A serial port 1 */
+#define MAGNUM_LPT_OFF          0x8000u   /* Parallel port */
+#define MAGNUM_NVRAM_OFF        0x9000u   /* 4 KB battery-backed NVRAM */
+#define MAGNUM_NVRAM_SIZE       0x1000u
+#define MAGNUM_LED_OFF          0xF000u   /* Diagnostic LED register */
+
+/* R4030 register offsets from MAGNUM_IO_PHYS_BASE [R4030] */
+#define R4030_GCONFIG           0x0000u   /* Global configuration */
+#define R4030_REVISION          0x0008u   /* Chipset revision */
+#define R4030_CACHE_PT_FAIL     0x0010u   /* Cache/PT fail address */
+#define R4030_DMA_TBL_BASE      0x0018u   /* Translation table base */
+#define R4030_DMA_TBL_LIMIT     0x0020u   /* Translation table limit */
+#define R4030_DMA_TBL_INVAL     0x0028u   /* Translation table invalidate */
+#define R4030_NV_PROT           0x0030u   /* NVRAM protect register */
+#define R4030_MEM_DIAG          0x0038u   /* Memory diagnostic */
+#define R4030_DMA_BASE          0x0100u   /* 8 DMA channels x 0x20 bytes */
+#define R4030_DMA_END           0x0200u
+#define R4030_INTR_SRC          0x0200u   /* Interrupt source */
+#define R4030_INTR_INV          0x0208u   /* Interrupt invalid */
+#define R4030_INTR_MASK         0x0210u   /* Interrupt enable mask */
+#define R4030_MEM_FAIL          0x0218u   /* Failed memory address */
+#define R4030_INVALID_ADDR      0x0220u   /* Invalid address */
+#define R4030_ITIMER_INTERVAL   0x0228u   /* Interval timer period (ms-1) */
+#define R4030_ITIMER_RELOAD     0x0230u   /* Interval timer reload/ack */
+
+/* NS16550A register offsets (1-byte spaced) [NS16550A] */
+#define UART_RBR                0u        /* Read: RX buffer */
+#define UART_THR                0u        /* Write: TX holding */
+#define UART_DLL                0u        /* DLAB=1: divisor low */
+#define UART_IER                1u        /* Interrupt enable */
+#define UART_DLH                1u        /* DLAB=1: divisor high */
+#define UART_IIR                2u        /* Read: interrupt ID */
+#define UART_FCR                2u        /* Write: FIFO control */
+#define UART_LCR                3u        /* Line control */
+#define UART_MCR                4u        /* Modem control */
+#define UART_LSR                5u        /* Line status */
+#define UART_MSR                6u        /* Modem status */
+#define UART_SCR                7u        /* Scratch */
+
+#define UART_LSR_DR             0x01u     /* Data ready */
+#define UART_LSR_THRE           0x20u     /* THR empty */
+#define UART_LSR_TEMT           0x40u     /* Transmitter empty */
+#define UART_LCR_DLAB           0x80u     /* Divisor latch access */
+
+#endif /* _MAGNUM_DEFS_H_ */

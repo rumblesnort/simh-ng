@@ -17,10 +17,11 @@ KN210_BIN  := $(BUILD_DIR)/kn210_rex.bin
 KN5800_BIN := $(BUILD_DIR)/kn5800_rex.bin
 NEWS5000_BIN := $(BUILD_DIR)/news5000_rom.bin
 IP22_BIN := $(BUILD_DIR)/ip22_arcs.bin
+MAGNUM_BIN := $(BUILD_DIR)/magnum_arc.bin
 
 .PHONY: all clean test test-fb test-regress
 
-all: $(REX_BIN) $(KMIN_BIN) $(XINE_BIN) $(KN02_BIN) $(KN01_BIN) $(KN230_BIN) $(KN210_BIN) $(KN5800_BIN) $(NEWS5000_BIN) $(IP22_BIN)
+all: $(REX_BIN) $(KMIN_BIN) $(XINE_BIN) $(KN02_BIN) $(KN01_BIN) $(KN230_BIN) $(KN210_BIN) $(KN5800_BIN) $(NEWS5000_BIN) $(IP22_BIN) $(MAGNUM_BIN)
 
 $(REX_BIN): src/kn05_rex.S tools/mips_asm.py Makefile
 	$(ASM) src/kn05_rex.S -o $@ --base 0xBFC00000 --symmap $(REX_MAP)
@@ -74,6 +75,9 @@ $(NEWS5000_BIN): ../../news/firmware/news5000_rom.S tools/mips_asm.py Makefile
 
 $(IP22_BIN): ../../ip22/firmware/ip22_arcs.S tools/mips_asm.py Makefile
 	$(ASM) ../../ip22/firmware/ip22_arcs.S -o $@ --base 0xBFC00000 --big-endian
+
+$(MAGNUM_BIN): ../../magnum/firmware/magnum_arc.S tools/mips_asm.py Makefile
+	$(ASM) ../../magnum/firmware/magnum_arc.S -o $@ --base 0xBFC00000
 
 test: all
 	$(PYTHON) tests/run_mips_tests.py --simh $(SIMH) --rex-bin $(REX_BIN)
