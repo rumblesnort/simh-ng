@@ -92,9 +92,10 @@ static uint8 kbd_data = 0x00u;
 static t_stat rom_reset(DEVICE *dptr);
 static t_stat magnum_reset(DEVICE *dptr);
 static t_stat com_svc(UNIT *uptr);
+static t_stat tmr_svc(UNIT *uptr);
 
 static UNIT rom_unit = { UDATA(NULL, 0, MAGNUM_ROM_SIZE) };
-static UNIT magnum_unit = { UDATA(NULL, 0, 0) };
+static UNIT magnum_unit = { UDATA(&tmr_svc, 0, 0), 50000 };
 static UNIT com_unit = { UDATA(&com_svc, 0, 0), 2000 };
 
 static const char *rom_description(DEVICE *dptr)
@@ -197,9 +198,156 @@ static t_stat com_svc(UNIT *uptr)
         if (ch == '\n')
             ch = '\r';
         uart_rx_push(&magnum_uart[0], ch);
+        if (magnum_uart[0].ier & 0x01u)
+            magnum_irq_set(MAGNUM_IRQ_COM1);
     }
     sim_activate(uptr, 2000);
     return SCPE_OK;
+}
+
+static t_stat tmr_svc(UNIT *uptr)
+{
+    /* R4030 interval timer asserts MIPS CPU IP4 (Jazz/Magnum) [R4030] */
+    mips_irq_set(0, CAUSE_IP4);
+    sim_activate(uptr, (r4030_itimer_interval + 1u) * 5000u);
+    return SCPE_OK;
+}
+
+/* R4030 interrupt controller helpers [R4030] */
+static void magnum_irq_update(void)
+{
+    if (r4030_intr_src & r4030_intr_mask)
+        mips_irq_set(0, CAUSE_IP2);
+    else
+        mips_irq_clr(0, CAUSE_IP2);
+}
+
+void magnum_irq_set(uint32 bit)
+{
+    r4030_intr_src |= bit;
+    magnum_irq_update();
+}
+
+void magnum_irq_clr(uint32 bit)
+{
+    r4030_intr_src &= ~bit;
+    magnum_irq_update();
+}
+
+/* R4030 DMA translation table & channel helpers [R4030] */
+static uint32 r4030_dma_base_idx(uint32 ch)
+{
+    return (ch & 7u) * 8u; /* 0x20 bytes / 4 = 8 uint32 regs */
+}
+
+t_bool magnum_dma_enabled(uint32 ch)
+{
+    uint32 idx = r4030_dma_base_idx(ch);
+    return (r4030_dma_regs[idx + (R4030_DMA_ENABLE >> 2)] & R4030_DMA_EN_ENABLE) != 0;
+}
+
+t_bool magnum_dma_is_dev_to_mem(uint32 ch)
+{
+    uint32 idx = r4030_dma_base_idx(ch);
+    return (r4030_dma_regs[idx + (R4030_DMA_ENABLE >> 2)] & R4030_DMA_EN_READ) != 0;
+}
+
+uint32 magnum_dma_count(uint32 ch)
+{
+    uint32 idx = r4030_dma_base_idx(ch);
+    return r4030_dma_regs[idx + (R4030_DMA_COUNT >> 2)];
+}
+
+static t_bool r4030_translate_dma(uint32 vaddr, uint32 *pa_out)
+{
+    uint32 page_idx = vaddr >> 12;
+    uint32 page_off = vaddr & 0x0FFFu;
+    uint32 tbl_off = page_idx * 8u;
+    uint32 tbl_base = r4030_dma_tbl_base & 0x1FFFFFFFu;
+    uint32 frame;
+
+    if (!magnum_ram)
+        return FALSE;
+
+    /* If DMA table is configured and covers this virtual page, translate via table */
+    if (r4030_dma_tbl_limit > 0 && (tbl_off + 4u) <= r4030_dma_tbl_limit &&
+        (tbl_base + tbl_off + 4u) <= magnum_ram_size) {
+        frame = (uint32)le_load(magnum_ram, tbl_base + tbl_off, 4);
+        *pa_out = (frame & 0xFFFFF000u) | page_off;
+        return (*pa_out < magnum_ram_size);
+    }
+
+    /* Direct physical fallback when firmware/OS leaves translation table disabled */
+    if ((vaddr & 0x1FFFFFFFu) < magnum_ram_size) {
+        *pa_out = vaddr & 0x1FFFFFFFu;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+uint32 magnum_dma_to_mem(uint32 ch, const uint8 *buf, uint32 len)
+{
+    uint32 idx = r4030_dma_base_idx(ch);
+    uint32 rem = r4030_dma_regs[idx + (R4030_DMA_COUNT >> 2)];
+    uint32 vaddr = r4030_dma_regs[idx + (R4030_DMA_ADDR >> 2)];
+    uint32 done = 0;
+
+    if (len > rem)
+        len = rem;
+    while (done < len) {
+        uint32 pa = 0;
+        uint32 chunk = 4096u - (vaddr & 0x0FFFu);
+        if (chunk > (len - done))
+            chunk = len - done;
+        if (!r4030_translate_dma(vaddr, &pa))
+            break;
+        if (pa + chunk > magnum_ram_size)
+            chunk = (uint32)(magnum_ram_size - pa);
+        if (chunk == 0)
+            break;
+        memcpy(magnum_ram + pa, buf + done, chunk);
+        mips_ifetch_invalidate_phys((t_uint64)pa, (t_uint64)chunk);
+        vaddr += chunk;
+        done += chunk;
+        rem -= chunk;
+    }
+    r4030_dma_regs[idx + (R4030_DMA_ADDR >> 2)] = vaddr;
+    r4030_dma_regs[idx + (R4030_DMA_COUNT >> 2)] = rem;
+    if (rem == 0)
+        r4030_dma_regs[idx + (R4030_DMA_ENABLE >> 2)] &= ~R4030_DMA_EN_ENABLE;
+    return done;
+}
+
+uint32 magnum_dma_from_mem(uint32 ch, uint8 *buf, uint32 len)
+{
+    uint32 idx = r4030_dma_base_idx(ch);
+    uint32 rem = r4030_dma_regs[idx + (R4030_DMA_COUNT >> 2)];
+    uint32 vaddr = r4030_dma_regs[idx + (R4030_DMA_ADDR >> 2)];
+    uint32 done = 0;
+
+    if (len > rem)
+        len = rem;
+    while (done < len) {
+        uint32 pa = 0;
+        uint32 chunk = 4096u - (vaddr & 0x0FFFu);
+        if (chunk > (len - done))
+            chunk = len - done;
+        if (!r4030_translate_dma(vaddr, &pa))
+            break;
+        if (pa + chunk > magnum_ram_size)
+            chunk = (uint32)(magnum_ram_size - pa);
+        if (chunk == 0)
+            break;
+        memcpy(buf + done, magnum_ram + pa, chunk);
+        vaddr += chunk;
+        done += chunk;
+        rem -= chunk;
+    }
+    r4030_dma_regs[idx + (R4030_DMA_ADDR >> 2)] = vaddr;
+    r4030_dma_regs[idx + (R4030_DMA_COUNT >> 2)] = rem;
+    if (rem == 0)
+        r4030_dma_regs[idx + (R4030_DMA_ENABLE >> 2)] &= ~R4030_DMA_EN_ENABLE;
+    return done;
 }
 
 /* NS16550A read/write [NS16550A] */
@@ -210,7 +358,12 @@ static uint32 uart_read(uint32 idx, uint32 reg)
     case UART_RBR:
         if (u->lcr & UART_LCR_DLAB)
             return u->dll;
-        return uart_rx_pop(u);
+        {
+            uint8 ch = uart_rx_pop(u);
+            if (u->rx_count == 0 && idx == 0)
+                magnum_irq_clr(MAGNUM_IRQ_COM1);
+            return ch;
+        }
     case UART_IER:
         if (u->lcr & UART_LCR_DLAB)
             return u->dlh;
@@ -354,6 +507,7 @@ static t_stat magnum_reset(DEVICE *dptr)
     kbd_status = 0x10u;
     kbd_data = 0;
     sim_activate(&com_unit, 2000);
+    sim_activate(&magnum_unit, 50000);
     return SCPE_OK;
 }
 
@@ -384,7 +538,9 @@ static t_uint64 r4030_read(uint32 off)
     case R4030_INTR_SRC:        return r4030_intr_src;
     case R4030_INTR_MASK:       return r4030_intr_mask;
     case R4030_ITIMER_INTERVAL: return r4030_itimer_interval;
-    case R4030_ITIMER_RELOAD:   return 0;
+    case R4030_ITIMER_RELOAD:
+        mips_irq_clr(0, CAUSE_IP4);
+        return 0;
     default:                    return 0;
     }
 }
@@ -402,9 +558,14 @@ static void r4030_write(uint32 off, uint32 val)
     case R4030_DMA_TBL_INVAL:   break;
     case R4030_NV_PROT:         r4030_nv_prot = val; break;
     case R4030_MEM_DIAG:        r4030_mem_diag = val; break;
-    case R4030_INTR_MASK:       r4030_intr_mask = val; break;
+    case R4030_INTR_MASK:
+        r4030_intr_mask = val;
+        magnum_irq_update();
+        break;
     case R4030_ITIMER_INTERVAL: r4030_itimer_interval = val; break;
-    case R4030_ITIMER_RELOAD:   break;
+    case R4030_ITIMER_RELOAD:
+        mips_irq_clr(0, CAUSE_IP4);
+        break;
     default:                    break;
     }
 }
@@ -435,6 +596,9 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
         switch (page) {
         case MAGNUM_R4030_OFF:
             *val = r4030_read(sub);
+            return TRUE;
+        case MAGNUM_SCSI_OFF:
+            *val = magnum_scsi_read(sub);
             return TRUE;
         case MAGNUM_COM1_OFF:
             *val = uart_read(0, sub);
@@ -491,6 +655,9 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
         switch (page) {
         case MAGNUM_R4030_OFF:
             r4030_write(sub, (uint32)val);
+            return TRUE;
+        case MAGNUM_SCSI_OFF:
+            magnum_scsi_write(sub, (uint32)val);
             return TRUE;
         case MAGNUM_COM1_OFF:
             uart_write(0, sub, (uint32)val);

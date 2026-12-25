@@ -108,3 +108,12 @@ All source files, definitions, REX PROM firmware, assembler tooling, and tests u
 - **[DS1286]**: Dallas Semiconductor *DS1286 Watchdog Timekeeper* Data Sheet.
 - **[NETBSD-SGI]**: NetBSD 11.1 `sgimips` (`ip22.c`, `imcreg.h`, `hpcreg.h`, `int2reg.h`, `iocreg.h`, `arcbios.h`, `wdsc.c`, `if_sq.c`) — factual register offsets, bitmasks, and ARCS ABI verification only; no code copied.
 - **[IRIX65]**: SGI *IRIX 6.5.22* (`sashARCS`) — black-box boot testing only.
+- **[ARC]**: Advanced RISC Computing Specification, Version 1.2 (1992) — SystemParameterBlock (`0x80001000`), FirmwareVector table (`0..36`), MemoryDescriptor, ConfigurationComponent, and ARC display status contracts (`magnum_arc.S`).
+- **[R4030]**: MIPS *R4030 / RC4030 System Controller (Jazz)* Architecture — local I/O map (`PA 0x80000000`), DMA translation table & 8-channel DMA registers (`0x100..0x1FF`), interrupt source/mask (`0x0040`/`0x0048`), and interval timer (`0x0228`/`0x0230`).
+- **[NS16550A]**: National Semiconductor *PC16550D Universal Asynchronous Receiver/Transmitter* Data Sheet — COM1/COM2 UART registers (`magnum_io.c`).
+- **[NETBSD-ARC]**: NetBSD `arc` (`sys/arch/arc/jazz/`) — factual register/offset cross-reference only; no code copied.
+- **[SIMH-HOSTFS]**: `simh-ng` Clean-Room Firmware `HOSTFS` Specification (`HOSTFS_FIRMWARE_SPEC.md`) — target-endian 4-register MMIO doorbell (`MAGIC=0x48463031` `'HF01'`, `REQ_PA_LO`, `REQ_PA_HI`, `DOORBELL/STATUS`) and 64-byte `HOSTFS_REQ` descriptor (`MIPS/mips_hostfs.{h,c}`), mapped into unused board MMIO slots:
+  - `kn05` / `ds5900` (`3MAX+`): `PA 0x1FB00000` (unused gap inside Slot 3 system module between ROM/IOASIC `0x1F800000..0x1FAFFFFF` and MCR `0x1FD00000`).
+  - `ip22`: `PA 0x1FBF0000` (unused gap below Boot PROM `0x1FC00000` and above HPC3/INT2/IOC `0x1FB80000..0x1FBDFFFF`).
+  - `news5000`: `PA 0x1FBF0000` (unused gap below Boot PROM `0x1FC00000` and above APbus/local I/O).
+  - `magnum`: `PA 0x8000E000` (`MAGNUM_HOSTFS_OFF = 0xE000` inside wired 128 KB R4030 local I/O window `VA 0xE0000000 -> PA 0x80000000`, unused page right below LED `0xF000`).

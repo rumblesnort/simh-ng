@@ -103,4 +103,41 @@
 #define UART_LSR_TEMT           0x40u     /* Transmitter empty */
 #define UART_LCR_DLAB           0x80u     /* Divisor latch access */
 
+/* R4030 DMA channel register offsets (relative to R4030_DMA_BASE + ch * 0x20) [R4030] */
+#define R4030_DMA_CH_SCSI       0u
+#define R4030_DMA_CH_FLOPPY     1u
+#define R4030_DMA_CH_AUDIO      2u
+#define R4030_DMA_CH_PARALLEL   3u
+#define R4030_DMA_MODE          0x00u
+#define R4030_DMA_ENABLE        0x08u
+#define R4030_DMA_COUNT         0x10u
+#define R4030_DMA_ADDR          0x18u
+#define R4030_DMA_EN_ENABLE     0x01u
+#define R4030_DMA_EN_READ       0x02u     /* 1 = device -> memory (DMA read into RAM) */
+
+/* R4030 local bus interrupt sources (Jazz/Magnum) [R4030] [NETBSD-ARC] */
+#define MAGNUM_IRQ_LPT          (1u << 0)
+#define MAGNUM_IRQ_FLOPPY       (1u << 1)
+#define MAGNUM_IRQ_AUDIO        (1u << 2)
+#define MAGNUM_IRQ_VIDEO        (1u << 3)
+#define MAGNUM_IRQ_SONIC        (1u << 4)
+#define MAGNUM_IRQ_SCSI         (1u << 5)
+#define MAGNUM_IRQ_KBD          (1u << 6)
+#define MAGNUM_IRQ_MOUSE        (1u << 7)
+#define MAGNUM_IRQ_COM1         (1u << 8)
+#define MAGNUM_IRQ_COM2         (1u << 9)
+
+/* Board hooks shared between magnum_io.c and peripheral models */
+void magnum_irq_set(uint32 bit);
+void magnum_irq_clr(uint32 bit);
+t_bool magnum_dma_enabled(uint32 ch);
+t_bool magnum_dma_is_dev_to_mem(uint32 ch);
+uint32 magnum_dma_count(uint32 ch);
+uint32 magnum_dma_to_mem(uint32 ch, const uint8 *buf, uint32 len);
+uint32 magnum_dma_from_mem(uint32 ch, uint8 *buf, uint32 len);
+
+/* NCR 53C94 SCSI controller hooks (magnum_scsi.c) */
+uint32 magnum_scsi_read(uint32 reg);
+void magnum_scsi_write(uint32 reg, uint32 val);
+
 #endif /* _MAGNUM_DEFS_H_ */

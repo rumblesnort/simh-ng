@@ -181,6 +181,7 @@ DEVICE *sim_devices[] = {
 #elif defined(MIPS_MACH_MAGNUM)
 extern DEVICE magnum_dev;
 extern DEVICE com_dev;
+extern DEVICE rz_dev;
 
 DEVICE *sim_devices[] = {
     &cpu_dev,
@@ -188,6 +189,7 @@ DEVICE *sim_devices[] = {
     &rom_dev,
     &magnum_dev,
     &com_dev,
+    &rz_dev,
     &cr_dev,
     &lp_dev,
     NULL
