@@ -392,11 +392,34 @@ static void cmos_reset (void)
     cmos_ram[0x15] = 0x80u;     /* 640 KB base memory (0x0280) */
     cmos_ram[0x16] = 0x02u;
     cmos_ram[0x19] = 47u;       /* Fixed disk C: user-defined type 47 */
+    /* [IBM-PCAT] / [RBIL] CMOS 1Bh-23h: drive 0 user-defined (type 47)
+     * parameters.  Must match INT 13h AH=08h, the INT 41h FDPT and IDENTIFY
+     * (1024 cyl / 16 heads / 63 spt, 504 MB): Win95 ESDI_506.PDR reads the
+     * type-47 CMOS geometry and, with these bytes left zero, logged
+     * "ESDI head mismatch" and punted the disk to real-mode INT 13h
+     * compatibility mode (every sector a V86 BIOS PIO round-trip). */
+    cmos_ram[0x1B] = 0x00u;     /* cylinders 1024 (low)  */
+    cmos_ram[0x1C] = 0x04u;     /* cylinders 1024 (high) */
+    cmos_ram[0x1D] = 16u;       /* heads */
+    cmos_ram[0x1E] = 0xFFu;     /* write precomp: none (FFFFh) */
+    cmos_ram[0x1F] = 0xFFu;
+    cmos_ram[0x20] = 0xC8u;     /* control: no retries/ECC, >8 heads */
+    cmos_ram[0x21] = 0x00u;     /* landing zone 1024 */
+    cmos_ram[0x22] = 0x04u;
+    cmos_ram[0x23] = 63u;       /* sectors per track */
     uint32 ext_kb = (x86_sys.mem_size > 0x100000u) ? ((x86_sys.mem_size - 0x100000u) / 1024u) : 0u;
     cmos_ram[0x17] = (uint8)(ext_kb & 0xFFu);
     cmos_ram[0x18] = (uint8)((ext_kb >> 8) & 0xFFu);
     cmos_ram[0x30] = cmos_ram[0x17];
     cmos_ram[0x31] = cmos_ram[0x18];
+    {
+        /* [IBM-PCAT] CMOS 2Eh-2Fh: 16-bit sum of bytes 10h-2Dh (big-endian). */
+        uint16 sum = 0;
+        for (int i = 0x10; i <= 0x2D; i++)
+            sum = (uint16)(sum + cmos_ram[i]);
+        cmos_ram[0x2E] = (uint8)(sum >> 8);
+        cmos_ram[0x2F] = (uint8)(sum & 0xFFu);
+    }
     cmos_refresh_time ();
 }
 
@@ -703,6 +726,69 @@ static inline uint32 ide_irq_num (int ch)
     return (ch == 0) ? 14u : 15u;
 }
 
+/*
+ * Deferred INTRQ with BSY window.  [ATA2] §9 (PIO data-in/out protocols): the
+ * device sets BSY after a command is written and asserts INTRQ only once it is
+ * ready, some time after the host's OUT to the command register returns.
+ * Asserting INTRQ synchronously inside that OUT let the interrupt arrive
+ * before Win95 ESDI_506.PDR had armed its completion wait, so its probe read
+ * failed ("ESDI access to drive failed (IRQ?), so punting" in IOS.LOG) and the
+ * disk fell back to slow real-mode INT 13h compatibility mode.  The countdown
+ * is in guest instructions (x86_chipset_tick); a halted CPU flushes it at once
+ * (x86_ide_flush_irq) so HLT-parked guests never wait on wall-clock ticks.
+ */
+#define IDE_DBG_CMD         0x0001u
+#define IDE_DBG_ATAPI       0x0002u
+#define IDE_DBG_APIC        0x0004u
+#define IDE_DBG_REG         0x0008u
+extern DEVICE ide_dev;
+
+#define IDE_IRQ_DELAY_STEPS 256u
+static uint32 ide_irq_delay[2];
+
+static void ide_raise_irq (int ch)
+{
+    ide_irq_delay[ch] = IDE_IRQ_DELAY_STEPS;
+}
+
+static uint8 ide_status_view (int ch, uint8 st)
+{
+    /* Report BSY (and hide DRQ) until the deferred INTRQ fires. */
+    return ide_irq_delay[ch] ? (uint8)((st & (uint8)~IDE_SR_DRQ) | 0x80u) : st;
+}
+
+static void ide_irq_advance (uint32 steps)
+{
+    int fire[2] = { 0, 0 };
+    x86_io_lock_acquire ();
+    for (int ch = 0; ch < 2; ch++) {
+        if (ide_irq_delay[ch]) {
+            if (ide_irq_delay[ch] <= steps) {
+                ide_irq_delay[ch] = 0;
+                fire[ch] = 1;
+            } else {
+                ide_irq_delay[ch] -= steps;
+            }
+        }
+    }
+    x86_io_lock_release ();
+    for (int ch = 0; ch < 2; ch++)
+        if (fire[ch]) {
+            x86_pic_set_irq (ide_irq_num (ch), TRUE);
+            sim_debug (IDE_DBG_REG, &ide_dev,
+                       "INTRQ ch%d asserted: PIC0 imr=%02X irr=%02X isr=%02X PIC1 imr=%02X irr=%02X isr=%02X\n",
+                       ch, pic[0].imr, pic[0].irr, pic[0].isr, pic[1].imr, pic[1].irr, pic[1].isr);
+        }
+}
+
+t_bool x86_ide_flush_irq (void)
+{
+    if (!ide_irq_delay[0] && !ide_irq_delay[1])
+        return FALSE;
+    ide_irq_advance (0xFFFFFFFFu);
+    return TRUE;
+}
+
 static inline t_bool ide_is_atapi (int ch, int dev)
 {
     /* IDE1 (Primary Slave) and IDE2 (Secondary Master) act as ATAPI CD-ROMs */
@@ -746,6 +832,7 @@ static void ide_reset_ch (int ch)
 {
     X86_IDE *ide = &ide_ch[ch];
     memset (ide, 0, sizeof (*ide));
+    ide_irq_delay[ch] = 0;
     ide->drive_head = 0xA0u;
     ide->status = IDE_SR_DRDY | IDE_SR_DSC;
     ide_load_sig (ch);
@@ -796,14 +883,12 @@ static void ide_put_str (uint16 *w, int start, int nwords, const char *s)
     }
 }
 
-#define IDE_DBG_CMD         0x0001u
-#define IDE_DBG_ATAPI       0x0002u
-#define IDE_DBG_APIC        0x0004u
 
 static DEBTAB ide_debug[] = {
     { "CMD",   IDE_DBG_CMD,   "IDE ATA commands" },
     { "ATAPI", IDE_DBG_ATAPI, "ATAPI CDB commands" },
     { "APIC",  IDE_DBG_APIC,  "IOAPIC/LAPIC IRQ routing" },
+    { "REG",   IDE_DBG_REG,   "IDE task-file register reads/writes (non-data)" },
     { NULL, 0 }
 };
 
@@ -827,7 +912,7 @@ static void ide_read_atapi_sector (int ch, UNIT *u)
     ide->cyl_lo  = 0x00u;       /* 2048 = 0x0800 */
     ide->cyl_hi  = 0x08u;
     ide->status  = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
-    x86_pic_set_irq (ide_irq_num (ch), TRUE);
+    ide_raise_irq (ch);
 }
 
 static void atapi_set_data (int ch, uint32 len)
@@ -842,7 +927,7 @@ static void atapi_set_data (int ch, uint32 len)
     ide->cyl_lo  = (uint8)(len & 0xFFu);
     ide->cyl_hi  = (uint8)((len >> 8) & 0xFFu);
     ide->status  = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
-    x86_pic_set_irq (ide_irq_num (ch), TRUE);
+    ide_raise_irq (ch);
 }
 
 static void atapi_exec_cdb (int ch, UNIT *u, const uint8 *cdb)
@@ -862,7 +947,7 @@ static void atapi_exec_cdb (int ch, UNIT *u, const uint8 *cdb)
         ide->error = (uint8)(ide->sense_key << 4);
         ide->sec_cnt = 0x03u;   /* I/O=1, CoD=1 (status) */
         ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_ERR;
-        x86_pic_set_irq (ide_irq_num (ch), TRUE);
+        ide_raise_irq (ch);
         return;
     }
 
@@ -872,7 +957,7 @@ static void atapi_exec_cdb (int ch, UNIT *u, const uint8 *cdb)
         ide->sense_asc = 0;
         ide->sec_cnt = 0x03u;
         ide->status = IDE_SR_DRDY | IDE_SR_DSC;
-        x86_pic_set_irq (ide_irq_num (ch), TRUE);
+        ide_raise_irq (ch);
         break;
 
     case 0x03u:                 /* REQUEST SENSE */
@@ -922,7 +1007,7 @@ static void atapi_exec_cdb (int ch, UNIT *u, const uint8 *cdb)
         if (cnt == 0) {
             ide->sec_cnt = 0x03u;
             ide->status = IDE_SR_DRDY | IDE_SR_DSC;
-            x86_pic_set_irq (ide_irq_num (ch), TRUE);
+            ide_raise_irq (ch);
             break;
         }
         ide->cur_lba = lba;
@@ -965,7 +1050,7 @@ static void atapi_exec_cdb (int ch, UNIT *u, const uint8 *cdb)
         ide->error = (uint8)(ide->sense_key << 4);
         ide->sec_cnt = 0x03u;
         ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_ERR;
-        x86_pic_set_irq (ide_irq_num (ch), TRUE);
+        ide_raise_irq (ch);
         break;
     }
 }
@@ -980,7 +1065,7 @@ static void ide_read_next_sector (int ch, UNIT *u)
     ide->buf_len = 512;
     ide->buf_write = FALSE;
     ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
-    x86_pic_set_irq (ide_irq_num (ch), TRUE);
+    ide_raise_irq (ch);
 }
 
 static void ide_cmd (int ch, uint8 cmd)
@@ -993,7 +1078,7 @@ static void ide_cmd (int ch, uint8 cmd)
     if (!(u->flags & UNIT_ATT)) {
         ide->error = 0x04u;     /* ABRT */
         ide->status = IDE_SR_DRDY | IDE_SR_ERR;
-        x86_pic_set_irq (ide_irq_num (ch), TRUE);
+        ide_raise_irq (ch);
         return;
     }
 
@@ -1006,7 +1091,7 @@ static void ide_cmd (int ch, uint8 cmd)
             ide->cyl_lo = 0x14u;
             ide->cyl_hi = 0xEBu;
             ide->status = IDE_SR_DRDY | IDE_SR_ERR;
-            x86_pic_set_irq (ide_irq_num (ch), TRUE);
+            ide_raise_irq (ch);
             break;
         }
         uint16 id[256];
@@ -1038,7 +1123,7 @@ static void ide_cmd (int ch, uint8 cmd)
         ide->buf_write = FALSE;
         ide->sec_rem = 1;
         ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
-        x86_pic_set_irq (ide_irq_num (ch), TRUE);
+        ide_raise_irq (ch);
         break;
     }
     case 0x20u:
@@ -1065,7 +1150,7 @@ static void ide_cmd (int ch, uint8 cmd)
         if (!ide_is_atapi (ch, dev)) {
             ide->error = 0x04u;
             ide->status = IDE_SR_DRDY | IDE_SR_ERR;
-            x86_pic_set_irq (ide_irq_num (ch), TRUE);
+            ide_raise_irq (ch);
             break;
         }
         ide->cyl_lo = 0x14u;
@@ -1082,7 +1167,7 @@ static void ide_cmd (int ch, uint8 cmd)
         if (!ide_is_atapi (ch, dev)) {
             ide->error = 0x04u;
             ide->status = IDE_SR_DRDY | IDE_SR_ERR;
-            x86_pic_set_irq (ide_irq_num (ch), TRUE);
+            ide_raise_irq (ch);
             break;
         }
         uint16 id[256];
@@ -1097,18 +1182,18 @@ static void ide_cmd (int ch, uint8 cmd)
         ide->buf_write = FALSE;
         ide->sec_rem = 1;
         ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
-        x86_pic_set_irq (ide_irq_num (ch), TRUE);
+        ide_raise_irq (ch);
         break;
     }
     case 0x91u:                 /* INITIALIZE DEVICE PARAMETERS */
     case 0xEFu:                 /* SET FEATURES */
         ide->status = IDE_SR_DRDY | IDE_SR_DSC;
-        x86_pic_set_irq (ide_irq_num (ch), TRUE);
+        ide_raise_irq (ch);
         break;
     default:
         ide->error = 0x04u;
         ide->status = IDE_SR_DRDY | IDE_SR_ERR;
-        x86_pic_set_irq (ide_irq_num (ch), TRUE);
+        ide_raise_irq (ch);
         break;
     }
 }
@@ -1137,7 +1222,7 @@ static uint16 ide_data_rd16 (int ch)
             ide->sec_cnt = 0x03u;   /* I/O=1, CoD=1 (command complete) */
             ide->status = IDE_SR_DRDY | IDE_SR_DSC;
             sim_debug (IDE_DBG_ATAPI, &ide_dev, "ch%d ATAPI XFER DONE len=%u\n", ch, ide->buf_len);
-            x86_pic_set_irq (ide_irq_num (ch), TRUE);
+            ide_raise_irq (ch);
         }
     }
     return v;
@@ -1169,7 +1254,7 @@ static void ide_data_wr16 (int ch, uint16 v)
             ide->sec_rem = 0;
             ide->status = IDE_SR_DRDY | IDE_SR_DSC;
         }
-        x86_pic_set_irq (ide_irq_num (ch), TRUE);
+        ide_raise_irq (ch);
     }
 }
 
@@ -2487,23 +2572,27 @@ static uint8 x86_io_rd8_impl (uint16 port)
         int ch = (port >= 0x1F0) ? 0 : 1;
         uint16 off = (uint16)(port & 7u);
         X86_IDE *ide = &ide_ch[ch];
+        uint8 rv = 0xFFu;
         switch (off) {
         case 0: return (uint8)(ide_data_rd16 (ch) & 0xFFu);
-        case 1: return ide->error;
-        case 2: return ide->sec_cnt;
-        case 3: return ide->sec_num;
-        case 4: return ide->cyl_lo;
-        case 5: return ide->cyl_hi;
-        case 6: return ide->drive_head;
+        case 1: rv = ide->error; break;
+        case 2: rv = ide->sec_cnt; break;
+        case 3: rv = ide->sec_num; break;
+        case 4: rv = ide->cyl_lo; break;
+        case 5: rv = ide->cyl_hi; break;
+        case 6: rv = ide->drive_head; break;
         case 7:
             x86_pic_set_irq (ide_irq_num (ch), FALSE);
-            return ide->status;
+            rv = ide_status_view (ch, ide->status);
+            break;
         }
+        sim_debug (IDE_DBG_REG, &ide_dev, "rd %03X = %02X\n", port, rv);
+        return rv;
     }
     if (port == 0x3F6)
-        return ide_ch[0].status;
+        return ide_status_view (0, ide_ch[0].status);
     if (port == 0x376)
-        return ide_ch[1].status;
+        return ide_status_view (1, ide_ch[1].status);
     if (port == 0x3F2 || port == 0x3F4 || port == 0x3F5 || port == 0x3F7)
         return fdc_rd (port);
     if (port == 0x3D4)
@@ -2752,6 +2841,8 @@ static void x86_io_wr8_impl (uint16 port, uint8 val)
         int ch = (port >= 0x1F0) ? 0 : 1;
         uint16 off = (uint16)(port & 7u);
         X86_IDE *ide = &ide_ch[ch];
+        if (off)
+            sim_debug (IDE_DBG_REG, &ide_dev, "wr %03X = %02X\n", port, val);
         switch (off) {
         case 0: ide_data_wr16 (ch, val); break;
         case 1: ide->features = val; break;
@@ -2766,6 +2857,7 @@ static void x86_io_wr8_impl (uint16 port, uint8 val)
     }
     if (port == 0x3F6 || port == 0x376) {
         int ch = (port == 0x3F6) ? 0 : 1;
+        sim_debug (IDE_DBG_REG, &ide_dev, "wr %03X = %02X (devctl)\n", port, val);
         if ((val & 0x04u) && !(ide_ch[ch].ctrl & 0x04u))
             ide_reset_ch (ch);
         ide_ch[ch].ctrl = val;
@@ -3089,6 +3181,8 @@ t_stat x86_chipset_tick (uint32 steps)
     static uint32 pit_steps = 0;
     if (steps == 0)
         steps = 1u;
+    if (ide_irq_delay[0] | ide_irq_delay[1])
+        ide_irq_advance (steps);
     pit_steps += steps;
     if (pit_steps >= 200000u) {
         pit_steps = 0;

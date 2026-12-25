@@ -381,10 +381,12 @@ int13_calc_lba:
 int13_edd_check:
 	cmp bx, 0x55AA
 	jne int13_no_command
-	cmp dl, 0x80
-	je .ok
+	; Only the El Torito CD (DL=E0h) implements AH=42h/48h.  Advertising EDD
+	; for the 504 MB CHS hard disk (DL=80h) while AH=48h fails made Win95
+	; IOS/ESDI_506.PDR reject the drive geometry ("ESDI head mismatch") and
+	; punt to real-mode INT 13h compatibility mode.  [EDD] AH=41h.
 	cmp dl, 0xE0
-	jne int13_no_drive
+	jne int13_no_command
 .ok:
 	mov ah, 0x21			; EDD 1.1
 	mov bx, 0xAA55

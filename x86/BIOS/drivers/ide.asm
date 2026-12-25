@@ -62,6 +62,11 @@ ide_send_chs:
 	shl dl, 1
 	or dl, dh
 	and dl, 0x1F
+	; [ATA2] Device/Head register: bits 7 and 5 are obsolete-but-set (1x1xxxxx).
+	; Win95 ESDI_506.PDR traps the BIOS port writes during its INT 13h probe and
+	; compares this byte with its own encoding; 0x0F instead of 0xAF logged
+	; "ESDI head mismatch" and forced real-mode compatibility mode.
+	or dl, 0xA0
 	mov al, dl
 	mov dx, IDE_PORT_HEAD_DRV_LBA
 	out dx, al
@@ -78,6 +83,49 @@ ide_send_chs:
 ;   none
 ; Out:
 ;   CF = 0 - ok
+; ide_clear_irq_flag - clear BDA 0040:008Eh before issuing an ATA command.
+ide_clear_irq_flag:
+	push ax
+	push ds
+	mov ax, 0x40
+	mov ds, ax
+	mov byte [0x8E], 0
+	pop ds
+	pop ax
+	ret
+
+; ide_wait_irq - [IBM-PCAT] interrupt-driven completion: enable interrupts and
+; wait for INT 76h to set 0040:008Eh, then clear it and read STATUS to drop
+; INTRQ.  Win95 ESDI_506.PDR virtualizes IRQ 14 and traps this BIOS during its
+; INT 13h probe; a BIOS that returns before the IRQ is serviced leaves the IRQ
+; physically masked (no virtual EOI yet), so the driver's own probe read never
+; sees INTRQ ("ESDI access to drive failed (IRQ?), so punting").  Falls back
+; to plain status polling after a bounded wait if IRQ 14 is masked.
+ide_wait_irq:
+	push ax
+	push cx
+	push dx
+	push ds
+	mov ax, 0x40
+	mov ds, ax
+	sti
+	mov cx, 0x4000
+.wait:
+	cmp byte [0x8E], 0
+	jne .got
+	loop .wait
+	jmp .done
+.got:
+	mov byte [0x8E], 0
+	mov dx, IDE_PORT_STATUS
+	in al, dx
+.done:
+	pop ds
+	pop dx
+	pop cx
+	pop ax
+	ret
+
 ide_wait:
 	push ax
 	push cx
@@ -112,6 +160,7 @@ ide_wait_done:
 ide_read:
 	push ax
 
+	call ide_clear_irq_flag
 	call ide_send_chs
 
 	; send read command
@@ -124,6 +173,7 @@ ide_read:
 ide_read_loop:
 	or al, al
 	jz ide_read_done
+	call ide_wait_irq
 	call ide_wait
 	jc ide_read_timeout
 	mov cx, 256
@@ -155,6 +205,7 @@ ide_read_timeout:
 ide_write:
 	push ax
 
+	call ide_clear_irq_flag
 	call ide_send_chs
 
 	; send write command
@@ -177,6 +228,7 @@ ide_write_data:
 	out dx, ax
 	add bx, 2
 	loop ide_write_data
+	call ide_wait_irq		; per-sector completion IRQ
 	pop ax
 	sub al, 1
 	jmp ide_write_loop

@@ -167,7 +167,7 @@ erase_ints2:
 	mov word [0x73 * 4], empty_slave_hw_int
 	mov word [0x74 * 4], int74_mouse
 	mov word [0x75 * 4], empty_slave_hw_int
-	mov word [0x76 * 4], empty_slave_hw_int
+	mov word [0x76 * 4], int76_hdd
 	mov word [0x77 * 4], empty_slave_hw_int
 
 	; Set CGA glyph table address
@@ -656,6 +656,21 @@ empty_slave_hw_int:
 empty_int:
 	iret
 
+; INT 76h - IRQ 14 primary IDE completion.  [IBM-PCAT] sets the BIOS data
+; area HDD-done flag 0040:008Eh = FFh and EOIs slave + master PICs.
+int76_hdd:
+	push ax
+	push ds
+	mov ax, 0x40
+	mov ds, ax
+	mov byte [0x8E], 0xFF
+	mov al, 0x20
+	out 0xA0, al
+	out 0x20, al
+	pop ds
+	pop ax
+	iret
+
 %include "isr/traps.asm"
 
 %include "isr/int08_timer.asm"
@@ -787,13 +802,13 @@ abRegsMono:
 %endif
 
 int41:
-	; Hard disk parameter table
-	; Hard-coded to save space
-	; 203 * 16 * 63 * 512 = 104767488 bytes = 99.9 MB
+	; Hard disk parameter table (fixed disk 0 FDPT, [IBM-PCAT] / [RBIL] INT 41h)
+	; Fields +0 (cylinders) and +2 (heads) are actual counts, not "minus 1".
+	; 1024 * 16 * 63 * 512 = 528482304 bytes = 504 MB
 hdd_cyls:
-	dw HDD_CYLINDERS - 1	; Number of cyls minus 1
+	dw HDD_CYLINDERS	; Number of cylinders
 hdd_heads:
-	db HDD_HEADS - 1	; Number of heads minus 1
+	db HDD_HEADS		; Number of heads
 	dw 0                    ; Starting reduced-write current cylinder
 	dw 0                    ; Starting write precompensation cylinder
 	db 0                    ; Maximum ECC data burst length

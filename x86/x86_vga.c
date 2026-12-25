@@ -1513,6 +1513,12 @@ t_stat x86_vga_set_type (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
             kbd_pace_push (0x1Du); kbd_pace_push (0x01u);   /* Ctrl+Esc (Start Menu) */
             kbd_pace_push (0x81u); kbd_pace_push (0x9Du);
             p++;
+        } else if (*p == '\\' && (p[1] == 'k' || p[1] == 'K')) {
+            /* Ctrl+Alt+Del (keypad Del, set-1 0x53): Win95 Close Program
+             * task list / NT4 Secure Attention Sequence for headless probes. */
+            kbd_pace_push (0x1Du); kbd_pace_push (0x38u); kbd_pace_push (0x53u);
+            kbd_pace_push (0xD3u); kbd_pace_push (0xB8u); kbd_pace_push (0x9Du);
+            p++;
         } else if (*p == '\\' && (p[1] == 'a' || p[1] == 'A') && p[2]) {
             uint8 sc = ascii_to_xt ((uint8)p[2]) & 0x7Fu;
             if (sc) {

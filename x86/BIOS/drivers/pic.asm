@@ -22,7 +22,9 @@
 	out 0xA1, al
 	mov al, 0x01	; ICW4: 8086 mode, normal EOI
 	out 0xA1, al
-	mov al, 0xFF	; OCW1: disable all IRQs 8-15
+	; OCW1: mask IRQs 8-15 except IRQ 14 (primary IDE).  [IBM-PCAT] INT 13h
+	; waits for the IRQ 14 completion interrupt (INT 76h sets 0040:008Eh).
+	mov al, 0xBF
 	out 0xA1, al
 	mov al, 0x20	; OCW2: end of interrupt just in case
 	out 0xA0, al

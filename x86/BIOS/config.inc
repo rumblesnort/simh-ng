@@ -39,7 +39,11 @@
 
 ; HDD cylinder count
 ; HDD size: HDD_CYLINDERS * 16 * 63 * 512 bytes
-%define HDD_CYLINDERS		203
+; Must match the hard-coded INT 13h AH=08h geometry (1024/16/63, 504 MB) and
+; the IDE IDENTIFY default CHS so the INT 41h FDPT agrees with both: Win95
+; ESDI_506.PDR compares FDPT heads to IDENTIFY and punts to real-mode
+; INT 13h compatibility mode ("ESDI head mismatch" in IOS.LOG) otherwise.
+%define HDD_CYLINDERS		1024
 %define HDD_HEADS		16
 %define HDD_SECTORS		63
 

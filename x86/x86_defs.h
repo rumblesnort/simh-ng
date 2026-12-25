@@ -285,6 +285,7 @@ extern void   x86_io_wr16 (uint16 port, uint16 val);
 extern void   x86_io_wr32 (uint16 port, uint32 val);
 
 extern void   x86_pic_set_irq (uint32 irq, t_bool level);
+extern t_bool x86_ide_flush_irq (void);   /* deliver deferred IDE INTRQ now (HLT path) */
 extern t_bool x86_pic_has_irq (X86_CPU_CTX *ctx);
 extern uint8  x86_pic_ack_irq (X86_CPU_CTX *ctx);
 extern void   x86_pic_get_debug (uint8 *imr0, uint8 *irr0, uint8 *isr0,

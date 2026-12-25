@@ -1358,6 +1358,88 @@ static t_int64 fpu_round_int (X86_CPU_CTX *ctx, double v)
     return (v >= 0.0) ? (t_int64)(v + 0.5) : (t_int64)(v - 0.5);
 }
 
+static void fpu_fprem (X86_CPU_CTX *ctx, t_bool ieee)
+{
+    /* [INTEL-SDM Vol. 2A] FPREM (D9 F8) / FPREM1 (D9 F5): partial remainder
+     * ST(0) rem ST(1) without requiring -lm.  Sets C2=0 when |exp(x)-exp(y)|<64
+     * and encodes the low 3 bits of the quotient in C0(Q2), C3(Q1), C1(Q0). */
+    double x = ctx->fpu.st[fpu_idx (ctx, 0)];
+    double y = ctx->fpu.st[fpu_idx (ctx, 1)];
+    t_uint64 bx, by;
+    int ex, ey, diff;
+
+    memcpy (&bx, &x, 8);
+    memcpy (&by, &y, 8);
+    ex = (int)((bx >> 52) & 0x7FFu);
+    ey = (int)((by >> 52) & 0x7FFu);
+
+    ctx->fpu.fsw &= (uint16)~0x4700u; /* clear C3, C2, C1, C0 */
+    if (x != x || y != y || ex == 0x7FF || y == 0.0) {
+        ctx->fpu.fsw |= 0x0001u; /* IE */
+        ctx->fpu.st[fpu_idx (ctx, 0)] = (x != x) ? x : (y != y) ? y : 0.0 / 0.0;
+        return;
+    }
+    if (x == 0.0 || ey == 0x7FF)
+        return;
+
+    /* Normalize subnormals into unbiased binary exponents */
+    if (ex == 0) {
+        t_uint64 mx = bx & 0x000FFFFFFFFFFFFFull;
+        ex = -1022;
+        while (mx && (mx & (1ull << 52)) == 0) { mx <<= 1; ex--; }
+    } else {
+        ex -= 1023;
+    }
+    if (ey == 0) {
+        t_uint64 my = by & 0x000FFFFFFFFFFFFFull;
+        ey = -1022;
+        while (my && (my & (1ull << 52)) == 0) { my <<= 1; ey--; }
+    } else {
+        ey -= 1023;
+    }
+
+    diff = ex - ey;
+    if (diff < 64) {
+        double qd = x / y;
+        t_int64 q;
+        if (ieee) {
+            /* Round to nearest even */
+            double aq = (qd < 0.0) ? -qd : qd;
+            t_int64 t = (t_int64)aq;
+            double frac = aq - (double)t;
+            if (frac > 0.5 || (frac == 0.5 && (t & 1)))
+                t++;
+            q = (qd < 0.0) ? -t : t;
+        } else {
+            /* Truncate toward zero */
+            q = (t_int64)qd;
+        }
+        double rem = x - (double)q * y;
+        if (rem == 0.0 && (bx >> 63))
+            rem = -0.0;
+        ctx->fpu.st[fpu_idx (ctx, 0)] = rem;
+        t_uint64 uq = (t_uint64)(q < 0 ? -q : q);
+        if (uq & 4u) ctx->fpu.fsw |= 0x0100u; /* C0 = Q2 */
+        if (uq & 2u) ctx->fpu.fsw |= 0x4000u; /* C3 = Q1 */
+        if (uq & 1u) ctx->fpu.fsw |= 0x0200u; /* C1 = Q0 */
+    } else {
+        /* Partial reduction step (keep C2=1 so caller loops) */
+        int sh = diff - 32;
+        double scale = 1.0;
+        int k = sh;
+        double p2 = 2.0;
+        while (k > 0) {
+            if (k & 1) scale *= p2;
+            k >>= 1;
+            if (k) p2 *= p2;
+        }
+        double ys = y * scale;
+        t_int64 q = (t_int64)(x / ys);
+        ctx->fpu.st[fpu_idx (ctx, 0)] = x - (double)q * ys;
+        ctx->fpu.fsw |= 0x0400u; /* C2 = 1 (incomplete) */
+    }
+}
+
 static void fpu_cmp (X86_CPU_CTX *ctx, double a, double b)
 {
     ctx->fpu.fsw &= (uint16)~0x4500u; /* clear C3, C2, C0 */
@@ -1454,6 +1536,8 @@ static void x86_exec_fpu (X86_CPU_CTX *ctx, uint8 op)
             case 0xEC: fpu_push (ctx, 0.30102999566398119521); break; /* log10(2) */
             case 0xED: fpu_push (ctx, 0.69314718055994530942); break; /* ln(2) */
             case 0xEE: fpu_push (ctx, 0.0); break;
+            case 0xF5: fpu_fprem (ctx, TRUE); break;  /* FPREM1 */
+            case 0xF8: fpu_fprem (ctx, FALSE); break; /* FPREM */
             case 0xFC: ctx->fpu.st[fpu_idx (ctx, 0)] = (double)fpu_round_int (ctx, ctx->fpu.st[fpu_idx (ctx, 0)]); break;
             case 0xFA: { /* FSQRT (Newton-Raphson, no -lm required) */
                 double x = ctx->fpu.st[fpu_idx (ctx, 0)];
@@ -1549,7 +1633,10 @@ static void x86_exec_fpu (X86_CPU_CTX *ctx, uint8 op)
             switch (sub) {
             case 0: ctx->fpu.ftw |= (uint16)(3u << (fpu_idx (ctx, rm) * 2)); break; /* FFREE */
             case 2: ctx->fpu.st[fpu_idx (ctx, rm)] = ctx->fpu.st[fpu_idx (ctx, 0)]; break;
-            case 3: { double v = fpu_pop (ctx); ctx->fpu.st[fpu_idx (ctx, rm)] = v; break; }
+            case 3: /* FSTP ST(i): copy ST(0) to ST(i) *before* popping top [INTEL-SDM Vol. 2A] */
+                ctx->fpu.st[fpu_idx (ctx, rm)] = ctx->fpu.st[fpu_idx (ctx, 0)];
+                (void)fpu_pop (ctx);
+                break;
             case 4: fpu_cmp (ctx, ctx->fpu.st[fpu_idx (ctx, 0)], ctx->fpu.st[fpu_idx (ctx, rm)]); break;
             case 5: fpu_cmp (ctx, ctx->fpu.st[fpu_idx (ctx, 0)], ctx->fpu.st[fpu_idx (ctx, rm)]); (void)fpu_pop (ctx); break;
             default: break;
@@ -2102,6 +2189,18 @@ void x86_intr (X86_CPU_CTX *ctx, uint8 vec)
     x86_intr_ex (ctx, vec, 0u, FALSE, FALSE);
 }
 
+/* CPU DEV_DEBUG flags: user-mode (CPL 3, non-V86) exception tracing.  Used to
+ * diagnose Win32 applications that terminate silently because their own
+ * unhandled-exception filter swallows a fault (e.g. RetroZilla on Win95). */
+#define DBG_CPU_EXC  0x0001u    /* CPL3 protected-mode faults other than #PF */
+#define DBG_CPU_PF   0x0002u    /* CPL3 protected-mode page faults (#PF) */
+
+static DEBTAB cpu_deb[] = {
+    { "EXC", DBG_CPU_EXC, "CPL3 protected-mode exceptions (excluding #PF)" },
+    { "PF",  DBG_CPU_PF,  "CPL3 protected-mode page faults" },
+    { NULL, 0 }
+};
+
 static void x86_exception (X86_CPU_CTX *ctx, uint8 vec, uint32 err_code, t_bool has_err)
 {
     t_bool was_in_step = ctx->in_step;
@@ -2109,6 +2208,16 @@ static void x86_exception (X86_CPU_CTX *ctx, uint8 vec, uint32 err_code, t_bool 
     ctx->sup_access = FALSE;
     ctx->eip = ctx->step_eip;
     ctx->er[REG_SP] = ctx->step_esp;
+    if (cpu_dev.dctrl && !is_v86 (ctx) && x86_cpl (ctx) == 3u) {
+        uint32 m = (vec == 14u) ? DBG_CPU_PF : DBG_CPU_EXC;
+        if (cpu_dev.dctrl & m)
+            sim_debug (m, &cpu_dev,
+                       "vec=%02X err=%08X cs:eip=%04X:%08X cr2=%08X eax=%08X ebx=%08X "
+                       "ecx=%08X edx=%08X esi=%08X edi=%08X ebp=%08X esp=%08X\n",
+                       vec, has_err ? err_code : 0u, ctx->seg[SEG_CS], ctx->eip, ctx->cr2,
+                       ctx->er[REG_AX], ctx->er[REG_BX], ctx->er[REG_CX], ctx->er[REG_DX],
+                       ctx->er[REG_SI], ctx->er[REG_DI], ctx->er[REG_BP], ctx->er[REG_SP]);
+    }
     x86_intr_ex (ctx, vec, err_code, has_err, FALSE);
     if (was_in_step)
         longjmp (ctx->fault_jb, 1);
@@ -4425,7 +4534,9 @@ t_stat sim_instr (void)
                 reason = STOP_HALT;
                 break;
             }
-            x86_cpu_wait_hlt (ctx, 5000000ull);
+            /* Deliver a deferred IDE INTRQ immediately instead of parking. */
+            if (!x86_ide_flush_irq ())
+                x86_cpu_wait_hlt (ctx, 5000000ull);
             last_steps = 10000u;
             continue;
         }
@@ -4577,9 +4688,14 @@ REG *sim_PC = &cpu_reg[14];     /* EIP */
 
 static t_stat cpu_ex (t_value *vptr, t_addr addr, UNIT *uptr, int32 sw)
 {
+    uint32 pa = (uint32)addr;
     (void)uptr;
-    (void)sw;
-    *vptr = x86_phys_rd8 ((uint32)addr);
+    /* EXAMINE -V: treat the address as a CPU0 linear address and walk the
+     * current page tables (no fault side effects).  Lets the debugger dump
+     * guest user stacks / code at a breakpoint without manual CR3 walks. */
+    if ((sw & SWMASK ('V')) && !x86_lin_translate_nofault (&x86_cpus[0], (uint32)addr, &pa))
+        return SCPE_NXM;
+    *vptr = x86_phys_rd8 (pa);
     return SCPE_OK;
 }
 
@@ -4602,5 +4718,5 @@ DEVICE cpu_dev = {
     1, 16, 32, 1, 16, 8,
     &cpu_ex, &cpu_dep, &x86_cpu_reset,
     &x86_cpu_boot, NULL, NULL,
-    NULL, 0
+    NULL, DEV_DEBUG, 0, cpu_deb
 };
