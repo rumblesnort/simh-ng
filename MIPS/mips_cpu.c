@@ -63,7 +63,22 @@ _Atomic t_uint64 mips_ll_active_mask = 0ULL;
 static pthread_mutex_t mips_idle_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mips_idle_cv = PTHREAD_COND_INITIALIZER;
 static _Atomic uint32 mips_idle_seq = 0u;
+
+static _Thread_local uint32 mips_tls_cpu_id = 0u;
+static pthread_mutex_t mips_smp_ctl_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t mips_vcpu_thread[MIPS_MAX_CPUS];
+static t_bool mips_vcpu_thread_live[MIPS_MAX_CPUS];
+static _Atomic uint32 mips_vcpu_stop_req[MIPS_MAX_CPUS];
 #endif
+
+uint32 mips_current_cpu_id(void)
+{
+#if MIPS_HAS_PTHREAD
+    return mips_tls_cpu_id;
+#else
+    return mips_cur_cpu;
+#endif
+}
 
 static t_uint64 idle_last_pc[MIPS_MAX_CPUS];
 static uint32 idle_jit_streak[MIPS_MAX_CPUS];
@@ -90,10 +105,19 @@ static void mips_idle_park(MIPS_CPU *c, uint32 max_us)
 
     if (!sim_idle_enab)
         return;
+    /* Do not park kernel/bootstrap loops running with interrupts masked (e.g.
+       early boot delay/bzero loops); allow boot ROM polling loops. */
+    {
+        uint32 st = (uint32)c->cp0[CP0_STATUS];
+        t_bool ie_ok = c->is_r3000 ? ((st & ST_R3K_IEC) != 0u)
+                                   : ((st & ST_IE) && !(st & (ST_EXL | ST_ERL)));
+        if (!ie_ok && ((uint32)c->pc < 0xBFC00000u))
+            return;
+    }
     if (wait_us < 200u)
         wait_us = 200u;
-    if (wait_us > 5000u)
-        wait_us = 5000u;
+    if (wait_us > 2000u)
+        wait_us = 2000u;
 
     /* Respect CP0_COMPARE deadline so guest timers do not stall */
     if (c->compare_armed && !c->is_r3000) {
@@ -120,6 +144,10 @@ static void mips_idle_park(MIPS_CPU *c, uint32 max_us)
     if (atomic_load_explicit(&mips_idle_seq, memory_order_acquire) == seq_before)
         (void)pthread_cond_timedwait(&mips_idle_cv, &mips_idle_lock, &ts);
     pthread_mutex_unlock(&mips_idle_lock);
+    /* Drain sim_interval on CPU 0 so queued timer/RTC/SLiRP/UART events fire
+       immediately upon wake instead of stalling guest clocks during idle. */
+    if (c->cpu_id == 0u)
+        sim_interval = 0;
 #else
     (void)c;
     (void)max_us;
@@ -231,7 +259,11 @@ static t_stat cpu_set_ncpus(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 {
     (void)uptr; (void)cptr; (void)desc;
     if (val >= 1 && val <= MIPS_MAX_CPUS) {
-        mips_ncpus = (uint32)val;
+        if (mips_ncpus != (uint32)val) {
+            mips_smp_join_all();
+            mips_ncpus = (uint32)val;
+            mips_jit_invalidate_all();
+        }
 #if defined(MIPS_MACH_ISIS)
         kn5800_sync_cca();
 #endif
@@ -361,8 +393,16 @@ static t_stat cpu_set_size(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 void mips_irq_set(uint32 cpu_id, uint32 ip_bit)
 {
     if (cpu_id < MIPS_MAX_CPUS) {
-        mips_cpu[cpu_id].hw_irq |= ip_bit;
-        mips_cpu[cpu_id].cp0[CP0_CAUSE] |= (ip_bit & CAUSE_IP_MASK);
+        uint32 masked = ip_bit & CAUSE_IP_MASK;
+#if MIPS_HAS_PTHREAD
+        if (mips_ncpus > 1u) {
+            atomic_fetch_or_explicit(&mips_cpu[cpu_id].ext_irq_mask, masked, memory_order_release);
+        } else
+#endif
+        {
+            mips_cpu[cpu_id].hw_irq |= ip_bit;
+            mips_cpu[cpu_id].cp0[CP0_CAUSE] |= masked;
+        }
         mips_idle_wake();
     }
 }
@@ -370,9 +410,60 @@ void mips_irq_set(uint32 cpu_id, uint32 ip_bit)
 void mips_irq_clr(uint32 cpu_id, uint32 ip_bit)
 {
     if (cpu_id < MIPS_MAX_CPUS) {
-        mips_cpu[cpu_id].hw_irq &= ~ip_bit;
-        mips_cpu[cpu_id].cp0[CP0_CAUSE] &= ~(ip_bit & CAUSE_IP_MASK);
+        uint32 masked = ip_bit & CAUSE_IP_MASK;
+#if MIPS_HAS_PTHREAD
+        if (mips_ncpus > 1u) {
+            atomic_fetch_and_explicit(&mips_cpu[cpu_id].ext_irq_mask, ~masked, memory_order_release);
+        } else
+#endif
+        {
+            mips_cpu[cpu_id].hw_irq &= ~ip_bit;
+            mips_cpu[cpu_id].cp0[CP0_CAUSE] &= ~masked;
+        }
     }
+}
+
+static t_stat mips_cpu_run_loop(MIPS_CPU *c, t_bool is_secondary);
+
+#if MIPS_HAS_PTHREAD
+static void *mips_vcpu_thread_main(void *arg)
+{
+    uint32 cpu_id = (uint32)(uintptr_t)arg;
+    MIPS_CPU *c = &mips_cpu[cpu_id];
+    mips_tls_cpu_id = cpu_id;
+    (void)mips_cpu_run_loop(c, TRUE);
+    c->cpu_active = FALSE;
+    return NULL;
+}
+#endif
+
+void mips_smp_join_all(void)
+{
+#if MIPS_HAS_PTHREAD
+    uint32 i;
+    pthread_t to_join[MIPS_MAX_CPUS];
+    t_bool have_join[MIPS_MAX_CPUS];
+    memset(have_join, 0, sizeof(have_join));
+
+    pthread_mutex_lock(&mips_smp_ctl_lock);
+    for (i = 1; i < MIPS_MAX_CPUS; i++) {
+        if (mips_vcpu_thread_live[i]) {
+            atomic_store_explicit(&mips_vcpu_stop_req[i], 1u, memory_order_release);
+            mips_cpu[i].cpu_active = FALSE;
+            to_join[i] = mips_vcpu_thread[i];
+            mips_vcpu_thread_live[i] = FALSE;
+            have_join[i] = TRUE;
+        }
+    }
+    pthread_mutex_unlock(&mips_smp_ctl_lock);
+
+    mips_idle_wake();
+
+    for (i = 1; i < MIPS_MAX_CPUS; i++) {
+        if (have_join[i])
+            pthread_join(to_join[i], NULL);
+    }
+#endif
 }
 
 void mips_smp_start_cpu(uint32 cpu_id, t_uint64 start_pc)
@@ -388,6 +479,27 @@ void mips_smp_start_cpu(uint32 cpu_id, t_uint64 start_pc)
 
     if (cpu_id == 0 || cpu_id >= mips_ncpus || cpu_id >= MIPS_MAX_CPUS)
         return;
+
+#if MIPS_HAS_PTHREAD
+    /* Join any prior thread for this vCPU before resetting its state */
+    {
+        pthread_t old_th;
+        t_bool need_join = FALSE;
+        pthread_mutex_lock(&mips_smp_ctl_lock);
+        if (mips_vcpu_thread_live[cpu_id]) {
+            atomic_store_explicit(&mips_vcpu_stop_req[cpu_id], 1u, memory_order_release);
+            mips_cpu[cpu_id].cpu_active = FALSE;
+            old_th = mips_vcpu_thread[cpu_id];
+            mips_vcpu_thread_live[cpu_id] = FALSE;
+            need_join = TRUE;
+        }
+        pthread_mutex_unlock(&mips_smp_ctl_lock);
+        if (need_join) {
+            mips_idle_wake();
+            pthread_join(old_th, NULL);
+        }
+    }
+#endif
 
     c = &mips_cpu[cpu_id];
     ram_base = c->ram_host_base;
@@ -414,14 +526,42 @@ void mips_smp_start_cpu(uint32 cpu_id, t_uint64 start_pc)
     c->fir = fir;
     c->cpu_active = TRUE;
     mips_tlb_reset(c);
+
+#if MIPS_HAS_PTHREAD
+    pthread_mutex_lock(&mips_smp_ctl_lock);
+    atomic_store_explicit(&mips_vcpu_stop_req[cpu_id], 0u, memory_order_release);
+    if (pthread_create(&mips_vcpu_thread[cpu_id], NULL,
+                       mips_vcpu_thread_main, (void *)(uintptr_t)cpu_id) == 0) {
+        mips_vcpu_thread_live[cpu_id] = TRUE;
+    }
+    pthread_mutex_unlock(&mips_smp_ctl_lock);
+#endif
 }
 
 void mips_smp_stop_cpu(uint32 cpu_id)
 {
     if (cpu_id < MIPS_MAX_CPUS) {
+#if MIPS_HAS_PTHREAD
+        pthread_t old_th;
+        t_bool need_join = FALSE;
+        pthread_mutex_lock(&mips_smp_ctl_lock);
+        atomic_store_explicit(&mips_vcpu_stop_req[cpu_id], 1u, memory_order_release);
+        mips_cpu[cpu_id].cpu_active = FALSE;
+        mips_cpu[cpu_id].halted = FALSE;
+        if (cpu_id > 0 && mips_vcpu_thread_live[cpu_id]) {
+            old_th = mips_vcpu_thread[cpu_id];
+            mips_vcpu_thread_live[cpu_id] = FALSE;
+            need_join = TRUE;
+        }
+        pthread_mutex_unlock(&mips_smp_ctl_lock);
+        mips_idle_wake();
+        if (need_join)
+            pthread_join(old_th, NULL);
+#else
         mips_cpu[cpu_id].cpu_active = FALSE;
         mips_cpu[cpu_id].halted = FALSE;
         mips_idle_wake();
+#endif
     }
 }
 
@@ -861,53 +1001,42 @@ static t_bool mem_write_v(MIPS_CPU *c, t_uint64 va, uint32 width, t_uint64 val)
     return TRUE;
 }
 
-static uint32 smp_next_active_cpu(uint32 cur)
-{
-    uint32 k;
-    for (k = 1; k <= mips_ncpus && k <= MIPS_MAX_CPUS; k++) {
-        uint32 nxt = (cur + k) % mips_ncpus;
-        if (nxt < MIPS_MAX_CPUS && mips_cpu[nxt].cpu_active)
-            return nxt;
-    }
-    return 0;
-}
-
-t_stat sim_instr(void)
+static t_stat mips_cpu_run_loop(MIPS_CPU *c, t_bool is_secondary)
 {
     t_stat reason;
-    MIPS_CPU *c = CPU;
-    uint32 smp_slice = 0;
-
-    if (c->ram_host_base == NULL) {
-        t_addr sz = 0;
-        uint8 *ram = mips_ram_ptr(&sz);
-        if (ram != NULL && sz > 0)
-            mips_board_ram_set(ram, MIPS_MACH_RAM_BASE, sz);
-    }
+    int32 local_interval = 4096;
+    int32 *interval_ptr = is_secondary ? &local_interval : &sim_interval;
 
     for (;;) {
-        AIO_CHECK_EVENT;
-        if (sim_interval <= 0) {
-            if ((reason = sim_process_event()) != SCPE_OK)
-                return reason;
-        }
-        if (mips_ncpus > 1u) {
-            c = &mips_cpu[mips_cur_cpu];
-            if (!c->cpu_active) {
-                mips_cur_cpu = smp_next_active_cpu(mips_cur_cpu);
-                c = &mips_cpu[mips_cur_cpu];
-                smp_slice = 0;
+        if (!is_secondary) {
+            AIO_CHECK_EVENT;
+            if (*interval_ptr <= 0) {
+                if ((reason = sim_process_event()) != SCPE_OK)
+                    return reason;
             }
+        } else {
+#if MIPS_HAS_PTHREAD
+            if (atomic_load_explicit(&mips_vcpu_stop_req[c->cpu_id], memory_order_acquire) ||
+                !c->cpu_active)
+                return SCPE_OK;
+#else
+            if (!c->cpu_active)
+                return SCPE_OK;
+#endif
+            if (*interval_ptr <= 0)
+                *interval_ptr = 4096;
         }
+#if MIPS_HAS_PTHREAD
+        if (mips_ncpus > 1u) {
+            uint32 ext = atomic_load_explicit(&c->ext_irq_mask, memory_order_acquire);
+            c->cp0[CP0_CAUSE] = (c->cp0[CP0_CAUSE] & ~0x7C00ULL) | (ext & 0x7C00ULL);
+        }
+#endif
         if (c->halted) {
             c->halted = FALSE;
-            if (mips_cur_cpu == 0)
-                return STOP_HALT;
-            c->cpu_active = FALSE;
-            mips_cur_cpu = smp_next_active_cpu(mips_cur_cpu);
-            c = &mips_cpu[mips_cur_cpu];
-            smp_slice = 0;
-            continue;
+            if (is_secondary)
+                c->cpu_active = FALSE;
+            return STOP_HALT;
         }
 
         /* Tick CP0 Random & Count */
@@ -945,23 +1074,23 @@ t_stat sim_instr(void)
             }
         }
 
-        if (sim_brk_summ && sim_brk_test(c->pc & 0xFFFFFFFFULL, SWMASK('E')))
+        if (!is_secondary && sim_brk_summ && sim_brk_test(c->pc & 0xFFFFFFFFULL, SWMASK('E')))
             return STOP_IBKPT;
 
         if (c->in_delay_slot && c->nullify_delay) {
             c->pc = c->delay_pc;
             c->in_delay_slot = FALSE;
             c->nullify_delay = FALSE;
-            sim_interval--;
+            (*interval_ptr)--;
             continue;
         }
 
         c->cur_ctx = utlb_ctx(c);
 #if MIPS_HAS_ARM64_JIT
-        if (!sim_brk_summ && !c->in_delay_slot && sim_interval >= (int32)MIPS_JIT_MAX_INSNS &&
+        if ((is_secondary || !sim_brk_summ) && !c->in_delay_slot && *interval_ptr >= (int32)MIPS_JIT_MAX_INSNS &&
             !(c->is_r3000 && (c->cp0[CP0_STATUS] & ST_R3K_ISC)) &&
             !(!c->is_r3000 && (c->cp0[CP0_STATUS] & ST_ERL))) {
-            uint32 jit_budget = (uint32)sim_interval;
+            uint32 jit_budget = (uint32)*interval_ptr;
             if (jit_budget > 4096u)
                 jit_budget = 4096u;
             if (c->compare_armed && !c->is_r3000) {
@@ -984,11 +1113,16 @@ t_stat sim_instr(void)
                 if (jn > 0u) {
                     if (sim_idle_enab && c->cpu_id < MIPS_MAX_CPUS) {
                         uint32 id = c->cpu_id;
-                        if (c->pc == idle_last_pc[id] &&
-                            idle_store_epoch[id] == idle_last_store_epoch[id]) {
-                            if (++idle_jit_streak[id] >= 6u) {
+                        if (c->idle_dirty != 0u) {
+                            c->idle_dirty = 0u;
+                            idle_store_epoch[id]++;
+                        }
+                        if (idle_store_epoch[id] == idle_last_store_epoch[id] &&
+                            ((c->pc >= idle_last_pc[id] ? c->pc - idle_last_pc[id]
+                                                        : idle_last_pc[id] - c->pc) <= 0x200ULL)) {
+                            if (++idle_jit_streak[id] >= 16u) {
                                 idle_jit_streak[id] = 0u;
-                                mips_idle_park(c, 4000u);
+                                mips_idle_park(c, 2000u);
                             }
                         } else {
                             idle_last_pc[id] = c->pc;
@@ -1003,9 +1137,9 @@ t_stat sim_instr(void)
                             c->count_sub = tot & 1u;
                             c->cp0[CP0_COUNT] = (c->cp0[CP0_COUNT] + (tot >> 1)) & 0xFFFFFFFFULL;
                         }
-                        sim_interval -= (int32)adv;
+                        (*interval_ptr) -= (int32)adv;
                     }
-                    sim_interval--;
+                    (*interval_ptr)--;
                     continue;
                 }
             }
@@ -1029,12 +1163,12 @@ t_stat sim_instr(void)
                     if (pc == idle_last_pc[id]) {
                         if (++idle_interp_streak[id] >= 256u) {
                             idle_interp_streak[id] = 0u;
-                            mips_idle_park(c, 4000u);
+                            mips_idle_park(c, 2000u);
                         }
                     } else if (pc < idle_last_pc[id] && (idle_last_pc[id] - pc) <= 64ULL) {
                         if (++idle_interp_streak[id] >= 512u) {
                             idle_interp_streak[id] = 0u;
-                            mips_idle_park(c, 4000u);
+                            mips_idle_park(c, 2000u);
                         }
                     }
                 } else {
@@ -1166,6 +1300,8 @@ fetch_done:;
                 if (((inst >> 6) & 0xFFFFFu) == 0xFFFFFu) {
                     c->pc = next_pc;
                     c->in_delay_slot = FALSE;
+                    if (is_secondary)
+                        c->cpu_active = FALSE;
                     return STOP_HALT;
                 }
                 mips_exception(c, EXC_BP, 0, FALSE, FALSE, 0);
@@ -1502,8 +1638,24 @@ fetch_done:;
             }
             if (rs < 0x10) {
                 switch (rs) {
-                case 0x00: /* MFC0 */ c->gpr[rt] = SEXT32((uint32)c->cp0[rd]); break;
-                case 0x01: /* DMFC0 */ c->gpr[rt] = c->cp0[rd]; break;
+                case 0x00: /* MFC0 */
+#if MIPS_HAS_PTHREAD
+                    if (rd == CP0_CAUSE && mips_ncpus > 1u) {
+                        uint32 ext = atomic_load_explicit(&c->ext_irq_mask, memory_order_acquire);
+                        c->cp0[CP0_CAUSE] = (c->cp0[CP0_CAUSE] & ~0x7C00ULL) | (ext & 0x7C00ULL);
+                    }
+#endif
+                    c->gpr[rt] = SEXT32((uint32)c->cp0[rd]);
+                    break;
+                case 0x01: /* DMFC0 */
+#if MIPS_HAS_PTHREAD
+                    if (rd == CP0_CAUSE && mips_ncpus > 1u) {
+                        uint32 ext = atomic_load_explicit(&c->ext_irq_mask, memory_order_acquire);
+                        c->cp0[CP0_CAUSE] = (c->cp0[CP0_CAUSE] & ~0x7C00ULL) | (ext & 0x7C00ULL);
+                    }
+#endif
+                    c->gpr[rt] = c->cp0[rd];
+                    break;
                 case 0x04: /* MTC0 */
                     if (rd == CP0_COMPARE) {
                         c->cp0[CP0_COMPARE] = c->gpr[rt] & 0xFFFFFFFFULL;
@@ -2063,15 +2215,31 @@ fetch_done:;
             }
         }
 
-        sim_interval--;
-        if (mips_ncpus > 1u && !c->in_delay_slot && ++smp_slice >= 64u) {
-            smp_slice = 0;
-            mips_cur_cpu = smp_next_active_cpu(mips_cur_cpu);
-            c = &mips_cpu[mips_cur_cpu];
-        }
-        if (sim_step != 0 && --sim_step == 0)
+        (*interval_ptr)--;
+        if (!is_secondary && sim_step != 0 && --sim_step == 0)
             return SCPE_STEP;
     }
+}
+
+t_stat sim_instr(void)
+{
+    t_stat reason;
+    MIPS_CPU *c = &mips_cpu[0];
+
+#if MIPS_HAS_PTHREAD
+    mips_tls_cpu_id = 0u;
+#endif
+    mips_cur_cpu = 0u;
+    if (c->ram_host_base == NULL) {
+        t_addr sz = 0;
+        uint8 *ram = mips_ram_ptr(&sz);
+        if (ram != NULL && sz > 0)
+            mips_board_ram_set(ram, MIPS_MACH_RAM_BASE, sz);
+    }
+
+    reason = mips_cpu_run_loop(c, FALSE);
+    mips_smp_join_all();
+    return reason;
 }
 
 static t_stat cpu_ex(t_value *vptr, t_addr ea, UNIT *uptr, int32 sw)
@@ -2095,6 +2263,7 @@ static t_stat cpu_dep(t_value val, t_addr ea, UNIT *uptr, int32 sw)
 static t_stat cpu_reset(DEVICE *dptr)
 {
     uint32 i;
+    mips_smp_join_all();
     for (i = 0; i < MIPS_MAX_CPUS; i++) {
         MIPS_CPU *c = &mips_cpu[i];
         struct MIPS_JIT_STATE *saved_jit = c->jit;

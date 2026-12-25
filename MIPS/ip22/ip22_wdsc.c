@@ -366,8 +366,12 @@ static void wdsc_complete_dma_xfer(uint32 bus)
     w->dma_pending = 0u;
     if (phase == SCSI_DATI) {
         WDSC_AIO_CTX aio = { FALSE, want, 0u };
-        mips_async_io_submit_work(wdsc_aio_work, NULL, &aio);
-        mips_async_io_wait_all();
+        if (mips_ncpus == 1u && want <= 16384u) {
+            wdsc_aio_work(&aio);
+        } else {
+            mips_async_io_submit_work(wdsc_aio_work, NULL, &aio);
+            mips_async_io_wait_all();
+        }
         xfer_len = aio.xfer_len;
         if (xfer_len > 0)
             wdsc_hpc3_dma_xfer(bus, TRUE, wdsc_xfer_buf, NULL, xfer_len);
@@ -375,8 +379,12 @@ static void wdsc_complete_dma_xfer(uint32 bus)
         WDSC_AIO_CTX aio = { TRUE, want, 0u };
         if (want > 0)
             wdsc_hpc3_dma_xfer(bus, FALSE, NULL, wdsc_xfer_buf, want);
-        mips_async_io_submit_work(wdsc_aio_work, NULL, &aio);
-        mips_async_io_wait_all();
+        if (mips_ncpus == 1u && want <= 16384u) {
+            wdsc_aio_work(&aio);
+        } else {
+            mips_async_io_submit_work(wdsc_aio_work, NULL, &aio);
+            mips_async_io_wait_all();
+        }
         xfer_len = aio.xfer_len;
     }
     wdsc_set_tc(w, (tc > xfer_len) ? (tc - xfer_len) : 0u);

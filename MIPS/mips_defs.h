@@ -245,6 +245,10 @@ typedef struct {
     t_bool ll_bit;
     t_uint64 ll_addr;
     uint32 hw_irq;
+    uint32 idle_dirty;
+#if MIPS_HAS_PTHREAD
+    _Atomic uint32 ext_irq_mask;
+#endif
     uint32 count_sub;
     t_bool compare_armed;
     t_bool halted;
@@ -299,6 +303,8 @@ void mips_irq_set(uint32 cpu_id, uint32 ip_bit);
 void mips_irq_clr(uint32 cpu_id, uint32 ip_bit);
 void mips_smp_start_cpu(uint32 cpu_id, t_uint64 start_pc);
 void mips_smp_stop_cpu(uint32 cpu_id);
+void mips_smp_join_all(void);
+uint32 mips_current_cpu_id(void);
 
 /* MMU & FPU & Exception interfaces */
 t_bool mips_vtop(MIPS_CPU *c, t_uint64 va, uint32 access, t_uint64 *pa,

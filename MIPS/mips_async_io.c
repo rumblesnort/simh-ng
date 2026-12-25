@@ -155,7 +155,8 @@ static void *aio_worker_main(void *arg)
         pthread_cond_broadcast(&aio_done_cv);
         pthread_mutex_unlock(&aio_lock);
 
-        mips_idle_wake();
+        if (req.done_cb != NULL)
+            mips_idle_wake();
 
         pthread_mutex_lock(&aio_lock);
     }

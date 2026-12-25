@@ -181,9 +181,8 @@ static t_stat rom_reset(DEVICE *dptr)
 
 static uint32 current_cpu_id(void)
 {
-    if (mips_cur_cpu < KN5800_MAX_CPUS)
-        return mips_cur_cpu;
-    return 0;
+    uint32 id = mips_current_cpu_id();
+    return (id < KN5800_MAX_CPUS) ? id : 0u;
 }
 
 static void kn5800_update_irqs(void)
@@ -588,6 +587,7 @@ uint8 *mips_ram_ptr(t_addr *ram_size)
 
 t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
 {
+    t_bool ok = FALSE;
     ensure_ram();
     pa &= 0xFFFFFFFFULL;
 
@@ -600,65 +600,64 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
     if (pa < 0x10000000ULL)
         return FALSE;
 
+#if MIPS_HAS_PTHREAD
+    if (mips_ncpus > 1u)
+        pthread_mutex_lock(&mips_bus_lock);
+#endif
     /* KN5800 local CPU CSR (v5800csr: PA 0x10000000..0x10000FFF) */
     if (pa >= 0x10000000ULL && pa < 0x10001000ULL) {
         uint32 cpu = current_cpu_id();
         *val = kn5800_cpu_csr[cpu];
-        return TRUE;
-    }
-
-    /* CVAX SSC (0x10140000..0x10140FFF) */
-    if (pa >= 0x10140000ULL && pa < 0x10141000ULL) {
+        ok = TRUE;
+    } else if (pa >= 0x10140000ULL && pa < 0x10141000ULL) {
+        /* CVAX SSC (0x10140000..0x10140FFF) */
         *val = mips_ssc_read((uint32)(pa - 0x10140000ULL));
-        return TRUE;
-    }
-
-    /* Console Communication Area (CCA: PA 0x10180000..0x10180FFF) */
-    if (pa >= 0x10180000ULL && pa < 0x10181000ULL) {
+        ok = TRUE;
+    } else if (pa >= 0x10180000ULL && pa < 0x10181000ULL) {
+        /* Console Communication Area (CCA: PA 0x10180000..0x10180FFF) */
         uint32 off = (uint32)(pa - 0x10180000ULL);
         t_uint64 v = 0;
         if (off + width <= sizeof(kn5800_cca))
             memcpy(&v, kn5800_cca + off, width);
         *val = v;
-        return TRUE;
-    }
-
-    /* KN5800 IPI space (0x11010000..0x1101FFFF) */
-    if (pa >= 0x11010000ULL && pa < 0x11020000ULL) {
+        ok = TRUE;
+    } else if (pa >= 0x11010000ULL && pa < 0x11020000ULL) {
+        /* KN5800 IPI space (0x11010000..0x1101FFFF) */
         *val = 0;
-        return TRUE;
-    }
-
-    /* XMI 16-node space (0x11800000..0x11FFFFFF, 512KB per node) */
-    if (pa >= 0x11800000ULL && pa < 0x12000000ULL) {
+        ok = TRUE;
+    } else if (pa >= 0x11800000ULL && pa < 0x12000000ULL) {
+        /* XMI 16-node space (0x11800000..0x11FFFFFF, 512KB per node) */
         uint32 node = (uint32)((pa - 0x11800000ULL) >> 19);
         uint32 off = (uint32)((pa - 0x11800000ULL) & 0x7FFFFu);
-        return xmi_read(node, off, val);
-    }
-
-    /* Vectorized IACK page (kn5800_vectors: PA 0x40000000..0x40000FFF) */
-    if (pa >= 0x40000000ULL && pa < 0x40001000ULL) {
+        ok = xmi_read(node, off, val);
+    } else if (pa >= 0x40000000ULL && pa < 0x40001000ULL) {
+        /* Vectorized IACK page (kn5800_vectors: PA 0x40000000..0x40000FFF) */
         *val = kn5800_iack((uint32)(pa - 0x40000000ULL));
-        return TRUE;
-    }
-
-    /* Firmware ROM (0x1FC00000..0x1FC3FFFF) */
-    if (pa >= 0x1FC00000ULL && pa < 0x1FC00000ULL + KN5800_ROM_SIZE) {
+        ok = TRUE;
+    } else if (pa >= 0x1FC00000ULL && pa < 0x1FC00000ULL + KN5800_ROM_SIZE) {
+        /* Firmware ROM (0x1FC00000..0x1FC3FFFF) */
         t_uint64 v = 0;
         memcpy(&v, kn5800_rom + (pa - 0x1FC00000ULL), width);
         *val = v;
-        return TRUE;
-    }
-    if (pa >= 0x1FC00000ULL && pa < 0x20000000ULL) {
+        ok = TRUE;
+    } else if (pa >= 0x1FC00000ULL && pa < 0x20000000ULL) {
         *val = 0;
-        return TRUE;
+        ok = TRUE;
     }
-
-    return FALSE;
+#if MIPS_HAS_PTHREAD
+    if (mips_ncpus > 1u)
+        pthread_mutex_unlock(&mips_bus_lock);
+#endif
+    return ok;
 }
 
 t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
 {
+    t_bool ok = FALSE;
+    t_uint64 start_pcs[KN5800_MAX_CPUS];
+    uint32 i;
+    memset(start_pcs, 0, sizeof(start_pcs));
+
     ensure_ram();
     pa &= 0xFFFFFFFFULL;
 
@@ -670,10 +669,13 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
     if (pa < 0x10000000ULL)
         return FALSE;
 
+#if MIPS_HAS_PTHREAD
+    if (mips_ncpus > 1u)
+        pthread_mutex_lock(&mips_bus_lock);
+#endif
     if (pa >= 0x10000000ULL && pa < 0x10001000ULL) {
         uint32 cpu = current_cpu_id();
         uint32 w = (uint32)val;
-        uint32 i;
         t_bool any_clk = FALSE;
         if ((w & KN5800_CSR_CLK_IE) == 0u) {
             kn5800_cpu_csr[cpu] &= ~(KN5800_CSR_CLK_IE | KN5800_CSR_CLK_PEND);
@@ -694,24 +696,17 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
         else
             kn5800_cpu_csr[cpu] &= ~0x00010000u;
         kn5800_update_irqs();
-        return TRUE;
-    }
-
-    if (pa >= 0x10140000ULL && pa < 0x10141000ULL) {
+        ok = TRUE;
+    } else if (pa >= 0x10140000ULL && pa < 0x10141000ULL) {
         mips_ssc_write((uint32)(pa - 0x10140000ULL), (uint32)val);
-        return TRUE;
-    }
-
-    if (pa >= 0x10180000ULL && pa < 0x10181000ULL) {
+        ok = TRUE;
+    } else if (pa >= 0x10180000ULL && pa < 0x10181000ULL) {
         uint32 off = (uint32)(pa - 0x10180000ULL);
         if (off + width <= sizeof(kn5800_cca))
             memcpy(kn5800_cca + off, &val, width);
-        return TRUE;
-    }
-
-    if (pa >= 0x11010000ULL && pa < 0x11020000ULL) {
+        ok = TRUE;
+    } else if (pa >= 0x11010000ULL && pa < 0x11020000ULL) {
         uint32 mask = (uint32)(pa - 0x11010000ULL);
-        uint32 i;
         for (i = 0; i < mips_ncpus && i < KN5800_MAX_CPUS; i++) {
             if ((mask & (1u << i)) != 0u) {
                 if (i > 0u && !mips_cpu[i].cpu_active) {
@@ -720,37 +715,40 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
                     if (spc == 0u)
                         memcpy(&spc, &kn5800_cca[0x20u], 4);
                     if (spc != 0u) {
-                        t_uint64 start_pc = (t_uint64)(t_int64)(int32)spc;
-                        mips_smp_start_cpu(i, start_pc);
-                        kn5800_cpu_csr[i] = i;
+                        start_pcs[i] = (t_uint64)(t_int64)(int32)spc;
+                        kn5800_cpu_csr[i] = i | KN5800_CSR_IPI_PEND;
                         kn5800_cca[0x18] |= (uint8)(1u << i);
                     }
-                }
-                if (mips_cpu[i].cpu_active)
+                } else if (mips_cpu[i].cpu_active) {
                     kn5800_cpu_csr[i] |= KN5800_CSR_IPI_PEND;
+                }
             }
         }
         kn5800_update_irqs();
-        return TRUE;
-    }
-
-    if (pa >= 0x11800000ULL && pa < 0x12000000ULL) {
+        ok = TRUE;
+    } else if (pa >= 0x11800000ULL && pa < 0x12000000ULL) {
         uint32 node = (uint32)((pa - 0x11800000ULL) >> 19);
         uint32 off = (uint32)((pa - 0x11800000ULL) & 0x7FFFFu);
-        return xmi_write(node, off, width, val);
-    }
-
-    if (pa == 0x1FF800FCULL && (uint32)val == 0x48414C54u) {
+        ok = xmi_write(node, off, width, val);
+    } else if (pa == 0x1FF800FCULL && (uint32)val == 0x48414C54u) {
         uint32 cpu = current_cpu_id();
         if (cpu > 0u)
             kn5800_cca[0x18] &= (uint8)~(1u << cpu);
-        CPU->halted = TRUE;
-        return TRUE;
+        mips_cpu[cpu].halted = TRUE;
+        ok = TRUE;
+    } else if (pa >= 0x1FC00000ULL && pa < 0x20000000ULL) {
+        ok = TRUE;
     }
-    if (pa >= 0x1FC00000ULL && pa < 0x20000000ULL)
-        return TRUE;
-
-    return FALSE;
+#if MIPS_HAS_PTHREAD
+    if (mips_ncpus > 1u)
+        pthread_mutex_unlock(&mips_bus_lock);
+#endif
+    /* Start secondary vCPU threads outside mips_bus_lock to preserve lock order */
+    for (i = 1; i < mips_ncpus && i < KN5800_MAX_CPUS; i++) {
+        if (start_pcs[i] != 0ULL)
+            mips_smp_start_cpu(i, start_pcs[i]);
+    }
+    return ok;
 }
 
 void mips_phys_read_debug(t_uint64 pa, uint32 width, t_uint64 *val)

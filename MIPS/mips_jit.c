@@ -597,6 +597,7 @@ typedef struct {
     uint32 bail_insns[256];
     uint32 bail_count;
     t_bool overflow;
+    t_bool has_store_mark;
 } JIT_CTX;
 
 static inline void emit32(JIT_CTX *j, uint32 insn)
@@ -1148,6 +1149,12 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
     }
 
     if (is_store) {
+        if (!j->has_store_mark) {
+            /* Mark vCPU as having executed a store so idle parking never stalls real JIT loops */
+            emit32(j, 0x52800020u | A64_X14); /* MOVZ w14, #1 */
+            emit_str32_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, idle_dirty));
+            j->has_store_mark = TRUE;
+        }
 #if MIPS_HAS_PTHREAD
         if (mips_ncpus > 1u) {
             /* Fast lockless check: bail to C only when some vCPU has an active LL reservation */
@@ -1195,7 +1202,12 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
                 emit_mov_imm64(j, A64_X14, (t_uint64)(uintptr_t)jit_code_bitmap);
                 emit32(j, 0xD346FC00u | (A64_X13 << 5) | A64_X15); /* LSR x15, x13, #6 */
                 emit32(j, 0x8B000C00u | (A64_X15 << 16) | (A64_X14 << 5) | A64_X14); /* ADD x14, x14, x15, LSL #3 */
-                emit32(j, 0xC8DFFC00u | (A64_X14 << 5) | A64_X14); /* LDAR x14, [x14] */
+#if MIPS_HAS_PTHREAD
+                if (mips_ncpus > 1u)
+                    emit32(j, 0xC8DFFC00u | (A64_X14 << 5) | A64_X14); /* LDAR x14, [x14] */
+                else
+#endif
+                    emit32(j, 0xF9400000u | (A64_X14 << 5) | A64_X14); /* LDR x14, [x14] */
                 emit32(j, 0x9AC02400u | (A64_X13 << 16) | (A64_X14 << 5) | A64_X14); /* LSR x14, x14, x13 */
                 emit32(j, 0xF240001Fu | (A64_X14 << 5)); /* TST x14, #1 */
                 emit_bail_bcond(j, A64_COND_NE, pc, executed);
@@ -1445,6 +1457,11 @@ static void emit_unaligned_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ct
         emit_sxtw(j, dst, dst);
         guest_commit(j, rt, dst);
     } else {
+        if (!j->has_store_mark) {
+            emit32(j, 0x52800020u | A64_X14); /* MOVZ w14, #1 */
+            emit_str32_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, idle_dirty));
+            j->has_store_mark = TRUE;
+        }
 #if MIPS_HAS_PTHREAD
         if (mips_ncpus > 1u) {
             emit_mov_imm64(j, A64_X14, (t_uint64)(uintptr_t)&mips_ll_active_mask);
@@ -1483,7 +1500,12 @@ static void emit_unaligned_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ct
                 emit_mov_imm64(j, A64_X14, (t_uint64)(uintptr_t)jit_code_bitmap);
                 emit32(j, 0xD346FC00u | (A64_X15 << 5) | A64_X9);
                 emit32(j, 0x8B000C00u | (A64_X9 << 16) | (A64_X14 << 5) | A64_X14); /* ADD x14, x14, x9, LSL #3 */
-                emit32(j, 0xC8DFFC00u | (A64_X14 << 5) | A64_X14); /* LDAR x14, [x14] */
+#if MIPS_HAS_PTHREAD
+                if (mips_ncpus > 1u)
+                    emit32(j, 0xC8DFFC00u | (A64_X14 << 5) | A64_X14); /* LDAR x14, [x14] */
+                else
+#endif
+                    emit32(j, 0xF9400000u | (A64_X14 << 5) | A64_X14); /* LDR x14, [x14] */
                 emit32(j, 0x9AC02400u | (A64_X15 << 16) | (A64_X14 << 5) | A64_X14);
                 emit32(j, 0xF240001Fu | (A64_X14 << 5));
                 emit_bail_bcond(j, A64_COND_NE, pc, executed);

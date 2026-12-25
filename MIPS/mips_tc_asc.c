@@ -433,8 +433,12 @@ static void rzb_cmd(uint32 cmd)
                 aio.is_write = FALSE;
                 aio.len = len;
                 aio.xfer = 0u;
-                mips_async_io_submit_work(rzb_aio_work, NULL, &aio);
-                mips_async_io_wait_all();
+                if (mips_ncpus == 1u && len <= 16384u) {
+                    rzb_aio_work(&aio);
+                } else {
+                    mips_async_io_submit_work(rzb_aio_work, NULL, &aio);
+                    mips_async_io_wait_all();
+                }
                 xfer = aio.xfer;
                 if (xfer > 0)
                     rzb_pmaz_to_sram(rzb_buf, xfer);
@@ -455,8 +459,12 @@ static void rzb_cmd(uint32 cmd)
                 aio.is_write = TRUE;
                 aio.len = len;
                 aio.xfer = 0u;
-                mips_async_io_submit_work(rzb_aio_work, NULL, &aio);
-                mips_async_io_wait_all();
+                if (mips_ncpus == 1u && len <= 16384u) {
+                    rzb_aio_work(&aio);
+                } else {
+                    mips_async_io_submit_work(rzb_aio_work, NULL, &aio);
+                    mips_async_io_wait_all();
+                }
                 xfer = aio.xfer;
                 rzb_txc = (len > xfer) ? (len - xfer) : 0u;
                 if (rzb_txc == 0) rzb_stat |= STS_TC;
