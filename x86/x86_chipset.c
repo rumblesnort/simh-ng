@@ -92,6 +92,7 @@ static void pic_reset (void)
 static void   lapic_try_route_irq (uint32 irq);
 static t_bool lapic_has_pending_irq (const X86_CPU_CTX *ctx);
 static uint8  lapic_ack_pending_irq (X86_CPU_CTX *ctx);
+static inline t_uint64 x86_monotonic_ns (void);
 
 void x86_pic_set_irq (uint32 irq, t_bool level)
 {
@@ -1993,8 +1994,90 @@ static uint32 lapic_svr[X86_MAX_CPUS];
 static uint32 lapic_icr_lo[X86_MAX_CPUS];
 static uint32 lapic_icr_hi[X86_MAX_CPUS];
 static uint32 lapic_tpr[X86_MAX_CPUS];
+static uint32 lapic_ldr[X86_MAX_CPUS];
+static uint32 lapic_dfr[X86_MAX_CPUS];
+static uint32 lapic_esr[X86_MAX_CPUS];
+static uint32 lapic_lvt_timer[X86_MAX_CPUS];
+static uint32 lapic_lvt_lint0[X86_MAX_CPUS];
+static uint32 lapic_lvt_lint1[X86_MAX_CPUS];
+static uint32 lapic_lvt_err[X86_MAX_CPUS];
+static uint32 lapic_tmr_init[X86_MAX_CPUS];
+static uint32 lapic_tmr_div[X86_MAX_CPUS];
+static t_uint64 lapic_tmr_start_ns[X86_MAX_CPUS];
+static t_uint64 lapic_tmr_next_ns[X86_MAX_CPUS];
 static _Atomic uint32 lapic_irr[X86_MAX_CPUS][8];
 static uint32 lapic_isr[X86_MAX_CPUS][8];
+
+/* [INTEL-SDM Vol. 3] §8.6.2: Physical vs Logical (Flat/Cluster) APIC ID match */
+static t_bool lapic_dest_match_locked (uint32 cpu, uint32 dst_mask, t_bool logical)
+{
+    if (cpu >= x86_sys.ncpus)
+        return FALSE;
+    if (!logical)
+        return (dst_mask == 0xFFu) || (x86_cpus[cpu].apic_id == dst_mask);
+    uint32 ldr = (lapic_ldr[cpu] >> 24) & 0xFFu;
+    uint32 dfr = (lapic_dfr[cpu] >> 28) & 0x0Fu;
+    if (dfr == 0x0Fu)
+        return (ldr & dst_mask) != 0u; /* Flat model */
+    if (dfr == 0x00u)
+        return ((ldr >> 4) == (dst_mask >> 4)) && ((ldr & dst_mask & 0x0Fu) != 0u); /* Cluster */
+    return FALSE;
+}
+
+t_bool x86_lapic_match_dest (uint32 cpu, uint32 dst_mask, t_bool logical)
+{
+    pthread_mutex_lock (&x86_apic_lock);
+    t_bool m = lapic_dest_match_locked (cpu, dst_mask, logical);
+    pthread_mutex_unlock (&x86_apic_lock);
+    return m;
+}
+
+/* [INTEL-SDM Vol. 3] §8.5.4: Local APIC timer divide value encoding (bits 3,1,0) */
+static uint32 lapic_tmr_divisor (uint32 dcr)
+{
+    uint32 code = ((dcr >> 1) & 0x04u) | (dcr & 0x03u);
+    static const uint32 divs[8] = { 2u, 4u, 8u, 16u, 32u, 64u, 128u, 1u };
+    return divs[code & 7u];
+}
+
+static t_uint64 lapic_tmr_period_ns_locked (uint32 cpu)
+{
+    if (lapic_tmr_init[cpu] == 0u)
+        return 0ull;
+    /* P6 66 MHz bus clock scaled by Divide Configuration Register */
+    uint32 div = lapic_tmr_divisor (lapic_tmr_div[cpu]);
+    t_uint64 bus_ns = ((t_uint64)lapic_tmr_init[cpu] * (t_uint64)div * 1000ull) / 66ull;
+    if (bus_ns < 1000000ull)
+        bus_ns = 1000000ull; /* 1 ms host floor prevents timer storms */
+    return bus_ns;
+}
+
+static void lapic_timer_tick (t_uint64 now_ns)
+{
+    uint8 fire_vec[X86_MAX_CPUS];
+    memset (fire_vec, 0, sizeof (fire_vec));
+    pthread_mutex_lock (&x86_apic_lock);
+    for (uint32 cpu = 0; cpu < x86_sys.ncpus; cpu++) {
+        if (lapic_tmr_next_ns[cpu] == 0ull || now_ns < lapic_tmr_next_ns[cpu])
+            continue;
+        uint32 lvt = lapic_lvt_timer[cpu];
+        t_bool periodic = (lvt & (1u << 17)) != 0u;
+        if (periodic) {
+            t_uint64 p = lapic_tmr_period_ns_locked (cpu);
+            lapic_tmr_start_ns[cpu] = now_ns;
+            lapic_tmr_next_ns[cpu] = p ? (now_ns + p) : 0ull;
+        } else {
+            lapic_tmr_next_ns[cpu] = 0ull;
+        }
+        if ((lapic_svr[cpu] & 0x100u) != 0u && (lvt & (1u << 16)) == 0u)
+            fire_vec[cpu] = (uint8)(lvt & 0xFFu);
+    }
+    pthread_mutex_unlock (&x86_apic_lock);
+    for (uint32 cpu = 0; cpu < x86_sys.ncpus; cpu++) {
+        if (fire_vec[cpu] >= 0x10u)
+            x86_lapic_raise_vec (cpu, fire_vec[cpu]);
+    }
+}
 
 static uint32 ioapic_sel = 0;
 static uint32 ioapic_id  = 0x02000000u; /* I/O APIC ID = 2 */
@@ -2048,19 +2131,25 @@ static void lapic_try_route_irq (uint32 irq)
         return; /* masked in I/O APIC */
     }
     uint8 vec = (uint8)(lo & 0xFFu);
+    t_bool logical = (lo & (1u << 11)) != 0u;
     uint32 dst_id = ioapic_redir[irq * 2u + 1u] >> 24;
-    sim_debug (IDE_DBG_APIC, &ide_dev, "IOAPIC irq=%u -> vec=%02X dst=%02X svr=%08X\n",
-               irq, vec, (unsigned)dst_id, lapic_svr[0]);
+    t_bool targets[X86_MAX_CPUS];
+    t_bool any = FALSE;
+    for (uint32 c = 0; c < x86_sys.ncpus; c++) {
+        targets[c] = lapic_dest_match_locked (c, dst_id, logical);
+        if (targets[c])
+            any = TRUE;
+    }
+    if (!any && !logical)
+        targets[0] = TRUE;
+    sim_debug (IDE_DBG_APIC, &ide_dev, "IOAPIC irq=%u -> vec=%02X dst=%02X (%s) svr=%08X\n",
+               irq, vec, (unsigned)dst_id, logical ? "log" : "phys", lapic_svr[0]);
     pthread_mutex_unlock (&x86_apic_lock);
     if (vec < 0x10u)
         return;
-    if (dst_id == 0xFFu) {
-        for (uint32 c = 0; c < x86_sys.ncpus; c++)
+    for (uint32 c = 0; c < x86_sys.ncpus; c++) {
+        if (targets[c])
             x86_lapic_raise_vec (c, vec);
-    } else if (dst_id < x86_sys.ncpus) {
-        x86_lapic_raise_vec (dst_id, vec);
-    } else {
-        x86_lapic_raise_vec (0u, vec);
     }
 }
 
@@ -2124,9 +2213,32 @@ static uint32 lapic_rd32 (const X86_CPU_CTX *ctx, uint32 off)
     case 0x030: v = 0x00040011u; break;         /* P6 version: 0x11, 5 LVT entries */
     case 0x080: v = lapic_tpr[cpu]; break;      /* Task Priority */
     case 0x0A0: v = 0u; break;                  /* Processor Priority (simplified) */
+    case 0x0D0: v = lapic_ldr[cpu]; break;      /* Logical Destination */
+    case 0x0E0: v = lapic_dfr[cpu]; break;      /* Destination Format */
     case 0x0F0: v = lapic_svr[cpu]; break;      /* Spurious Interrupt Vector */
+    case 0x280: v = lapic_esr[cpu]; break;      /* Error Status */
     case 0x300: v = lapic_icr_lo[cpu] & ~(1u << 12); break; /* Delivery idle */
     case 0x310: v = lapic_icr_hi[cpu]; break;
+    case 0x320: v = lapic_lvt_timer[cpu]; break;
+    case 0x350: v = lapic_lvt_lint0[cpu]; break;
+    case 0x360: v = lapic_lvt_lint1[cpu]; break;
+    case 0x370: v = lapic_lvt_err[cpu]; break;
+    case 0x380: v = lapic_tmr_init[cpu]; break;
+    case 0x390: {                               /* Timer Current Count */
+        t_uint64 p = lapic_tmr_period_ns_locked (cpu);
+        t_uint64 now = x86_monotonic_ns ();
+        if (lapic_tmr_next_ns[cpu] == 0ull || p == 0ull)
+            v = 0u;
+        else if (now >= lapic_tmr_next_ns[cpu])
+            v = 0u;
+        else {
+            t_uint64 rem = lapic_tmr_next_ns[cpu] - now;
+            if (rem > p) rem = p;
+            v = (uint32)(((t_uint64)lapic_tmr_init[cpu] * rem) / p);
+        }
+        break;
+    }
+    case 0x3E0: v = lapic_tmr_div[cpu]; break;
     default:
         if ((off & 0xF00u) == 0x100u) {
             uint32 idx = ((off & 0xFFu) >> 4) & 7u;
@@ -2134,6 +2246,7 @@ static uint32 lapic_rd32 (const X86_CPU_CTX *ctx, uint32 off)
         }
         break;
     }
+    sim_debug (IDE_DBG_APIC, &ide_dev, "LAPIC[%u] rd %03X = %08X\n", cpu, off & 0xFF0u, v);
     pthread_mutex_unlock (&x86_apic_lock);
     return v;
 }
@@ -2145,6 +2258,7 @@ static void lapic_wr32 (X86_CPU_CTX *ctx, uint32 off, uint32 val)
     t_bool send_ipi = FALSE;
     uint32 icr_hi = 0u;
     pthread_mutex_lock (&x86_apic_lock);
+    sim_debug (IDE_DBG_APIC, &ide_dev, "LAPIC[%u] wr %03X = %08X\n", cpu, off & 0xFF0u, val);
     switch (off & 0xFF0u) {
     case 0x080:
         lapic_tpr[cpu] = val;
@@ -2156,8 +2270,17 @@ static void lapic_wr32 (X86_CPU_CTX *ctx, uint32 off, uint32 val)
             lapic_isr[cpu][top >> 5] &= ~(1u << (top & 31));
         break;
     }
+    case 0x0D0:
+        lapic_ldr[cpu] = val & 0xFF000000u;
+        break;
+    case 0x0E0:
+        lapic_dfr[cpu] = val | 0x0FFFFFFFu;
+        break;
     case 0x0F0:
         lapic_svr[cpu] = val;
+        break;
+    case 0x280:
+        lapic_esr[cpu] = 0u;
         break;
     case 0x300:
         lapic_icr_lo[cpu] = val;
@@ -2166,6 +2289,29 @@ static void lapic_wr32 (X86_CPU_CTX *ctx, uint32 off, uint32 val)
         break;
     case 0x310:
         lapic_icr_hi[cpu] = val;
+        break;
+    case 0x320:
+        lapic_lvt_timer[cpu] = val;
+        break;
+    case 0x350:
+        lapic_lvt_lint0[cpu] = val;
+        break;
+    case 0x360:
+        lapic_lvt_lint1[cpu] = val;
+        break;
+    case 0x370:
+        lapic_lvt_err[cpu] = val;
+        break;
+    case 0x380: {
+        lapic_tmr_init[cpu] = val;
+        t_uint64 p = lapic_tmr_period_ns_locked (cpu);
+        t_uint64 now = x86_monotonic_ns ();
+        lapic_tmr_start_ns[cpu] = now;
+        lapic_tmr_next_ns[cpu] = p ? (now + p) : 0ull;
+        break;
+    }
+    case 0x3E0:
+        lapic_tmr_div[cpu] = val & 0x0Bu;
         break;
     default:
         break;
@@ -2599,6 +2745,14 @@ static uint8 x86_io_rd8_impl (uint16 port)
         uint8 reg = cmos_idx & 0x7Fu;
         cmos_refresh_time ();
         uint8 val = cmos_ram[reg];
+        if (reg == 0x0Au) {
+            /* [MC146818] §2.1: Pulse Status Register A UIP (bit 7) once per second
+             * so NT 4.0 HALMPS can calibrate TSC and Local APIC timer against RTC. */
+            if ((x86_monotonic_ns () % 1000000000ull) < 2000000ull)
+                val |= 0x80u;
+            else
+                val &= 0x7Fu;
+        }
         if (reg == 0x0Cu) {
             /* [MC146818] Reading Status Register C clears interrupt flags and IRQ 8 */
             cmos_ram[0x0Cu] = 0u;
@@ -3066,14 +3220,26 @@ void x86_chipset_reset (void)
     memset (lapic_icr_lo, 0, sizeof (lapic_icr_lo));
     memset (lapic_icr_hi, 0, sizeof (lapic_icr_hi));
     memset (lapic_tpr, 0, sizeof (lapic_tpr));
+    memset (lapic_ldr, 0, sizeof (lapic_ldr));
+    memset (lapic_esr, 0, sizeof (lapic_esr));
+    memset (lapic_tmr_init, 0, sizeof (lapic_tmr_init));
+    memset (lapic_tmr_div, 0, sizeof (lapic_tmr_div));
+    memset (lapic_tmr_start_ns, 0, sizeof (lapic_tmr_start_ns));
+    memset (lapic_tmr_next_ns, 0, sizeof (lapic_tmr_next_ns));
     memset (ioapic_redir, 0, sizeof (ioapic_redir));
     ioapic_sel = 0;
     ioapic_id = 0x02000000u;
     memset ((void *)lapic_irr, 0, sizeof (lapic_irr));
     memset (lapic_isr, 0, sizeof (lapic_isr));
     memset (lapic_svr, 0, sizeof (lapic_svr));
-    lapic_svr[0] = 0x000001FFu;
-    lapic_svr[1] = 0x000001FFu;
+    for (uint32 c = 0; c < X86_MAX_CPUS; c++) {
+        lapic_dfr[c]       = 0xFFFFFFFFu;       /* Flat model on reset */
+        lapic_svr[c]       = 0x000001FFu;
+        lapic_lvt_timer[c] = 0x00010000u;       /* Masked on reset */
+        lapic_lvt_lint0[c] = 0x00010000u;
+        lapic_lvt_lint1[c] = 0x00010000u;
+        lapic_lvt_err[c]   = 0x00010000u;
+    }
     for (uint32 i = 0; i < 24u; i++) {
         ioapic_redir[i * 2u]      = (1u << 16); /* [82093AA] masked on reset */
         ioapic_redir[i * 2u + 1u] = 0u;
@@ -3119,6 +3285,8 @@ static void *x86_io_thread_fn (void *arg)
             x86_next_poll_ns = x86_monotonic_ns () + 2000000ull; /* 2 ms poll cadence */
         }
 
+        t_bool fire_rtc = FALSE;
+        t_bool fire_pit = FALSE;
         x86_io_lock_acquire ();
         now_ns = x86_monotonic_ns ();
         if (cmos_ram[0x0Bu] & 0x40u) {
@@ -3131,7 +3299,7 @@ static void *x86_io_thread_fn (void *arg)
                     if (x86_next_rtc_ns + rtc_p * 4ull < now_ns)
                         x86_next_rtc_ns = now_ns + rtc_p;
                     cmos_ram[0x0Cu] |= 0xC0u; /* IRQF | PF */
-                    x86_pic_set_irq (8, TRUE);
+                    fire_rtc = TRUE;
                 }
             }
         } else {
@@ -3146,9 +3314,17 @@ static void *x86_io_thread_fn (void *arg)
             x86_next_pit_ns += period_ns;
             if (x86_next_pit_ns + period_ns * 4ull < now_ns)
                 x86_next_pit_ns = now_ns + period_ns;
-            x86_pic_set_irq (0, TRUE);
+            fire_pit = TRUE;
         }
         x86_io_lock_release ();
+
+        /* Fire IRQs outside x86_io_lock to preserve strict lock order:
+         * x86_mem_lock -> x86_apic_lock -> x86_io_lock */
+        if (fire_rtc)
+            x86_pic_set_irq (8, TRUE);
+        if (fire_pit)
+            x86_pic_set_irq (0, TRUE);
+        lapic_timer_tick (x86_monotonic_ns ());
 
         t_uint64 next_ns = x86_next_poll_ns;
         if (x86_next_pit_ns < next_ns)

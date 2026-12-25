@@ -4281,7 +4281,10 @@ void x86_ap_init (uint32 apic_id)
         return;
     atomic_store_explicit (&x86_ap_online, FALSE, memory_order_release);
     X86_CPU_CTX *ap = &x86_cpus[apic_id];
+    jmp_buf saved_jb;
+    memcpy (saved_jb, ap->fault_jb, sizeof (saved_jb));
     memset (ap, 0, sizeof (*ap));
+    memcpy (ap->fault_jb, saved_jb, sizeof (saved_jb));
     ap->apic_id = apic_id;
     ap->seg_ovr = -1;
     ap->tlb_rd  = x86_tlbs[apic_id].rd;
@@ -4323,16 +4326,21 @@ void x86_ap_startup (uint32 apic_id, uint8 sipi_vec)
 void x86_lapic_send_ipi (X86_CPU_CTX *ctx, uint32 icr_lo, uint32 icr_hi)
 {
     uint32 deliv = (icr_lo >> 8) & 7u;
+    t_bool logical = (icr_lo & (1u << 11)) != 0u;
     uint32 shorthand = (icr_lo >> 18) & 3u;
     uint32 dst_id = (icr_hi >> 24) & 0xFFu;
     uint8  vec = (uint8)(icr_lo & 0xFFu);
+
+    /* Ignore INIT level de-assert broadcast [INTEL-SDM Vol. 3] §8.6.1 */
+    if (deliv == 5 && (icr_lo & (1u << 14)) == 0u && (icr_lo & (1u << 15)) != 0u)
+        return;
 
     for (uint32 i = 0; i < x86_sys.ncpus; i++) {
         t_bool match = FALSE;
         if (shorthand == 2)      match = TRUE;              /* all including self */
         else if (shorthand == 3) match = (i != ctx->apic_id); /* all excluding self */
         else if (shorthand == 1) match = (i == ctx->apic_id); /* self */
-        else                     match = (x86_cpus[i].apic_id == dst_id);
+        else                     match = x86_lapic_match_dest (i, dst_id, logical);
 
         if (!match)
             continue;

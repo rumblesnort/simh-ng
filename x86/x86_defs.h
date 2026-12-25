@@ -295,6 +295,7 @@ extern t_stat x86_load_bios_file (const char *path);
 extern void   x86_mp_build_tables (void);
 extern void   x86_lapic_send_ipi (X86_CPU_CTX *ctx, uint32 icr_lo, uint32 icr_hi);
 extern void   x86_lapic_raise_vec (uint32 cpu, uint8 vec);
+extern t_bool x86_lapic_match_dest (uint32 cpu, uint32 dst_mask, t_bool logical);
 extern void   x86_cpu_wake (uint32 cpu_id);
 extern t_stat x86_io_start (void);
 extern void   x86_io_stop_and_join (void);
