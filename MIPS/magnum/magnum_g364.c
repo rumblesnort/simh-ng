@@ -1,0 +1,344 @@
+/* magnum_g364.c: Inmos G364 (Jazz Video) Framebuffer & SDL2 Display for Magnum R4000
+
+   Copyright (c) 2026, Richard Fogle
+   SPDX-License-Identifier: BSD-3-Clause
+
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are met:
+
+   1. Redistributions of source code must retain the above copyright notice,
+      this list of conditions and the following disclaimer.
+   2. Redistributions in binary form must reproduce the above copyright notice,
+      this list of conditions and the following disclaimer in the documentation
+      and/or other materials provided with the distribution.
+   3. Neither the name of the copyright holder nor the names of its
+      contributors may be used to endorse or promote products derived from
+      the following disclaimer in the documentation and/or other materials
+      provided with the distribution.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+   AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+   ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+   LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+   CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+   SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+   INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+   CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+   ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+   POSSIBILITY OF SUCH DAMAGE.
+
+   Clean-Room Sources Cited:
+     [G364]       INMOS IMS G364 Colour Video Controller Data Sheet
+     [R4030]      MIPS R4030 / RC4030 System Controller (Jazz) Architecture
+     [NETBSD-ARC] NetBSD/arc (sys/arch/arc/jazz/g364.c) - factual register
+                  offset cross-reference only
+*/
+
+#include "magnum_defs.h"
+#ifdef USE_SIM_VIDEO
+#include "sim_video.h"
+#endif
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+#define G364_MAX_W          1280u
+#define G364_MAX_H          1024u
+#define G364_REFRESH_POLL   40000
+
+static uint8  *g364_vram = NULL;
+#ifdef USE_SIM_VIDEO
+static uint32 *g364_scan = NULL;
+static t_bool  g364_vid_open = FALSE;
+static uint32  g364_vid_w = 0;
+static uint32  g364_vid_h = 0;
+#endif
+static uint32  g364_boot = 0;
+static uint32  g364_ctrl = 0;
+static uint32  g364_hdisp = 0xA0u;   /* 0xA0 * 4 = 640 */
+static uint32  g364_vdisp = 0x3C0u;  /* 0x3C0 / 2 = 480 */
+static uint32  g364_w = 640u;
+static uint32  g364_h = 480u;
+static uint32  g364_palette[256];
+static uint32  g364_cur_pal[3];
+static uint32  g364_cur_pos = 0;
+static uint16  g364_cur_bmp[512];    /* 64x64 x 2bpp hardware cursor [G364] */
+static t_bool  g364_dirty = FALSE;
+static t_bool  g364_window_en = FALSE;
+
+static t_stat fb_svc(UNIT *uptr);
+static t_stat fb_reset(DEVICE *dptr);
+static t_stat fb_set_window(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat fb_show_window(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+static t_stat fb_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat fb_set_type(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+
+static UNIT fb_unit = { UDATA(&fb_svc, 0, 0), G364_REFRESH_POLL };
+
+static MTAB fb_mod[] = {
+    { MTAB_XTD|MTAB_VDV, 1, "WINDOW", "WINDOW", &fb_set_window, &fb_show_window, NULL, "Open SDL2 G364 framebuffer window" },
+    { MTAB_XTD|MTAB_VDV, 0, NULL, "NOWINDOW", &fb_set_window, NULL, NULL, "Disable SDL2 G364 framebuffer window" },
+    { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, NULL, "SCREENSHOT", &fb_set_screenshot, NULL, NULL, "Save G364 framebuffer to PPM file" },
+    { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, NULL, "TYPE", &fb_set_type, NULL, NULL, "Inject PS/2 keystrokes into i8042 keyboard" },
+    { 0 }
+};
+
+static const char *fb_description(DEVICE *dptr)
+{
+    (void)dptr;
+    return "Magnum R4000 Jazz G364 Color Framebuffer (2MB VRAM, 8bpp)";
+}
+
+DEVICE fb_dev = {
+    "FB", &fb_unit, NULL, fb_mod,
+    1, 16, 21, 4, 16, 32,
+    NULL, NULL, &fb_reset,
+    NULL, NULL, NULL, NULL, DEV_DEBUG, 0, NULL,
+    NULL, NULL, NULL, NULL, NULL, &fb_description
+};
+
+static void g364_recalc_mode(void)
+{
+    uint32 nw = g364_hdisp * 4u;
+    uint32 nh = g364_vdisp / 2u;
+    if (nw >= 320u && nw <= G364_MAX_W && nh >= 200u && nh <= G364_MAX_H &&
+        (nw * nh) <= MAGNUM_FB_RAM_SIZE) {
+        if (nw != g364_w || nh != g364_h) {
+            g364_w = nw;
+            g364_h = nh;
+            g364_dirty = TRUE;
+        }
+    }
+}
+
+t_uint64 magnum_g364_vram_read(uint32 off, uint32 width)
+{
+    t_uint64 v = 0;
+    uint32 i;
+    if (!g364_vram || (off + width) > MAGNUM_FB_RAM_SIZE)
+        return 0;
+    for (i = 0; i < width; i++)
+        v |= ((t_uint64)g364_vram[off + i]) << (i * 8u);
+    return v;
+}
+
+void magnum_g364_vram_write(uint32 off, uint32 width, t_uint64 val)
+{
+    uint32 i;
+    if (!g364_vram || (off + width) > MAGNUM_FB_RAM_SIZE)
+        return;
+    for (i = 0; i < width; i++)
+        g364_vram[off + i] = (uint8)((val >> (i * 8u)) & 0xFFu);
+    g364_dirty = TRUE;
+}
+
+t_uint64 magnum_g364_reg_read(uint32 off)
+{
+    if (off == 0x080000u)
+        return g364_boot;
+    if (off == 0x080118u)
+        return g364_hdisp;
+    if (off == 0x080150u)
+        return g364_vdisp;
+    if (off == 0x080300u || off == 0x100000u)
+        return g364_ctrl;
+    if (off >= 0x080508u && off <= 0x080518u)
+        return g364_cur_pal[(off - 0x080508u) >> 3];
+    if (off == 0x080638u)
+        return g364_cur_pos;
+    if (off >= 0x080800u && off < 0x081000u)
+        return g364_palette[(off - 0x080800u) >> 3];
+    if (off >= 0x081000u && off < 0x082000u)
+        return g364_cur_bmp[(off - 0x081000u) >> 3];
+    return 0;
+}
+
+void magnum_g364_reg_write(uint32 off, uint32 val)
+{
+    if (off == 0x080000u) {
+        g364_boot = val;
+    } else if (off == 0x080118u) {
+        g364_hdisp = val;
+        g364_recalc_mode();
+    } else if (off == 0x080150u) {
+        g364_vdisp = val;
+        g364_recalc_mode();
+    } else if (off == 0x080300u || off == 0x100000u) {
+        g364_ctrl = val;
+        g364_dirty = TRUE;
+    } else if (off >= 0x080508u && off <= 0x080518u) {
+        g364_cur_pal[(off - 0x080508u) >> 3] = val & 0x00FFFFFFu;
+        g364_dirty = TRUE;
+    } else if (off == 0x080638u) {
+        g364_cur_pos = val;
+        g364_dirty = TRUE;
+    } else if (off >= 0x080800u && off < 0x081000u) {
+        g364_palette[(off - 0x080800u) >> 3] = val & 0x00FFFFFFu;
+        g364_dirty = TRUE;
+    } else if (off >= 0x081000u && off < 0x082000u) {
+        g364_cur_bmp[(off - 0x081000u) >> 3] = (uint16)(val & 0xFFFFu);
+        g364_dirty = TRUE;
+    } else if (off == 0x180000u) {
+        magnum_irq_clr(MAGNUM_IRQ_VIDEO);
+    }
+}
+
+/* Sample G364 64x64 2bpp hardware cursor pixel (0 = transparent, 1..3 = cur_pal[0..2]) [G364] */
+static inline uint32 g364_pixel_rgb(uint32 x, uint32 y, uint8 idx)
+{
+    uint32 rgb = g364_palette[idx];
+    if ((g364_ctrl & 0x00800000u) == 0u) { /* Bit 23 = 0 => hardware cursor enabled */
+        int32 cx = (int32)((g364_cur_pos >> 12) & 0xFFFu);
+        int32 cy = (int32)(g364_cur_pos & 0xFFFu);
+        if (cx & 0x800) cx |= ~0xFFF;
+        if (cy & 0x800) cy |= ~0xFFF;
+        if ((int32)x >= cx && (int32)x < cx + 64 && (int32)y >= cy && (int32)y < cy + 64) {
+            uint32 rx = (uint32)((int32)x - cx);
+            uint32 ry = (uint32)((int32)y - cy);
+            uint32 widx = ry * 8u + (rx >> 3);
+            uint32 shift = (7u - (rx & 7u)) * 2u;
+            uint32 cp = (g364_cur_bmp[widx] >> shift) & 3u;
+            if (cp != 0u)
+                rgb = g364_cur_pal[cp - 1u];
+        }
+    }
+    return rgb;
+}
+
+static t_stat g364_save_ppm(const char *path)
+{
+    FILE *fp;
+    uint32 y, x;
+    if (!g364_vram)
+        return SCPE_UNATT;
+    fp = fopen(path, "wb");
+    if (!fp)
+        return SCPE_OPENERR;
+    fprintf(fp, "P6\n%u %u\n255\n", g364_w, g364_h);
+    for (y = 0; y < g364_h; y++) {
+        const uint8 *row = g364_vram + y * g364_w;
+        for (x = 0; x < g364_w; x++) {
+            uint32 rgb = g364_pixel_rgb(x, y, row[x]);
+            uint8 px[3];
+            /* G364 RAMDAC entry format: [23:16]=R, [15:8]=G, [7:0]=B [G364] */
+            px[0] = (uint8)((rgb >> 16) & 0xFFu);
+            px[1] = (uint8)((rgb >> 8) & 0xFFu);
+            px[2] = (uint8)(rgb & 0xFFu);
+            fwrite(px, 1, 3, fp);
+        }
+    }
+    fclose(fp);
+    return SCPE_OK;
+}
+
+static t_stat fb_svc(UNIT *uptr)
+{
+    /* Assert G364 VBlank interrupt when video is enabled so jazzg364.sys
+     * ISR updates RAMDAC palette & hardware cursor during vertical blank [G364] */
+    if ((g364_ctrl & 0x01u) != 0u)
+        magnum_irq_set(MAGNUM_IRQ_VIDEO);
+
+#ifdef USE_SIM_VIDEO
+    if (!(fb_dev.flags & DEV_DIS) && g364_window_en) {
+        if (!g364_vid_open || g364_vid_w != g364_w || g364_vid_h != g364_h) {
+            if (g364_vid_open) {
+                vid_close();
+                g364_vid_open = FALSE;
+            }
+            if (vid_open(&fb_dev, "simh-ng MIPS Magnum G364", g364_w, g364_h, SIM_VID_INPUTCAPTURED) == SCPE_OK) {
+                g364_vid_open = TRUE;
+                g364_vid_w = g364_w;
+                g364_vid_h = g364_h;
+                g364_dirty = TRUE;
+            }
+        }
+        if (g364_vid_open) {
+            SIM_KEY_EVENT kev;
+            SIM_MOUSE_EVENT mev;
+            while (vid_poll_kb(&kev) == SCPE_OK)
+                magnum_kbc_key_event(kev.key, kev.state);
+            while (vid_poll_mouse(&mev) == SCPE_OK)
+                magnum_kbc_mouse_event(mev.x_rel, mev.y_rel, mev.b1_state, mev.b2_state, mev.b3_state);
+            if (g364_dirty && g364_vram && g364_scan) {
+                uint32 y, x;
+                for (y = 0; y < g364_h; y++) {
+                    const uint8 *src = g364_vram + y * g364_w;
+                    uint32 *dst = g364_scan + y * g364_w;
+                    for (x = 0; x < g364_w; x++) {
+                        uint32 rgb = g364_pixel_rgb(x, y, src[x]);
+                        dst[x] = vid_map_rgb((uint8)((rgb >> 16) & 0xFFu),
+                                             (uint8)((rgb >> 8) & 0xFFu),
+                                             (uint8)(rgb & 0xFFu));
+                    }
+                }
+                vid_draw(0, 0, (int32)g364_w, (int32)g364_h, g364_scan);
+                vid_refresh();
+                g364_dirty = FALSE;
+            }
+        }
+    } else if (g364_vid_open) {
+        vid_close();
+        g364_vid_open = FALSE;
+    }
+#endif
+    sim_activate(uptr, G364_REFRESH_POLL);
+    return SCPE_OK;
+}
+
+static t_stat fb_reset(DEVICE *dptr)
+{
+    (void)dptr;
+    if (!g364_vram)
+        g364_vram = (uint8 *)calloc(1, MAGNUM_FB_RAM_SIZE);
+    else
+        memset(g364_vram, 0, MAGNUM_FB_RAM_SIZE);
+#ifdef USE_SIM_VIDEO
+    if (!g364_scan)
+        g364_scan = (uint32 *)calloc(G364_MAX_W * G364_MAX_H, sizeof(uint32));
+#endif
+    g364_boot = 0;
+    g364_ctrl = 0;
+    g364_hdisp = 0xA0u;
+    g364_vdisp = 0x3C0u;
+    g364_w = 640u;
+    g364_h = 480u;
+    memset(g364_palette, 0, sizeof(g364_palette));
+    memset(g364_cur_pal, 0, sizeof(g364_cur_pal));
+    memset(g364_cur_bmp, 0, sizeof(g364_cur_bmp));
+    g364_cur_pos = 0;
+    g364_dirty = TRUE;
+    sim_activate(&fb_unit, G364_REFRESH_POLL);
+    return SCPE_OK;
+}
+
+static t_stat fb_set_window(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr; (void)cptr; (void)desc;
+    g364_window_en = (val != 0);
+    return SCPE_OK;
+}
+
+static t_stat fb_show_window(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr; (void)val; (void)desc;
+    fprintf(st, "%s (%ux%u)", g364_window_en ? "WINDOW" : "NOWINDOW", g364_w, g364_h);
+    return SCPE_OK;
+}
+
+static t_stat fb_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr; (void)val; (void)desc;
+    if (!cptr || !*cptr)
+        return SCPE_ARG;
+    return g364_save_ppm(cptr);
+}
+
+static t_stat fb_set_type(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr; (void)val; (void)desc;
+    if (!cptr || !*cptr)
+        return SCPE_ARG;
+    magnum_kbc_type_string(cptr);
+    return SCPE_OK;
+}

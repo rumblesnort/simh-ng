@@ -8,7 +8,7 @@ All source files, definitions, REX PROM firmware, assembler tooling, and tests u
    - Author: Joe Heinrich (MIPS Technologies, Inc. / Silicon Graphics)
    - Publisher: Prentice Hall PTR, 1994 (ISBN `0-13-105925-4` / `978-0131059252`)
    - Cited Sections:
-     - **Ch. 2–3**: MIPS-III 64-bit integer ISA, 32-bit sign-extension rules, branch delay slots, branch-likely nullification, `LL`/`SC` & `LLD`/`SCD`
+     - **Ch. 2–3**: MIPS-III 64-bit integer ISA, 32-bit sign-extension rules, branch delay slots, branch-likely nullification, `LL`/`SC` & `LLD`/`SCD`, unaligned loads/stores (`LDL`/`LDR`/`LWL`/`LWR`/`SDL`/`SDR`/`SWL`/`SWR`) reporting the exact unaligned effective address in `CP0_BADVADDR` and raising store exceptions (`TLBS`/`Mod`) on unaligned stores
      - **Ch. 4–5**: CP0 registers (`Index`, `Random`, `EntryLo0`/`1`, `Context`, `PageMask`, `Wired`, `BadVAddr`, `Count`/`Compare`, `EntryHi`, `Status`, `Cause`, `EPC`, `PRId`, `Config`, `XContext`, `ErrorEPC`), 48-entry paired TLB, exception vectors (`BEV=1` `0xBFC00200`..`0xBFC00380`, `BEV=0` `0x80000000`..`0x80000180`), `ERET`
      - **Ch. 6–7**: CP1 Floating-Point Unit (`FR=0`/`FR=1` register modes, `FIR`, `FCSR` rounding & condition bit `C`, `.S`/`.D`/`.W`/`.L` operations)
 
@@ -98,7 +98,9 @@ All source files, definitions, REX PROM firmware, assembler tooling, and tests u
 - **[KN5800SYS]**: Digital Equipment Corporation, *DECsystem 5800 Series (KN5800 / Isis) XMI/VAXBI SMP System Manual* (including `kn5800_xna.c` DEMNA Node 8 Ethernet & `rex_rex` warm reboot).
 - **[NEWS5000]**: Sony Corporation, *NEWS NWS-5000 Series Hardware Architecture* (R4400 Big-Endian, APbus, Z85230 ESCC, MK48T02 RTC/NVRAM, IDROM).
 - **[SPIFI3]**: Hewlett-Packard, *SPIFI3-SE (1TV3-0302) SCSI-2 Protocol Controller* & Sony *CXD8403Q DMAC3* Architecture.
-- **[DP83932]**: National Semiconductor, *DP83932B SONIC (Systems-Oriented Network Interface Controller)* Data Sheet.
+- **[DP83932]**: National Semiconductor, *DP83932B SONIC (Systems-Oriented Network Interface Controller)* Data Sheet (`news_sonic.c`, `magnum_sonic.c`).
+- **[G364]**: INMOS *IMS G364 Colour Video Controller* Data Sheet — 256-entry CLUT, boot/control/VBlank IRQ registers, and 64×64×2bpp hardware cursor (`magnum_g364.c`).
+- **[I8042]**: IBM / Intel *8042 Universal Peripheral Interface (PS/2 Keyboard & Auxiliary Mouse Controller)* Specification — dual-channel keyboard/mouse FIFOs, Set 2 scancodes, and 3-byte PS/2 mouse packets (`magnum_io.c`).
 - **[NETBSD-NEWS]**: NetBSD 11.1 `newsmips` (`news5000.c`, `apbus.c`, `zsc_ap.c`, `mkclock_ap.c`, `dmac3.c`, `spifi.c`, `if_sn_ap.c`, `if_sn.c`) — factual register and `bootinfo` cross-reference.
 - **[NEWSOS421]**: Sony *NEWS-OS 4.2.1R* (`vmunix_50`, `scsi_spifi.c`) — factual cross-reference.
 - **[BRICEONK-NEWS]**: Brice Onken, *Sony NEWS / NEWS-OS preservation & setup documentation* (`https://github.com/briceonk/news-os/`) — NWS-3400/5000 hardware, ROM monitor `bo scsi(,60)` boot conventions, and NEWS-OS 4.2.1RD / 6.x release lineage.
@@ -108,7 +110,7 @@ All source files, definitions, REX PROM firmware, assembler tooling, and tests u
 - **[DS1286]**: Dallas Semiconductor *DS1286 Watchdog Timekeeper* Data Sheet.
 - **[NETBSD-SGI]**: NetBSD 11.1 `sgimips` (`ip22.c`, `imcreg.h`, `hpcreg.h`, `int2reg.h`, `iocreg.h`, `arcbios.h`, `wdsc.c`, `if_sq.c`) — factual register offsets, bitmasks, and ARCS ABI verification only; no code copied.
 - **[IRIX65]**: SGI *IRIX 6.5.22* (`sashARCS`) — black-box boot testing only.
-- **[ARC]**: Advanced RISC Computing Specification, Version 1.2 (1992) — SystemParameterBlock (`0x80001000`), FirmwareVector table (`0..36`), MemoryDescriptor, ConfigurationComponent, and ARC display status contracts (`magnum_arc.S`).
+- **[ARC]**: Advanced RISC Computing Specification, Version 1.2 (1992) — SystemParameterBlock (`0x80001000`), FirmwareVector table (`0..36`), MemoryDescriptor, ConfigurationComponent (SCSI disk/CD-ROM, `PS2 MOUSE`, `PCAT_ENHANCED`, `*G364`), Jazz NVRAM environment block (`0x0BFC..0x0FFF`, `Checksum2`), FAT16/COFF `0x0166` `OSLOADER.EXE` boot, and ARC display status contracts (`magnum_arc.S`, `magnum_io.c`).
 - **[R4030]**: MIPS *R4030 / RC4030 System Controller (Jazz)* Architecture — local I/O map (`PA 0x80000000`), DMA translation table & 8-channel DMA registers (`0x100..0x1FF`), interrupt source/mask (`0x0040`/`0x0048`), and interval timer (`0x0228`/`0x0230`).
 - **[NS16550A]**: National Semiconductor *PC16550D Universal Asynchronous Receiver/Transmitter* Data Sheet — COM1/COM2 UART registers (`magnum_io.c`).
 - **[NETBSD-ARC]**: NetBSD `arc` (`sys/arch/arc/jazz/`) — factual register/offset cross-reference only; no code copied.

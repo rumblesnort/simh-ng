@@ -603,6 +603,16 @@ void mips_exception(MIPS_CPU *c, uint32 exc_code, t_uint64 badva,
                         0xFFFFFFFFBFC00200ULL : 0xFFFFFFFF80000000ULL;
     t_uint64 offset = 0x180ULL;
 
+    if ((cpu_dev.dctrl & DBG_EXC) &&
+        ((exc_code != EXC_INT && exc_code != EXC_TLBL &&
+          exc_code != EXC_TLBS && exc_code != EXC_MOD) ||
+         (cpu_dev.dctrl & DBG_TLB))) {
+        sim_debug(DBG_EXC, &cpu_dev,
+                  "EXC code=%u pc=0x%08X badva=0x%08X st=0x%08X exl=%u\n",
+                  exc_code, (uint32)c->pc, (uint32)badva,
+                  (uint32)c->cp0[CP0_STATUS], (uint32)prev_exl);
+    }
+
     if (!prev_exl) {
         if (c->in_delay_slot) {
             c->cp0[CP0_EPC] = c->pc - 4;
@@ -993,6 +1003,58 @@ static t_bool mem_write_v(MIPS_CPU *c, t_uint64 va, uint32 width, t_uint64 val)
         }
     }
     if (!mips_phys_write(pa, width, val)) {
+        mips_exception(c, EXC_DBE, va, FALSE, FALSE, 0);
+        return FALSE;
+    }
+    ifetch_check_store_pa(c, pa, width);
+    llsc_note_store_pa(c, pa);
+    return TRUE;
+}
+
+/* [R4400UM] Unaligned load/store helpers (LWL/LWR/LDL/LDR/SWL/SWR/SDL/SDR).
+ * Hardware faults on these instructions MUST report the exact unaligned
+ * effective address (rs + simm) in CP0_BADVADDR rather than the word/dword-
+ * aligned address, and stores must fault with EXC_TLBS/EXC_MOD (never EXC_TLBL).
+ * Windows NT 4.0 MIPS KiDataReferenceException compares CP0_BADVADDR against
+ * rs + simm on TLB faults to filter an R4000 erratum; reporting the aligned
+ * address causes an infinite retry loop when crossing a page boundary. */
+static t_bool mem_read_v_unaligned(MIPS_CPU *c, t_uint64 va, uint32 width, t_uint64 *val)
+{
+    t_uint64 aligned = va & ~((t_uint64)width - 1ULL);
+    if (!mem_read_v(c, aligned, width, val)) {
+        c->cp0[CP0_BADVADDR] = va;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static t_bool mem_rmw_v_unaligned(MIPS_CPU *c, t_uint64 va, uint32 width,
+                                  t_uint64 mask, t_uint64 ins_val)
+{
+    t_uint64 aligned = va & ~((t_uint64)width - 1ULL);
+    t_uint64 pa;
+    uint32 exc;
+    t_bool refill, xtlb;
+    uint8 *hp = NULL;
+    t_uint64 old64 = 0;
+
+    /* Check store translation first so faults report EXC_TLBS/EXC_MOD/EXC_ADES
+     * with the exact unaligned BadVAddr. */
+    if (!va_is_kseg01_kernel(c, aligned, &pa)) {
+        if (!mips_vtop(c, aligned, ACC_STORE, &pa, &exc, &refill, &xtlb)) {
+            mips_exception(c, exc, va, refill, xtlb, 0);
+            return FALSE;
+        }
+    }
+    if (pa_in_ram(c, pa, width, &hp)) {
+        old64 = ram_read_w(hp, width);
+        ram_write_w(hp, width, (old64 & ~mask) | ins_val);
+        ifetch_check_store_pa(c, pa, width);
+        llsc_note_store_pa(c, pa);
+        return TRUE;
+    }
+    if (!mips_phys_read(pa, width, &old64) ||
+        !mips_phys_write(pa, width, (old64 & ~mask) | ins_val)) {
         mips_exception(c, EXC_DBE, va, FALSE, FALSE, 0);
         return FALSE;
     }
@@ -1831,7 +1893,7 @@ fetch_done:;
             t_uint64 va = c->gpr[rs] + (t_uint64)simm;
             t_uint64 mem = 0;
             uint32 sh = MIPS_LANE8(va) * 8u;
-            if (!mem_read_v(c, va & ~7ULL, 8, &mem)) { exc_raised = TRUE; break; }
+            if (!mem_read_v_unaligned(c, va, 8, &mem)) { exc_raised = TRUE; break; }
             if (sh == 56) c->gpr[rt] = mem;
             else          c->gpr[rt] = (mem << (56 - sh)) | (c->gpr[rt] & ((1ULL << (56 - sh)) - 1ULL));
             break;
@@ -1840,7 +1902,7 @@ fetch_done:;
             t_uint64 va = c->gpr[rs] + (t_uint64)simm;
             t_uint64 mem = 0;
             uint32 sh = MIPS_LANE8(va) * 8u;
-            if (!mem_read_v(c, va & ~7ULL, 8, &mem)) { exc_raised = TRUE; break; }
+            if (!mem_read_v_unaligned(c, va, 8, &mem)) { exc_raised = TRUE; break; }
             if (sh == 0) c->gpr[rt] = mem;
             else         c->gpr[rt] = (mem >> sh) | (c->gpr[rt] & (~0ULL << (64 - sh)));
             break;
@@ -1864,7 +1926,7 @@ fetch_done:;
             uint32 sh = MIPS_LANE4(va) * 8u;
             uint32 cur = (uint32)c->gpr[rt];
             uint32 res;
-            if (!mem_read_v(c, va & ~3ULL, 4, &mem64)) { exc_raised = TRUE; break; }
+            if (!mem_read_v_unaligned(c, va, 4, &mem64)) { exc_raised = TRUE; break; }
             if (sh == 24) res = (uint32)mem64;
             else          res = ((uint32)mem64 << (24 - sh)) | (cur & ((1u << (24 - sh)) - 1u));
             c->gpr[rt] = SEXT32(res);
@@ -1894,7 +1956,7 @@ fetch_done:;
             uint32 sh = MIPS_LANE4(va) * 8u;
             uint32 cur = (uint32)c->gpr[rt];
             uint32 res;
-            if (!mem_read_v(c, va & ~3ULL, 4, &mem64)) { exc_raised = TRUE; break; }
+            if (!mem_read_v_unaligned(c, va, 4, &mem64)) { exc_raised = TRUE; break; }
             if (sh == 0) res = (uint32)mem64;
             else         res = ((uint32)mem64 >> sh) | (cur & (~0u << (32 - sh)));
             c->gpr[rt] = SEXT32(res);
@@ -1915,11 +1977,10 @@ fetch_done:;
             break;
         case 0x2A: { /* SWL */
             t_uint64 va = c->gpr[rs] + (t_uint64)simm;
-            t_uint64 old64 = 0;
             uint32 sh = MIPS_LANE4(va) * 8u;
             uint32 mask = (sh == 24) ? 0xFFFFFFFFu : ((1u << (sh + 8u)) - 1u);
-            if (!mem_read_v(c, va & ~3ULL, 4, &old64)) { exc_raised = TRUE; break; }
-            if (!mem_write_v(c, va & ~3ULL, 4, (((uint32)old64 & ~mask) | ((uint32)c->gpr[rt] >> (24 - sh)))))
+            if (!mem_rmw_v_unaligned(c, va, 4, (t_uint64)mask,
+                                     (t_uint64)((uint32)c->gpr[rt] >> (24 - sh))))
                 exc_raised = TRUE;
             break;
         }
@@ -1928,31 +1989,26 @@ fetch_done:;
             break;
         case 0x2C: { /* SDL */
             t_uint64 va = c->gpr[rs] + (t_uint64)simm;
-            t_uint64 old64 = 0;
             uint32 sh = MIPS_LANE8(va) * 8u;
             t_uint64 mask = (sh == 56) ? 0xFFFFFFFFFFFFFFFFULL : ((1ULL << (sh + 8u)) - 1ULL);
-            if (!mem_read_v(c, va & ~7ULL, 8, &old64)) { exc_raised = TRUE; break; }
-            if (!mem_write_v(c, va & ~7ULL, 8, (old64 & ~mask) | (c->gpr[rt] >> (56 - sh))))
+            if (!mem_rmw_v_unaligned(c, va, 8, mask, c->gpr[rt] >> (56 - sh)))
                 exc_raised = TRUE;
             break;
         }
         case 0x2D: { /* SDR */
             t_uint64 va = c->gpr[rs] + (t_uint64)simm;
-            t_uint64 old64 = 0;
             uint32 sh = MIPS_LANE8(va) * 8u;
             t_uint64 mask = ~0ULL << sh;
-            if (!mem_read_v(c, va & ~7ULL, 8, &old64)) { exc_raised = TRUE; break; }
-            if (!mem_write_v(c, va & ~7ULL, 8, (old64 & ~mask) | (c->gpr[rt] << sh)))
+            if (!mem_rmw_v_unaligned(c, va, 8, mask, c->gpr[rt] << sh))
                 exc_raised = TRUE;
             break;
         }
         case 0x2E: { /* SWR */
             t_uint64 va = c->gpr[rs] + (t_uint64)simm;
-            t_uint64 old64 = 0;
             uint32 sh = MIPS_LANE4(va) * 8u;
             uint32 mask = ~0u << sh;
-            if (!mem_read_v(c, va & ~3ULL, 4, &old64)) { exc_raised = TRUE; break; }
-            if (!mem_write_v(c, va & ~3ULL, 4, ((uint32)old64 & ~mask) | ((uint32)c->gpr[rt] << sh)))
+            if (!mem_rmw_v_unaligned(c, va, 4, (t_uint64)mask,
+                                     (t_uint64)((uint32)c->gpr[rt] << sh)))
                 exc_raised = TRUE;
             break;
         }

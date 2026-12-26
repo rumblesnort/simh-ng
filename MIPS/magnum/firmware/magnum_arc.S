@@ -72,7 +72,7 @@
 .equ ARC_RB_BASE,     0x80001300     # RestartBlock
 .equ ARC_SYSID_BASE,  0x80001380     # 20 bytes (VendorId[8] + ProductId[8])
 .equ ARC_MEMDESC_VA,  0x80001400     # 4 x 12-byte MEMORY_DESCRIPTOR
-.equ ARC_COMP_BASE,   0x80001500     # ConfigurationTree nodes (0x40 bytes each)
+.equ ARC_COMP_BASE,   0x80003000     # ConfigurationTree nodes (0x40 bytes each, up to 64)
 .equ ARC_TIME_BASE,   0x80001800     # TIME_FIELDS (16 bytes)
 .equ ARC_FILEINFO_VA, 0x80001820     # FILE_INFORMATION
 .equ ARC_DISPLAY_VA,  0x80001880     # ARC_DISPLAY_STATUS (16 bytes)
@@ -843,9 +843,418 @@ bnt_ret:
     nop
 
 # ----------------------------------------------------------------------------
+# FAT16 boot from RZ0 Partition 1: \OS\WINNT40\OSLOADER.EXE (COFF 0x0166)
+# [ARC] §4.4 OS Loader invocation
+# ----------------------------------------------------------------------------
+# fat16_find_entry($a0=start_lba, $a1=nsecs, $a2=name11) -> $v0=cluster (0=none), $v1=size
+fat16_find_entry:
+    addiu   $sp, $sp, -40
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    sw      $s1, 8($sp)
+    sw      $s2, 12($sp)
+    sw      $s3, 16($sp)
+    sw      $s4, 20($sp)
+    move    $s0, $a0                # cur lba
+    move    $s1, $a1                # remaining secs
+    move    $s2, $a2                # name11 ptr
+ffe_sec:
+    blez    $s1, ffe_none
+    nop
+    li      $a0, 0                  # SCSI ID 0 (RZ0)
+    move    $a1, $s0
+    li      $a2, 1
+    li      $a3, ARC_STAGE_BUF
+    jal     scsi_read_blocks
+    nop
+    bnez    $v0, ffe_none
+    nop
+    li      $s3, ARC_STAGE_BUF
+    li      $s4, 16                 # 16 dir entries per 512B sector
+ffe_ent:
+    beqz    $s4, ffe_nextsec
+    nop
+    lbu     $t0, 0($s3)
+    beqz    $t0, ffe_none           # end of directory
+    nop
+    li      $t1, 0xE5
+    beq     $t0, $t1, ffe_nextent
+    nop
+    lbu     $t0, 11($s3)
+    li      $t1, 0x0F               # LFN entry
+    beq     $t0, $t1, ffe_nextent
+    nop
+    # Compare 11 bytes case-insensitively
+    li      $t2, 0
+ffe_cmp:
+    li      $t3, 11
+    beq     $t2, $t3, ffe_match
+    nop
+    addu    $t4, $s3, $t2
+    lbu     $t5, 0($t4)
+    addu    $t6, $s2, $t2
+    lbu     $t7, 0($t6)
+    li      $t8, 0x61
+    sltu    $t9, $t5, $t8
+    bnez    $t9, ffe_u1
+    nop
+    li      $t8, 0x7A
+    sltu    $t9, $t8, $t5
+    bnez    $t9, ffe_u1
+    nop
+    addiu   $t5, $t5, -32
+ffe_u1:
+    bne     $t5, $t7, ffe_nextent
+    nop
+    addiu   $t2, $t2, 1
+    b       ffe_cmp
+    nop
+ffe_nextent:
+    addiu   $s3, $s3, 32
+    addiu   $s4, $s4, -1
+    b       ffe_ent
+    nop
+ffe_nextsec:
+    addiu   $s0, $s0, 1
+    addiu   $s1, $s1, -1
+    b       ffe_sec
+    nop
+ffe_match:
+    lbu     $v0, 26($s3)
+    lbu     $t1, 27($s3)
+    sll     $t1, $t1, 8
+    or      $v0, $v0, $t1
+    lbu     $v1, 28($s3)
+    lbu     $t1, 29($s3)
+    sll     $t1, $t1, 8
+    or      $v1, $v1, $t1
+    lbu     $t1, 30($s3)
+    sll     $t1, $t1, 16
+    or      $v1, $v1, $t1
+    lbu     $t1, 31($s3)
+    sll     $t1, $t1, 24
+    or      $v1, $v1, $t1
+    b       ffe_ret
+    nop
+ffe_none:
+    li      $v0, 0
+    li      $v1, 0
+ffe_ret:
+    lw      $s4, 20($sp)
+    lw      $s3, 16($sp)
+    lw      $s2, 12($sp)
+    lw      $s1, 8($sp)
+    lw      $s0, 4($sp)
+    lw      $ra, 0($sp)
+    addiu   $sp, $sp, 40
+    jr      $ra
+    nop
+
+# cmd_boot_disk() -> $v0 = 0 on boot (or non-zero if OSLOADER.EXE not found on RZ0)
+cmd_boot_disk:
+    addiu   $sp, $sp, -48
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    sw      $s1, 8($sp)
+    sw      $s2, 12($sp)
+    sw      $s3, 16($sp)
+    sw      $s4, 20($sp)
+    sw      $s5, 24($sp)
+    sw      $s6, 28($sp)
+    sw      $s7, 32($sp)
+
+    # Read MBR from RZ0
+    li      $a0, 0
+    li      $a1, 0
+    li      $a2, 1
+    li      $a3, ARC_STAGE_BUF
+    jal     scsi_read_blocks
+    nop
+    bnez    $v0, bdk_fail
+    nop
+    li      $t0, ARC_STAGE_BUF
+    lbu     $t1, 0x1FE($t0)
+    li      $t2, 0x55
+    bne     $t1, $t2, bdk_fail
+    nop
+    lbu     $t1, 0x1FF($t0)
+    li      $t2, 0xAA
+    bne     $t1, $t2, bdk_fail
+    nop
+    # Partition 1 start_lba at +0x1C6
+    lbu     $s0, 0x1C6($t0)
+    lbu     $t1, 0x1C7($t0)
+    sll     $t1, $t1, 8
+    or      $s0, $s0, $t1
+    lbu     $t1, 0x1C8($t0)
+    sll     $t1, $t1, 16
+    or      $s0, $s0, $t1
+    lbu     $t1, 0x1C9($t0)
+    sll     $t1, $t1, 24
+    or      $s0, $s0, $t1
+    beqz    $s0, bdk_fail
+    nop
+
+    # Read FAT16 BPB at start_lba
+    li      $a0, 0
+    move    $a1, $s0
+    li      $a2, 1
+    li      $a3, ARC_STAGE_BUF
+    jal     scsi_read_blocks
+    nop
+    bnez    $v0, bdk_fail
+    nop
+    li      $t0, ARC_STAGE_BUF
+    lbu     $t1, 0x1FE($t0)
+    li      $t2, 0x55
+    bne     $t1, $t2, bdk_fail
+    nop
+    lbu     $t1, 0x1FF($t0)
+    li      $t2, 0xAA
+    bne     $t1, $t2, bdk_fail
+    nop
+
+    lbu     $s1, 13($t0)            # spc
+    beqz    $s1, bdk_fail
+    nop
+    lbu     $t2, 14($t0)            # rsvd
+    lbu     $t3, 15($t0)
+    sll     $t3, $t3, 8
+    or      $t2, $t2, $t3
+    lbu     $t4, 16($t0)            # nfats
+    lbu     $t5, 17($t0)            # rootent
+    lbu     $t3, 18($t0)
+    sll     $t3, $t3, 8
+    or      $t5, $t5, $t3
+    lbu     $s2, 22($t0)            # spf
+    lbu     $t3, 23($t0)
+    sll     $t3, $t3, 8
+    or      $s2, $s2, $t3
+    beqz    $s2, bdk_fail
+    nop
+
+    addu    $s3, $s0, $t2           # fat_lba = start_lba + rsvd
+    multu   $t4, $s2
+    mflo    $t6
+    addu    $s4, $s3, $t6           # root_lba = fat_lba + nfats * spf
+    srl     $s5, $t5, 4             # root_secs = rootent / 16
+    addu    $s6, $s4, $s5           # data_lba = root_lba + root_secs
+
+    # Load FAT1 into ARC_STAGE_BUF + 0x10000 (max 64 sectors = 32 KB)
+    li      $a0, 0
+    move    $a1, $s3
+    move    $a2, $s2
+    li      $t0, 64
+    slt     $t1, $t0, $a2
+    beqz    $t1, bdk_rdfat
+    nop
+    move    $a2, $t0
+bdk_rdfat:
+    li      $a3, ARC_STAGE_BUF
+    lui     $t0, 1                  # +0x10000
+    addu    $a3, $a3, $t0
+    jal     scsi_read_blocks
+    nop
+    bnez    $v0, bdk_fail
+    nop
+
+    # Find OS -> WINNT40 -> OSLOADER.EXE
+    move    $a0, $s4
+    move    $a1, $s5
+    la      $a2, str_fat_os
+    jal     fat16_find_entry
+    nop
+    beqz    $v0, bdk_fail
+    nop
+
+    addiu   $t0, $v0, -2
+    multu   $t0, $s1
+    mflo    $a0
+    addu    $a0, $a0, $s6
+    move    $a1, $s1
+    la      $a2, str_fat_winnt40
+    jal     fat16_find_entry
+    nop
+    beqz    $v0, bdk_fail
+    nop
+
+    addiu   $t0, $v0, -2
+    multu   $t0, $s1
+    mflo    $a0
+    addu    $a0, $a0, $s6
+    move    $a1, $s1
+    la      $a2, str_fat_osloader
+    jal     fat16_find_entry
+    nop
+    beqz    $v0, bdk_fail
+    nop
+
+    move    $s7, $v0                # current cluster of OSLOADER.EXE
+    move    $s3, $v1                # file_len
+
+    la      $a0, str_boot_disk
+    jal     arc_puts
+    nop
+    move    $a0, $s3
+    jal     arc_puthex32
+    nop
+    la      $a0, str_crlf
+    jal     arc_puts
+    nop
+
+    # Follow FAT16 cluster chain into ARC_LDR_BUF
+    li      $s4, ARC_LDR_BUF
+bdk_cl_lp:
+    li      $t0, 2
+    sltu    $t1, $s7, $t0
+    bnez    $t1, bdk_cl_done
+    nop
+    li      $t0, 0xFFF8
+    sltu    $t1, $s7, $t0
+    beqz    $t1, bdk_cl_done
+    nop
+    addiu   $t0, $s7, -2
+    multu   $t0, $s1
+    mflo    $a1
+    addu    $a1, $a1, $s6
+    li      $a0, 0
+    move    $a2, $s1
+    move    $a3, $s4
+    jal     scsi_read_blocks
+    nop
+    bnez    $v0, bdk_fail
+    nop
+    sll     $t0, $s1, 9
+    addu    $s4, $s4, $t0
+    # Next cluster from FAT1 at ARC_STAGE_BUF + 0x10000
+    li      $t1, ARC_STAGE_BUF
+    lui     $t2, 1
+    addu    $t1, $t1, $t2
+    sll     $t3, $s7, 1
+    addu    $t1, $t1, $t3
+    lhu     $s7, 0($t1)
+    b       bdk_cl_lp
+    nop
+
+bdk_cl_done:
+    # Load COFF 0x0166 sections from ARC_LDR_BUF
+    li      $s2, ARC_LDR_BUF
+    lhu     $t0, 0($s2)
+    li      $t1, 0x0166
+    bne     $t0, $t1, bdk_fail
+    nop
+    lhu     $s3, 2($s2)             # nsec
+    lhu     $t2, 16($s2)            # SizeOfOptionalHeader
+    lw      $s4, 36($s2)            # EntryPoint
+    addiu   $s5, $s2, 20
+    addu    $s5, $s5, $t2
+bdk_sec_lp:
+    beqz    $s3, bdk_launch
+    nop
+    lw      $t0, 12($s5)            # VirtualAddress
+    lw      $t1, 16($s5)            # SizeOfRawData
+    lw      $t2, 20($s5)            # PointerToRawData
+    beqz    $t1, bdk_sec_nx
+    nop
+    beqz    $t2, bdk_sec_nx
+    nop
+    addu    $t3, $s2, $t2
+    move    $t4, $t0
+    move    $t5, $t1
+bdk_cp:
+    beqz    $t5, bdk_sec_nx
+    nop
+    lbu     $t6, 0($t3)
+    sb      $t6, 0($t4)
+    addiu   $t3, $t3, 1
+    addiu   $t4, $t4, 1
+    addiu   $t5, $t5, -1
+    b       bdk_cp
+    nop
+bdk_sec_nx:
+    addiu   $s5, $s5, 40
+    addiu   $s3, $s3, -1
+    b       bdk_sec_lp
+    nop
+
+bdk_launch:
+    la      $a0, str_ldr_jump
+    jal     arc_puts
+    nop
+    move    $a0, $s4
+    jal     arc_puthex32
+    nop
+    la      $a0, str_crlf
+    jal     arc_puts
+    nop
+
+    # Build ARC 1.2 argv[] for OSLOADER.EXE [ARC] §4.4
+    li      $t0, ARC_ARGV_BASE
+    la      $t1, str_darg0
+    sw      $t1, 0($t0)
+    la      $t1, str_darg1
+    sw      $t1, 4($t0)
+    la      $t1, str_darg2
+    sw      $t1, 8($t0)
+    la      $t1, str_darg3
+    sw      $t1, 12($t0)
+    la      $t1, str_darg4
+    sw      $t1, 16($t0)
+    la      $t1, str_arg1
+    sw      $t1, 20($t0)
+    la      $t1, str_env0
+    sw      $t1, 24($t0)
+    la      $t1, str_env1
+    sw      $t1, 28($t0)
+    sw      $zero, 32($t0)
+
+    li      $t0, ARC_ENVP_BASE
+    la      $t1, str_env0
+    sw      $t1, 0($t0)
+    la      $t1, str_env1
+    sw      $t1, 4($t0)
+    la      $t1, str_env2
+    sw      $t1, 8($t0)
+    la      $t1, str_darg2
+    sw      $t1, 12($t0)
+    la      $t1, str_darg3
+    sw      $t1, 16($t0)
+    la      $t1, str_darg4
+    sw      $t1, 20($t0)
+    sw      $zero, 24($t0)
+
+    li      $a0, 8
+    li      $a1, ARC_ARGV_BASE
+    li      $a2, ARC_ENVP_BASE
+    jalr    $s4
+    nop
+    li      $v0, 0
+    b       bdk_ret
+    nop
+bdk_fail:
+    li      $v0, 1
+bdk_ret:
+    lw      $s7, 32($sp)
+    lw      $s6, 28($sp)
+    lw      $s5, 24($sp)
+    lw      $s4, 20($sp)
+    lw      $s3, 16($sp)
+    lw      $s2, 12($sp)
+    lw      $s1, 8($sp)
+    lw      $s0, 4($sp)
+    lw      $ra, 0($sp)
+    addiu   $sp, $sp, 48
+    jr      $ra
+    nop
+
+# ----------------------------------------------------------------------------
 # Populate ARC 1.2 SPB, FirmwareVector, MemoryDescriptors, SystemId, CompTree
 # ----------------------------------------------------------------------------
 arc_init_spb:
+    addiu   $sp, $sp, -16
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+
     # Clear 0x1000 bytes at ARC_SPB_BASE (0x80001000..0x80001FFF)
     li      $t0, ARC_SPB_BASE
     li      $t1, 1024
@@ -1005,52 +1414,394 @@ ais_fv:
     li      $t1, 512
     sw      $t1, 68($t0)
 
-    # Minimal ConfigurationTree: SystemClass root -> CentralProcessor child
+    # ConfigurationTree: table-driven ARC 1.2 tree at ARC_COMP_BASE (11 nodes x 0x40)
     # CONFIGURATION_COMPONENT offsets [ARC] §4.3.2:
     #   +0x00 Class, +0x04 Type, +0x08 Flags, +0x0C Version/Rev,
     #   +0x10 Key, +0x14 AffinityMask, +0x18 ConfigurationDataLength,
     #   +0x1C IdentifierLength, +0x20 Identifier
-    # Node 0 at ARC_COMP_BASE (SystemClass=0, Type=ArcSystem=0)
+    # Private firmware tree links (beyond sizeof(CONFIGURATION_COMPONENT)=0x24):
+    #   +0x28 Parent, +0x2C Child, +0x30 Peer, +0x34 CfgDataPtr
+
+    # Zero ARC_COMP_BASE (4 KB = 64 nodes)
+    li      $t0, ARC_COMP_BASE
+    addiu   $t1, $t0, 0x1000
+zcomp_lp:
+    sw      $zero, 0($t0)
+    addiu   $t0, $t0, 4
+    bne     $t0, $t1, zcomp_lp
+    nop
+
+    # Node 0 (+0x000): SystemClass(0), ArcSystem(0) "Microsoft-Jazz"
     li      $t0, ARC_COMP_BASE
     sw      $zero, 0x00($t0)        # Class = SystemClass (0)
     sw      $zero, 0x04($t0)        # Type = ArcSystem (0)
-    sw      $zero, 0x18($t0)        # ConfigurationDataLength = 0
-    li      $t1, 15
-    sw      $t1, 0x1C($t0)          # IdentifierLength (incl. NUL)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t0)          # AffinityMask
+    li      $t1, 14
+    sw      $t1, 0x1C($t0)          # IdentifierLength (excl. NUL) [ARC] §4.3.2
     la      $t1, str_sys_ident
-    sw      $t1, 0x20($t0)          # Identifier
-    # Node 1 at ARC_COMP_BASE + 0x40 (ProcessorClass=1, CentralProcessor=1)
-    addiu   $t0, $t0, 0x40
-    li      $t1, 1
-    sw      $t1, 0x00($t0)          # Class = ProcessorClass (1)
-    sw      $t1, 0x04($t0)          # Type = CentralProcessor (1)
-    sw      $zero, 0x18($t0)        # ConfigurationDataLength = 0
-    li      $t1, 10
-    sw      $t1, 0x1C($t0)          # IdentifierLength (incl. NUL)
-    la      $t1, str_cpu_ident
-    sw      $t1, 0x20($t0)          # Identifier
-    # Node 2 at ARC_COMP_BASE + 0x80 (CacheClass=2, PrimaryIcache=3) [ARC] §4.3.2
-    # Key: [15:0]=size_exp (2 => 1<<(2+12)=16KB), [23:16]=line_exp (5 => 32B), [31:24]=fill (1)
-    addiu   $t0, $t0, 0x40
-    li      $t1, 2
-    sw      $t1, 0x00($t0)          # Class = CacheClass (2)
-    li      $t1, 3
-    sw      $t1, 0x04($t0)          # Type = PrimaryIcache (3)
-    li      $t1, 0x01050002
-    sw      $t1, 0x10($t0)          # Key (16KB, 32B line, fill=1)
-    sw      $zero, 0x18($t0)        # ConfigurationDataLength = 0
-    sw      $zero, 0x1C($t0)        # IdentifierLength = 0
-    # Node 3 at ARC_COMP_BASE + 0xC0 (CacheClass=2, PrimaryDcache=4) [ARC] §4.3.2
-    addiu   $t0, $t0, 0x40
-    li      $t1, 2
-    sw      $t1, 0x00($t0)          # Class = CacheClass (2)
-    li      $t1, 4
-    sw      $t1, 0x04($t0)          # Type = PrimaryDcache (4)
-    li      $t1, 0x01050002
-    sw      $t1, 0x10($t0)          # Key (16KB, 32B line, fill=1)
-    sw      $zero, 0x18($t0)        # ConfigurationDataLength = 0
-    sw      $zero, 0x1C($t0)        # IdentifierLength = 0
+    sw      $t1, 0x20($t0)
+    addiu   $t1, $t0, 0x040         # Child = Node 1 (CentralProcessor)
+    sw      $t1, 0x2C($t0)
 
+    # Node 1 (+0x040): ProcessorClass(1), CentralProcessor(1) "R4000-100"
+    addiu   $t2, $t0, 0x040
+    li      $t1, 1
+    sw      $t1, 0x00($t2)
+    sw      $t1, 0x04($t2)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t2)
+    li      $t1, 9
+    sw      $t1, 0x1C($t2)
+    la      $t1, str_cpu_ident
+    sw      $t1, 0x20($t2)
+    sw      $t0, 0x28($t2)          # Parent = Node 0
+    addiu   $t1, $t0, 0x080
+    sw      $t1, 0x2C($t2)          # Child = Node 2 (PrimaryIcache)
+    addiu   $t1, $t0, 0x100
+    sw      $t1, 0x30($t2)          # Peer = Node 4 (MultiFunctionAdapter)
+
+    # Node 2 (+0x080): CacheClass(2), PrimaryIcache(3) [ARC] §4.3.2
+    addiu   $t2, $t0, 0x080
+    li      $t1, 2
+    sw      $t1, 0x00($t2)
+    li      $t1, 3
+    sw      $t1, 0x04($t2)
+    li      $t1, 0x01050002         # 16KB, 32B line, fill=1
+    sw      $t1, 0x10($t2)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t2)
+    addiu   $t1, $t0, 0x040
+    sw      $t1, 0x28($t2)          # Parent = Node 1
+    addiu   $t1, $t0, 0x0C0
+    sw      $t1, 0x30($t2)          # Peer = Node 3 (PrimaryDcache)
+
+    # Node 3 (+0x0C0): CacheClass(2), PrimaryDcache(4) [ARC] §4.3.2
+    addiu   $t2, $t0, 0x0C0
+    li      $t1, 2
+    sw      $t1, 0x00($t2)
+    li      $t1, 4
+    sw      $t1, 0x04($t2)
+    li      $t1, 0x01050002
+    sw      $t1, 0x10($t2)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t2)
+    addiu   $t1, $t0, 0x040
+    sw      $t1, 0x28($t2)          # Parent = Node 1
+
+    # Node 4 (+0x100): AdapterClass(3), MultiFunctionAdapter(12) "Jazz-Internal Bus"
+    addiu   $t2, $t0, 0x100
+    li      $t1, 3
+    sw      $t1, 0x00($t2)          # Class = AdapterClass (3)
+    li      $t1, 12
+    sw      $t1, 0x04($t2)          # Type = MultiFunctionAdapter (12)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t2)
+    li      $t1, 17
+    sw      $t1, 0x1C($t2)
+    la      $t1, str_mfa_ident
+    sw      $t1, 0x20($t2)
+    sw      $t0, 0x28($t2)          # Parent = Node 0
+    addiu   $t1, $t0, 0x140
+    sw      $t1, 0x2C($t2)          # Child = Node 5 (DisplayController)
+    addiu   $t1, $t0, 0x1C0
+    sw      $t1, 0x30($t2)          # Peer = Node 7 (ScsiAdapter)
+
+    # Node 5 (+0x140): ControllerClass(4), DisplayController(19) "Jazz G364"
+    addiu   $t2, $t0, 0x140
+    li      $t1, 4
+    sw      $t1, 0x00($t2)          # Class = ControllerClass (4)
+    li      $t1, 19
+    sw      $t1, 0x04($t2)          # Type = DisplayController (19)
+    li      $t1, 0x28               # Flags = Output | ConsoleOut
+    sw      $t1, 0x08($t2)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t2)
+    li      $t1, 32                 # sizeof(cfg_g364) (JAZZ_VIDEO_CONFIGURATION_DATA)
+    sw      $t1, 0x18($t2)
+    li      $t1, 9
+    sw      $t1, 0x1C($t2)          # len("Jazz G364") [ARC] §4.3.2
+    la      $t1, str_g364_ident
+    sw      $t1, 0x20($t2)
+    addiu   $t1, $t0, 0x100
+    sw      $t1, 0x28($t2)          # Parent = Node 4
+    addiu   $t1, $t0, 0x180
+    sw      $t1, 0x2C($t2)          # Child = Node 6 (MonitorPeripheral)
+    addiu   $t1, $t0, 0x200
+    sw      $t1, 0x30($t2)          # Peer = Node 8 (KeyboardController)
+    la      $t1, cfg_g364
+    sw      $t1, 0x34($t2)          # CfgDataPtr
+
+    # Node 6 (+0x180): PeripheralClass(5), MonitorPeripheral(29) "MAGNUM-MONITOR"
+    addiu   $t2, $t0, 0x180
+    li      $t1, 5
+    sw      $t1, 0x00($t2)          # Class = PeripheralClass (5)
+    li      $t1, 29
+    sw      $t1, 0x04($t2)          # Type = MonitorPeripheral (29)
+    li      $t1, 0x28               # Flags = Output | ConsoleOut
+    sw      $t1, 0x08($t2)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t2)
+    li      $t1, 26                 # sizeof(MONITOR_CONFIGURATION_DATA)
+    sw      $t1, 0x18($t2)
+    li      $t1, 14
+    sw      $t1, 0x1C($t2)
+    la      $t1, str_mon_ident
+    sw      $t1, 0x20($t2)
+    addiu   $t1, $t0, 0x140
+    sw      $t1, 0x28($t2)          # Parent = Node 5
+    la      $t1, cfg_monitor_640x480
+    sw      $t1, 0x34($t2)          # CfgDataPtr
+
+    # Node 7 (+0x1C0): AdapterClass(3), ScsiAdapter(10) "Emulex ESP216"
+    # Direct child of SystemClass so NT SCSIPORT finds it at
+    # \Hardware\Description\System\ScsiAdapter\0 [ARC]
+    addiu   $t2, $t0, 0x1C0
+    li      $t1, 3
+    sw      $t1, 0x00($t2)          # Class = AdapterClass (3)
+    li      $t1, 10
+    sw      $t1, 0x04($t2)          # Type = ScsiAdapter (10)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t2)
+    li      $t1, 80                 # sizeof(cfg_scsi)
+    sw      $t1, 0x18($t2)
+    li      $t1, 13
+    sw      $t1, 0x1C($t2)
+    la      $t1, str_scsi_ident
+    sw      $t1, 0x20($t2)
+    sw      $t0, 0x28($t2)          # Parent = Node 0 (SystemClass)
+    la      $t1, cfg_scsi
+    sw      $t1, 0x34($t2)          # CfgDataPtr
+
+    # Node 8 (+0x200): ControllerClass(4), KeyboardController(22)
+    addiu   $t2, $t0, 0x200
+    li      $t1, 4
+    sw      $t1, 0x00($t2)          # Class = ControllerClass (4)
+    li      $t1, 22
+    sw      $t1, 0x04($t2)          # Type = KeyboardController (22)
+    li      $t1, 0x14               # Flags = Input | ConsoleIn
+    sw      $t1, 0x08($t2)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t2)
+    li      $t1, 56                 # sizeof(cfg_kbd)
+    sw      $t1, 0x18($t2)
+    addiu   $t1, $t0, 0x100
+    sw      $t1, 0x28($t2)          # Parent = Node 4
+    addiu   $t1, $t0, 0x240
+    sw      $t1, 0x2C($t2)          # Child = Node 9 (KeyboardPeripheral)
+    addiu   $t1, $t0, 0x280
+    sw      $t1, 0x30($t2)          # Peer = Node 10 (SerialController)
+    la      $t1, cfg_kbd
+    sw      $t1, 0x34($t2)          # CfgDataPtr
+
+    # Node 9 (+0x240): PeripheralClass(5), KeyboardPeripheral(32) "PCAT_ENHANCED"
+    addiu   $t2, $t0, 0x240
+    li      $t1, 5
+    sw      $t1, 0x00($t2)          # Class = PeripheralClass (5)
+    li      $t1, 32
+    sw      $t1, 0x04($t2)          # Type = KeyboardPeripheral (32)
+    li      $t1, 0x14               # Flags = Input | ConsoleIn
+    sw      $t1, 0x08($t2)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t2)
+    li      $t1, 13
+    sw      $t1, 0x1C($t2)
+    la      $t1, str_kbd_ident
+    sw      $t1, 0x20($t2)
+    addiu   $t1, $t0, 0x200
+    sw      $t1, 0x28($t2)          # Parent = Node 8
+
+    # Node 10 (+0x280): ControllerClass(4), SerialController(17) "COM1"
+    addiu   $t2, $t0, 0x280
+    li      $t1, 4
+    sw      $t1, 0x00($t2)          # Class = ControllerClass (4)
+    li      $t1, 17
+    sw      $t1, 0x04($t2)          # Type = SerialController (17)
+    li      $t1, 0x0C               # Flags = Input | Output
+    sw      $t1, 0x08($t2)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t2)
+    li      $t1, 68                 # sizeof(cfg_com1)
+    sw      $t1, 0x18($t2)
+    li      $t1, 4
+    sw      $t1, 0x1C($t2)
+    la      $t1, str_com1_ident
+    sw      $t1, 0x20($t2)
+    addiu   $t1, $t0, 0x100
+    sw      $t1, 0x28($t2)          # Parent = Node 4
+    addiu   $t1, $t0, 0x2C0
+    sw      $t1, 0x30($t2)          # Peer = Node 11 (PointerController)
+    la      $t1, cfg_com1
+    sw      $t1, 0x34($t2)          # CfgDataPtr
+
+    # Node 11 (+0x2C0): ControllerClass(4), PointerController(21) [ARC] §4.3.2
+    addiu   $t2, $t0, 0x2C0
+    li      $t1, 4
+    sw      $t1, 0x00($t2)          # Class = ControllerClass (4)
+    li      $t1, 21
+    sw      $t1, 0x04($t2)          # Type = PointerController (21)
+    li      $t1, 0x04               # Flags = Input
+    sw      $t1, 0x08($t2)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t2)
+    li      $t1, 56                 # sizeof(cfg_mouse)
+    sw      $t1, 0x18($t2)
+    addiu   $t1, $t0, 0x100
+    sw      $t1, 0x28($t2)          # Parent = Node 4
+    addiu   $t1, $t0, 0x300
+    sw      $t1, 0x2C($t2)          # Child = Node 12 (PointerPeripheral)
+    addiu   $t1, $t0, 0x340
+    sw      $t1, 0x30($t2)          # Peer = Node 13 (NetworkController)
+    la      $t1, cfg_mouse
+    sw      $t1, 0x34($t2)          # CfgDataPtr
+
+    # Node 12 (+0x300): PeripheralClass(5), PointerPeripheral(31) "PS2 MOUSE"
+    addiu   $t2, $t0, 0x300
+    li      $t1, 5
+    sw      $t1, 0x00($t2)          # Class = PeripheralClass (5)
+    li      $t1, 31
+    sw      $t1, 0x04($t2)          # Type = PointerPeripheral (31)
+    li      $t1, 0x04               # Flags = Input
+    sw      $t1, 0x08($t2)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t2)
+    li      $t1, 9
+    sw      $t1, 0x1C($t2)          # len("PS2 MOUSE") [ARC]
+    la      $t1, str_mouse_ident
+    sw      $t1, 0x20($t2)
+    addiu   $t1, $t0, 0x2C0
+    sw      $t1, 0x28($t2)          # Parent = Node 11
+
+    # Node 13 (+0x340): ControllerClass(4), NetworkController(18) "SONIC" [ARC] [DP83932]
+    addiu   $t2, $t0, 0x340
+    li      $t1, 4
+    sw      $t1, 0x00($t2)          # Class = ControllerClass (4)
+    li      $t1, 18
+    sw      $t1, 0x04($t2)          # Type = NetworkController (18)
+    li      $t1, 0x0C               # Flags = Input | Output
+    sw      $t1, 0x08($t2)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t2)
+    li      $t1, 40                 # sizeof(cfg_sonic)
+    sw      $t1, 0x18($t2)
+    li      $t1, 5
+    sw      $t1, 0x1C($t2)          # len("SONIC")
+    la      $t1, str_sonic_ident
+    sw      $t1, 0x20($t2)
+    addiu   $t1, $t0, 0x100
+    sw      $t1, 0x28($t2)          # Parent = Node 4
+    addiu   $t1, $t0, 0x380
+    sw      $t1, 0x2C($t2)          # Child = Node 14 (NetworkPeripheral)
+    la      $t1, cfg_sonic
+    sw      $t1, 0x34($t2)          # CfgDataPtr
+
+    # Node 14 (+0x380): PeripheralClass(5), NetworkPeripheral(36) "08002B4D4147"
+    addiu   $t2, $t0, 0x380
+    li      $t1, 5
+    sw      $t1, 0x00($t2)          # Class = PeripheralClass (5)
+    li      $t1, 36
+    sw      $t1, 0x04($t2)          # Type = NetworkPeripheral (36)
+    li      $t1, 0x0C               # Flags = Input | Output
+    sw      $t1, 0x08($t2)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t2)
+    li      $t1, 12
+    sw      $t1, 0x1C($t2)          # len("08002B4D4147")
+    la      $t1, str_mac_ident
+    sw      $t1, 0x20($t2)
+    addiu   $t1, $t0, 0x340
+    sw      $t1, 0x28($t2)          # Parent = Node 13
+
+    # Node 15 (+0x3C0): ControllerClass(4), CdromController(15), Key=4 (RZ4) [ARC] §4.3.2
+    addiu   $t2, $t0, 0x3C0
+    li      $t1, 4
+    sw      $t1, 0x00($t2)          # Class = ControllerClass (4)
+    li      $t1, 15
+    sw      $t1, 0x04($t2)          # Type = CdromController (15)
+    li      $t1, 0x26               # Flags = ReadOnly | Removable | Input
+    sw      $t1, 0x08($t2)
+    li      $t1, CD_SCSI_ID
+    sw      $t1, 0x10($t2)          # Key = 4 -> cdrom(4)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t2)
+    addiu   $t1, $t0, 0x1C0
+    sw      $t1, 0x28($t2)          # Parent = Node 7 (ScsiAdapter)
+    addiu   $t1, $t0, 0x400
+    sw      $t1, 0x2C($t2)          # Child = Node 16 (FloppyDiskPeripheral)
+
+    # Node 16 (+0x400): PeripheralClass(5), FloppyDiskPeripheral(26), Key=0 -> fdisk(0)
+    addiu   $t2, $t0, 0x400
+    li      $t1, 5
+    sw      $t1, 0x00($t2)          # Class = PeripheralClass (5)
+    li      $t1, 26
+    sw      $t1, 0x04($t2)          # Type = FloppyDiskPeripheral (26)
+    li      $t1, 0x26               # Flags = ReadOnly | Removable | Input
+    sw      $t1, 0x08($t2)
+    sw      $zero, 0x10($t2)        # Key = 0 -> fdisk(0)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t2)
+    addiu   $t1, $t0, 0x3C0
+    sw      $t1, 0x28($t2)          # Parent = Node 15 (CdromController)
+
+    # Link Node 7 (ScsiAdapter) Child -> Node 15 (CdromController) by default
+    addiu   $t2, $t0, 0x1C0
+    addiu   $t1, $t0, 0x3C0
+    sw      $t1, 0x2C($t2)
+
+    # Probe SCSI target 0 (RZ0); if present, expose scsi(0)disk(0)rdisk(0)
+    # so NT SETUPLDR BlGetArcDiskInformation records its MBR signature/checksum
+    # and NTOSKRNL IopCreateArcNames does not confuse Harddisk0 with the CD-ROM.
+    move    $s0, $t0
+    li      $a0, 0                  # SCSI ID 0
+    li      $a1, 0                  # LBA 0
+    li      $a2, 1                  # 1 sector
+    li      $a3, ARC_STAGE_BUF
+    jal     scsi_read_blocks
+    nop
+    bnez    $v0, ais_no_rz0
+    nop
+
+    # Node 17 (+0x440): ControllerClass(4), DiskController(13), Key=0 -> disk(0)
+    addiu   $t2, $s0, 0x440
+    li      $t1, 4
+    sw      $t1, 0x00($t2)          # Class = ControllerClass (4)
+    li      $t1, 13
+    sw      $t1, 0x04($t2)          # Type = DiskController (13)
+    li      $t1, 0x60               # Flags = Input | Output
+    sw      $t1, 0x08($t2)
+    sw      $zero, 0x10($t2)        # Key = 0 -> disk(0)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t2)
+    addiu   $t1, $s0, 0x1C0
+    sw      $t1, 0x28($t2)          # Parent = Node 7 (ScsiAdapter)
+    addiu   $t1, $s0, 0x480
+    sw      $t1, 0x2C($t2)          # Child = Node 18 (DiskPeripheral)
+    addiu   $t1, $s0, 0x3C0
+    sw      $t1, 0x30($t2)          # Peer = Node 15 (CdromController)
+
+    # Node 18 (+0x480): PeripheralClass(5), DiskPeripheral(25), Key=0 -> rdisk(0)
+    addiu   $t2, $s0, 0x480
+    li      $t1, 5
+    sw      $t1, 0x00($t2)          # Class = PeripheralClass (5)
+    li      $t1, 25
+    sw      $t1, 0x04($t2)          # Type = DiskPeripheral (25)
+    li      $t1, 0x60               # Flags = Input | Output
+    sw      $t1, 0x08($t2)
+    sw      $zero, 0x10($t2)        # Key = 0 -> rdisk(0)
+    li      $t1, 0xFFFFFFFF
+    sw      $t1, 0x14($t2)
+    addiu   $t1, $s0, 0x440
+    sw      $t1, 0x28($t2)          # Parent = Node 17 (DiskController)
+
+    # Link Node 7 (ScsiAdapter) Child -> Node 17 (DiskController)
+    addiu   $t2, $s0, 0x1C0
+    addiu   $t1, $s0, 0x440
+    sw      $t1, 0x2C($t2)
+
+ais_no_rz0:
+    lw      $s0, 4($sp)
+    lw      $ra, 0($sp)
+    addiu   $sp, $sp, 16
     jr      $ra
     nop
 
@@ -1148,71 +1899,64 @@ fgm_none:
     nop
 
 fv_get_peer:
-    li      $t0, ARC_COMP_BASE
-    addiu   $t1, $t0, 0x80          # PrimaryIcache -> PrimaryDcache
-    beq     $a0, $t1, fgp_dcache
+    beqz    $a0, fgp_none
     nop
-    li      $v0, 0
+    lw      $v0, 0x30($a0)          # Private Peer pointer
     jr      $ra
     nop
-fgp_dcache:
-    li      $v0, ARC_COMP_BASE
-    addiu   $v0, $v0, 0xC0
+fgp_none:
+    li      $v0, 0
     jr      $ra
     nop
 
 fv_get_child:
     beqz    $a0, fgc_root
     nop
-    li      $t0, ARC_COMP_BASE
-    beq     $a0, $t0, fgc_cpu
-    nop
-    addiu   $t1, $t0, 0x40          # CentralProcessor -> PrimaryIcache
-    beq     $a0, $t1, fgc_icache
-    nop
-    li      $v0, 0
+    lw      $v0, 0x2C($a0)          # Private Child pointer
     jr      $ra
     nop
 fgc_root:
     li      $v0, ARC_COMP_BASE
     jr      $ra
     nop
-fgc_cpu:
-    li      $v0, ARC_COMP_BASE
-    addiu   $v0, $v0, 0x40
-    jr      $ra
-    nop
-fgc_icache:
-    li      $v0, ARC_COMP_BASE
-    addiu   $v0, $v0, 0x80
-    jr      $ra
-    nop
 
 fv_get_parent:
-    li      $t0, ARC_COMP_BASE
-    addiu   $t1, $t0, 0x40
-    beq     $a0, $t1, fgp_root
+    beqz    $a0, fgpar_none
     nop
-    addiu   $t1, $t0, 0x80
-    beq     $a0, $t1, fgp_cpu
+    lw      $v0, 0x28($a0)          # Private Parent pointer
+    jr      $ra
     nop
-    addiu   $t1, $t0, 0xC0
-    beq     $a0, $t1, fgp_cpu
-    nop
+fgpar_none:
     li      $v0, 0
-    jr      $ra
-    nop
-fgp_root:
-    li      $v0, ARC_COMP_BASE
-    jr      $ra
-    nop
-fgp_cpu:
-    li      $v0, ARC_COMP_BASE
-    addiu   $v0, $v0, 0x40
     jr      $ra
     nop
 
 fv_get_cfgdata:
+    # GetConfigurationData($a0=ConfigurationDataBuf, $a1=Component) [ARC] §4.3.2
+    beqz    $a1, fgcd_err
+    nop
+    lw      $t0, 0x18($a1)          # ConfigurationDataLength
+    beqz    $t0, fgcd_err
+    nop
+    lw      $t1, 0x34($a1)          # Private CfgDataPtr
+    beqz    $t1, fgcd_err
+    nop
+    move    $t2, $a0
+fgcd_cp:
+    beqz    $t0, fgcd_ok
+    nop
+    lbu     $t3, 0($t1)
+    sb      $t3, 0($t2)
+    addiu   $t1, $t1, 1
+    addiu   $t2, $t2, 1
+    addiu   $t0, $t0, -1
+    b       fgcd_cp
+    nop
+fgcd_ok:
+    li      $v0, ESUCCESS
+    jr      $ra
+    nop
+fgcd_err:
     li      $v0, EINVAL
     jr      $ra
     nop
@@ -1242,8 +1986,89 @@ fv_get_reltime:
     jr      $ra
     nop
 
-fv_get_env:
+# Helper: case-insensitive equality ($a0, $a1) -> $v0 (1=eq)
+arc_streq_ci:
+asci_lp:
+    lbu     $t0, 0($a0)
+    lbu     $t1, 0($a1)
+    # uppercase $t0
+    li      $t2, 0x61
+    sltu    $t3, $t0, $t2
+    bnez    $t3, asci_u1
+    nop
+    li      $t2, 0x7A
+    sltu    $t3, $t2, $t0
+    bnez    $t3, asci_u1
+    nop
+    addiu   $t0, $t0, -32
+asci_u1:
+    # uppercase $t1
+    li      $t2, 0x61
+    sltu    $t3, $t1, $t2
+    bnez    $t3, asci_u2
+    nop
+    li      $t2, 0x7A
+    sltu    $t3, $t2, $t1
+    bnez    $t3, asci_u2
+    nop
+    addiu   $t1, $t1, -32
+asci_u2:
+    bne     $t0, $t1, asci_no
+    nop
+    beqz    $t0, asci_yes
+    nop
+    addiu   $a0, $a0, 1
+    addiu   $a1, $a1, 1
+    b       asci_lp
+    nop
+asci_yes:
+    li      $v0, 1
+    jr      $ra
+    nop
+asci_no:
     li      $v0, 0
+    jr      $ra
+    nop
+
+fv_get_env:
+    addiu   $sp, $sp, -16
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    move    $s0, $a0
+    la      $a1, str_envk_conin
+    jal     arc_streq_ci
+    nop
+    bnez    $v0, fge_conin
+    nop
+    move    $a0, $s0
+    la      $a1, str_envk_conout
+    jal     arc_streq_ci
+    nop
+    bnez    $v0, fge_conout
+    nop
+    move    $a0, $s0
+    la      $a1, str_envk_syspart
+    jal     arc_streq_ci
+    nop
+    bnez    $v0, fge_syspart
+    nop
+    li      $v0, 0
+    b       fge_ret
+    nop
+fge_conin:
+    la      $v0, str_envv_conin
+    b       fge_ret
+    nop
+fge_conout:
+    la      $v0, str_envv_conout
+    b       fge_ret
+    nop
+fge_syspart:
+    la      $v0, str_envv_syspart
+fge_ret:
+    lw      $s0, 4($sp)
+    lw      $ra, 0($sp)
+    addiu   $sp, $sp, 16
     jr      $ra
     nop
 
@@ -1252,15 +2077,96 @@ fv_set_env:
     jr      $ra
     nop
 
+# Helper: parse ARC SCSI path ($a0=Path) -> $v0=scsi_id (0..6, default 4), $v1=part_num (0=whole, 1..4)
+arc_parse_scsi_path:
+    li      $v0, CD_SCSI_ID         # default target = 4
+    li      $v1, 0                  # default partition = 0 (whole device)
+    move    $t0, $a0
+apsp_lp:
+    lbu     $t1, 0($t0)
+    beqz    $t1, apsp_done
+    nop
+    li      $t2, 0x5C               # '\\' stops device prefix
+    beq     $t1, $t2, apsp_done
+    nop
+    # Match "disk(" (preceded by ')') -> scsi_id = digit inside disk(N)
+    li      $t2, 0x29               # ')'
+    bne     $t1, $t2, apsp_next
+    nop
+    lbu     $t3, 1($t0)
+    ori     $t3, $t3, 0x20          # tolower
+    li      $t2, 0x64               # 'd' -> "disk("
+    beq     $t3, $t2, apsp_chk_disk
+    nop
+    li      $t2, 0x63               # 'c' -> "cdrom("
+    beq     $t3, $t2, apsp_chk_cd
+    nop
+    li      $t2, 0x70               # 'p' -> "partition("
+    beq     $t3, $t2, apsp_chk_part
+    nop
+    b       apsp_next
+    nop
+apsp_chk_disk:
+    lbu     $t3, 2($t0)
+    ori     $t3, $t3, 0x20
+    li      $t2, 0x69               # 'i'
+    bne     $t3, $t2, apsp_next
+    nop
+    lbu     $t3, 5($t0)             # '('
+    li      $t2, 0x28
+    bne     $t3, $t2, apsp_next
+    nop
+    lbu     $t3, 6($t0)             # digit '0'..'6'
+    addiu   $v0, $t3, -48
+    b       apsp_next
+    nop
+apsp_chk_cd:
+    lbu     $t3, 2($t0)
+    ori     $t3, $t3, 0x20
+    li      $t2, 0x64               # 'd'
+    bne     $t3, $t2, apsp_next
+    nop
+    lbu     $t3, 6($t0)             # '('
+    li      $t2, 0x28
+    bne     $t3, $t2, apsp_next
+    nop
+    lbu     $t3, 7($t0)             # digit '0'..'6'
+    addiu   $v0, $t3, -48
+    b       apsp_next
+    nop
+apsp_chk_part:
+    lbu     $t3, 2($t0)
+    ori     $t3, $t3, 0x20
+    li      $t2, 0x61               # 'a'
+    bne     $t3, $t2, apsp_next
+    nop
+    lbu     $t3, 10($t0)            # '('
+    li      $t2, 0x28
+    bne     $t3, $t2, apsp_next
+    nop
+    lbu     $t3, 11($t0)            # digit '0'..'4'
+    addiu   $v1, $t3, -48
+apsp_next:
+    addiu   $t0, $t0, 1
+    b       apsp_lp
+    nop
+apsp_done:
+    jr      $ra
+    nop
+
 # Open(Path, OpenMode, *FileId) -> ARC_STATUS
 fv_open:
-    addiu   $sp, $sp, -32
+    addiu   $sp, $sp, -40
     sw      $ra, 0($sp)
     sw      $s0, 4($sp)
     sw      $s1, 8($sp)
     sw      $s2, 12($sp)
+    sw      $s3, 16($sp)
+    sw      $s4, 20($sp)
+    sw      $s5, 24($sp)
     move    $s0, $a0                # Path
     move    $s1, $a2                # *FileId
+    move    $s2, $a1                # OpenMode
 
     # Find first backslash in path (if any) => ISO file path
     move    $t0, $s0
@@ -1302,9 +2208,13 @@ fo_slot:
 fo_alloc:
     li      $t7, 1
     sw      $t7, 0($t6)             # active = 1
-    sw      $v0, 4($t6)             # lba2k
+    sll     $t7, $v0, 2             # base_lba512 = lba2k * 4
+    sw      $t7, 4($t6)
     sw      $v1, 8($t6)             # file_len
     sw      $zero, 12($t6)          # offset = 0
+    li      $t7, CD_SCSI_ID
+    sw      $t7, 16($t6)            # scsi_id = 4
+    sw      $zero, 20($t6)          # is_disk = 0
     sw      $t4, 0($s1)             # *FileId
     li      $v0, ESUCCESS
     b       fo_ret
@@ -1314,9 +2224,84 @@ fo_noent:
     b       fo_ret
     nop
 fo_nodev:
-    # Raw CD-ROM device (no backslash path) => allocate FD 2..7 (slot = fd - 2)
-    # Using independent per-FD offsets prevents a second Open() from resetting
-    # the read pointer of an already-open raw device handle.
+    # Console devices (multi(...)) -> FD 0 (read) or FD 1 (write)
+    lbu     $t0, 0($s0)
+    li      $t1, 0x6D               # 'm'
+    beq     $t0, $t1, fo_console
+    nop
+    li      $t1, 0x4D               # 'M'
+    beq     $t0, $t1, fo_console
+    nop
+
+    # Parse SCSI target ID and optional partition(N)
+    move    $a0, $s0
+    jal     arc_parse_scsi_path
+    nop
+    move    $s3, $v0                # scsi_id
+    move    $s4, $v1                # part_num (0 = whole device, 1..4 = MBR partition)
+
+    # Probe sector 0 to verify target exists (and read MBR if partition > 0)
+    move    $a0, $s3
+    li      $a1, 0
+    li      $a2, 1
+    li      $a3, ARC_STAGE_BUF
+    jal     scsi_read_blocks
+    nop
+    bnez    $v0, fo_nodev_err
+    nop
+
+    li      $s5, 0                  # base_lba512 = 0
+    li      $t8, CD_RAW_SIZE        # default size
+    li      $t9, CD_SCSI_ID
+    beq     $s3, $t9, fo_raw_sz_ok
+    nop
+    li      $t8, 0x3E966800         # 2050860 * 512 bytes (RZ26 1 GB)
+    beqz    $s4, fo_raw_sz_ok
+    nop
+    # Look up MBR partition $s4 (1..4) at ARC_STAGE_BUF + 0x1BE + ($s4-1)*16
+    li      $t0, ARC_STAGE_BUF
+    lbu     $t1, 0x1FE($t0)
+    li      $t2, 0x55
+    bne     $t1, $t2, fo_noent
+    nop
+    lbu     $t1, 0x1FF($t0)
+    li      $t2, 0xAA
+    bne     $t1, $t2, fo_noent
+    nop
+    addiu   $t1, $s4, -1
+    sltiu   $t2, $t1, 4
+    beqz    $t2, fo_noent
+    nop
+    sll     $t1, $t1, 4
+    addiu   $t1, $t1, 0x1BE
+    addu    $t0, $t0, $t1
+    # Read unaligned LE u32 start_lba (+8) and num_sectors (+12)
+    lbu     $s5, 8($t0)
+    lbu     $t2, 9($t0)
+    sll     $t2, $t2, 8
+    or      $s5, $s5, $t2
+    lbu     $t2, 10($t0)
+    sll     $t2, $t2, 16
+    or      $s5, $s5, $t2
+    lbu     $t2, 11($t0)
+    sll     $t2, $t2, 24
+    or      $s5, $s5, $t2
+    lbu     $t8, 12($t0)
+    lbu     $t2, 13($t0)
+    sll     $t2, $t2, 8
+    or      $t8, $t8, $t2
+    lbu     $t2, 14($t0)
+    sll     $t2, $t2, 16
+    or      $t8, $t8, $t2
+    lbu     $t2, 15($t0)
+    sll     $t2, $t2, 24
+    or      $t8, $t8, $t2
+    beqz    $t8, fo_noent
+    nop
+    sll     $t8, $t8, 9             # partition size in bytes
+
+fo_raw_sz_ok:
+    # Raw block device (no backslash path) => allocate FD 2..7 (slot = fd - 2)
     li      $t3, ARC_FD_TABLE
     li      $t4, 2
 fo_raw_slot:
@@ -1336,24 +2321,46 @@ fo_raw_slot:
     b       fo_raw_slot
     nop
 fo_raw_alloc:
-    li      $t7, 2                  # active = 2 (raw CD-ROM)
+    li      $t7, 2                  # active = 2 (raw block device)
     sw      $t7, 0($t6)
-    sw      $zero, 4($t6)           # unused
-    li      $t7, CD_RAW_SIZE
-    sw      $t7, 8($t6)             # raw size
+    sw      $s5, 4($t6)             # base_lba512
+    sw      $t8, 8($t6)             # size in bytes
     sw      $zero, 12($t6)          # offset = 0
+    sw      $s3, 16($t6)            # scsi_id
+    sw      $zero, 20($t6)
     sw      $t4, 0($s1)             # *FileId
+    li      $v0, ESUCCESS
+    b       fo_ret
+    nop
+fo_nodev_err:
+    li      $v0, ENODEV
+    b       fo_ret
+    nop
+fo_console:
+    # OpenMode 0 (OpenReadOnly) -> FD 0; otherwise -> FD 1
+    beqz    $s2, fo_con_in
+    nop
+    li      $t4, 1
+    sw      $t4, 0($s1)
+    li      $v0, ESUCCESS
+    b       fo_ret
+    nop
+fo_con_in:
+    sw      $zero, 0($s1)
     li      $v0, ESUCCESS
     b       fo_ret
     nop
 fo_ioerr:
     li      $v0, EIO
 fo_ret:
+    lw      $s5, 24($sp)
+    lw      $s4, 20($sp)
+    lw      $s3, 16($sp)
     lw      $s2, 12($sp)
     lw      $s1, 8($sp)
     lw      $s0, 4($sp)
     lw      $ra, 0($sp)
-    addiu   $sp, $sp, 32
+    addiu   $sp, $sp, 40
     jr      $ra
     nop
 
@@ -1517,10 +2524,9 @@ fr_file_loop:
     addu    $t6, $t6, $s4
     srl     $t8, $t6, 9             # block offset (512B)
     andi    $s5, $t6, 0x1FF         # offset within block
-    lw      $t9, 4($s3)             # file lba2k (0 for raw CD-ROM)
-    sll     $t9, $t9, 2             # file lba512
+    lw      $t9, 4($s3)             # base_lba512
     addu    $a1, $t9, $t8
-    li      $a0, CD_SCSI_ID
+    lw      $a0, 16($s3)            # scsi_id
     li      $a2, 1                  # 1 sector (512B)
     li      $a3, ARC_STAGE_BUF
     jal     scsi_read_blocks
@@ -1839,6 +2845,20 @@ arc_exec_cmd:
     nop
 
     move    $a0, $s0
+    la      $a1, cmd_boot_disk_s
+    jal     arc_streq
+    nop
+    bnez    $v0, aec_boot_disk
+    nop
+
+    move    $a0, $s0
+    la      $a1, cmd_boot_cd_s
+    jal     arc_streq
+    nop
+    bnez    $v0, aec_boot_cd
+    nop
+
+    move    $a0, $s0
     la      $a1, cmd_ls_host
     li      $a2, 8
     jal     arc_strneq
@@ -1910,7 +2930,24 @@ aec_spb:
     nop
 
 aec_boot:
+    # Auto-boot installed NT 4.0 from RZ0 if OSLOADER.EXE exists, else CD-ROM
+    jal     cmd_boot_disk
+    nop
+    beqz    $v0, aec_done
+    nop
+aec_boot_cd:
     jal     cmd_boot_nt
+    nop
+    b       aec_done
+    nop
+
+aec_boot_disk:
+    jal     cmd_boot_disk
+    nop
+    beqz    $v0, aec_done
+    nop
+    la      $a0, str_no_osldr
+    jal     arc_puts
     nop
     b       aec_done
     nop
@@ -2477,7 +3514,7 @@ str_halting:
 str_unknown:
     .asciiz "Unknown command. Type 'help'.\r\n"
 str_help:
-    .asciiz "Commands: help, info, spb, boot [host:<file>], ls host:[path], halt, reset\r\n"
+    .asciiz "Commands: help, info, spb, boot [disk|cd|host:<file>], ls host:[path], halt, reset\r\n"
 str_info:
     .asciiz "MIPS Magnum R4000 (R4030/Jazz, LE) | COM1: 0xE0006000 | SCSI: 0xE0002000\r\n"
 str_spb_sig:
@@ -2486,6 +3523,26 @@ str_spb_fv:
     .asciiz " FirmwareVector=0x"
 str_booting:
     .asciiz "Booting \\MIPS\\SETUPLDR from CD-ROM (rz4)...\r\n"
+str_boot_disk:
+    .asciiz "Booting \\OS\\WINNT40\\OSLOADER.EXE from RZ0 Partition 1, size=0x"
+str_no_osldr:
+    .asciiz "ERROR: \\OS\\WINNT40\\OSLOADER.EXE not found on RZ0 Partition 1.\r\n"
+str_fat_os:
+    .asciiz "OS         "
+str_fat_winnt40:
+    .asciiz "WINNT40    "
+str_fat_osloader:
+    .asciiz "OSLOADEREXE"
+str_darg0:
+    .asciiz "scsi(0)disk(0)rdisk(0)partition(1)\\os\\winnt40\\osloader.exe"
+str_darg1:
+    .asciiz "SYSTEMPARTITION=scsi(0)disk(0)rdisk(0)partition(1)"
+str_darg2:
+    .asciiz "OSLOADER=scsi(0)disk(0)rdisk(0)partition(1)\\os\\winnt40\\osloader.exe"
+str_darg3:
+    .asciiz "OSLOADPARTITION=scsi(0)disk(0)rdisk(0)partition(2)"
+str_darg4:
+    .asciiz "OSLOADFILENAME=\\WINNT"
 str_setupldr_path:
     .asciiz "\\MIPS\\SETUPLDR"
 str_ldr_found:
@@ -2505,16 +3562,180 @@ str_sys_ident:
     .asciiz "Microsoft-Jazz"
 str_cpu_ident:
     .asciiz "R4000-100"
+str_mfa_ident:
+    .asciiz "Jazz-Internal Bus"
+str_g364_ident:
+    .asciiz "Jazz G364"
+str_mon_ident:
+    .asciiz "MAGNUM-MONITOR"
+str_scsi_ident:
+    .asciiz "Emulex ESP216"
+str_kbd_ident:
+    .asciiz "PCAT_ENHANCED"
+str_mouse_ident:
+    .asciiz "PS2 MOUSE"
+str_sonic_ident:
+    .asciiz "SONIC"
+str_mac_ident:
+    .asciiz "08002B4D4147"
+str_com1_ident:
+    .asciiz "COM1"
+    .align 2
+# MONITOR_CONFIGURATION_DATA (26 bytes, 640x480 @ 60Hz) [ARC] §4.3.2.5
+cfg_monitor_640x480:
+    .word   0x00000001              # Version=1, Revision=0
+    .word   0x63380280              # HorizRes=640, HorizDisplayTime=25400
+    .word   0x027B076C              # HorizBackPorch=1900, HorizFrontPorch=635
+    .word   0x01E00EE2              # HorizSync=3810, VertRes=480
+    .word   0x000A0021              # VertBackPorch=33, VertFrontPorch=10
+    .word   0x00000002              # VertSync=2, HorizScreenSize=0
+    .word   0x00000000              # VertScreenSize=0, pad
+
+# Jazz DisplayController ConfigurationData (32 bytes) [ARC] [R4030] [G364]
+# Matches Jazz ARC VIDEO_HARDWARE_CONFIGURATION_DATA layout:
+#   +0x00 Version(u16), +0x02 Revision(u16), +0x04 Irql(u16), +0x06 Vector(u16),
+#   +0x08 ControlBase, +0x0C ControlSize, +0x10 CursorBase, +0x14 CursorSize,
+#   +0x18 FrameBase, +0x1C FrameSize
+cfg_g364:
+    .word   0x00000001              # Version=1, Revision=0
+    .word   0x00140004              # Irql=4 (DEVICE_LEVEL), Vector=20 (0x14, Video IRQ 3)
+    .word   0x60080000              # ControlBase
+    .word   0x00002000              # ControlSize
+    .word   0x60180000              # CursorBase / Reset
+    .word   0x00001000              # CursorSize
+    .word   0x40000000              # FrameBase (VRAM)
+    .word   0x00200000              # FrameSize (2 MB)
+
+# CM_PARTIAL_RESOURCE_LIST + CM_SCSI_DEVICE_DATA for NCR 53C94 SCSI (80 bytes) [ARC] [R4030]
+cfg_scsi:
+    .word   0x00000001              # Version=1, Revision=0
+    .word   0x00000004              # Count=4
+    # [0] Memory: NCR 53C94 PA 0x80002000, len 0x00001000
+    .word   0x00000103
+    .word   0x80002000
+    .word   0x00000000
+    .word   0x00001000
+    # [1] Interrupt: Jazz local IRQ 5 (SCSI -> DEVICE_LEVEL=4, Vector=17+5=22)
+    .word   0x00000102
+    .word   0x00000004              # Level=DEVICE_LEVEL(4)
+    .word   0x00000016              # Vector=22 (0x16)
+    .word   0xFFFFFFFF
+    # [2] DMA: R4030 DMA channel 0
+    .word   0x00000104              # Type=Dma(4)
+    .word   0x00000000              # Channel=0
+    .word   0x00000000              # Port=0
+    .word   0x00000000              # Reserved
+    # [3] DeviceSpecific: CM_SCSI_DEVICE_DATA (8 bytes)
+    .word   0x00000105              # Type=DeviceSpecific(5)
+    .word   0x00000008              # DataSize=8
+    .word   0x00000000
+    .word   0x00000000
+    # CM_SCSI_DEVICE_DATA: Version=0, Revision=0, HostIdentifier=7
+    .word   0x00000000
+    .word   0x00000007
+
+# CM_PARTIAL_RESOURCE_LIST for i8042 KeyboardController (56 bytes) [ARC] [R4030]
+# NT i8042prt.sys expects CmResourceTypePort (1) with Flags=CM_RESOURCE_PORT_MEMORY (0)
+# for Data (+0) and Status/Command (+1) ports on Jazz.
+cfg_kbd:
+    .word   0x00000001              # Version=1, Revision=0
+    .word   0x00000003              # Count=3
+    # [0] Port (Memory-mapped): i8042 Data PA 0x80005000, len 1
+    .word   0x00000101              # Type=Port(1), Share=DeviceExclusive(1), Flags=PORT_MEMORY(0)
+    .word   0x80005000
+    .word   0x00000000
+    .word   0x00000001
+    # [1] Port (Memory-mapped): i8042 Status/Cmd PA 0x80005001, len 1
+    .word   0x00000101
+    .word   0x80005001
+    .word   0x00000000
+    .word   0x00000001
+    # [2] Interrupt: Jazz local IRQ 6 (Keyboard -> DEVICE_LEVEL=4, Vector=17+6=23)
+    .word   0x00000102
+    .word   0x00000004              # Level=DEVICE_LEVEL(4)
+    .word   0x00000017              # Vector=23 (0x17)
+    .word   0xFFFFFFFF
+
+# CM_PARTIAL_RESOURCE_LIST for i8042 PointerController (56 bytes) [ARC] [R4030]
+cfg_mouse:
+    .word   0x00000001              # Version=1, Revision=0
+    .word   0x00000003              # Count=3
+    # [0] Port (Memory-mapped): i8042 Data PA 0x80005000, len 1
+    .word   0x00000101
+    .word   0x80005000
+    .word   0x00000000
+    .word   0x00000001
+    # [1] Port (Memory-mapped): i8042 Status/Cmd PA 0x80005001, len 1
+    .word   0x00000101
+    .word   0x80005001
+    .word   0x00000000
+    .word   0x00000001
+    # [2] Interrupt: Jazz local IRQ 7 (Mouse -> DEVICE_LEVEL=4, Vector=17+7=24)
+    .word   0x00000102
+    .word   0x00000004              # Level=DEVICE_LEVEL(4)
+    .word   0x00000018              # Vector=24 (0x18)
+    .word   0xFFFFFFFF
+
+# CM_PARTIAL_RESOURCE_LIST for DP83932 SONIC NetworkController (40 bytes) [ARC] [R4030] [DP83932]
+cfg_sonic:
+    .word   0x00000001              # Version=1, Revision=0
+    .word   0x00000002              # Count=2
+    # [0] Memory: DP83932 SONIC PA 0x80001000, len 0x00001000
+    .word   0x00000103
+    .word   0x80001000
+    .word   0x00000000
+    .word   0x00001000
+    # [1] Interrupt: Jazz local IRQ 4 (SONIC -> DEVICE_LEVEL=4, Vector=17+4=21)
+    .word   0x00000102
+    .word   0x00000004              # Level=DEVICE_LEVEL(4)
+    .word   0x00000015              # Vector=21 (0x15)
+    .word   0xFFFFFFFF
+
+# CM_PARTIAL_RESOURCE_LIST + CM_SERIAL_DEVICE_DATA for COM1 (68 bytes) [ARC] [NS16550A]
+cfg_com1:
+    .word   0x00000001              # Version=1, Revision=0
+    .word   0x00000003              # Count=3
+    # [0] Memory: NS16550A COM1 PA 0x80006000, len 8
+    .word   0x00000103
+    .word   0x80006000
+    .word   0x00000000
+    .word   0x00000008
+    # [1] Interrupt: Jazz local IRQ 8 (COM1 -> DEVICE_LEVEL=4, Vector=17+8=25)
+    .word   0x00000102
+    .word   0x00000004              # Level=DEVICE_LEVEL(4)
+    .word   0x00000019              # Vector=25 (0x19)
+    .word   0xFFFFFFFF
+    # [2] DeviceSpecific: CM_SERIAL_DEVICE_DATA (12 bytes)
+    .word   0x00000105              # Type=DeviceSpecific(5)
+    .word   0x0000000C              # DataSize=12
+    .word   0x00000000              # Reserved1
+    .word   0x00000000              # Reserved2
+    # CM_SERIAL_DEVICE_DATA (+0x38..+0x43)
+    .word   0x00000000              # Version=0, Revision=0
+    .word   0x001C2000              # BaudClock = 1,843,200 Hz
+    .word   0x00000000              # Reserved
 str_arg0:
-    .asciiz "scsi(0)cdrom(0)fdisk(0)\\MIPS\\SETUPLDR"
+    .asciiz "scsi(0)cdrom(4)fdisk(0)\\MIPS\\SETUPLDR"
 str_arg1:
     .asciiz "OSLOADOPTIONS="
 str_env0:
-    .asciiz "CONSOLEIN=multi(0)serial(0)"
+    .asciiz "CONSOLEIN=multi(0)key(0)keyboard(0)"
 str_env1:
-    .asciiz "CONSOLEOUT=multi(0)serial(0)"
+    .asciiz "CONSOLEOUT=multi(0)video(0)monitor(0)"
 str_env2:
-    .asciiz "SYSTEMPARTITION=scsi(0)cdrom(0)fdisk(0)"
+    .asciiz "SYSTEMPARTITION=scsi(0)disk(0)rdisk(0)partition(1)"
+str_envk_conin:
+    .asciiz "CONSOLEIN"
+str_envk_conout:
+    .asciiz "CONSOLEOUT"
+str_envk_syspart:
+    .asciiz "SYSTEMPARTITION"
+str_envv_conin:
+    .asciiz "multi(0)key(0)keyboard(0)"
+str_envv_conout:
+    .asciiz "multi(0)video(0)monitor(0)"
+str_envv_syspart:
+    .asciiz "scsi(0)disk(0)rdisk(0)partition(1)"
 
 cmd_help:
     .asciiz "help"
@@ -2524,6 +3745,10 @@ cmd_spb:
     .asciiz "spb"
 cmd_boot:
     .asciiz "boot"
+cmd_boot_disk_s:
+    .asciiz "boot disk"
+cmd_boot_cd_s:
+    .asciiz "boot cd"
 cmd_ls_host:
     .asciiz "ls host:"
 cmd_boot_host:

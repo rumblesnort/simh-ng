@@ -51,6 +51,34 @@
 #define MAGNUM_IO_PHYS_BASE     0x80000000ULL
 #define MAGNUM_IO_PHYS_SIZE     0x00010000ULL
 
+/* R4030 Local Interrupt Source/Enable physical base (mapped to VA 0xFFFFD000) [R4030] */
+#define MAGNUM_INT_PHYS_BASE    0xF0000000ULL
+#define MAGNUM_INT_PHYS_SIZE    0x00001000ULL
+#define R4030_LOCAL_INT_SRC     0x0000u   /* Read: (irq_bit + 1) << 2, 0 if none */
+#define R4030_LOCAL_INT_ENABLE  0x0002u   /* R/W 16-bit local IRQ enable mask */
+
+/* Jazz G364 Video Framebuffer & Control physical windows [R4030] [NETBSD-ARC] */
+#define MAGNUM_FB_PHYS_BASE     0x40000000ULL
+#define MAGNUM_FB_RAM_SIZE      (2u * 1024u * 1024u) /* 2 MB VRAM */
+#define MAGNUM_FB_PHYS_SIZE     0x01000000ULL        /* 16 MB window */
+#define MAGNUM_G364_PHYS_BASE   0x60000000ULL
+#define MAGNUM_G364_PHYS_SIZE   0x00200000ULL
+
+/* EISA I/O and Memory windows [R4030] [NETBSD-ARC] */
+#define MAGNUM_EISA_IO_BASE     0x90000000ULL
+#define MAGNUM_EISA_IO_SIZE     0x01000000ULL
+#define MAGNUM_EISA_MEM_BASE    0x91000000ULL
+#define MAGNUM_EISA_MEM_SIZE    0x01000000ULL
+
+/* MAGNUM device DEV_DEBUG flags */
+#define MAGNUM_DBG_R4030        0x0001u
+#define MAGNUM_DBG_IRQ          0x0002u
+#define MAGNUM_DBG_DMA          0x0004u
+#define MAGNUM_DBG_IO           0x0008u
+#define MAGNUM_DBG_UNMAP        0x0010u
+#define MAGNUM_DBG_RTC          0x0020u
+#define MAGNUM_DBG_KBD          0x0040u
+
 /* Sub-regions within MAGNUM_IO_PHYS_BASE (64 KB) */
 #define MAGNUM_R4030_OFF        0x0000u   /* R4030 system controller & DMA */
 #define MAGNUM_SONIC_OFF        0x1000u   /* DP83932 SONIC Ethernet */
@@ -61,8 +89,8 @@
 #define MAGNUM_COM1_OFF         0x6000u   /* NS16550A serial port 0 */
 #define MAGNUM_COM2_OFF         0x7000u   /* NS16550A serial port 1 */
 #define MAGNUM_LPT_OFF          0x8000u   /* Parallel port */
-#define MAGNUM_NVRAM_OFF        0x9000u   /* 4 KB battery-backed NVRAM */
-#define MAGNUM_NVRAM_SIZE       0x1000u
+#define MAGNUM_NVRAM_OFF        0x9000u   /* 8 KB battery-backed NVRAM (0x9000..0xAFFF) [R4030] */
+#define MAGNUM_NVRAM_SIZE       0x2000u
 #define MAGNUM_HOSTFS_OFF       0xE000u   /* Clean-room Firmware HOSTFS doorbell [SIMH-HOSTFS] */
 #define MAGNUM_LED_OFF          0xF000u   /* Diagnostic LED register */
 
@@ -136,9 +164,27 @@ t_bool magnum_dma_is_dev_to_mem(uint32 ch);
 uint32 magnum_dma_count(uint32 ch);
 uint32 magnum_dma_to_mem(uint32 ch, const uint8 *buf, uint32 len);
 uint32 magnum_dma_from_mem(uint32 ch, uint8 *buf, uint32 len);
+t_bool magnum_dma_read(uint32 dvma, uint8 *dst, uint32 len);
+t_bool magnum_dma_write(uint32 dvma, const uint8 *src, uint32 len);
+
+/* DP83932 SONIC Ethernet controller hooks (magnum_sonic.c) */
+uint32 magnum_sonic_read(uint32 off);
+void magnum_sonic_write(uint32 off, uint32 val);
+void magnum_sonic_get_mac(uint8 out[6]);
 
 /* NCR 53C94 SCSI controller hooks (magnum_scsi.c) */
 uint32 magnum_scsi_read(uint32 reg);
 void magnum_scsi_write(uint32 reg, uint32 val);
+
+/* Jazz G364 framebuffer hooks (magnum_g364.c) */
+t_uint64 magnum_g364_vram_read(uint32 off, uint32 width);
+void magnum_g364_vram_write(uint32 off, uint32 width, t_uint64 val);
+t_uint64 magnum_g364_reg_read(uint32 off);
+void magnum_g364_reg_write(uint32 off, uint32 val);
+
+/* i8042 PS/2 keyboard / mouse hooks (magnum_io.c) */
+void magnum_kbc_key_event(uint32 sim_key, uint32 state);
+void magnum_kbc_mouse_event(int32 dx, int32 dy, t_bool b1, t_bool b2, t_bool b3);
+void magnum_kbc_type_string(const char *s);
 
 #endif /* _MAGNUM_DEFS_H_ */
