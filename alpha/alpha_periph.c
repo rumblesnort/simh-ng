@@ -3281,6 +3281,9 @@ switch (p) {
 
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
+#include "alpha_macos_menu.h"
+#include "alpha_smp.h"
+#include <stdatomic.h>
 #endif
 
 #define KBD_Q_SIZE 64u
@@ -4001,6 +4004,206 @@ static uint32 tga_cmap_lut[256];
 static uint32 tga_cur_lut[4];
 static uint32 vga_text_lut[16];
 static t_bool vga_lut_valid = FALSE;
+
+static _Atomic int vga_close_req = 0;
+
+static void vga_quit_callback (void)
+{
+atomic_store_explicit (&vga_close_req, 1, memory_order_release);
+stop_cpu = 1;
+alpha_smp_wake_all_idle ();
+}
+
+static const char *vga_cd_unit_name (void)
+{
+#if defined(ALPHA_CLIPPER) || defined(ALPHA_ALCOR)
+return "DKA4";
+#else
+return "DKA0";
+#endif
+}
+
+t_stat alpha_menu_attach_unit (const char *unit_name, const char *path, t_bool ro)
+{
+UNIT *uptr = NULL;
+DEVICE *dptr = find_unit (unit_name, &uptr);
+int32 saved_sw;
+t_stat st;
+if (!uptr || !dptr)
+    return SCPE_NXDEV;
+saved_sw = sim_switches;
+sim_switches = ro ? SWMASK ('R') : 0;
+st = attach_unit (uptr, path);
+sim_switches = saved_sw;
+return st;
+}
+
+t_stat alpha_menu_detach_unit (const char *unit_name)
+{
+UNIT *uptr = NULL;
+DEVICE *dptr = find_unit (unit_name, &uptr);
+if (!uptr || !dptr)
+    return SCPE_NXDEV;
+return detach_unit (uptr);
+}
+
+static void vga_service_close (void)
+{
+if (atomic_exchange_explicit (&vga_close_req, 0, memory_order_acq_rel)) {
+    if (vga_vid_open) {
+        vid_close ();
+        vga_vid_open = FALSE;
+        }
+    vga_window_en = FALSE;
+    sim_printf ("\r\n[VGA] Window closed; broke to sim>\r\n");
+    stop_cpu = 1;
+    }
+}
+
+void alpha_vid_service_close (void)
+{
+#ifdef ALPHA_DEC3000
+extern void cfb_service_close (void);
+cfb_service_close ();
+#else
+vga_service_close ();
+#endif
+}
+
+static void vga_install_macos_menu (void)
+{
+AlphaMenuConfig cfg;
+memset (&cfg, 0, sizeof (cfg));
+#if defined(ALPHA_CLIPPER)
+cfg.default_png_name = "clipper-screenshot.png";
+#elif defined(ALPHA_ALCOR)
+cfg.default_png_name = "alcor-screenshot.png";
+#else
+cfg.default_png_name = "miata-screenshot.png";
+#endif
+cfg.cd_label = vga_cd_unit_name ();
+cfg.has_cad = 1;
+cfg.has_ctrl_esc = 1;
+cfg.has_break = 1;
+cfg.has_cd = 1;
+cfg.has_tape = 1;
+cfg.has_floppy = 1;
+cfg.has_hostfs = 1;
+alpha_macos_menu_install (&cfg);
+}
+
+static void vga_save_screenshot (const char *path)
+{
+if (!path || !*path || vga_vid_w == 0u || vga_vid_h == 0u)
+    return;
+if (alpha_macos_save_png (path, vga_scan_buf, vga_vid_w, vga_vid_h) == 0) {
+    sim_printf ("\r\n[VGA] Saved PNG screenshot: %s (%ux%u)\r\n", path, vga_vid_w, vga_vid_h);
+    return;
+    }
+/* Fallback: binary P6 PPM when not on Darwin AppKit */
+{
+FILE *f = fopen (path, "wb");
+uint32 i, npx = vga_vid_w * vga_vid_h;
+if (!f) {
+    sim_printf ("\r\n[VGA] Failed to save screenshot: %s\r\n", path);
+    return;
+    }
+fprintf (f, "P6\n%u %u\n255\n", vga_vid_w, vga_vid_h);
+for (i = 0; i < npx; i++) {
+    uint32 p = vga_scan_buf[i];
+    uint8 rgb[3];
+    rgb[0] = (uint8) ((p >> 16) & 0xFFu);
+    rgb[1] = (uint8) ((p >> 8)  & 0xFFu);
+    rgb[2] = (uint8) (p & 0xFFu);
+    fwrite (rgb, 1, 3, f);
+    }
+fclose (f);
+sim_printf ("\r\n[VGA] Saved PPM screenshot: %s (%ux%u)\r\n", path, vga_vid_w, vga_vid_h);
+}
+}
+
+static void vga_poll_macos_menu (void)
+{
+AlphaMenuAction act = ALPHA_MENU_NONE;
+char path[1024];
+while (alpha_macos_menu_pop (&act, path, sizeof (path))) {
+    switch (act) {
+        case ALPHA_MENU_SEND_CAD:
+            kbd_send_sim_key (SIM_KEY_CTRL_L, SIM_KEYPRESS_DOWN);
+            kbd_send_sim_key (SIM_KEY_ALT_L, SIM_KEYPRESS_DOWN);
+            kbd_send_sim_key (SIM_KEY_DELETE, SIM_KEYPRESS_DOWN);
+            kbd_send_sim_key (SIM_KEY_DELETE, SIM_KEYPRESS_UP);
+            kbd_send_sim_key (SIM_KEY_ALT_L, SIM_KEYPRESS_UP);
+            kbd_send_sim_key (SIM_KEY_CTRL_L, SIM_KEYPRESS_UP);
+            break;
+        case ALPHA_MENU_SEND_CTRL_ESC:
+            kbd_send_sim_key (SIM_KEY_CTRL_L, SIM_KEYPRESS_DOWN);
+            kbd_send_sim_key (SIM_KEY_ESC, SIM_KEYPRESS_DOWN);
+            kbd_send_sim_key (SIM_KEY_ESC, SIM_KEYPRESS_UP);
+            kbd_send_sim_key (SIM_KEY_CTRL_L, SIM_KEYPRESS_UP);
+            break;
+        case ALPHA_MENU_SEND_BREAK:
+            kbd_send_sim_key (SIM_KEY_CTRL_L, SIM_KEYPRESS_DOWN);
+            kbd_send_sim_key (SIM_KEY_P, SIM_KEYPRESS_DOWN);
+            kbd_send_sim_key (SIM_KEY_P, SIM_KEYPRESS_UP);
+            kbd_send_sim_key (SIM_KEY_CTRL_L, SIM_KEYPRESS_UP);
+            sim_printf ("\r\n[VGA] Sent Ctrl+P console break\r\n");
+            break;
+        case ALPHA_MENU_MOUNT_CD: {
+            const char *cd = vga_cd_unit_name ();
+            t_stat st = alpha_menu_attach_unit (cd, path, TRUE);
+            sim_printf ("\r\n[Media] Mount %s (-R) '%s': %s\r\n", cd, path, sim_error_text (st));
+            break;
+            }
+        case ALPHA_MENU_EJECT_CD: {
+            const char *cd = vga_cd_unit_name ();
+            t_stat st = alpha_menu_detach_unit (cd);
+            sim_printf ("\r\n[Media] Eject %s: %s\r\n", cd, sim_error_text (st));
+            break;
+            }
+        case ALPHA_MENU_MOUNT_TAPE: {
+            t_stat st = alpha_menu_attach_unit ("TZ0", path, FALSE);
+            sim_printf ("\r\n[Media] Mount TZ0 '%s': %s\r\n", path, sim_error_text (st));
+            break;
+            }
+        case ALPHA_MENU_EJECT_TAPE: {
+            t_stat st = alpha_menu_detach_unit ("TZ0");
+            sim_printf ("\r\n[Media] Eject TZ0: %s\r\n", sim_error_text (st));
+            break;
+            }
+        case ALPHA_MENU_MOUNT_FLOPPY: {
+            t_stat st = alpha_menu_attach_unit ("FD0", path, FALSE);
+            sim_printf ("\r\n[Media] Mount FD0 '%s': %s\r\n", path, sim_error_text (st));
+            break;
+            }
+        case ALPHA_MENU_EJECT_FLOPPY: {
+            t_stat st = alpha_menu_detach_unit ("FD0");
+            sim_printf ("\r\n[Media] Eject FD0: %s\r\n", sim_error_text (st));
+            break;
+            }
+        case ALPHA_MENU_SET_HOSTFS: {
+            t_stat st = alpha_menu_attach_unit ("HOSTFS", path, FALSE);
+            sim_printf ("\r\n[Media] HostFS '%s': %s\r\n", path, sim_error_text (st));
+            break;
+            }
+        case ALPHA_MENU_DETACH_HOSTFS: {
+            t_stat st = alpha_menu_detach_unit ("HOSTFS");
+            sim_printf ("\r\n[Media] Detach HostFS: %s\r\n", sim_error_text (st));
+            break;
+            }
+        case ALPHA_MENU_SCREENSHOT:
+            vga_save_screenshot (path);
+            break;
+        case ALPHA_MENU_BREAK:
+            sim_printf ("\r\n[VGA] Break to sim>\r\n");
+            stop_cpu = 1;
+            alpha_smp_wake_all_idle ();
+            break;
+        default:
+            break;
+        }
+    }
+}
 #endif
 
 static uint8 vga_cfg[256];
@@ -4621,11 +4824,13 @@ if (vga_vid_open && (!alpha_vga_enabled () || !vga_window_en)) {
     vga_vid_open = FALSE;
     }
 if (alpha_vga_enabled () && vga_window_en && !vga_vid_open) {
-    int flags = vga_capture_en? SIM_VID_INPUTCAPTURED: 0;
+    int flags = SIM_VID_RESIZABLE | (vga_capture_en? SIM_VID_INPUTCAPTURED: 0);
     if (vid_open (&vga_dev, vga_win_title, w, h, flags) == SCPE_OK) {
         vga_vid_open = TRUE;
         vga_vid_w = w;
         vga_vid_h = h;
+        vid_register_quit_callback (vga_quit_callback);
+        vga_install_macos_menu ();
         if (!vga_capture_en) {
             static uint8 blank[8] = { 0 };
             vid_set_cursor (TRUE, 8, 8, blank, blank, 0, 0);
@@ -4911,6 +5116,11 @@ return !(kbd_dev.flags & DEV_DIS) || alpha_vga_enabled ();
 
 static t_stat vga_svc (UNIT *uptr)
 {
+#ifdef USE_SIM_VIDEO
+vga_service_close ();
+if (stop_cpu)
+    return SCPE_OK;
+#endif
 if (alpha_vga_enabled ()) {
     uint32 w, h;
     t_bool cur_en = vga_is_pbxga_active () && ((tga_bt485_cmd[2] & 0x03u) != 0u);
@@ -4918,12 +5128,16 @@ if (alpha_vga_enabled ()) {
         vga_cur_x = (int32) tga_bt485_cur_x - 64;
         vga_cur_y = (int32) tga_bt485_cur_y - 64;
         }
-    if (vga_vid_open)
+    if (vga_vid_open) {
         kbd_poll_video ();
+#ifdef USE_SIM_VIDEO
+        vga_poll_macos_menu ();
+#endif
+        }
     vga_get_dims (&w, &h);
 #ifdef USE_SIM_VIDEO
     if (vga_vid_open && (w != vga_vid_w || h != vga_vid_h)) {
-        int flags = vga_capture_en? SIM_VID_INPUTCAPTURED: 0;
+        int flags = SIM_VID_RESIZABLE | (vga_capture_en? SIM_VID_INPUTCAPTURED: 0);
         vid_close ();
         vga_vid_open = FALSE;
         if (vid_open (&vga_dev, vga_win_title, w, h, flags) == SCPE_OK) {
@@ -4933,6 +5147,8 @@ if (alpha_vga_enabled ()) {
             vga_cmap_dirty = TRUE;
             vga_lut_valid = FALSE;
             memset (vga_dirty, 1, sizeof (vga_dirty));
+            vid_register_quit_callback (vga_quit_callback);
+            vga_install_macos_menu ();
             if (!vga_capture_en) {
                 static uint8 blank[8] = { 0 };
                 vid_set_cursor (TRUE, 8, 8, blank, blank, 0, 0);

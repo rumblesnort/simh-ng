@@ -2091,6 +2091,12 @@ while (reason == 0) {
 }
 alpha_smp_stop_secondaries ();
 alpha_aio_drain ();
+#ifdef USE_SIM_VIDEO
+{
+    extern void alpha_vid_service_close (void);
+    alpha_vid_service_close ();
+}
+#endif
 pcc_l = pcc_l & M32;
 pcq_r->qptr = pcq_p;                                    /* update pc q ptr */
 pc_align = ((uint32) PC) & 3;                           /* separate PC<1:0> */

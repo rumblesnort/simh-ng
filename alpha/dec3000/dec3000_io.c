@@ -11,6 +11,11 @@
 #include "sim_ether.h"
 #include "sim_timer.h"
 #include "sim_video.h"
+#ifdef USE_SIM_VIDEO
+#include "alpha_macos_menu.h"
+#include "alpha_smp.h"
+#include <stdatomic.h>
+#endif
 #include <ctype.h>
 #include <time.h>
 
@@ -787,17 +792,115 @@ fprintf (st, "%s", cfb_window_en ? "enabled" : "disabled");
 return SCPE_OK;
 }
 
+#ifdef USE_SIM_VIDEO
+extern t_stat alpha_menu_attach_unit (const char *unit_name, const char *path, t_bool ro);
+extern t_stat alpha_menu_detach_unit (const char *unit_name);
+
+static _Atomic int cfb_close_req = 0;
+
+static void cfb_quit_callback (void)
+{
+atomic_store_explicit (&cfb_close_req, 1, memory_order_release);
+stop_cpu = 1;
+alpha_smp_wake_all_idle ();
+}
+
+void cfb_service_close (void)
+{
+if (atomic_exchange_explicit (&cfb_close_req, 0, memory_order_acq_rel)) {
+    if (cfb_vid_open) {
+        vid_close ();
+        cfb_vid_open = FALSE;
+        }
+    cfb_window_en = FALSE;
+    sim_printf ("\r\n[CFB] Window closed; broke to sim>\r\n");
+    stop_cpu = 1;
+    }
+}
+
+static void cfb_install_macos_menu (void)
+{
+AlphaMenuConfig cfg;
+memset (&cfg, 0, sizeof (cfg));
+cfg.default_png_name = "dec3000-screenshot.png";
+cfg.cd_label = "DKA4";
+cfg.has_break = 1;
+cfg.has_cd = 1;
+cfg.has_hostfs = 1;
+alpha_macos_menu_install (&cfg);
+}
+
+static void cfb_poll_macos_menu (void)
+{
+AlphaMenuAction act = ALPHA_MENU_NONE;
+char path[1024];
+while (alpha_macos_menu_pop (&act, path, sizeof (path))) {
+    switch (act) {
+        case ALPHA_MENU_SEND_BREAK:
+            sim_printf ("\r\n[CFB] Break requested; broke to sim>\r\n");
+            stop_cpu = 1;
+            alpha_smp_wake_all_idle ();
+            break;
+        case ALPHA_MENU_MOUNT_CD: {
+            t_stat st = alpha_menu_attach_unit ("DKA4", path, TRUE);
+            sim_printf ("\r\n[Media] Mount DKA4 (-R) '%s': %s\r\n", path, sim_error_text (st));
+            break;
+            }
+        case ALPHA_MENU_EJECT_CD: {
+            t_stat st = alpha_menu_detach_unit ("DKA4");
+            sim_printf ("\r\n[Media] Eject DKA4: %s\r\n", sim_error_text (st));
+            break;
+            }
+        case ALPHA_MENU_SET_HOSTFS: {
+            t_stat st = alpha_menu_attach_unit ("HOSTFS", path, FALSE);
+            sim_printf ("\r\n[Media] HostFS '%s': %s\r\n", path, sim_error_text (st));
+            break;
+            }
+        case ALPHA_MENU_DETACH_HOSTFS: {
+            t_stat st = alpha_menu_detach_unit ("HOSTFS");
+            sim_printf ("\r\n[Media] Detach HostFS: %s\r\n", sim_error_text (st));
+            break;
+            }
+        case ALPHA_MENU_SCREENSHOT:
+            if (alpha_macos_save_png (path, cfb_argb, CFB_WIDTH, CFB_HEIGHT) == 0)
+                sim_printf ("\r\n[CFB] Saved PNG screenshot: %s (%ux%u)\r\n", path, CFB_WIDTH, CFB_HEIGHT);
+            else
+                sim_printf ("\r\n[CFB] Failed to save PNG screenshot: %s\r\n", path);
+            break;
+        case ALPHA_MENU_BREAK:
+            sim_printf ("\r\n[CFB] Break to sim>\r\n");
+            stop_cpu = 1;
+            alpha_smp_wake_all_idle ();
+            break;
+        default:
+            break;
+        }
+    }
+}
+#endif
+
 static t_stat cfb_svc (UNIT *uptr)
 {
 uint32 i;
+#ifdef USE_SIM_VIDEO
+cfb_service_close ();
+if (stop_cpu)
+    return SCPE_OK;
+#endif
 sim_activate (uptr, CFB_REFRESH_TICKS);
 if (!cfb_enabled) return SCPE_OK;
+#ifdef USE_SIM_VIDEO
 if (cfb_window_en && !cfb_vid_open) {
-    if (vid_open (&cfb_dev, "DEC 3000 PMAGB-BA (1280x1024x8)", CFB_WIDTH, CFB_HEIGHT, 0) == SCPE_OK) {
+    if (vid_open (&cfb_dev, "DEC 3000 PMAGB-BA (1280x1024x8)", CFB_WIDTH, CFB_HEIGHT, SIM_VID_RESIZABLE) == SCPE_OK) {
         cfb_vid_open = TRUE;
         cfb_dirty = TRUE;
+        vid_register_quit_callback (cfb_quit_callback);
+        cfb_install_macos_menu ();
         }
     }
+if (cfb_vid_open)
+    cfb_poll_macos_menu ();
+#endif
 if (cfb_vid_open && cfb_dirty) {
     for (i = 0; i < (CFB_WIDTH * CFB_HEIGHT); i++) {
         uint8 idx = cfb_vram[i];
