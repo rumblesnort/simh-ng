@@ -162,6 +162,17 @@ static t_stat rom_reset(DEVICE *dptr)
 }
 
 /* ==================== Sabre PBM, IOMMU & Interrupts ==================== */
+#define U5_IOMMU_TLB_SIZE 64u
+#define U5_IOMMU_TLB_MASK (U5_IOMMU_TLB_SIZE - 1u)
+
+typedef struct {
+    t_uint64 vpn;
+    t_uint64 pbase;
+    uint32   gen;
+    uint8    page_shift;
+    uint8    valid;
+} U5_IOMMU_TLB_ENTRY;
+
 static struct {
     t_uint64 pbm_ctrl;
     t_uint64 pbm_csr;
@@ -172,12 +183,34 @@ static struct {
     t_uint64 stc_ctrl[2];
     t_uint64 iommu_ctrl;
     t_uint64 tsb_base;
+    uint32   iommu_tlb_gen;
+    U5_IOMMU_TLB_ENTRY iommu_tlb[U5_IOMMU_TLB_SIZE];
     t_uint64 imr[64];
     t_uint64 icr[64];
     uint32   irq_pending[2];
     uint32   ign;
     uint8    pci_cfg[256][8][256]; /* [bus*32 + dev][func][reg] */
 } sabre;
+
+#if SPARC_HAS_PTHREAD
+static pthread_mutex_t sabre_iommu_lock = PTHREAD_MUTEX_INITIALIZER;
+#define IOMMU_LOCK()   pthread_mutex_lock(&sabre_iommu_lock)
+#define IOMMU_UNLOCK() pthread_mutex_unlock(&sabre_iommu_lock)
+#else
+#define IOMMU_LOCK()   do {} while (0)
+#define IOMMU_UNLOCK() do {} while (0)
+#endif
+
+static void ultra5_iommu_tlb_flush(void)
+{
+    IOMMU_LOCK();
+    sabre.iommu_tlb_gen++;
+    if (sabre.iommu_tlb_gen == 0u) {
+        memset(sabre.iommu_tlb, 0, sizeof(sabre.iommu_tlb));
+        sabre.iommu_tlb_gen = 1u;
+    }
+    IOMMU_UNLOCK();
+}
 
 static void init_pci_cfg(void)
 {
@@ -399,23 +432,45 @@ void sparc_check_irqs(SPARC_CPU *cpu)
 
 t_bool ultra5_iommu_translate(t_uint64 dma_addr, t_uint64 *pa)
 {
-    if (!(sabre.iommu_ctrl & 1ULL)) {
+    t_uint64 ctrl = sabre.iommu_ctrl;
+    if (!(ctrl & 1ULL)) {
         *pa = dma_addr & 0xFFFFFFFFULL;
         return TRUE;
     }
     {
-        uint32 tsbsz = (uint32)((sabre.iommu_ctrl >> 16) & 7ULL);
-        uint32 page_shift = (sabre.iommu_ctrl & 4ULL) ? 16u : 13u;
+        uint32 tsbsz = (uint32)((ctrl >> 16) & 7ULL);
+        uint32 page_shift = (ctrl & 4ULL) ? 16u : 13u;
         t_uint64 page_mask = (1ULL << page_shift) - 1ULL;
-        t_uint64 idx_mask = (1024ULL << tsbsz) - 1ULL;
-        t_uint64 tsb = sabre.tsb_base & ~0x1FFFULL;
-        t_uint64 idx = (dma_addr >> page_shift) & idx_mask;
-        t_uint64 tte = 0;
+        t_uint64 vpn = dma_addr >> page_shift;
+        uint32 slot = (uint32)(vpn & U5_IOMMU_TLB_MASK);
+        t_uint64 tsb, idx, tte = 0, pbase;
+
+        IOMMU_LOCK();
+        if (sabre.iommu_tlb[slot].valid &&
+            sabre.iommu_tlb[slot].gen == sabre.iommu_tlb_gen &&
+            sabre.iommu_tlb[slot].vpn == vpn &&
+            sabre.iommu_tlb[slot].page_shift == page_shift) {
+            *pa = sabre.iommu_tlb[slot].pbase | (dma_addr & page_mask);
+            IOMMU_UNLOCK();
+            return TRUE;
+        }
+        tsb = sabre.tsb_base & ~0x1FFFULL;
+        idx = vpn & ((1024ULL << tsbsz) - 1ULL);
+        IOMMU_UNLOCK();
+
         if (!sparc_phys_read(tsb + (idx << 3), 8, &tte))
             return FALSE;
         if (!(tte & (1ULL << 63)))
             return FALSE;
-        *pa = (tte & 0x000001FFFFFFE000ULL & ~page_mask) | (dma_addr & page_mask);
+        pbase = tte & 0x000001FFFFFFE000ULL & ~page_mask;
+        IOMMU_LOCK();
+        sabre.iommu_tlb[slot].vpn = vpn;
+        sabre.iommu_tlb[slot].pbase = pbase;
+        sabre.iommu_tlb[slot].gen = sabre.iommu_tlb_gen;
+        sabre.iommu_tlb[slot].page_shift = (uint8)page_shift;
+        sabre.iommu_tlb[slot].valid = 1u;
+        IOMMU_UNLOCK();
+        *pa = pbase | (dma_addr & page_mask);
         return TRUE;
     }
 }
@@ -2365,9 +2420,9 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                     (unsigned long long)pa, size, (unsigned long long)val);
         }
         if (off == 0x0000) sabre.pbm_ctrl = val;
-        else if (off == 0x0200) sabre.iommu_ctrl = val;
-        else if (off == 0x0208) sabre.tsb_base = val;
-        else if (off == 0x0210) { /* IOMMU TSB flush */ }
+        else if (off == 0x0200) { sabre.iommu_ctrl = val; ultra5_iommu_tlb_flush(); }
+        else if (off == 0x0208) { sabre.tsb_base = val; ultra5_iommu_tlb_flush(); }
+        else if (off == 0x0210) { ultra5_iommu_tlb_flush(); }
         else if (off >= 0x0C00 && off < 0x0C40) {
             uint32 base = (uint32)(((off - 0x0C00ULL) >> 3) * 4u);
             sabre.imr[base] = sabre.imr[base + 1u] = sabre.imr[base + 2u] = sabre.imr[base + 3u] = val;

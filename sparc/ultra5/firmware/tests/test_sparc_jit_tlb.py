@@ -643,6 +643,70 @@ cd_tgt:
     assert parse_reg(out, "G4") == 0x100004, f"G4={hex(parse_reg(out, 'G4'))}"
     print("[PASS] jit_call_delay_mem_op")
 
+    # 10. Fused SUBcc/ADDcc/ANDcc/ORcc/XORcc -> BPcc/Bicc (icc & xcc) + exact CCR
+    fusion_src = """
+    .org 0x1FFF0000020
+    wrpr    %g0, 0x14, %pstate
+    wrpr    %g0, 0, %tl
+    mov     0, %g1                  ! bitmask of passed sub-checks
+    mov     0, %g2                  ! loop counter for JIT warmup
+    mov     30, %g2
+f_lp:
+    ! (1) SUBcc -> icc bl (32-bit negative: 0 - 1 < 0)
+    subcc   %g0, 1, %o0
+    bl,a    %icc, f_s1
+    or      %g1, 0x01, %g1
+f_s1:
+    ! (2) SUBcc -> icc bcs/blu (borrow: 0 <u 1)
+    subcc   %g0, 1, %o0
+    bcs,a   %icc, f_s2
+    or      %g1, 0x02, %g1
+f_s2:
+    ! (3) SUBcc -> icc bgu (unsigned gt: 5 >u 2)
+    mov     5, %o1
+    subcc   %o1, 2, %o0
+    bgu,a   %icc, f_s3
+    or      %g1, 0x04, %g1
+f_s3:
+    ! (4) SUBcc -> xcc vs icc difference (1<<32 >x 0, but 0 ==i 0)
+    mov     1, %o1
+    sllx    %o1, 32, %o1
+    subcc   %o1, 0, %o0
+    bgu,a   %xcc, f_s4
+    or      %g1, 0x08, %g1
+f_s4:
+    subcc   %o1, 0, %o0
+    be,a    %icc, f_s5
+    or      %g1, 0x10, %g1
+f_s5:
+    ! (5) ADDcc -> icc bcs (32-bit carry: 0xFFFFFFFF + 1)
+    set     0xFFFFFFFF, %o1
+    addcc   %o1, 1, %o0
+    bcs,a   %icc, f_s6
+    or      %g1, 0x20, %g1
+f_s6:
+    ! (6) ANDcc / ORcc / XORcc -> icc be/bne
+    andcc   %o1, 1, %g0
+    bne,a   %icc, f_s7
+    or      %g1, 0x40, %g1
+f_s7:
+    xorcc   %o1, %o1, %g0
+    be,a    %icc, f_s8
+    or      %g1, 0x80, %g1
+f_s8:
+    ! (7) Verify cpu->ccr stayed architecturally exact after fused SUBcc
+    subcc   %g0, 1, %g0
+    rd      %ccr, %g3
+    subcc   %g2, 1, %g2
+    bne     f_lp
+    nop
+    hcall   2
+"""
+    out = run_asm(args.simh, fusion_src)
+    assert parse_reg(out, "G1") == 0xFF, f"G1={hex(parse_reg(out, 'G1'))}"
+    assert parse_reg(out, "G3") == 0x99, f"G3={hex(parse_reg(out, 'G3'))}"  # N=1,Z=0,V=0,C=1 in both xcc & icc
+    print("[PASS] jit_nzcv_fusion")
+
     print("All SPARC JIT/TLB/CPU tests PASSED.")
 
 

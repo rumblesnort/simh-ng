@@ -1697,9 +1697,164 @@ static void emit_delay_insn(JIT_CTX *j, uint16 ctx_key, uint32 delay_insn,
         emit_alu_or_sethi(j, delay_insn);
 }
 
+static t_bool is_fusable_cc_alu(uint32 insn)
+{
+    uint32 op3;
+    if (SPARC_OP(insn) != 2u)
+        return FALSE;
+    op3 = SPARC_OP3(insn);
+    return (op3 == 0x10u || op3 == 0x11u || op3 == 0x12u ||
+            op3 == 0x13u || op3 == 0x14u);
+}
+
+static t_bool delay_reads_ccr(uint32 insn)
+{
+    uint32 op3;
+    if (SPARC_OP(insn) != 2u)
+        return FALSE;
+    op3 = SPARC_OP3(insn);
+    return (op3 == 0x08u || op3 == 0x18u || op3 == 0x0Cu ||
+            op3 == 0x1Cu || op3 == 0x2Cu);
+}
+
+static t_bool sparc_cond_to_a64_fused(uint32 cond, uint32 op3, uint32 *a64_cond_out)
+{
+    if (op3 == 0x14u) { /* SUBcc: ARM64 C == !SPARC borrow */
+        switch (cond) {
+        case 1:  *a64_cond_out = A64_COND_EQ; return TRUE;
+        case 2:  *a64_cond_out = A64_COND_LE; return TRUE;
+        case 3:  *a64_cond_out = A64_COND_LT; return TRUE;
+        case 4:  *a64_cond_out = A64_COND_LS; return TRUE;
+        case 5:  *a64_cond_out = A64_COND_CC; return TRUE;
+        case 6:  *a64_cond_out = A64_COND_MI; return TRUE;
+        case 7:  *a64_cond_out = A64_COND_VS; return TRUE;
+        case 9:  *a64_cond_out = A64_COND_NE; return TRUE;
+        case 10: *a64_cond_out = A64_COND_GT; return TRUE;
+        case 11: *a64_cond_out = A64_COND_GE; return TRUE;
+        case 12: *a64_cond_out = A64_COND_HI; return TRUE;
+        case 13: *a64_cond_out = A64_COND_CS; return TRUE;
+        case 14: *a64_cond_out = A64_COND_PL; return TRUE;
+        case 15: *a64_cond_out = A64_COND_VC; return TRUE;
+        default: return FALSE;
+        }
+    }
+    if (op3 == 0x10u) { /* ADDcc: ARM64 C == SPARC carry */
+        switch (cond) {
+        case 1:  *a64_cond_out = A64_COND_EQ; return TRUE;
+        case 2:  *a64_cond_out = A64_COND_LE; return TRUE;
+        case 3:  *a64_cond_out = A64_COND_LT; return TRUE;
+        case 5:  *a64_cond_out = A64_COND_CS; return TRUE;
+        case 6:  *a64_cond_out = A64_COND_MI; return TRUE;
+        case 7:  *a64_cond_out = A64_COND_VS; return TRUE;
+        case 9:  *a64_cond_out = A64_COND_NE; return TRUE;
+        case 10: *a64_cond_out = A64_COND_GT; return TRUE;
+        case 11: *a64_cond_out = A64_COND_GE; return TRUE;
+        case 13: *a64_cond_out = A64_COND_CC; return TRUE;
+        case 14: *a64_cond_out = A64_COND_PL; return TRUE;
+        case 15: *a64_cond_out = A64_COND_VC; return TRUE;
+        default: return FALSE;
+        }
+    }
+    /* ANDcc / ORcc / XORcc: V=0, C=0 */
+    switch (cond) {
+    case 1:  *a64_cond_out = A64_COND_EQ; return TRUE;
+    case 2:  *a64_cond_out = A64_COND_LE; return TRUE;
+    case 3:  *a64_cond_out = A64_COND_LT; return TRUE;
+    case 6:  *a64_cond_out = A64_COND_MI; return TRUE;
+    case 9:  *a64_cond_out = A64_COND_NE; return TRUE;
+    case 10: *a64_cond_out = A64_COND_GT; return TRUE;
+    case 11: *a64_cond_out = A64_COND_GE; return TRUE;
+    case 14: *a64_cond_out = A64_COND_PL; return TRUE;
+    default: return FALSE;
+    }
+}
+
+/*
+ * Emit fused *cc ALU op -> BPcc/Bicc condition captured directly from ARM64
+ * hardware NZCV into [sp, #JIT_OFF_BRCOND], while keeping cpu->ccr exact.
+ */
+static void emit_fused_cc_alu(JIT_CTX *j, uint32 insn, uint32 a64_cond, t_bool use_xcc)
+{
+    uint32 op3 = SPARC_OP3(insn);
+    uint32 rd = SPARC_RD(insn);
+    uint32 xa = guest_read(j, SPARC_RS1(insn), A64_X9);
+    uint32 xb;
+    uint32 xd = guest_write_reg(j, rd, A64_X11);
+
+    if (SPARC_I(insn)) {
+        t_uint64 simm = SEXT13(insn);
+        if (simm == 0ULL) {
+            xb = A64_XZR;
+        } else {
+            emit_mov_imm64(j, A64_X10, simm);
+            xb = A64_X10;
+        }
+    } else {
+        xb = guest_read(j, SPARC_RS2(insn), A64_X10);
+    }
+
+    if (op3 == 0x10u || op3 == 0x14u) {
+        t_bool is_sub = (op3 == 0x14u);
+        /* 64-bit ADDS/SUBS x11, xa, xb */
+        emit32(j, (is_sub ? 0xEB000000u : 0xAB000000u) | (xb << 16) | (xa << 5) | A64_X11);
+        if (use_xcc) {
+            emit32(j, 0x9A9F07ECu | ((a64_cond ^ 1u) << 12)); /* cset x12, a64_cond */
+            emit32(j, 0xB90063ECu); /* str w12, [sp, #JIT_OFF_BRCOND] */
+        }
+        emit32(j, 0xD53B420Du); /* mrs x13, nzcv */
+        emit32(j, 0xD35CFDADu); /* lsr x13, x13, #28 */
+        emit_nzcv_to_sparc_nibble(j, A64_X13, is_sub);
+        emit32(j, 0xD37CEDADu); /* lsl x13, x13, #4 -> xcc */
+
+        /* 32-bit ADDS/SUBS wzr, wa, wb */
+        emit32(j, (is_sub ? 0x6B000000u : 0x2B000000u) | (xb << 16) | (xa << 5) | A64_XZR);
+        if (!use_xcc) {
+            emit32(j, 0x9A9F07ECu | ((a64_cond ^ 1u) << 12)); /* cset x12, a64_cond */
+            emit32(j, 0xB90063ECu); /* str w12, [sp, #JIT_OFF_BRCOND] */
+        }
+        emit32(j, 0xD53B420Cu); /* mrs x12, nzcv */
+        emit32(j, 0xD35CFD8Cu); /* lsr x12, x12, #28 */
+        emit_nzcv_to_sparc_nibble(j, A64_X12, is_sub);
+        emit32(j, 0xAA0C01ADu); /* orr x13, x13, x12 */
+        emit_str32_off(j, A64_X13, A64_X19, (uint32)offsetof(SPARC_CPU, ccr));
+
+        if (rd != 0u) {
+            if (xd != A64_X11)
+                emit32(j, 0xAA0B03E0u | xd);
+            guest_commit(j, rd, xd);
+        }
+    } else {
+        uint32 out_r = (rd == 0u) ? A64_X11 : xd;
+        uint32 base_op = (op3 == 0x11u) ? 0x8A000000u :
+                         (op3 == 0x12u) ? 0xAA000000u : 0xCA000000u;
+        emit32(j, base_op | (xb << 16) | (xa << 5) | out_r);
+        /* xcc */
+        emit32(j, 0xEA000000u | (out_r << 16) | (out_r << 5) | A64_XZR); /* tst x, x */
+        if (use_xcc) {
+            emit32(j, 0x9A9F07ECu | ((a64_cond ^ 1u) << 12));
+            emit32(j, 0xB90063ECu);
+        }
+        emit32(j, 0xD53B420Du); /* mrs x13, nzcv */
+        emit32(j, 0xD35CFDADu); /* lsr x13, x13, #28 */
+        emit32(j, 0xD37CEDADu); /* lsl x13, x13, #4 */
+        /* icc */
+        emit32(j, 0x6A000000u | (out_r << 16) | (out_r << 5) | A64_XZR); /* tst w, w */
+        if (!use_xcc) {
+            emit32(j, 0x9A9F07ECu | ((a64_cond ^ 1u) << 12));
+            emit32(j, 0xB90063ECu);
+        }
+        emit32(j, 0xD53B420Eu); /* mrs x14, nzcv */
+        emit32(j, 0xD35CFDCEu); /* lsr x14, x14, #28 */
+        emit32(j, 0xAA0E01ADu); /* orr x13, x13, x14 */
+        emit_str32_off(j, A64_X13, A64_X19, (uint32)offsetof(SPARC_CPU, ccr));
+        guest_commit(j, rd, out_r);
+    }
+}
+
 static void emit_branch_or_call(JIT_CTX *j, uint16 ctx_key, uint32 insn,
                                 uint32 delay_insn, t_bool has_delay,
-                                t_uint64 pc, uint32 total_executed)
+                                t_uint64 pc, uint32 total_executed,
+                                t_bool brcond_fused)
 {
     uint32 op = SPARC_OP(insn);
     t_uint64 target = 0;
@@ -1773,7 +1928,12 @@ static void emit_branch_or_call(JIT_CTX *j, uint16 ctx_key, uint32 insn,
 
         if (op2 == 1u || op2 == 2u) {
             target = pc + ((op2 == 1u) ? (SEXT19(insn) << 2) : (SEXT22(insn) << 2));
-            emit_eval_icc_xcc_to_w12(j, SPARC_COND(insn), (op2 == 1u) && (SPARC_BP_CC1(insn) != 0u));
+            if (brcond_fused) {
+                emit32(j, 0xB94063ECu); /* ldr w12, [sp, #JIT_OFF_BRCOND] */
+            } else {
+                emit_eval_icc_xcc_to_w12(j, SPARC_COND(insn), (op2 == 1u) && (SPARC_BP_CC1(insn) != 0u));
+                emit32(j, 0xB90063ECu); /* str w12, [sp, #JIT_OFF_BRCOND] */
+            }
         } else { /* BPr */
             t_int64 disp16 = (t_int64)SEXT16((((insn >> 20) & 3u) << 14) | (insn & 0x3FFFu));
             uint32 xa = guest_read(j, SPARC_RS1(insn), A64_X9);
@@ -1791,9 +1951,8 @@ static void emit_branch_or_call(JIT_CTX *j, uint16 ctx_key, uint32 insn,
             }
             emit32(j, 0xEB1F0000u | (xa << 5) | A64_XZR); /* cmp xa, xzr */
             emit32(j, 0x9A9F07ECu | ((a64c ^ 1u) << 12)); /* cset x12, a64c */
+            emit32(j, 0xB90063ECu); /* str w12, [sp, #JIT_OFF_BRCOND] */
         }
-
-        emit32(j, 0xB90063ECu); /* str w12, [sp, #96] */
 
         if (has_delay) {
             t_bool d_store = FALSE, d_signed = FALSE;
@@ -2006,8 +2165,26 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
 
         if (is_br[i]) {
             t_bool has_delay = (i + 1u < n);
-            emit_branch_or_call(&j, ctx_key, insn, has_delay ? insns[i + 1u] : 0u, has_delay, cur_pc, n);
+            emit_branch_or_call(&j, ctx_key, insn, has_delay ? insns[i + 1u] : 0u,
+                                has_delay, cur_pc, n, FALSE);
             break;
+        }
+        /* Fuse *cc ALU immediately followed by BPcc/Bicc directly via ARM64 NZCV. */
+        if (i + 1u < n && is_br[i + 1u] && is_fusable_cc_alu(insn)) {
+            uint32 br_insn = insns[i + 1u];
+            uint32 op2 = SPARC_OP2(br_insn);
+            t_bool has_delay = (i + 2u < n);
+            t_bool delay_ok = (!has_delay || !delay_reads_ccr(insns[i + 2u]));
+            if (SPARC_OP(br_insn) == 0u && (op2 == 1u || op2 == 2u) && delay_ok) {
+                t_bool use_xcc = (op2 == 1u) && (SPARC_BP_CC1(br_insn) != 0u);
+                uint32 a64_cond = 0u;
+                if (sparc_cond_to_a64_fused(SPARC_COND(br_insn), SPARC_OP3(insn), &a64_cond)) {
+                    emit_fused_cc_alu(&j, insn, a64_cond, use_xcc);
+                    emit_branch_or_call(&j, ctx_key, br_insn, has_delay ? insns[i + 2u] : 0u,
+                                        has_delay, cur_pc + 4ULL, n, TRUE);
+                    break;
+                }
+            }
         }
         if (is_mem_insn(insn, &is_store, &width, &is_signed)) {
             emit_mem_op(&j, ctx_key, insn, cur_pc, cur_pc + 4ULL, i, is_store, width, is_signed, FALSE);
