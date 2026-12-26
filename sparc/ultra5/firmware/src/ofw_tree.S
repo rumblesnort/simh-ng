@@ -126,7 +126,7 @@ ofw_nodes_table:
     ! id 21: /pci@1f,0/pci@1,1/ebus@1/SUNW,CS4231@14,200000 (CS4231A audio)
     .word 0xF0000015, 0xF000000A, 0x00000000, 0x00000000
     .word s_cs_name - ofw_tree_base, s_cs_path - ofw_tree_base
-    .word props_cs - ofw_tree_base, 4
+    .word props_cs - ofw_tree_base, 5
 
 ! ==================== Per-Node Static Property Tables ====================
     .align 4
@@ -292,10 +292,11 @@ props_su_kbd:
     .word s_al_kbd - ofw_tree_base,           0,                                 0, 0
     .word 0
 
-! id 21: /pci@1f,0/pci@1,1/ebus@1/SUNW,CS4231@14,200000 (4 properties, audio)
+! id 21: /pci@1f,0/pci@1,1/ebus@1/SUNW,CS4231@14,200000 (5 properties, audio)
 props_cs:
     .word pn_name - ofw_tree_base,            s_cs_name - ofw_tree_base,         s_cs_name_end - s_cs_name, 0
     .word pn_compatible - ofw_tree_base,      s_cs_name - ofw_tree_base,         s_cs_name_end - s_cs_name, 0
+    .word pn_dma_model - ofw_tree_base,       s_eb2 - ofw_tree_base,             s_eb2_end - s_eb2, 0
     .word pn_reg - ofw_tree_base,             v_cs_reg - ofw_tree_base,          48, 0
     .word pn_interrupts - ofw_tree_base,      v_cs_irq - ofw_tree_base,          8, 0
     .word 0
@@ -727,6 +728,9 @@ pn_height:          .asciz "height"
 pn_depth:           .asciz "depth"
 pn_linebytes:       .asciz "linebytes"
 pn_charset:         .asciz "character-set"
+pn_dma_model:       .asciz "dma-model"
+s_eb2:              .asciz "eb2dma"
+s_eb2_end:
 
     ! Alias table (8 bytes per entry):
     !   +0 : alias_name_off (uint32, relative to ofw_tree_base)

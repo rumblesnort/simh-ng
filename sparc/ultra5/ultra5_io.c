@@ -1289,6 +1289,12 @@ static void su_dev_write(SU_DEV *d, uint32 r, uint8 val, t_bool is_kbd, uint32 i
     }
 }
 
+static uint32 ebdma_bswap32(uint32 v)
+{
+    return ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) |
+           ((v >> 8) & 0xFF00u) | ((v >> 24) & 0xFFu);
+}
+
 static uint32 ebus_dma_read(uint32 off)
 {
     uint32 ch = (off >> 13) & 3u;
@@ -1299,19 +1305,27 @@ static uint32 ebus_dma_read(uint32 off)
     else if (r == 0x08u) v = ebus_dma[ch].dbcr;
     if (cs4231_trace_enabled())
         fprintf(stderr, "[AUD] ebdma_rd ch=%u r=0x%02x -> 0x%08x\n", ch, r, v);
-    return v;
+    /* [PCIO] EBus2 DMA registers are PCI little-endian; sun4u accesses via ASI_PHYS_BYPASS_EC_E_L. */
+    return ebdma_bswap32(v);
 }
 
 static void ebus_dma_write(uint32 off, uint32 val)
 {
     uint32 ch = (off >> 13) & 3u;
     uint32 r = off & 0x1FFFu;
+    /* [PCIO] EBus2 DMA registers are PCI little-endian; sun4u accesses via ASI_PHYS_BYPASS_EC_E_L. */
+    val = ebdma_bswap32(val);
     if (cs4231_trace_enabled())
         fprintf(stderr, "[AUD] ebdma ch=%u r=0x%02x val=0x%08x (dcsr=0x%08x)\n",
                 ch, r, val, ebus_dma[ch].dcsr);
     if (r == 0x00u) {
         if (val & EBDMA_DCSR_RESET) {
-            ebus_dma[ch].dcsr = 0u;
+            /*
+             * [PCIO] STP2003QFP §6.3.1: After DCSR RESET (0x80), bit 2 (0x04,
+             * DIS_ERR_PEND / DRAIN) reads 1 when the channel is quiescent;
+             * Solaris 9 eb2_reset() polls for (dcsr & 0x04) != 0 up to 100k us.
+             */
+            ebus_dma[ch].dcsr = EBDMA_DCSR_DRAINING;
             ebus_dma[ch].dacr = 0u;
             ebus_dma[ch].dbcr = 0u;
             ebus_dma[ch].next_dacr = 0u;
@@ -1333,13 +1347,13 @@ static void ebus_dma_write(uint32 off, uint32 val)
             cs4231_update_irq();
     } else if (r == 0x04u) {
         if ((ebus_dma[ch].dcsr & EBDMA_DCSR_A_LOADED) &&
-            (ebus_dma[ch].dcsr & EBDMA_DCSR_NEXT_EN))
+            (ebus_dma[ch].dcsr & EBDMA_DCSR_EN_NEXT))
             ebus_dma[ch].next_dacr = val;
         else
             ebus_dma[ch].dacr = val;
     } else if (r == 0x08u) {
         if ((ebus_dma[ch].dcsr & EBDMA_DCSR_A_LOADED) &&
-            (ebus_dma[ch].dcsr & EBDMA_DCSR_NEXT_EN)) {
+            (ebus_dma[ch].dcsr & EBDMA_DCSR_EN_NEXT)) {
             ebus_dma[ch].next_dbcr = val;
             ebus_dma[ch].dcsr |= EBDMA_DCSR_NA_LOADED;
         } else {

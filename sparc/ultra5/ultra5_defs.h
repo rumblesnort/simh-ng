@@ -77,8 +77,9 @@
 #define U5_INO_IDE          0x1C
 #define U5_INO_HME          0x21
 #define U5_INO_M64          0x22
-#define U5_INO_CS4231_PLAY  0x23
-#define U5_INO_CS4231_REC   0x24
+/* [PCIO] Sun Ultra 5 SUNW,CS4231 interrupt #0 (0x23) is record DMA; #1 (0x24) is play DMA. */
+#define U5_INO_CS4231_REC   0x23
+#define U5_INO_CS4231_PLAY  0x24
 #define U5_INO_POWER        0x25
 #define U5_INO_SU_KBD       0x29
 #define U5_INO_SU_MSE       0x2A

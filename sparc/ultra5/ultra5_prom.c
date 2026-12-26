@@ -1000,9 +1000,9 @@ static void of_build_tree(void)
             ebus_imap[10] = 0x14u; ebus_imap[11] = 0x003083F8u; ebus_imap[12] = 1u;
             ebus_imap[13] = pci_ph; ebus_imap[14] = U5_INO_SU_KBD;
             ebus_imap[15] = 0x14u; ebus_imap[16] = 0x00200000u; ebus_imap[17] = 1u;
-            ebus_imap[18] = pci_ph; ebus_imap[19] = U5_INO_CS4231_PLAY;
+            ebus_imap[18] = pci_ph; ebus_imap[19] = U5_INO_CS4231_REC;
             ebus_imap[20] = 0x14u; ebus_imap[21] = 0x00200000u; ebus_imap[22] = 2u;
-            ebus_imap[23] = pci_ph; ebus_imap[24] = U5_INO_CS4231_REC;
+            ebus_imap[23] = pci_ph; ebus_imap[24] = U5_INO_CS4231_PLAY;
             of_set_u32_arr(ebus_n, "reg", ebus_reg, 15);
             of_set_u32_arr(ebus_n, "assigned-addresses", ebus_aa, 10);
             of_set_u32_arr(ebus_n, "ranges", ebus_ranges, 12);
@@ -1195,6 +1195,7 @@ static void of_build_tree(void)
             static const uint32 cs_irq[2] = { 1u, 2u };
             of_set_str(cs_n, "name", "SUNW,CS4231");
             of_set_str(cs_n, "compatible", "SUNW,CS4231");
+            of_set_str(cs_n, "dma-model", "eb2dma");
             of_set_u32_arr(cs_n, "reg", cs_reg, 12);
             of_set_u32_arr(cs_n, "interrupts", cs_irq, 2);
         }
