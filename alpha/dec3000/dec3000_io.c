@@ -994,6 +994,7 @@ typedef struct {
     uint8  cmd[16], cmd_len, target, phase, status, msg;
     uint32 tc_cnt, data_len, data_pos;
     uint32 wr_lba, wr_sec_sz;
+    uint32 blk_sz[8];
     uint8  data_buf[262144];
     t_bool irq, data_out, msg_reject_pending;
 } ASC_CH;
@@ -1051,7 +1052,8 @@ ASC_CH *a = &asc[ch];
 uint32 tgt = a->target & 7u;
 UNIT *uptr = (ch == 0u) ? &dka_units[tgt] : NULL;
 uint8 op = a->cmd[0];
-uint32 sec_sz = (tgt == 4u) ? 2048u : 512u;
+uint32 sec_sz = (a->blk_sz[tgt] == 512u || a->blk_sz[tgt] == 2048u)
+    ? a->blk_sz[tgt] : ((tgt == 4u) ? 2048u : 512u);
 uint32 lun = a->lun ? a->lun : ((a->cmd[1] >> 5) & 7u);
 
 a->status = 0x00u; a->msg = 0x00u; a->data_len = 0; a->data_pos = 0; a->data_out = FALSE;
@@ -1134,52 +1136,103 @@ switch (op) {
             a->wr_sec_sz = 0;
             }
         break;
-    case 0x1Au: {                                       /* MODE SENSE(6) */
-        uint32 al = a->cmd[4];
+    case 0x1Au: case 0x5Au: {                           /* MODE SENSE(6/10) */
+        t_bool m10 = (op == 0x5Au);
+        uint32 al = m10 ? (((uint32) a->cmd[7] << 8) | a->cmd[8]) : a->cmd[4];
+        uint32 pc = (a->cmd[2] >> 6) & 3u;
         uint32 page = a->cmd[2] & 0x3Fu;
         t_bool dbd = (a->cmd[1] & 0x08u) != 0u;
-        uint32 off = 4u;
+        t_bool is_cd = (tgt == 4u);
+        uint32 off = m10 ? 8u : 4u;
+        t_bool valid_page = is_cd
+            ? (page == 0x00u || page == 0x01u || page == 0x2Au || page == 0x3Fu)
+            : (page == 0x00u || page == 0x01u || page == 0x02u || page == 0x03u ||
+               page == 0x04u || page == 0x08u || page == 0x0Au || page == 0x3Fu);
+        if (!valid_page) {
+            a->status = 0x02u;
+            memset (asc_sense, 0, sizeof (asc_sense));
+            asc_sense[0] = 0x70u; asc_sense[2] = 0x05u; asc_sense[12] = 0x24u;
+            break;
+            }
         memset (a->data_buf, 0, 128u);
-        a->data_buf[2] = (tgt == 4u) ? 0x80u : 0x00u;
+        if (m10) {
+            a->data_buf[3] = (is_cd || (uptr->flags & UNIT_RO)) ? 0x80u : 0x00u;
+            a->data_buf[7] = dbd ? 0u : 8u;
+            }
+        else {
+            a->data_buf[2] = (is_cd || (uptr->flags & UNIT_RO)) ? 0x80u : 0x00u;
+            a->data_buf[3] = dbd ? 0u : 8u;
+            }
         if (!dbd) {
             t_offset tot = alpha_disk_size (uptr);
             uint32 blocks = (tot >= sec_sz) ? (uint32) (tot / sec_sz) : 0u;
             if (blocks > 0x00FFFFFFu) blocks = 0x00FFFFFFu;
-            a->data_buf[3] = 8u;
-            a->data_buf[5] = (uint8) (blocks >> 16);
-            a->data_buf[6] = (uint8) (blocks >> 8);
-            a->data_buf[7] = (uint8) blocks;
-            a->data_buf[9]  = (uint8) (sec_sz >> 16);
-            a->data_buf[10] = (uint8) (sec_sz >> 8);
-            a->data_buf[11] = (uint8) sec_sz;
-            off = 12u;
+            a->data_buf[off + 1u] = (uint8) (blocks >> 16);
+            a->data_buf[off + 2u] = (uint8) (blocks >> 8);
+            a->data_buf[off + 3u] = (uint8) blocks;
+            a->data_buf[off + 5u] = (uint8) (sec_sz >> 16);
+            a->data_buf[off + 6u] = (uint8) (sec_sz >> 8);
+            a->data_buf[off + 7u] = (uint8) sec_sz;
+            off += 8u;
             }
-        if (tgt != 4u) {
+        if (page == 0x01u || page == 0x3Fu) {           /* Read-Write Error Recovery */
+            uint8 *p = a->data_buf + off;
+            p[0] = 0x01u; p[1] = 0x0Au;
+            if (pc != 1u) { p[3] = 0x03u; p[8] = 0x03u; }
+            off += 12u;
+            }
+        if (!is_cd) {
             t_offset tot = alpha_disk_size (uptr);
             uint32 sectors = (tot >= 512u) ? (uint32) (tot / 512u) : 1u;
             uint32 spt = 64u, heads = 16u;
             uint32 cyls = sectors / (spt * heads);
             if (cyls == 0u) cyls = 1u;
+            if (page == 0x02u || page == 0x3Fu) {       /* Disconnect-Reconnect */
+                uint8 *p = a->data_buf + off;
+                p[0] = 0x02u; p[1] = 0x0Eu;
+                off += 16u;
+                }
             if (page == 0x03u || page == 0x3Fu) {       /* Format Device */
                 uint8 *p = a->data_buf + off;
                 p[0] = 0x03u; p[1] = 0x16u;
-                p[10] = (uint8) (spt >> 8); p[11] = (uint8) spt;
-                p[12] = 0x02u; p[13] = 0x00u;           /* 512 bytes/sector */
-                p[14] = 0x00u; p[15] = 0x01u;           /* interleave = 1 */
+                if (pc != 1u) {
+                    p[10] = (uint8) (spt >> 8); p[11] = (uint8) spt;
+                    p[12] = (uint8) (sec_sz >> 8); p[13] = (uint8) sec_sz;
+                    p[15] = 1u; p[20] = 0x40u;
+                    }
                 off += 24u;
                 }
             if (page == 0x04u || page == 0x3Fu) {       /* Rigid Disk Geometry */
                 uint8 *p = a->data_buf + off;
                 p[0] = 0x04u; p[1] = 0x16u;
-                p[2] = (uint8) (cyls >> 16);
-                p[3] = (uint8) (cyls >> 8);
-                p[4] = (uint8) cyls;
-                p[5] = (uint8) heads;
-                p[20] = 0x15u; p[21] = 0x18u;           /* 5400 RPM */
+                if (pc != 1u) {
+                    p[2] = (uint8) (cyls >> 16);
+                    p[3] = (uint8) (cyls >> 8);
+                    p[4] = (uint8) cyls;
+                    p[5] = (uint8) heads;
+                    p[20] = 0x15u; p[21] = 0x18u;       /* 5400 RPM */
+                    }
                 off += 24u;
                 }
+            if (page == 0x08u || page == 0x3Fu) {       /* Caching */
+                uint8 *p = a->data_buf + off;
+                p[0] = 0x08u; p[1] = 0x0Au;
+                if (pc != 1u) p[2] = 0x04u;
+                off += 12u;
+                }
+            if (page == 0x0Au || page == 0x3Fu) {       /* Control Mode */
+                uint8 *p = a->data_buf + off;
+                p[0] = 0x0Au; p[1] = 0x06u;
+                off += 8u;
+                }
             }
-        a->data_buf[0] = (uint8) (off - 1u);
+        if (m10) {
+            a->data_buf[0] = (uint8) (((off - 2u) >> 8) & 0xFFu);
+            a->data_buf[1] = (uint8) ((off - 2u) & 0xFFu);
+            }
+        else {
+            a->data_buf[0] = (uint8) (off - 1u);
+            }
         a->data_len = (al < off) ? al : off;
         break;
         }
@@ -1376,6 +1429,13 @@ switch (reg & 15u) {
                             uint32 put = 0;
                             alpha_disk_write_bytes (&dka_units[a->target & 7u],
                                 (t_offset) a->wr_lba * a->wr_sec_sz, a->data_buf, a->data_len, &put);
+                            }
+                        else if (a->cmd[0] == 0x15u && (a->target & 7u) == 4u &&
+                                 a->data_len >= 12u && a->data_buf[3] >= 8u) {
+                            uint32 nsz = (((uint32) a->data_buf[9]) << 16) |
+                                         (((uint32) a->data_buf[10]) << 8) | a->data_buf[11];
+                            if (nsz == 512u || nsz == 2048u)
+                                a->blk_sz[a->target & 7u] = nsz;
                             }
                         phase = 0x03u;
                         }
