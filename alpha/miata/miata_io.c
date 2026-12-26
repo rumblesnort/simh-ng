@@ -27,6 +27,7 @@
 */
 
 #include "alpha_defs.h"
+#include "alpha_hostfs.h"
 #include "alpha_sys_defs.h"
 #include "alpha_isp1020.h"
 #include "alpha_isa.h"
@@ -260,6 +261,9 @@ t_bool ReadIO (t_uint64 pa, t_uint64 *dat, uint32 lnt)
 DEVICE *dptr;
 uint32 i;
 
+if (alpha_hostfs_read (pa, dat, lnt))
+    return TRUE;
+
 for (i = 0; sim_devices[i] != NULL; i++) {
     dptr = sim_devices[i];
     if (dptr->flags & DEV_DIB) {
@@ -288,6 +292,9 @@ t_bool WriteIO (t_uint64 pa, t_uint64 dat, uint32 lnt)
 {
 DEVICE *dptr;
 uint32 i;
+
+if (alpha_hostfs_write (pa, dat, lnt))
+    return TRUE;
 
 for (i = 0; sim_devices[i] != NULL; i++) {
     dptr = sim_devices[i];

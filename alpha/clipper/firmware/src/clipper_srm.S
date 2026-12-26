@@ -12,18 +12,43 @@ clipper_srm_main:
         ; /* Print ">>> " prompt and read command */
 1:      bsr     $26, clipper_print_prompt
         bsr     $26, clipper_readline
-        ; /* Check 'B' / 'b' for BOOT */
+        ; /* Check 'L'/'l' + 'S'/'s' for LS HOST: */
+        ldbu    $1, 0($16)
+        cmpeq   $1, 0x4C, $2
+        cmpeq   $1, 0x6C, $3
+        bis     $2, $3, $2
+        beq     $2, 10f
+        ldbu    $1, 1($16)
+        cmpeq   $1, 0x53, $2
+        cmpeq   $1, 0x73, $3
+        bis     $2, $3, $2
+        bne     $2, clipper_hostfs_ls
+        ; /* Check 'L'/'l' + 'O'/'o' for LOAD HOST:<file> */
+        cmpeq   $1, 0x4F, $2
+        cmpeq   $1, 0x6F, $3
+        bis     $2, $3, $2
+        bne     $2, clipper_hostfs_load_only
+        br      $31, 1b
+10:     ; /* Check 'B' / 'b' for BOOT (HOST:<file> or DKA0..7) */
         ldbu    $1, 0($16)
         cmpeq   $1, 0x42, $2
-        bne     $2, clipper_boot_dka0
+        bne     $2, clipper_boot_dispatch
         cmpeq   $1, 0x62, $2
-        bne     $2, clipper_boot_dka0
+        bne     $2, clipper_boot_dispatch
         ; /* Check 'H' / 'h' for HALT */
         cmpeq   $1, 0x48, $2
         bne     $2, clipper_do_halt
         cmpeq   $1, 0x68, $2
         bne     $2, clipper_do_halt
         br      $31, 1b
+
+clipper_boot_dispatch:
+        ; /* Save command line pointer $16; check for "HOST:" anywhere after space */
+        lda     $2, 0($16)
+        bsr     $26, hostfs_find_arg
+        bne     $0, clipper_hostfs_boot
+        lda     $16, 0($2)
+        br      $31, clipper_boot_dka0
 
 clipper_do_halt:
         call_pal 0x00
@@ -416,3 +441,418 @@ isp_read_capacity:
         .align  3
 prompt_str:
         .asciz  ">>> "
+hostfs_err_detached:
+        .asciz  "HOSTFS not attached\r\n"
+hostfs_err_open:
+        .asciz  "HOSTFS open failed\r\n"
+hostfs_err_rd:
+        .asciz  "HOSTFS read error\r\n"
+hostfs_dir_tag:
+        .asciz  "<DIR> "
+hostfs_crlf:
+        .asciz  "\r\n"
+hostfs_loaded_msg:
+        .asciz  "HOSTFS loaded OK\r\n"
+
+        .align  2
+; /* hostfs_puts($16=str_va): prints NUL-terminated string */
+hostfs_puts:
+        lda     $30, -16($30)
+        stq     $26, 0($30)
+        stq     $9, 8($30)
+        lda     $9, 0($16)
+1:      ldbu    $16, 0($9)
+        beq     $16, 2f
+        bsr     $26, clipper_putc
+        addq    $9, 1, $9
+        br      $31, 1b
+2:      ldq     $26, 0($30)
+        ldq     $9, 8($30)
+        lda     $30, 16($30)
+        ret     $31, ($26), 1
+
+; /* hostfs_print_dec($16=unsigned value): prints decimal integer */
+hostfs_print_dec:
+        lda     $30, -48($30)
+        stq     $26, 0($30)
+        stq     $9, 8($30)
+        lda     $9, 47($30)
+        stb     $31, 0($9)
+        bne     $16, 1f
+        subq    $9, 1, $9
+        lda     $1, 0x30($31)
+        stb     $1, 0($9)
+        br      $31, 3f
+1:      beq     $16, 3f
+        ; /* unsigned divmod 10 via repeated subtraction/shift fallback (small loop for <=10 digits? Use shift-mul) */
+        lda     $2, 0($31)
+        lda     $3, 0($16)
+        lda     $4, 64($31)
+2:      addq    $2, $2, $2
+        srl     $3, 63, $5
+        bis     $2, $5, $2
+        addq    $3, $3, $3
+        cmpult  $2, 10, $5
+        bne     $5, 21f
+        subq    $2, 10, $2
+        bis     $3, 1, $3
+21:     subq    $4, 1, $4
+        bne     $4, 2b
+        addq    $2, 0x30, $2
+        subq    $9, 1, $9
+        stb     $2, 0($9)
+        lda     $16, 0($3)
+        br      $31, 1b
+3:      lda     $16, 0($9)
+        bsr     $26, hostfs_puts
+        ldq     $26, 0($30)
+        ldq     $9, 8($30)
+        lda     $30, 48($30)
+        ret     $31, ($26), 1
+
+; /* hostfs_find_arg($16=cmd): skips first token + spaces, checks "HOST:" (case-insensitive).
+;  * Returns $0=1 and $17=ptr to path after "HOST:" if matched, else $0=0. */
+hostfs_find_arg:
+        lda     $1, 0($16)
+1:      ldbu    $3, 0($1)
+        beq     $3, 9f
+        cmpeq   $3, 0x20, $4
+        bne     $4, 2f
+        addq    $1, 1, $1
+        br      $31, 1b
+2:      ldbu    $3, 0($1)
+        beq     $3, 9f
+        cmpeq   $3, 0x20, $4
+        beq     $4, 3f
+        addq    $1, 1, $1
+        br      $31, 2b
+3:      ; /* Match H/h, O/o, S/s, T/t, : */
+        ldbu    $3, 0($1)
+        cmpeq   $3, 0x48, $4
+        cmpeq   $3, 0x68, $5
+        bis     $4, $5, $4
+        beq     $4, 9f
+        ldbu    $3, 1($1)
+        cmpeq   $3, 0x4F, $4
+        cmpeq   $3, 0x6F, $5
+        bis     $4, $5, $4
+        beq     $4, 9f
+        ldbu    $3, 2($1)
+        cmpeq   $3, 0x53, $4
+        cmpeq   $3, 0x73, $5
+        bis     $4, $5, $4
+        beq     $4, 9f
+        ldbu    $3, 3($1)
+        cmpeq   $3, 0x54, $4
+        cmpeq   $3, 0x74, $5
+        bis     $4, $5, $4
+        beq     $4, 9f
+        ldbu    $3, 4($1)
+        cmpeq   $3, 0x3A, $4
+        beq     $4, 9f
+        lda     $17, 5($1)
+        lda     $0, 1($31)
+        ret     $31, ($26), 1
+9:      lda     $0, 0($31)
+        ret     $31, ($26), 1
+
+; /* hostfs_copy_path($17=src): copies relative path to HOSTFS_PATH_PA, returns $0=len */
+hostfs_copy_path:
+        LI      $1, HOSTFS_PATH_PA
+        lda     $0, 0($31)
+1:      ldbu    $3, 0($17)
+        beq     $3, 2f
+        cmpeq   $3, 0x20, $4
+        bne     $4, 2f
+        cmpeq   $3, 13, $4
+        bne     $4, 2f
+        cmpeq   $3, 10, $4
+        bne     $4, 2f
+        stb     $3, 0($1)
+        addq    $17, 1, $17
+        addq    $1, 1, $1
+        addq    $0, 1, $0
+        cmpult  $0, 250, $4
+        bne     $4, 1b
+2:      stb     $31, 0($1)
+        ret     $31, ($26), 1
+
+; /* hostfs_call(): triggers HOSTFS doorbell with REQ at HOSTFS_REQ_PA, returns $0=status */
+hostfs_call:
+        LI      $8, 0x000000FFE0000000
+        LI      $1, HOSTFS_REQ_PA
+        stl     $1, HOSTFS_REG_REQ_LO($8)
+        srl     $1, 32, $1
+        stl     $1, HOSTFS_REG_REQ_HI($8)
+        stl     $31, HOSTFS_REG_DOOR($8)
+        ldl     $0, HOSTFS_REG_DOOR($8)
+        ret     $31, ($26), 1
+
+; /* hostfs_check_magic(): returns $0=1 if attached ("HF01"), else 0 */
+hostfs_check_magic:
+        LI      $8, 0x000000FFE0000000
+        ldl     $1, HOSTFS_REG_MAGIC($8)
+        LI      $2, 0x48463031
+        cmpeq   $1, $2, $0
+        ret     $31, ($26), 1
+
+; /* hostfs_zero_req(): zeros 64-byte HOSTFS_REQ at HOSTFS_REQ_PA */
+hostfs_zero_req:
+        LI      $1, HOSTFS_REQ_PA
+        stq     $31, 0($1)
+        stq     $31, 8($1)
+        stq     $31, 16($1)
+        stq     $31, 24($1)
+        stq     $31, 32($1)
+        stq     $31, 40($1)
+        stq     $31, 48($1)
+        stq     $31, 56($1)
+        ret     $31, ($26), 1
+
+; /* LS HOST:[subdir] */
+clipper_hostfs_ls:
+        bsr     $26, hostfs_find_arg
+        bne     $0, 1f
+        lda     $11, 0($31)             ; /* empty subdir = root */
+        br      $31, 2f
+1:      bsr     $26, hostfs_copy_path
+        lda     $11, 0($0)              ; /* $11 = path_len */
+2:      bsr     $26, hostfs_check_magic
+        bne     $0, 3f
+        bsr     $9, 21f
+21:     lda     $16, (hostfs_err_detached - 21b)($9)
+        bsr     $26, hostfs_puts
+        br      $31, clipper_srm_main
+3:      lda     $12, 0($31)             ; /* $12 = dir entry index */
+4:      bsr     $26, hostfs_zero_req
+        LI      $1, HOSTFS_REQ_PA
+        lda     $2, HOSTFS_OP_READDIR($31)
+        stl     $2, 0($1)               ; /* op = READDIR */
+        stq     $12, 16($1)             ; /* offset = index */
+        LI      $2, HOSTFS_NAME_PA
+        stq     $2, 24($1)              ; /* buf_pa */
+        lda     $2, 256($31)
+        stl     $2, 32($1)              ; /* buf_len */
+        stl     $11, 36($1)             ; /* path_len */
+        LI      $2, HOSTFS_PATH_PA
+        stq     $2, 40($1)              ; /* path_pa */
+        bsr     $26, hostfs_call
+        blt     $0, 5f
+        beq     $0, clipper_srm_main
+        LI      $1, HOSTFS_REQ_PA
+        ldl     $2, 56($1)              ; /* mode */
+        cmpeq   $2, 2, $3
+        beq     $3, 41f
+        bsr     $9, 40f
+40:     lda     $16, (hostfs_dir_tag - 40b)($9)
+        bsr     $26, hostfs_puts
+        br      $31, 42f
+41:     ldq     $16, 48($1)             ; /* file_size */
+        bsr     $26, hostfs_print_dec
+        lda     $16, 0x20($31)
+        bsr     $26, clipper_putc
+42:     LI      $16, HOSTFS_NAME_PA
+        bsr     $26, hostfs_puts
+        bsr     $9, 43f
+43:     lda     $16, (hostfs_crlf - 43b)($9)
+        bsr     $26, hostfs_puts
+        addq    $12, 1, $12
+        br      $31, 4b
+5:      bsr     $9, 51f
+51:     lda     $16, (hostfs_err_open - 51b)($9)
+        bsr     $26, hostfs_puts
+        br      $31, clipper_srm_main
+
+; /* LOAD HOST:<file> (load only, stay at >>> prompt) */
+clipper_hostfs_load_only:
+        bsr     $26, hostfs_find_arg
+        beq     $0, clipper_srm_main
+        lda     $15, 0($31)             ; /* $15 = 0 (load only) */
+        br      $31, clipper_hostfs_load_common
+
+; /* BOOT HOST:<file> (load & jump) */
+clipper_hostfs_boot:
+        lda     $15, 1($31)             ; /* $15 = 1 (boot) */
+
+clipper_hostfs_load_common:
+        bsr     $26, hostfs_copy_path
+        lda     $11, 0($0)              ; /* $11 = path_len */
+        bsr     $26, hostfs_check_magic
+        bne     $0, 1f
+        bsr     $9, 10f
+10:     lda     $16, (hostfs_err_detached - 10b)($9)
+        bsr     $26, hostfs_puts
+        br      $31, clipper_srm_main
+1:      ; /* OPEN(path, O_RDONLY) */
+        bsr     $26, hostfs_zero_req
+        LI      $1, HOSTFS_REQ_PA
+        lda     $2, HOSTFS_OP_OPEN($31)
+        stl     $2, 0($1)
+        stl     $31, 4($1)              ; /* O_RDONLY */
+        stl     $11, 36($1)
+        LI      $2, HOSTFS_PATH_PA
+        stq     $2, 40($1)
+        bsr     $26, hostfs_call
+        blt     $0, 90f
+        lda     $12, 0($0)              ; /* $12 = fd */
+        LI      $1, HOSTFS_REQ_PA
+        ldq     $13, 48($1)             ; /* $13 = file_size */
+
+        ; /* Read first 64 bytes to HOSTFS_HDR_PA to probe ELF64 magic */
+        bsr     $26, hostfs_zero_req
+        LI      $1, HOSTFS_REQ_PA
+        lda     $2, HOSTFS_OP_READ($31)
+        stl     $2, 0($1)
+        stl     $12, 8($1)              ; /* fd */
+        stq     $31, 16($1)             ; /* offset = 0 */
+        LI      $2, HOSTFS_HDR_PA
+        stq     $2, 24($1)
+        lda     $2, 64($31)
+        stl     $2, 32($1)
+        bsr     $26, hostfs_call
+        blt     $0, 91f
+
+        ; /* Check ELF64 LE Alpha header: 0x464C457F at +0, EI_CLASS=2 at +4, e_machine=0x9026 at +18 */
+        LI      $1, HOSTFS_HDR_PA
+        ldl     $2, 0($1)
+        LI      $3, 0x464C457F
+        cmpeq   $2, $3, $4
+        beq     $4, hostfs_load_raw
+        ldbu    $2, 4($1)
+        cmpeq   $2, 2, $4
+        beq     $4, hostfs_load_raw
+        ldwu    $2, 18($1)
+        LI      $3, 0x9026
+        cmpeq   $2, $3, $4
+        beq     $4, hostfs_load_raw
+
+        ; /* ELF64 loader: $14 = entry, $20 = phoff, $22 = phentsize, $24 = phnum */
+        ldq     $14, 24($1)             ; /* e_entry */
+        ldq     $20, 32($1)             ; /* e_phoff */
+        ldwu    $22, 54($1)             ; /* e_phentsize */
+        ldwu    $24, 56($1)             ; /* e_phnum */
+elf_ph_loop:
+        beq     $24, hostfs_load_done
+        bsr     $26, hostfs_zero_req
+        LI      $1, HOSTFS_REQ_PA
+        lda     $2, HOSTFS_OP_READ($31)
+        stl     $2, 0($1)
+        stl     $12, 8($1)              ; /* fd */
+        stq     $20, 16($1)             ; /* offset = phoff */
+        LI      $2, HOSTFS_HDR_PA
+        stq     $2, 24($1)
+        stl     $22, 32($1)             ; /* buf_len = phentsize */
+        bsr     $26, hostfs_call
+        blt     $0, 91f
+        LI      $1, HOSTFS_HDR_PA
+        ldl     $2, 0($1)               ; /* p_type */
+        cmpeq   $2, 1, $3               ; /* PT_LOAD = 1 */
+        beq     $3, elf_ph_next
+        ldq     $5, 8($1)               ; /* p_offset */
+        ldq     $6, 24($1)              ; /* p_paddr */
+        bne     $6, 1f
+        ldq     $6, 16($1)              ; /* fallback to p_vaddr */
+1:      LI      $7, 0x00000003FFFFFFFF
+        and     $6, $7, $6              ; /* strip KSEG prefix if present */
+        ldq     $7, 32($1)              ; /* p_filesz */
+        ldq     $19, 40($1)             ; /* p_memsz */
+        ; /* Copy p_filesz bytes in <= 0x10000 chunks */
+elf_rd_chunk:
+        beq     $7, elf_bss
+        LI      $2, 0x10000
+        cmpult  $7, $2, $3
+        beq     $3, 2f
+        lda     $2, 0($7)
+2:      bsr     $26, hostfs_zero_req
+        LI      $1, HOSTFS_REQ_PA
+        lda     $3, HOSTFS_OP_READ($31)
+        stl     $3, 0($1)
+        stl     $12, 8($1)
+        stq     $5, 16($1)
+        stq     $6, 24($1)
+        stl     $2, 32($1)
+        bsr     $26, hostfs_call
+        ble     $0, 91f
+        addq    $5, $0, $5
+        addq    $6, $0, $6
+        subq    $7, $0, $7
+        subq    $19, $0, $19
+        br      $31, elf_rd_chunk
+elf_bss:
+        ble     $19, elf_ph_next
+        stb     $31, 0($6)
+        addq    $6, 1, $6
+        subq    $19, 1, $19
+        br      $31, elf_bss
+elf_ph_next:
+        addq    $20, $22, $20
+        subq    $24, 1, $24
+        br      $31, elf_ph_loop
+
+hostfs_load_raw:
+        LI      $14, HOSTFS_RAW_PA      ; /* entry = 0x200000 */
+        lda     $5, 0($31)              ; /* offset */
+        LI      $6, HOSTFS_RAW_PA       ; /* dest */
+        lda     $7, 0($13)              ; /* remaining */
+raw_rd_chunk:
+        beq     $7, hostfs_load_done
+        LI      $2, 0x10000
+        cmpult  $7, $2, $3
+        beq     $3, 1f
+        lda     $2, 0($7)
+1:      bsr     $26, hostfs_zero_req
+        LI      $1, HOSTFS_REQ_PA
+        lda     $3, HOSTFS_OP_READ($31)
+        stl     $3, 0($1)
+        stl     $12, 8($1)
+        stq     $5, 16($1)
+        stq     $6, 24($1)
+        stl     $2, 32($1)
+        bsr     $26, hostfs_call
+        ble     $0, 91f
+        addq    $5, $0, $5
+        addq    $6, $0, $6
+        subq    $7, $0, $7
+        br      $31, raw_rd_chunk
+
+hostfs_load_done:
+        ; /* CLOSE(fd) */
+        bsr     $26, hostfs_zero_req
+        LI      $1, HOSTFS_REQ_PA
+        lda     $2, HOSTFS_OP_CLOSE($31)
+        stl     $2, 0($1)
+        stl     $12, 8($1)
+        bsr     $26, hostfs_call
+        mb
+        hw_mtpr $31, EV6_ITB_IA
+        hw_mtpr $31, EV6_DTB_IA
+        bne     $15, hostfs_jump
+        bsr     $9, 1f
+1:      lda     $16, (hostfs_loaded_msg - 1b)($9)
+        bsr     $26, hostfs_puts
+        br      $31, clipper_srm_main
+
+hostfs_jump:
+        ; /* Physical bare-metal entry (< 2 GB): keep PALmode=1 (bit 0) so
+        ;  * physical addresses execute directly without requiring caller PTBR. */
+        LI      $1, 0x00000003FFFFFFFF
+        and     $14, $1, $14
+        bis     $14, 1, $14
+        LI      $30, 0x0007F000         ; /* safe physical stack below HWRPB */
+        hw_ret_stall ($14)
+
+90:     bsr     $9, 901f
+901:    lda     $16, (hostfs_err_open - 901b)($9)
+        bsr     $26, hostfs_puts
+        br      $31, clipper_srm_main
+
+91:     bsr     $26, hostfs_zero_req
+        LI      $1, HOSTFS_REQ_PA
+        lda     $2, HOSTFS_OP_CLOSE($31)
+        stl     $2, 0($1)
+        stl     $12, 8($1)
+        bsr     $26, hostfs_call
+        bsr     $9, 911f
+911:    lda     $16, (hostfs_err_rd - 911b)($9)
+        bsr     $26, hostfs_puts
+        br      $31, clipper_srm_main

@@ -15,6 +15,7 @@ extern DEVICE tti_dev;
 extern DEVICE dka_dev;
 extern DEVICE ln_dev;
 extern DEVICE cfb_dev;
+extern DEVICE hostfs_dev;
 
 DEVICE *sim_devices[] = {
     &cpu_dev,
@@ -24,5 +25,6 @@ DEVICE *sim_devices[] = {
     &dka_dev,
     &ln_dev,
     &cfb_dev,
+    &hostfs_dev,
     NULL
     };

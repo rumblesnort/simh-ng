@@ -5,6 +5,7 @@
 */
 
 #include "alpha_defs.h"
+#include "alpha_hostfs.h"
 #include "alpha_sys_defs.h"
 #include "alpha_isp1020.h"
 #include "alpha_isa.h"
@@ -601,6 +602,8 @@ return TRUE;
 
 t_bool ReadIO (t_uint64 pa, t_uint64 *val, uint32 lnt)
 {
+if (alpha_hostfs_read (pa, val, lnt))
+    return TRUE;
 if (pa >= ROMBASE && pa < (ROMBASE + ROMSIZE)) {
     t_uint64 off = pa - ROMBASE, v = 0;
     uint32 i;
@@ -695,6 +698,8 @@ return TRUE;
 
 t_bool WriteIO (t_uint64 pa, t_uint64 dat, uint32 lnt)
 {
+if (alpha_hostfs_write (pa, dat, lnt))
+    return TRUE;
 if (pa >= ROMBASE && pa < (ROMBASE + ROMSIZE)) {
     t_uint64 off = pa - ROMBASE;
     uint32 i;

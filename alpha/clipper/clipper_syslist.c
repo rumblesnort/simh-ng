@@ -25,6 +25,7 @@ extern DEVICE kbd_dev;
 extern DEVICE vga_dev;
 extern DEVICE kz_dev;
 extern DEVICE hsz_dev;
+extern DEVICE hostfs_dev;
 
 char sim_name[] = "Clipper";
 
@@ -48,5 +49,6 @@ DEVICE *sim_devices[] = {
     &vga_dev,
     &kz_dev,
     &hsz_dev,
+    &hostfs_dev,
     NULL
     };

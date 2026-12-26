@@ -36,3 +36,20 @@
         ; /* HWRPB constants ([AARM3] / Linux/Tru64/BSD) */
         .equ    HWRPB_SYS_TYPE,     34              ; /* ST_DEC_TSUNAMI */
         .equ    HWRPB_CPU_TYPE,     8               ; /* EV6 (21264) */
+
+        ; /* Clean-room HOSTFS doorbell [HOSTFS_FIRMWARE_SPEC] §2 */
+        .equ    HOSTFS_REG_MAGIC,   0x00
+        .equ    HOSTFS_REG_REQ_LO,  0x04
+        .equ    HOSTFS_REG_REQ_HI,  0x08
+        .equ    HOSTFS_REG_DOOR,    0x0C
+        .equ    HOSTFS_OP_OPEN,     1
+        .equ    HOSTFS_OP_READ,     2
+        .equ    HOSTFS_OP_WRITE,    3
+        .equ    HOSTFS_OP_CLOSE,    4
+        .equ    HOSTFS_OP_STAT,     5
+        .equ    HOSTFS_OP_READDIR,  6
+        .equ    HOSTFS_REQ_PA,      0x73000
+        .equ    HOSTFS_NAME_PA,     0x73100
+        .equ    HOSTFS_PATH_PA,     0x73200
+        .equ    HOSTFS_HDR_PA,      0x74000
+        .equ    HOSTFS_RAW_PA,      0x200000

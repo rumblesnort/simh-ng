@@ -10,6 +10,7 @@
 */
 
 #include "alpha_defs.h"
+#include "alpha_hostfs.h"
 #include "alpha_sys_defs.h"
 #include "alpha_isp1020.h"
 #include "alpha_isa.h"
@@ -696,6 +697,8 @@ vga_pci_mem_wr (addr, val, lnt, &hit);
 t_stat ReadIO (t_uint64 pa, t_uint64 *val, uint32 lnt)
 {
 *val = 0;
+if (alpha_hostfs_read (pa, val, lnt))
+    return TRUE;
 if (pa >= TSUNAMI_PCI0_MEM_BASE && pa < TSUNAMI_PCI0_MEM_END) {
     uint32 off = (uint32) (pa - TSUNAMI_PCI0_MEM_BASE);
     if (lnt == L_QUAD) {
@@ -791,6 +794,8 @@ return TRUE;
 
 t_stat WriteIO (t_uint64 pa, t_uint64 val, uint32 lnt)
 {
+if (alpha_hostfs_write (pa, val, lnt))
+    return TRUE;
 if (pa >= TSUNAMI_PCI0_MEM_BASE && pa < TSUNAMI_PCI0_MEM_END) {
     uint32 off = (uint32) (pa - TSUNAMI_PCI0_MEM_BASE);
     if (lnt == L_QUAD) {

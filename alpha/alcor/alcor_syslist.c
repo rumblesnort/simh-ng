@@ -22,6 +22,7 @@ extern DEVICE tz_dev;
 extern DEVICE fd_dev;
 extern DEVICE kbd_dev;
 extern DEVICE vga_dev;
+extern DEVICE hostfs_dev;
 
 char sim_name[] = "Alcor";
 
@@ -42,5 +43,6 @@ DEVICE *sim_devices[] = {
     &fd_dev,
     &kbd_dev,
     &vga_dev,
+    &hostfs_dev,
     NULL
     };
