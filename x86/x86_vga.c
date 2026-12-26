@@ -1519,6 +1519,12 @@ t_stat x86_vga_set_type (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
             kbd_pace_push (0x1Du); kbd_pace_push (0x38u); kbd_pace_push (0x53u);
             kbd_pace_push (0xD3u); kbd_pace_push (0xB8u); kbd_pace_push (0x9Du);
             p++;
+        } else if (*p == '\\' && (p[1] == 'f' || p[1] == 'F') && p[2] >= '0' && p[2] <= '9') {
+            /* Function keys F1-F10: \f1..\f9 -> 0x3B..0x43, \f0 -> 0x44 (F10). */
+            uint8 sc = (p[2] == '0') ? 0x44u : (uint8)(0x3Bu + (uint8)(p[2] - '1'));
+            kbd_pace_push (sc);
+            kbd_pace_push ((uint8)(sc | 0x80u));
+            p += 2;
         } else if (*p == '\\' && (p[1] == 'a' || p[1] == 'A') && p[2]) {
             uint8 sc = ascii_to_xt ((uint8)p[2]) & 0x7Fu;
             if (sc) {

@@ -4311,6 +4311,12 @@ void x86_ap_startup (uint32 apic_id, uint8 sipi_vec)
 {
     if (apic_id == 0 || apic_id >= x86_sys.ncpus)
         return;
+    /* [INTEL-SDM Vol. 3A] §8.4.4.1 / [MP14] §B.4: Ignore redundant SIPIs
+     * once the AP has left WAIT-FOR-SIPI state; otherwise the second SIPI
+     * in the standard INIT-SIPI-SIPI sequence resets a live AP back to
+     * real mode mid-execution (triggering NT4 STOP 0x0A / host SIGBUS). */
+    if (atomic_load_explicit (&x86_ap_online, memory_order_acquire))
+        return;
     X86_CPU_CTX *ap = &x86_cpus[apic_id];
     ap->seg[SEG_CS] = (uint16)((uint16)sipi_vec << 8);
     ap->segc[SEG_CS].base = (uint32)sipi_vec << 12;
