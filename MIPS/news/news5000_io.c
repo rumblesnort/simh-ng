@@ -60,12 +60,23 @@ extern uint32 news5000_sonic_reg_read(uint32 off);
 extern void news5000_sonic_reg_write(uint32 off, uint32 val);
 extern uint32 news5000_sonic_sram_read(uint32 off, uint32 width);
 extern void news5000_sonic_sram_write(uint32 off, uint32 width, uint32 val);
+extern t_bool news5000_xa_enabled(void);
+extern t_bool news5000_xa_console_enabled(void);
+extern uint32 news5000_xa_vram_read(uint32 off, uint32 width);
+extern void news5000_xa_vram_write(uint32 off, uint32 width, uint32 val);
+extern uint32 news5000_xa_reg_read(uint32 off);
+extern void news5000_xa_reg_write(uint32 off, uint32 val);
+extern uint32 news5000_kb_read(uint32 off);
+extern void news5000_kb_write(uint32 off, uint32 val);
+extern uint32 news5000_ms_read(uint32 off);
+extern void news5000_ms_write(uint32 off, uint32 val);
 
 #define NEWS5000_ROM_SIZE   (256u * 1024u)
 #define NEWS5000_SCC0_IRQ   (1u << 6)
 #define NEWS5000_INT0_SPIFI 0x0001u
 #define NEWS5000_INT0_SONIC 0x0004u /* [NEWSOS421] Keep distinct from esccf bit 0x0002 so serial TX cannot clear SONIC IRQ */
 #define NEWS5000_INT0_SCC   0x0002u
+#define NEWS5000_INT1_KBD   0x0001u /* [NETBSD-NEWS] kb_ap/ms_ap established at (level=1, mask=1) */
 #define NEWS5000_INT1_SCC   0x0002u
 
 static uint8 *news5000_ram = NULL;
@@ -180,6 +191,9 @@ static void news5000_build_tables(void)
     rom_be_store32(0x20030u, (news5000_ram_size > 0x00010000u)
                                  ? (uint32)(news5000_ram_size - 0x00010000u)
                                  : (uint32)news5000_ram_size);
+    /* Expose apdev[5..7] (xa, kb, ms) only when XA is enabled so headless
+     * NEWS-OS 4.2.1R boots stay on serial console without hitting fbprobe(). */
+    rom_be_store32(0x20758u, news5000_xa_enabled() ? 0xBFC20800u : 0u);
 
     /* NetBSD/newsmips bootinfo at PA 0x00000200.
        Kept in C because direct kernel boots ("LOAD <elf>; GO") jump straight
@@ -307,6 +321,18 @@ void news5000_sonic_irq_clr(void)
     news5000_update_irqs();
 }
 
+void news5000_kbd_irq_set(void)
+{
+    news5000_intst[1] |= NEWS5000_INT1_KBD;
+    news5000_update_irqs();
+}
+
+void news5000_kbd_irq_clr(void)
+{
+    news5000_intst[1] &= ~NEWS5000_INT1_KBD;
+    news5000_update_irqs();
+}
+
 void ioasic_irq_set(uint32 bit)
 {
     if (bit & NEWS5000_SCC0_IRQ) {
@@ -401,9 +427,25 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
         return TRUE;
     }
 
+    if (pa >= 0x10000000ULL && pa < 0x10200000ULL) {
+        *val = news5000_xa_vram_read((uint32)(pa - 0x10000000ULL), width);
+        return TRUE;
+    }
+
+    if (pa >= 0x14903000ULL && pa < 0x14904000ULL) {
+        *val = news5000_xa_reg_read((uint32)(pa - 0x14903000ULL));
+        return TRUE;
+    }
+
     if (pa >= 0x14900000ULL && pa < 0x14900100ULL) {
         uint32 idx = (uint32)((pa - 0x14900000ULL) >> 2) & 0x3Fu;
         *val = news5000_fbif[idx];
+        return TRUE;
+    }
+
+    /* [NEWSOS421] XA/FB I/F CRT ID (0x14902004), CRTC, and overlay regs */
+    if (pa >= 0x14900100ULL && pa < 0x14910000ULL) {
+        *val = (pa == 0x14902004ULL) ? 0x01u : 0u;
         return TRUE;
     }
 
@@ -527,9 +569,20 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
         return TRUE;
     }
 
-    /* DIPSW (PA 0x1F3D0000..0x1F3D000F): 0 = serial console */
+    /* APbus keyboard & mouse [NETBSD-NEWS] */
+    if (pa >= 0x1F900000ULL && pa < 0x1F900100ULL) {
+        *val = news5000_kb_read((uint32)(pa - 0x1F900000ULL));
+        return TRUE;
+    }
+
+    if (pa >= 0x1F900100ULL && pa < 0x1F900200ULL) {
+        *val = news5000_ms_read((uint32)(pa - 0x1F900100ULL));
+        return TRUE;
+    }
+
+    /* DIPSW (PA 0x1F3D0000..0x1F3D000F): bit 0 = 1 graphics console, 0 serial */
     if (pa >= 0x1F3D0000ULL && pa < 0x1F3D0010ULL) {
-        *val = 0;
+        *val = news5000_xa_console_enabled() ? 1u : 0u;
         return TRUE;
     }
 
@@ -598,6 +651,12 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
 
     /* PROM ROM (PA 0x1FC00000..0x1FC3FFFF) */
     if (pa >= 0x1FC00000ULL && pa < 0x1FC00000ULL + NEWS5000_ROM_SIZE) {
+        if (pa == 0x1FC20758ULL && width == 4u) {
+            /* Gate apdev[4].next (xa/kb/ms) dynamically so SET XA ENABLE/DISABLE
+             * works regardless of LOAD -R order in .ini scripts. */
+            *val = news5000_xa_enabled() ? 0xBFC20800u : 0u;
+            return TRUE;
+        }
         *val = be_load(news5000_rom, (uint32)(pa - 0x1FC00000ULL), width);
         return TRUE;
     }
@@ -643,9 +702,23 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
         return TRUE;
     }
 
+    if (pa >= 0x10000000ULL && pa < 0x10200000ULL) {
+        news5000_xa_vram_write((uint32)(pa - 0x10000000ULL), width, (uint32)val);
+        return TRUE;
+    }
+
+    if (pa >= 0x14903000ULL && pa < 0x14904000ULL) {
+        news5000_xa_reg_write((uint32)(pa - 0x14903000ULL), (uint32)val);
+        return TRUE;
+    }
+
     if (pa >= 0x14900000ULL && pa < 0x14900100ULL) {
         uint32 idx = (uint32)((pa - 0x14900000ULL) >> 2) & 0x3Fu;
         news5000_fbif[idx] = (uint32)val;
+        return TRUE;
+    }
+
+    if (pa >= 0x14900100ULL && pa < 0x14910000ULL) {
         return TRUE;
     }
 
@@ -742,6 +815,28 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
         uint32 base = (pa >= 0x1F880000ULL) ? 0x1F880000u : 0x1F200000u;
         uint32 idx = (uint32)((pa - base) >> 2) & 0x7FFu;
         news5000_nvram[idx] = (uint8)val;
+        return TRUE;
+    }
+
+    /* APbus keyboard & mouse [NETBSD-NEWS] */
+    if (pa >= 0x1F900000ULL && pa < 0x1F900100ULL) {
+        news5000_kb_write((uint32)(pa - 0x1F900000ULL), (uint32)val);
+        return TRUE;
+    }
+
+    if (pa >= 0x1F900100ULL && pa < 0x1F900200ULL) {
+        news5000_ms_write((uint32)(pa - 0x1F900100ULL), (uint32)val);
+        return TRUE;
+    }
+
+    /* APbus keyboard & mouse [NETBSD-NEWS] */
+    if (pa >= 0x1F900000ULL && pa < 0x1F900100ULL) {
+        news5000_kb_write((uint32)(pa - 0x1F900000ULL), (uint32)val);
+        return TRUE;
+    }
+
+    if (pa >= 0x1F900100ULL && pa < 0x1F900200ULL) {
+        news5000_ms_write((uint32)(pa - 0x1F900100ULL), (uint32)val);
         return TRUE;
     }
 

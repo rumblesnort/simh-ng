@@ -141,6 +141,7 @@ extern DEVICE news5000_dev;
 extern DEVICE sn_dev;
 extern DEVICE scc0_dev;
 extern DEVICE rz_dev;
+extern DEVICE xa_dev;
 extern DEVICE hostfs_dev;
 
 DEVICE *sim_devices[] = {
@@ -151,6 +152,7 @@ DEVICE *sim_devices[] = {
     &scc0_dev,
     &rz_dev,
     &sn_dev,
+    &xa_dev,
     &hostfs_dev,
     &cr_dev,
     &lp_dev,

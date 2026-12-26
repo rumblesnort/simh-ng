@@ -2310,8 +2310,8 @@ MIPS_KN5800_CORE = ${MIPSD}/mips_cpu.c ${MIPSD}/mips_mmu.c ${MIPSD}/mips_fpu.c $
 KN5800 = ${KN05D}/kn05_syslist.c ${KN5800D}/kn5800_io.c ${MIPS_KN5800_CORE}
 NEWSD = ${MIPSD}/news
 MIPS_NEWS5000_CORE = ${MIPSD}/mips_cpu.c ${MIPSD}/mips_mmu.c ${MIPSD}/mips_fpu.c ${MIPSD}/mips_jit.c ${MIPSD}/mips_async_io.c \
-	${MIPSD}/mips_sys.c ${MIPSD}/mips_scc.c ${MIPSD}/mips_periph.c ${MIPSD}/mips_hostfs.c
-NEWS5000 = ${KN05D}/kn05_syslist.c ${NEWSD}/news5000_io.c ${NEWSD}/news_spifi.c ${NEWSD}/news_sonic.c ${SIMHD}/sim_scsi.c ${MIPS_NEWS5000_CORE}
+	${MIPSD}/mips_sys.c ${MIPSD}/mips_scc.c ${MIPSD}/mips_periph.c ${MIPSD}/mips_hostfs.c ${MIPS_MACOS_MENU}
+NEWS5000 = ${KN05D}/kn05_syslist.c ${NEWSD}/news5000_io.c ${NEWSD}/news_spifi.c ${NEWSD}/news_sonic.c ${NEWSD}/news5000_xa.c ${SIMHD}/sim_scsi.c ${MIPS_NEWS5000_CORE}
 IP22D = ${MIPSD}/ip22
 MIPS_IP22_CORE = ${MIPSD}/mips_cpu.c ${MIPSD}/mips_mmu.c ${MIPSD}/mips_fpu.c ${MIPSD}/mips_jit.c ${MIPSD}/mips_async_io.c \
 	${MIPSD}/mips_sys.c ${MIPSD}/mips_scc.c ${MIPSD}/mips_periph.c ${MIPSD}/mips_hostfs.c ${MIPS_MACOS_MENU}

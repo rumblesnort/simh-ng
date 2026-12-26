@@ -774,6 +774,12 @@ _sip:
     .asciiz "sonic"
 .org 0xBFC20460
     .asciiz "scsi(0,6,0)"
+.org 0xBFC20470
+    .asciiz "xa"
+.org 0xBFC20480
+    .asciiz "kb"
+.org 0xBFC20490
+    .asciiz "ms"
 
 # APcall entry at 0xBFC20500
 # ABI: $a0 = cmd, $a1 = fd, $a2 = buf, $a3 = count
@@ -864,9 +870,42 @@ apr_done:
     .word   0xBFC20450          # +0x00: name -> "sonic"
 .org 0xBFC20754
     .word   0xBFC20780          # +0x54: ctl
-    .word   0x00000000          # +0x58: next (end of list)
+    .word   0xBFC20800          # +0x58: next -> xa
 .org 0xBFC20780
     .word   0x00000000          # +0x00
 .org 0xBFC20794
     .word   0xBE000000          # +0x14: base address
+
+# apdev[5]: xa -> apctl[5] (0xB4900000; xafb adds +0x3000 -> 0xB4903000)
+.org 0xBFC20800
+    .word   0xBFC20470          # +0x00: name -> "xa"
+.org 0xBFC20854
+    .word   0xBFC20880          # +0x54: ctl
+    .word   0xBFC20900          # +0x58: next -> kb
+.org 0xBFC20880
+    .word   0x00000000          # +0x00
+.org 0xBFC20894
+    .word   0xB4900000          # +0x14: base address
+
+# apdev[6]: kb -> apctl[6] (0xBF900000)
+.org 0xBFC20900
+    .word   0xBFC20480          # +0x00: name -> "kb"
+.org 0xBFC20954
+    .word   0xBFC20980          # +0x54: ctl
+    .word   0xBFC20A00          # +0x58: next -> ms
+.org 0xBFC20980
+    .word   0x00000000          # +0x00
+.org 0xBFC20994
+    .word   0xBF900000          # +0x14: base address
+
+# apdev[7]: ms -> apctl[7] (0xBF900100)
+.org 0xBFC20A00
+    .word   0xBFC20490          # +0x00: name -> "ms"
+.org 0xBFC20A54
+    .word   0xBFC20A80          # +0x54: ctl
+    .word   0x00000000          # +0x58: next (end of list)
+.org 0xBFC20A80
+    .word   0x00000000          # +0x00
+.org 0xBFC20A94
+    .word   0xBF900100          # +0x14: base address
 
