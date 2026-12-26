@@ -130,8 +130,12 @@ typedef uint32 (*sparc_jit_fn)(SPARC_CPU *cpu, int32 max_budget,
                                t_uint64 cur_vpage, t_uint64 cur_ppage,
                                uint32 ctx_win_key);
 
+/* Deduplicate 13-bit primary_ctx out of the JIT block key while preserving
+ * priv (bit 13), bypass (bit 14), and win_key/gbank ([23:16]).
+ * Live ctx_key stays in JIT_OFF_CTXWIN for exact uTLB checks. */
+#define SPARC_JIT_MODE_KEY(ctx_key) ((uint16)((ctx_key) & 0x6000u))
 #define SPARC_JIT_PACK_TAG(gen, win_key, ctx_key) \
-    (((t_uint64)(gen) << 32) | ((t_uint64)(win_key) << 16) | (t_uint64)(ctx_key))
+    (((t_uint64)(gen) << 32) | ((t_uint64)(win_key) << 16) | (t_uint64)SPARC_JIT_MODE_KEY(ctx_key))
 #define SPARC_JIT_FLAG_PURE_POLL  0x01u
 #define SPARC_JIT_FLAG_PATCHED    0x02u
 
@@ -958,10 +962,12 @@ static void emit_shared_stubs(struct SPARC_JIT_STATE *st)
         j.buf[have_ppage_patch] |= ((uint32)(j.len - have_ppage_patch) & 0x03FFFFFFu);
     }
 
-    /* Probe 2-way cache bucket using packed 64-bit tag ((gen<<32)|(win_key<<16)|ctx_key) */
+    /* Probe 2-way cache bucket using packed 64-bit tag ((gen<<32)|(win_key<<16)|mode_key) */
     emit_ldr64_sp(&j, A64_X14, JIT_OFF_STATE);
     emit_ldr32_off(&j, A64_X15, A64_X14, (uint32)offsetof(struct SPARC_JIT_STATE, gen));
     emit_ldr32_sp(&j, A64_X10, JIT_OFF_CTXWIN);
+    emit_mov_imm64(&j, A64_X13, 0x00FF6000ULL);
+    emit32(&j, 0x0A0D014Au); /* and w10, w10, w13 (keep win_key + priv + bypass; drop primary_ctx) */
     emit32(&j, 0xAA0F814Fu); /* orr x15, x10, x15, lsl #32 */
 
     emit32(&j, 0xD342FD2Cu); /* lsr x12, x9, #2 */
@@ -1505,9 +1511,11 @@ static void emit_mem_op(JIT_CTX *j, uint16 ctx_key, uint32 insn, t_uint64 pc,
     if (keep_npc) emit_bail_bcond_keep_npc(j, A64_COND_NE, pc, executed);
     else          emit_bail_bcond_npc(j, A64_COND_NE, pc, bail_npc, executed);
 
-    /* Check ctx_key (16-bit) and flags (bit 0 == 0, big-endian) */
+    /* Check ctx_key (16-bit live value from JIT_OFF_CTXWIN) and flags (bit 0 == 0, big-endian) */
+    (void)ctx_key;
     emit32(j, 0x79400000u | (((uint32)offsetof(SPARC_UTLB_ENTRY, ctx_key) >> 1) << 10) | (A64_X14 << 5) | A64_X15); /* ldrh w15, [x14, #ctx_key] */
-    emit_mov_imm64(j, A64_X9, (t_uint64)ctx_key);
+    emit_ldr32_sp(j, A64_X9, JIT_OFF_CTXWIN);
+    emit32(j, 0x12003D29u); /* and w9, w9, #0xFFFF */
     emit32(j, 0x6B0901FFu); /* cmp w15, w9 */
     if (keep_npc) emit_bail_bcond_keep_npc(j, A64_COND_NE, pc, executed);
     else          emit_bail_bcond_npc(j, A64_COND_NE, pc, bail_npc, executed);
