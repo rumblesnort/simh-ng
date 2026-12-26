@@ -34,11 +34,11 @@
 ! for runtime RAM sizing, bootargs/bootpath, TLB translations, and setprop state.
 
     .equ OFW_PH_BASE,       0xF0000000
-    .equ OFW_NNODES,        20
+    .equ OFW_NNODES,        21
     .equ OFW_NODE_SZ,       32
-    .equ OFW_NODES_BYTES,   640
+    .equ OFW_NODES_BYTES,   672
     .equ OFW_PROP_SZ,       16
-    .equ OFW_ALIASES_BYTES, 56
+    .equ OFW_ALIASES_BYTES, 72
 
     .align 8
 ofw_tree_base:
@@ -63,7 +63,7 @@ ofw_nodes_table:
     ! id 5: /aliases
     .word 0xF0000005, 0xF0000000, 0x00000000, 0xF0000006
     .word s_aliases_name - ofw_tree_base, s_aliases_path - ofw_tree_base
-    .word props_aliases - ofw_tree_base, 8
+    .word props_aliases - ofw_tree_base, 10
     ! id 6: /options (dynamic: setprop mutable NVRAM options)
     .word 0xF0000006, 0xF0000000, 0x00000000, 0xF0000007
     .word s_opts_name - ofw_tree_base, s_opts_path - ofw_tree_base, 0, 0
@@ -91,10 +91,10 @@ ofw_nodes_table:
     .word 0xF000000C, 0xF000000A, 0x00000000, 0xF000000D
     .word s_se_name - ofw_tree_base, s_se_path - ofw_tree_base
     .word props_se - ofw_tree_base, 7
-    ! id 13: /pci@1f,0/pci@1,1/ebus@1/su@14,3062f8 (NS87317 UART)
-    .word 0xF000000D, 0xF000000A, 0x00000000, 0x00000000
+    ! id 13: /pci@1f,0/pci@1,1/ebus@1/su@14,3062f8 (NS87317 UART, mouse)
+    .word 0xF000000D, 0xF000000A, 0x00000000, 0xF0000014
     .word s_su_name - ofw_tree_base, s_su_path - ofw_tree_base
-    .word props_su - ofw_tree_base, 4
+    .word props_su - ofw_tree_base, 5
     ! id 14: /pci@1f,0/pci@1,1/ide@3 (CMD PCI0646)
     .word 0xF000000E, 0xF0000009, 0xF000000F, 0xF0000011
     .word s_ide_name - ofw_tree_base, s_ide_path - ofw_tree_base
@@ -119,6 +119,10 @@ ofw_nodes_table:
     .word 0xF0000013, 0xF0000000, 0x00000000, 0x00000000
     .word s_hostfs_name - ofw_tree_base, s_hostfs_path - ofw_tree_base
     .word props_hostfs - ofw_tree_base, 4
+    ! id 20: /pci@1f,0/pci@1,1/ebus@1/su@14,3083f8 (NS87317 UART, keyboard)
+    .word 0xF0000014, 0xF000000A, 0x00000000, 0x00000000
+    .word s_su_name - ofw_tree_base, s_su_kbd_path - ofw_tree_base
+    .word props_su_kbd - ofw_tree_base, 5
 
 ! ==================== Per-Node Static Property Tables ====================
     .align 4
@@ -161,7 +165,7 @@ props_cpu:
     .word pn_mask_num - ofw_tree_base,        v_u32_0x13 - ofw_tree_base,        4, 0
     .word 0
 
-! id 5: /aliases (7 properties)
+! id 5: /aliases (10 properties)
 props_aliases:
     .word pn_name - ofw_tree_base,            s_aliases_name - ofw_tree_base,    s_aliases_name_end - s_aliases_name, 0
     .word s_al_ttya - ofw_tree_base,          v_al_ttya - ofw_tree_base,         v_al_ttya_end - v_al_ttya, 0
@@ -171,6 +175,8 @@ props_aliases:
     .word s_al_net - ofw_tree_base,           s_net_path - ofw_tree_base,        s_net_path_end - s_net_path, 0
     .word s_al_screen - ofw_tree_base,        s_m64_path - ofw_tree_base,        s_m64_path_end - s_m64_path, 0
     .word s_al_host - ofw_tree_base,          s_hostfs_path - ofw_tree_base,     s_hostfs_path_end - s_hostfs_path, 0
+    .word s_al_kbd - ofw_tree_base,           s_su_kbd_path - ofw_tree_base,     s_su_kbd_path_end - s_su_kbd_path, 0
+    .word s_al_mouse - ofw_tree_base,         s_su_path - ofw_tree_base,         s_su_path_end - s_su_path, 0
     .word 0
 
 ! id 19: /hostfs (4 properties)
@@ -242,7 +248,7 @@ props_ebus:
     .word pn_assigned_addr - ofw_tree_base,   v_ebus_aa - ofw_tree_base,         40, 0
     .word pn_ranges - ofw_tree_base,          v_ebus_ranges - ofw_tree_base,     48, 0
     .word pn_imap_mask - ofw_tree_base,       v_ebus_imask - ofw_tree_base,      12, 0
-    .word pn_imap - ofw_tree_base,            v_ebus_imap - ofw_tree_base,       40, 0
+    .word pn_imap - ofw_tree_base,            v_ebus_imap - ofw_tree_base,       60, 0
     .word 0
 
 ! id 11: /pci@1f,0/pci@1,1/ebus@1/eeprom@14,0 (4 properties)
@@ -264,12 +270,22 @@ props_se:
     .word pn_portb_ign_cd - ofw_tree_base,    0,                                 0, 0
     .word 0
 
-! id 13: /pci@1f,0/pci@1,1/ebus@1/su@14,3062f8 (4 properties)
+! id 13: /pci@1f,0/pci@1,1/ebus@1/su@14,3062f8 (5 properties, mouse)
 props_su:
     .word pn_name - ofw_tree_base,            s_su_name - ofw_tree_base,         s_su_name_end - s_su_name, 0
     .word pn_device_type - ofw_tree_base,     v_serial - ofw_tree_base,          v_serial_end - v_serial, 0
     .word pn_reg - ofw_tree_base,             v_su_reg - ofw_tree_base,          12, 0
     .word pn_interrupts - ofw_tree_base,      v_u32_1 - ofw_tree_base,           4, 0
+    .word s_al_mouse - ofw_tree_base,         0,                                 0, 0
+    .word 0
+
+! id 20: /pci@1f,0/pci@1,1/ebus@1/su@14,3083f8 (5 properties, keyboard)
+props_su_kbd:
+    .word pn_name - ofw_tree_base,            s_su_name - ofw_tree_base,         s_su_name_end - s_su_name, 0
+    .word pn_device_type - ofw_tree_base,     v_serial - ofw_tree_base,          v_serial_end - v_serial, 0
+    .word pn_reg - ofw_tree_base,             v_su_kbd_reg - ofw_tree_base,      12, 0
+    .word pn_interrupts - ofw_tree_base,      v_u32_1 - ofw_tree_base,           4, 0
+    .word s_al_kbd - ofw_tree_base,           0,                                 0, 0
     .word 0
 
 ! id 14: /pci@1f,0/pci@1,1/ide@3 (12 properties)
@@ -464,7 +480,8 @@ v_ebus_imask:
 
 v_ebus_imap:
     .word 0x00000014, 0x00400000, 1, 0xF0000008, 0x0000002B
-    .word 0x00000014, 0x003062F8, 1, 0xF0000008, 0x00000029
+    .word 0x00000014, 0x003062F8, 1, 0xF0000008, 0x0000002A
+    .word 0x00000014, 0x003083F8, 1, 0xF0000008, 0x00000029
 
 v_eep_reg:
     .word 0x00000014, 0x00000000, 0x00002000
@@ -474,6 +491,9 @@ v_se_reg:
 
 v_su_reg:
     .word 0x00000014, 0x003062F8, 0x00000008
+
+v_su_kbd_reg:
+    .word 0x00000014, 0x003083F8, 0x00000008
 
 v_ide_reg:
     .word 0x00011800, 0, 0, 0, 0
@@ -547,6 +567,9 @@ s_se_path:      .asciz "/pci@1f,0/pci@1,1/ebus@1/se@14,400000"
 s_su_name:      .asciz "su"
 s_su_name_end:
 s_su_path:      .asciz "/pci@1f,0/pci@1,1/ebus@1/su@14,3062f8"
+s_su_path_end:
+s_su_kbd_path:  .asciz "/pci@1f,0/pci@1,1/ebus@1/su@14,3083f8"
+s_su_kbd_path_end:
 s_ide_name:     .asciz "ide"
 s_ide_name_end:
 s_ide_path:     .asciz "/pci@1f,0/pci@1,1/ide@3"
@@ -682,7 +705,7 @@ pn_charset:         .asciz "character-set"
     ! Alias table (8 bytes per entry):
     !   +0 : alias_name_off (uint32, relative to ofw_tree_base)
     !   +4 : target_phandle (uint32)
-    .equ OFW_NALIASES,  7
+    .equ OFW_NALIASES,  9
     .align 4
 ofw_aliases_table:
     .word s_al_ttya - ofw_tree_base,   0xF000000C
@@ -692,6 +715,8 @@ ofw_aliases_table:
     .word s_al_net - ofw_tree_base,    0xF0000011
     .word s_al_screen - ofw_tree_base, 0xF0000012
     .word s_al_host - ofw_tree_base,   0xF0000013
+    .word s_al_kbd - ofw_tree_base,    0xF0000014
+    .word s_al_mouse - ofw_tree_base,  0xF000000D
 
 s_al_ttya:      .asciz "ttya"
 s_al_ttyb:      .asciz "ttyb"
@@ -700,6 +725,8 @@ s_al_cdrom:     .asciz "cdrom"
 s_al_net:       .asciz "net"
 s_al_screen:    .asciz "screen"
 s_al_host:      .asciz "host"
+s_al_kbd:       .asciz "keyboard"
+s_al_mouse:     .asciz "mouse"
 s_hostfs_name:  .asciz "hostfs"
 s_hostfs_name_end:
 s_hostfs_path:  .asciz "/hostfs"

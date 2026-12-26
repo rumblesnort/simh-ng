@@ -46,6 +46,13 @@
 #define M64_VRAM_SIZE       (4u * 1024u * 1024u)
 #define M64_REFRESH_TICKS   50000
 
+/* [MACH64] CRTC_INT_CNTL (0x018) interrupt enable and W1C status bits */
+#define M64_CRTC_VBLANK_INT_EN  0x00000002u
+#define M64_CRTC_VBLANK_INT     0x00000004u
+#define M64_CRTC_VLINE_INT      0x00000008u
+#define M64_CRTC_VLINE_INT_EN   0x00000010u
+#define M64_CRTC_INT_W1C        (M64_CRTC_VBLANK_INT | M64_CRTC_VLINE_INT)
+
 static struct {
     uint8  *vram;
     uint32 *fb_rgb;
@@ -85,6 +92,10 @@ static struct {
     t_bool  screen_cons;
     t_bool  kbd_shift;
     t_bool  kbd_ctrl;
+    int32   mse_last_x;
+    int32   mse_last_y;
+    t_bool  mse_have_pos;
+    uint8   mse_buttons;
 } m64;
 
 static t_stat m64_svc(UNIT *uptr);
@@ -336,10 +347,26 @@ static uint32 m64_reg_read(uint32 reg)
     return res;
 }
 
+static void m64_update_irq(void)
+{
+    uint32 crtc_int = m64.regs[0x018u >> 2];
+    t_bool lvl = (((crtc_int & M64_CRTC_VBLANK_INT_EN) && (crtc_int & M64_CRTC_VBLANK_INT)) ||
+                  ((crtc_int & M64_CRTC_VLINE_INT_EN)  && (crtc_int & M64_CRTC_VLINE_INT))) ? TRUE : FALSE;
+    ultra5_set_irq(U5_INO_M64, lvl);
+}
+
 static void m64_reg_write(uint32 reg, uint32 val)
 {
     if (m64_trace_enabled())
         fprintf(stderr, "[M64] W reg=0x%03x <- 0x%08x\n", reg, val);
+    if (reg == 0x018u) {
+        /* [MACH64] CRTC_INT_CNTL: VBLANK_INT/VLINE_INT bits are write-1-to-clear */
+        uint32 cur = m64.regs[0x018u >> 2];
+        uint32 status = (cur & M64_CRTC_INT_W1C) & ~(val & M64_CRTC_INT_W1C);
+        m64.regs[0x018u >> 2] = (val & ~M64_CRTC_INT_W1C) | status;
+        m64_update_irq();
+        return;
+    }
     m64.regs[reg >> 2] = val;
     if (reg == 0x000u || reg == 0x008u || reg == 0x014u) {
         m64_update_crtc_geom();
@@ -447,7 +474,11 @@ void ultra5_m64_write(uint32 off, uint32 size, t_uint64 val)
             m64_dac_write_byte(reg & 3u, (uint8)val);
             return;
         }
-        if (size == 4u) {
+        if (size == 8u) {
+            uint32 rbase = reg & ~7u;
+            m64_reg_write(rbase, m64_bswap32((uint32)(val >> 32)));
+            m64_reg_write(rbase + 4u, m64_bswap32((uint32)val));
+        } else if (size == 4u) {
             m64_reg_write(reg & ~3u, m64_bswap32((uint32)val));
         } else if (size == 2u) {
             uint32 rbase = reg & ~3u;
@@ -468,7 +499,11 @@ void ultra5_m64_write(uint32 off, uint32 size, t_uint64 val)
         if (m64_trace_enabled())
             fprintf(stderr, "[M64] W aux=0x%03x sz=%u <- 0x%08x\n", reg, size, v);
         m64.aux[reg >> 2] = v;
+        return;
     }
+    if (m64_trace_enabled())
+        fprintf(stderr, "[M64] W UNHANDLED off=0x%06x sz=%u <- 0x%llx\n",
+                off, size, (unsigned long long)val);
 }
 
 #ifdef USE_SIM_VIDEO
@@ -507,12 +542,88 @@ static uint8 m64_key_to_ascii(uint32 key, t_bool shift, t_bool ctrl)
     }
 }
 
+static uint8 m64_key_to_sun(uint32 key)
+{
+    /* Sun Type 5 US keyboard scancodes (make code; break = make | 0x80) */
+    switch (key) {
+    case SIM_KEY_ESC:           return 0x1Du;
+    case SIM_KEY_1:             return 0x1Eu;
+    case SIM_KEY_2:             return 0x1Fu;
+    case SIM_KEY_3:             return 0x20u;
+    case SIM_KEY_4:             return 0x21u;
+    case SIM_KEY_5:             return 0x22u;
+    case SIM_KEY_6:             return 0x23u;
+    case SIM_KEY_7:             return 0x24u;
+    case SIM_KEY_8:             return 0x25u;
+    case SIM_KEY_9:             return 0x26u;
+    case SIM_KEY_0:             return 0x27u;
+    case SIM_KEY_MINUS:         return 0x28u;
+    case SIM_KEY_EQUALS:        return 0x29u;
+    case SIM_KEY_BACKSLASH:
+    case SIM_KEY_LEFT_BACKSLASH:return 0x58u;
+    case SIM_KEY_BACKSPACE:     return 0x2Bu;
+    case SIM_KEY_BACKQUOTE:     return 0x2Au;
+    case SIM_KEY_TAB:           return 0x35u;
+    case SIM_KEY_Q:             return 0x36u;
+    case SIM_KEY_W:             return 0x37u;
+    case SIM_KEY_E:             return 0x38u;
+    case SIM_KEY_R:             return 0x39u;
+    case SIM_KEY_T:             return 0x3Au;
+    case SIM_KEY_Y:             return 0x3Bu;
+    case SIM_KEY_U:             return 0x3Cu;
+    case SIM_KEY_I:             return 0x3Du;
+    case SIM_KEY_O:             return 0x3Eu;
+    case SIM_KEY_P:             return 0x3Fu;
+    case SIM_KEY_LEFT_BRACKET:  return 0x40u;
+    case SIM_KEY_RIGHT_BRACKET: return 0x41u;
+    case SIM_KEY_CTRL_L:
+    case SIM_KEY_CTRL_R:        return 0x4Cu;
+    case SIM_KEY_A:             return 0x4Du;
+    case SIM_KEY_S:             return 0x4Eu;
+    case SIM_KEY_D:             return 0x4Fu;
+    case SIM_KEY_F:             return 0x50u;
+    case SIM_KEY_G:             return 0x51u;
+    case SIM_KEY_H:             return 0x52u;
+    case SIM_KEY_J:             return 0x53u;
+    case SIM_KEY_K:             return 0x54u;
+    case SIM_KEY_L:             return 0x55u;
+    case SIM_KEY_SEMICOLON:     return 0x56u;
+    case SIM_KEY_SINGLE_QUOTE:  return 0x57u;
+    case SIM_KEY_ENTER:
+    case SIM_KEY_KP_ENTER:      return 0x59u;
+    case SIM_KEY_SHIFT_L:       return 0x63u;
+    case SIM_KEY_Z:             return 0x64u;
+    case SIM_KEY_X:             return 0x65u;
+    case SIM_KEY_C:             return 0x66u;
+    case SIM_KEY_V:             return 0x67u;
+    case SIM_KEY_B:             return 0x68u;
+    case SIM_KEY_N:             return 0x69u;
+    case SIM_KEY_M:             return 0x6Au;
+    case SIM_KEY_COMMA:         return 0x6Bu;
+    case SIM_KEY_PERIOD:        return 0x6Cu;
+    case SIM_KEY_SLASH:         return 0x6Du;
+    case SIM_KEY_SHIFT_R:       return 0x6Eu;
+    case SIM_KEY_SPACE:         return 0x79u;
+    case SIM_KEY_ALT_L:         return 0x13u;
+    case SIM_KEY_ALT_R:         return 0x0Du;
+    case SIM_KEY_DELETE:        return 0x42u;
+    case SIM_KEY_UP:            return 0x14u;
+    case SIM_KEY_DOWN:          return 0x1Bu;
+    case SIM_KEY_LEFT:          return 0x18u;
+    case SIM_KEY_RIGHT:         return 0x1Cu;
+    default:                    return 0u;
+    }
+}
+
 static void m64_poll_input(void)
 {
     SIM_KEY_EVENT kev;
     SIM_MOUSE_EVENT mev;
     while (vid_poll_kb(&kev) == SCPE_OK) {
         t_bool down = (kev.state == SIM_KEYPRESS_DOWN || kev.state == SIM_KEYPRESS_REPEAT);
+        uint8 sun_code = m64_key_to_sun(kev.key);
+        if (sun_code != 0u)
+            ultra5_kbd_event(sun_code, down);
         if (kev.key == SIM_KEY_SHIFT_L || kev.key == SIM_KEY_SHIFT_R) {
             m64.kbd_shift = down;
             continue;
@@ -521,21 +632,43 @@ static void m64_poll_input(void)
             m64.kbd_ctrl = down;
             continue;
         }
-        if (down) {
+        if (down && !ultra5_m64_screen_console()) {
             uint8 ch = m64_key_to_ascii(kev.key, m64.kbd_shift, m64.kbd_ctrl);
             if (ch != 0u)
                 ultra5_se_inject_rx(ch);
         }
     }
-    /* Drain SDL2 mouse queue cleanly until Sun Type 5/Mouse Systems su protocol is wired. */
     while (vid_poll_mouse(&mev) == SCPE_OK) {
-        (void)mev;
+        uint8 btns = (uint8)((mev.b1_state ? 0x04u : 0u) |
+                             (mev.b2_state ? 0x02u : 0u) |
+                             (mev.b3_state ? 0x01u : 0u));
+        int32 dx = 0, dy = 0;
+        if (m64.mse_have_pos) {
+            dx = mev.x_pos - m64.mse_last_x;
+            dy = -(mev.y_pos - m64.mse_last_y); /* Mouse Systems: +Y is up */
+        }
+        m64.mse_last_x = mev.x_pos;
+        m64.mse_last_y = mev.y_pos;
+        m64.mse_have_pos = TRUE;
+        if (dx != 0 || dy != 0 || btns != m64.mse_buttons) {
+            m64.mse_buttons = btns;
+            ultra5_mse_event(dx, dy, btns);
+        }
     }
 }
 #endif
 
 static t_stat m64_svc(UNIT *uptr)
 {
+    uint32 crtc_int = m64.regs[0x018u >> 2];
+    if (crtc_int & (M64_CRTC_VBLANK_INT_EN | M64_CRTC_VLINE_INT_EN)) {
+        if (crtc_int & M64_CRTC_VBLANK_INT_EN)
+            crtc_int |= M64_CRTC_VBLANK_INT;
+        if (crtc_int & M64_CRTC_VLINE_INT_EN)
+            crtc_int |= M64_CRTC_VLINE_INT;
+        m64.regs[0x018u >> 2] = crtc_int;
+        m64_update_irq();
+    }
 #ifdef USE_SIM_VIDEO
     if (m64.window_en && m64.geom_dirty && m64.vid_open) {
         vid_close();
@@ -610,6 +743,7 @@ static t_stat m64_reset(DEVICE *dptr)
     m64.regs[0x00B0u >> 2] = 0x00000007u; /* MEM_CNTL: 4 MB (GT-B MEM_SIZE_4M_GTB = 7) */
     m64.regs[0x00C4u >> 2] = 0x00000100u; /* DAC_CNTL: 8-bit */
     m64.dirty = TRUE;
+    ultra5_set_irq(U5_INO_M64, FALSE);
 #ifdef USE_SIM_VIDEO
     if (m64.window_en && !m64.vid_open) {
         if (vid_open(&m64_dev, "Sun Ultra 5 Mach64 (m64B)", m64.width, m64.height, 0) == SCPE_OK)

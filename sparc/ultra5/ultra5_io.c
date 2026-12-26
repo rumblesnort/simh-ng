@@ -679,6 +679,71 @@ static struct {
 } su_uart, su1_uart;
 
 /*
+ * Sun Type 5 keyboard (su@14,3083f8, INO 0x29) and Mouse Systems 3-button mouse
+ * (su@14,3062f8, INO 0x2A) attached to EBus2 NS16550A ports (1200 baud 8N1).
+ * Clean-room protocol per Sun Keyboard/Mouse Serial Interface documentation.
+ */
+typedef struct {
+    uint8 ier, iir, fcr, lcr, mcr, lsr, msr, scr, dll, dlm;
+    uint8 lb_fifo[16];
+    uint8 lb_head, lb_tail, lb_cnt;
+    uint8 rx_fifo[64];
+    uint8 rx_head, rx_tail, rx_cnt;
+    uint8 tx_expect_arg;
+    uint8 thre_pending;
+} SU_DEV;
+
+static SU_DEV su_kbd, su_mse;
+
+static void su_dev_update_irq(SU_DEV *d, uint32 ino)
+{
+    t_bool rx_hit = ((d->mcr & 0x10u) ? (d->lb_cnt > 0u) : (d->rx_cnt > 0u)) && (d->ier & 0x01u);
+    t_bool tx_hit = (d->thre_pending != 0u) && (d->ier & 0x02u);
+    ultra5_set_irq(ino, (rx_hit || tx_hit) ? TRUE : FALSE);
+}
+
+static void su_dev_push_rx(SU_DEV *d, uint8 b, uint32 ino)
+{
+    if (d->rx_cnt < (uint8)sizeof(d->rx_fifo)) {
+        d->rx_fifo[d->rx_tail] = b;
+        d->rx_tail = (uint8)((d->rx_tail + 1u) & 63u);
+        d->rx_cnt++;
+    }
+    su_dev_update_irq(d, ino);
+}
+
+static uint8 su_dev_pop_rx(SU_DEV *d, uint32 ino)
+{
+    uint8 b = 0u;
+    if (d->rx_cnt > 0u) {
+        b = d->rx_fifo[d->rx_head];
+        d->rx_head = (uint8)((d->rx_head + 1u) & 63u);
+        d->rx_cnt--;
+    }
+    su_dev_update_irq(d, ino);
+    return b;
+}
+
+void ultra5_kbd_event(uint8 sun_code, t_bool down)
+{
+    uint8 b = (uint8)((sun_code & 0x7Fu) | (down ? 0x00u : 0x80u));
+    su_dev_push_rx(&su_kbd, b, U5_INO_SU_KBD);
+}
+
+void ultra5_mse_event(int32 dx, int32 dy, uint8 buttons)
+{
+    /* Mouse Systems 5-byte packet: active-low L=bit2, M=bit1, R=bit0 */
+    int8 sx = (dx < -127) ? -127 : ((dx > 127) ? 127 : (int8)dx);
+    int8 sy = (dy < -127) ? -127 : ((dy > 127) ? 127 : (int8)dy);
+    uint8 hdr = (uint8)(0x80u | ((~buttons) & 0x07u));
+    su_dev_push_rx(&su_mse, hdr, U5_INO_SU_MSE);
+    su_dev_push_rx(&su_mse, (uint8)sx, U5_INO_SU_MSE);
+    su_dev_push_rx(&su_mse, (uint8)sy, U5_INO_SU_MSE);
+    su_dev_push_rx(&su_mse, 0u, U5_INO_SU_MSE);
+    su_dev_push_rx(&su_mse, 0u, U5_INO_SU_MSE);
+}
+
+/*
  * EBus2 DMA controller (PCIO 108e:1000, BAR0 + 0x700000..0x703FFF, 4 channels):
  *   +0x00: DCSR (Control/Status)
  *   +0x04: DACR (Address)
@@ -794,6 +859,14 @@ static t_stat se_reset(DEVICE *dptr)
     su_uart.lsr = 0x60u;
     memset(&su1_uart, 0, sizeof(su1_uart));
     su1_uart.lsr = 0x60u;
+    memset(&su_kbd, 0, sizeof(su_kbd));
+    su_kbd.lsr = 0x60u;
+    su_kbd.msr = 0xB0u; /* DCD|DSR|CTS asserted */
+    memset(&su_mse, 0, sizeof(su_mse));
+    su_mse.lsr = 0x60u;
+    su_mse.msr = 0xB0u; /* DCD|DSR|CTS asserted */
+    ultra5_set_irq(U5_INO_SU_KBD, FALSE);
+    ultra5_set_irq(U5_INO_SU_MSE, FALSE);
     sim_activate(&se_unit, se_unit.wait);
     return SCPE_OK;
 }
@@ -1067,6 +1140,106 @@ static void su_write_port(uint32 port_idx, uint32 r, uint8 val)
 }
 
 static void su_write(uint32 r, uint8 val) { su_write_port(0u, r, val); }
+
+static uint8 su_dev_read(SU_DEV *d, uint32 r, uint32 ino)
+{
+    uint8 iir_fifo = (d->fcr & 0x01u) ? 0xC0u : 0x00u;
+    uint8 rx_ready;
+    r &= 7u;
+    if ((d->lcr & 0x80u) && r <= 1u)
+        return (r == 0u) ? d->dll : d->dlm;
+    rx_ready = (d->mcr & 0x10u) ? (d->lb_cnt > 0u) : (d->rx_cnt > 0u);
+    switch (r) {
+    case 0:
+        if (d->mcr & 0x10u) {
+            uint8 v = su_lb_pop(d->lb_fifo, &d->lb_head, &d->lb_cnt);
+            su_dev_update_irq(d, ino);
+            return v;
+        }
+        return su_dev_pop_rx(d, ino);
+    case 1: return d->ier;
+    case 2:
+        if (rx_ready && (d->ier & 0x01u))
+            return (uint8)(iir_fifo | 0x04u);
+        if (d->thre_pending && (d->ier & 0x02u)) {
+            d->thre_pending = 0u;
+            su_dev_update_irq(d, ino);
+            return (uint8)(iir_fifo | 0x02u);
+        }
+        return (uint8)(iir_fifo | 0x01u);
+    case 3: return d->lcr;
+    case 4: return d->mcr;
+    case 5: return (uint8)(0x60u | (rx_ready ? 0x01u : 0x00u));
+    case 6:
+        if (d->mcr & 0x10u) {
+            return (uint8)(((d->mcr & 0x08u) ? 0x80u : 0u) |
+                           ((d->mcr & 0x04u) ? 0x40u : 0u) |
+                           ((d->mcr & 0x01u) ? 0x20u : 0u) |
+                           ((d->mcr & 0x02u) ? 0x10u : 0u));
+        }
+        return d->msr;
+    case 7: return d->scr;
+    default: return 0u;
+    }
+}
+
+static void su_dev_write(SU_DEV *d, uint32 r, uint8 val, t_bool is_kbd, uint32 ino)
+{
+    r &= 7u;
+    if ((d->lcr & 0x80u) && r <= 1u) {
+        if (r == 0u) d->dll = val;
+        else d->dlm = val;
+        return;
+    }
+    switch (r) {
+    case 0:
+        if (d->mcr & 0x10u) {
+            su_lb_push(d->lb_fifo, &d->lb_head, &d->lb_tail, &d->lb_cnt, d->fcr, val);
+        } else if (is_kbd) {
+            if (d->tx_expect_arg != 0u) {
+                d->tx_expect_arg = 0u;
+            } else {
+                switch (val) {
+                case 0x01u: /* KBD_CMD_RESET */
+                    su_dev_push_rx(d, 0xFFu, ino);
+                    su_dev_push_rx(d, 0x04u, ino); /* Sun Type 4/5 keyboard ID */
+                    su_dev_push_rx(d, 0x7Fu, ino); /* Idle (all keys up) */
+                    break;
+                case 0x0Fu: /* KBD_CMD_GETLAYOUT */
+                    su_dev_push_rx(d, 0xFEu, ino);
+                    su_dev_push_rx(d, 0x21u, ino); /* US Type 5 layout */
+                    break;
+                case 0x0Eu: /* KBD_CMD_SETLED (takes 1 byte arg) */
+                    d->tx_expect_arg = 0x0Eu;
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+        d->thre_pending = 1u;
+        su_dev_update_irq(d, ino);
+        break;
+    case 1:
+        d->ier = val;
+        if (val & 0x02u)
+            d->thre_pending = 1u;
+        su_dev_update_irq(d, ino);
+        break;
+    case 2:
+        if ((val & 0x02u) || ((val ^ d->fcr) & 0x01u)) {
+            d->lb_head = d->lb_tail = d->lb_cnt = 0u;
+            d->rx_head = d->rx_tail = d->rx_cnt = 0u;
+        }
+        d->fcr = val;
+        su_dev_update_irq(d, ino);
+        break;
+    case 3: d->lcr = val; break;
+    case 4: d->mcr = val; su_dev_update_irq(d, ino); break;
+    case 7: d->scr = val; break;
+    default: break;
+    }
+}
 
 static uint32 ebus_dma_read(uint32 off)
 {
@@ -2352,7 +2525,15 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
                 *val = v;
                 return TRUE;
             }
-            if ((eoff >= 0x3062F8u && eoff <= 0x3062FFu) || (eoff >= 0x3003F8u && eoff <= 0x3003FFu)) {
+            if (eoff >= 0x3083F8u && eoff <= 0x3083FFu) {
+                *val = su_dev_read(&su_kbd, eoff & 7u, U5_INO_SU_KBD);
+                return TRUE;
+            }
+            if (eoff >= 0x3062F8u && eoff <= 0x3062FFu) {
+                *val = su_dev_read(&su_mse, eoff & 7u, U5_INO_SU_MSE);
+                return TRUE;
+            }
+            if (eoff >= 0x3003F8u && eoff <= 0x3003FFu) {
                 *val = su_read_port(0u, eoff & 7u);
                 return TRUE;
             }
@@ -2648,7 +2829,15 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                     se_write((eoff - 0x400000u) + i, (uint8)(val >> ((size - 1u - i) * 8u)));
                 return TRUE;
             }
-            if ((eoff >= 0x3062F8u && eoff <= 0x3062FFu) || (eoff >= 0x3003F8u && eoff <= 0x3003FFu)) {
+            if (eoff >= 0x3083F8u && eoff <= 0x3083FFu) {
+                su_dev_write(&su_kbd, eoff & 7u, (uint8)val, TRUE, U5_INO_SU_KBD);
+                return TRUE;
+            }
+            if (eoff >= 0x3062F8u && eoff <= 0x3062FFu) {
+                su_dev_write(&su_mse, eoff & 7u, (uint8)val, FALSE, U5_INO_SU_MSE);
+                return TRUE;
+            }
+            if (eoff >= 0x3003F8u && eoff <= 0x3003FFu) {
                 su_write_port(0u, eoff & 7u, (uint8)val);
                 return TRUE;
             }

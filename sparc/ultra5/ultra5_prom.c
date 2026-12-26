@@ -622,6 +622,7 @@ static uint32  of_dirty_mask = 0;
 static void of_build_tree(void)
 {
     uint32 root, cpu_n, mem_n, vmem_n, chosen_n, aliases_n, opts_n, oprom_n;
+    uint32 su_kbd_parent = 0xFFFFFFFFu;
 
     of_nnodes = 0;
     of_rd_ph = 0;
@@ -744,6 +745,10 @@ static void of_build_tree(void)
     of_set_str(aliases_n, "screen", "/pci@1f,0/pci@1,1/SUNW,m64B@2");
 #endif
     of_set_str(aliases_n, "host", "/hostfs");
+#if SPARC_MACH_BUS == SPARC_BUS_SABRE
+    of_set_str(aliases_n, "keyboard", "/pci@1f,0/pci@1,1/ebus@1/su@14,3083f8");
+    of_set_str(aliases_n, "mouse", "/pci@1f,0/pci@1,1/ebus@1/su@14,3062f8");
+#endif
 
     opts_n = of_add_node(root, "options", "/options");
     of_set_str(opts_n, "name", "options");
@@ -956,6 +961,7 @@ static void of_build_tree(void)
         }
 
         ebus_n = of_add_node(simba_b, "ebus", "/pci@1f,0/pci@1,1/ebus@1");
+        su_kbd_parent = ebus_n;
         of_set_str(ebus_n, "name", "ebus");
         of_set_str(ebus_n, "compatible", "pci108e,1000");
         of_set_u32(ebus_n, "vendor-id", U5_PCI_VID_SUN);
@@ -986,16 +992,18 @@ static void of_build_tree(void)
                 0x14u, 0x00000000u, 0x82010814u, 0u, U5_EBUS_BAR1_BASE, 0x01000000u
             };
             static const uint32 ebus_imap_mask[3] = { 0x1Fu, 0x00FFFFFFu, 0x00000007u };
-            uint32 ebus_imap[10];
+            uint32 ebus_imap[15];
             ebus_imap[0] = 0x14u; ebus_imap[1] = 0x00400000u; ebus_imap[2] = 1u;
             ebus_imap[3] = pci_ph; ebus_imap[4] = U5_INO_SE;
             ebus_imap[5] = 0x14u; ebus_imap[6] = 0x003062F8u; ebus_imap[7] = 1u;
-            ebus_imap[8] = pci_ph; ebus_imap[9] = U5_INO_SU_KBD;
+            ebus_imap[8] = pci_ph; ebus_imap[9] = U5_INO_SU_MSE;
+            ebus_imap[10] = 0x14u; ebus_imap[11] = 0x003083F8u; ebus_imap[12] = 1u;
+            ebus_imap[13] = pci_ph; ebus_imap[14] = U5_INO_SU_KBD;
             of_set_u32_arr(ebus_n, "reg", ebus_reg, 15);
             of_set_u32_arr(ebus_n, "assigned-addresses", ebus_aa, 10);
             of_set_u32_arr(ebus_n, "ranges", ebus_ranges, 12);
             of_set_u32_arr(ebus_n, "interrupt-map-mask", ebus_imap_mask, 3);
-            of_set_u32_arr(ebus_n, "interrupt-map", ebus_imap, 10);
+            of_set_u32_arr(ebus_n, "interrupt-map", ebus_imap, 15);
         }
 
         eeprom_n = of_add_node(ebus_n, "eeprom", "/pci@1f,0/pci@1,1/ebus@1/eeprom@14,0");
@@ -1028,6 +1036,7 @@ static void of_build_tree(void)
             of_set_u32_arr(su_n, "reg", su_reg, 3);
         }
         of_set_u32(su_n, "interrupts", 1u);
+        of_set_prop(su_n, "mouse", NULL, 0);
 
         ide_n = of_add_node(simba_b, "ide", "/pci@1f,0/pci@1,1/ide@3");
         of_set_str(ide_n, "name", "ide");
@@ -1159,6 +1168,18 @@ static void of_build_tree(void)
         of_set_str(hostfs_n, "device_type", "hostfs");
         of_set_str(hostfs_n, "compatible", "simh-ng,hostfs-v1");
         of_set_u32_arr(hostfs_n, "reg", hfs_reg, 3);
+    }
+
+    {
+        if (su_kbd_parent != 0xFFFFFFFFu) {
+            uint32 su_kbd_n = of_add_node(su_kbd_parent, "su", "/pci@1f,0/pci@1,1/ebus@1/su@14,3083f8");
+            static const uint32 su_kbd_reg[3] = { 0x14u, 0x3083F8u, 0x8u };
+            of_set_str(su_kbd_n, "name", "su");
+            of_set_str(su_kbd_n, "device_type", "serial");
+            of_set_u32_arr(su_kbd_n, "reg", su_kbd_reg, 3);
+            of_set_u32(su_kbd_n, "interrupts", 1u);
+            of_set_prop(su_kbd_n, "keyboard", NULL, 0);
+        }
     }
 
     of_ihandles[1].used = TRUE; of_ihandles[1].phandle = of_stdout_ph; of_ihandles[1].ide_unit = -1;

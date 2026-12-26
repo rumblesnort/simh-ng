@@ -76,6 +76,7 @@
 /* Sabre INO Interrupt Numbers */
 #define U5_INO_IDE          0x1C
 #define U5_INO_HME          0x21
+#define U5_INO_M64          0x22
 #define U5_INO_POWER        0x25
 #define U5_INO_SU_KBD       0x29
 #define U5_INO_SU_MSE       0x2A
@@ -101,6 +102,8 @@ t_uint64 ultra5_m64_read(uint32 off, uint32 size);
 void ultra5_m64_write(uint32 off, uint32 size, t_uint64 val);
 t_bool ultra5_m64_screen_console(void);
 void ultra5_se_inject_rx(uint8 c);
+void ultra5_kbd_event(uint8 sun_code, t_bool down);
+void ultra5_mse_event(int32 dx, int32 dy, uint8 buttons);
 t_bool ultra5_ide_read_sectors(int unit, t_uint64 lba, uint32 count, uint8 *buf);
 t_bool ultra5_ide_write_sectors(int unit, t_uint64 lba, uint32 count, const uint8 *buf);
 t_bool ultra5_ide_is_attached(int unit);
