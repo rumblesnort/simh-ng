@@ -49,6 +49,29 @@ extern void news5000_spifi_irq_clr(void);
 #define UNIT_DTYPE      (UNIT_M_DTYPE << UNIT_V_DTYPE)
 #define GET_DTYPE(x)    (((x) >> UNIT_V_DTYPE) & UNIT_M_DTYPE)
 
+/* [NEWSOS421] NEWS-OS 4.2.1R compiled-in SCSI INQUIRY strings (indices 27..30,
+ * local to news5000 so shared mips_rzdev.h stays untouched). */
+#define NEWS_ST3600N_DTYPE  27
+#define NEWS_ST1480_DTYPE   28
+#define NEWS_ST42400N_DTYPE 29
+#define NEWS_CDU541_DTYPE   30
+
+static SCSI_DEV news_extra_dev[] = {
+    { SCSI_DISK,  0, 2, FALSE, 512, 1025615, "SEAGATE", "ST3600N ",        "0001", "ST3600N",  0 },
+    { SCSI_DISK,  0, 2, FALSE, 512, 832526,  "SEAGATE", "ST1480 ",         "0001", "ST1480",   0 },
+    { SCSI_DISK,  0, 2, FALSE, 512, 4194303, "SEAGATE", "ST42400N",        "0001", "ST42400N", 0 },
+    { SCSI_CDROM, 0, 2, TRUE,  512, 1160156, "SONY",    "CD-ROM CDU-541 ", "1.0a", "CDU541",   0 }
+};
+
+static SCSI_DEV *news_rzdev_get(uint32 idx)
+{
+    if (idx >= NEWS_ST3600N_DTYPE && idx <= NEWS_CDU541_DTYPE)
+        return &news_extra_dev[idx - NEWS_ST3600N_DTYPE];
+    if (idx > RZU_DTYPE)
+        idx = RZU_DTYPE;
+    return &rzdev_tab[idx];
+}
+
 /* DMAC3 state */
 static uint32 dmac3_csr = 0;
 static uint32 dmac3_intr_cfg = 0;
@@ -142,6 +165,10 @@ static MTAB rz_mod[] = {
     { MTAB_XTD|MTAB_VUN, SYQ88_DTYPE, NULL, "SYQ88", &rz_set_type, NULL, NULL },
     { MTAB_XTD|MTAB_VUN, BERN90_DTYPE, NULL, "BERN90", &rz_set_type, NULL, NULL },
     { MTAB_XTD|MTAB_VUN|MTAB_VALR, RZU_DTYPE, NULL, "RZUSER", &rz_set_type, NULL, NULL },
+    { MTAB_XTD|MTAB_VUN, NEWS_ST3600N_DTYPE,  NULL, "ST3600N",  &rz_set_type, NULL, NULL },
+    { MTAB_XTD|MTAB_VUN, NEWS_ST1480_DTYPE,   NULL, "ST1480",   &rz_set_type, NULL, NULL },
+    { MTAB_XTD|MTAB_VUN, NEWS_ST42400N_DTYPE, NULL, "ST42400N", &rz_set_type, NULL, NULL },
+    { MTAB_XTD|MTAB_VUN, NEWS_CDU541_DTYPE,   NULL, "CDU541",   &rz_set_type, NULL, NULL },
     { MTAB_XTD|MTAB_VUN, 0, "TYPE", NULL, NULL, &rz_show_type, NULL },
     { SCSI_NOAUTO, SCSI_NOAUTO, "noautosize", "NOAUTOSIZE", NULL, NULL, NULL },
     { SCSI_NOAUTO, 0, "autosize", "AUTOSIZE", NULL, NULL, NULL },
@@ -154,7 +181,8 @@ static const char *drv_types[] = {
     "RRD42", "RRD43", "RRD44", "RWZ01",
     "TZ30", "TZK10", "TZK11", "TLZ04", "TLZ06", "TLZ07",
     "TZ85", "TZ86", "TZ87", "TSZ07",
-    "RX23", "RX26", "RX33", "SYQ44", "SYQ88", "BERN90", "RZUSER"
+    "RX23", "RX26", "RX33", "SYQ44", "SYQ88", "BERN90", "RZUSER",
+    "ST3600N", "ST1480", "ST42400N", "CDU541"
 };
 
 static const char *rz_description(DEVICE *dptr)
@@ -223,7 +251,7 @@ static t_stat rz_reset(DEVICE *dptr)
         if (i == SPIFI_HOST_ID)
             rz_unit[i].flags = UNIT_DIS;
         scsi_add_unit(&spifi_bus, i, &rz_unit[i]);
-        scsi_set_unit(&spifi_bus, &rz_unit[i], &rzdev_tab[GET_DTYPE(rz_unit[i].flags)]);
+        scsi_set_unit(&spifi_bus, &rz_unit[i], news_rzdev_get(GET_DTYPE(rz_unit[i].flags)));
         scsi_reset_unit(&rz_unit[i]);
     }
     scsi_reset(&spifi_bus);
@@ -239,22 +267,24 @@ static t_stat rz_set_type(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 {
     uint32 cap;
     t_stat r;
+    SCSI_DEV *dev;
     (void)desc;
     if ((val < 0) || ((val != RZU_DTYPE) && cptr))
         return SCPE_ARG;
     if ((uptr->flags & UNIT_ATT) != 0)
         return SCPE_ALATT;
+    dev = news_rzdev_get((uint32)val);
     if (cptr) {
         cap = (uint32)get_uint(cptr, 10, 0xFFFFFFFF, &r);
         if ((sim_switches & SWMASK('L')) == 0)
             cap = cap * 1954;
         if ((r != SCPE_OK) || (cap < RZU_MINC) || (cap > RZU_MAXC))
             return SCPE_ARG;
-        rzdev_tab[val].lbn = cap;
+        dev->lbn = cap;
     }
     uptr->flags = (uptr->flags & ~UNIT_DTYPE) | ((uint32)val << UNIT_V_DTYPE);
-    uptr->capac = (t_addr)rzdev_tab[val].lbn;
-    scsi_set_unit(&spifi_bus, uptr, &rzdev_tab[val]);
+    uptr->capac = (t_addr)dev->lbn;
+    scsi_set_unit(&spifi_bus, uptr, dev);
     scsi_reset_unit(uptr);
     return SCPE_OK;
 }
@@ -263,7 +293,7 @@ static t_stat rz_show_type(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
     (void)val;
     (void)desc;
-    fprintf(st, "%s", rzdev_tab[GET_DTYPE(uptr->flags)].name);
+    fprintf(st, "%s", news_rzdev_get(GET_DTYPE(uptr->flags))->name);
     return SCPE_OK;
 }
 
