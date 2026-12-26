@@ -64,7 +64,7 @@ extern void news5000_sonic_sram_write(uint32 off, uint32 width, uint32 val);
 #define NEWS5000_ROM_SIZE   (256u * 1024u)
 #define NEWS5000_SCC0_IRQ   (1u << 6)
 #define NEWS5000_INT0_SPIFI 0x0001u
-#define NEWS5000_INT0_SONIC 0x0002u
+#define NEWS5000_INT0_SONIC 0x0004u /* [NEWSOS421] Keep distinct from esccf bit 0x0002 so serial TX cannot clear SONIC IRQ */
 #define NEWS5000_INT0_SCC   0x0002u
 #define NEWS5000_INT1_SCC   0x0002u
 
@@ -427,8 +427,10 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
         return TRUE;
     }
 
+    /* [NEWSOS421] APbus SONIC board CSR/interrupt-status register is at PA 0x1E100000
+     * (sc->csr = (base & 0xffc00000) | 0x00100000 in NEWS-OS 4.2.1R sonic driver). */
     if (pa >= 0x1E100000ULL && pa < 0x1E100010ULL) {
-        *val = 0;
+        *val = news5000_sonic_csr_read((uint32)(pa - 0x1E100000ULL));
         return TRUE;
     }
 
@@ -667,8 +669,10 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
         return TRUE;
     }
 
-    if (pa >= 0x1E100000ULL && pa < 0x1E100010ULL)
+    if (pa >= 0x1E100000ULL && pa < 0x1E100010ULL) {
+        news5000_sonic_csr_write((uint32)(pa - 0x1E100000ULL), (uint32)val);
         return TRUE;
+    }
 
     if ((pa >= 0x1E400000ULL && pa < 0x1E400100ULL) ||
         (pa >= 0x1E780000ULL && pa < 0x1E780100ULL)) {

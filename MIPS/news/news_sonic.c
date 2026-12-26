@@ -164,6 +164,7 @@ static MTAB sn_mod[] = {
 
 static DEBTAB sn_debug[] = {
     { "REG", 0x0001, "Register accesses" },
+    { "PKT", 0x0002, "TX/RX packet activity" },
     { 0 }
 };
 
@@ -214,29 +215,43 @@ void news5000_sonic_sram_write(uint32 off, uint32 width, uint32 val)
 
 uint32 news5000_sonic_csr_read(uint32 off)
 {
+    uint32 v = 0;
     off &= 0xFFFFu;
     if (off >= 0x40u && off < 0x70u) {
         uint32 idx = (off - 0x40u) >> 2;
         uint8 b = sn_mac[(idx >> 1) % 6u];
-        return (idx & 1u) ? (uint32)(b & 0x0Fu) : (uint32)((b >> 4) & 0x0Fu);
+        v = (idx & 1u) ? (uint32)(b & 0x0Fu) : (uint32)((b >> 4) & 0x0Fu);
+    } else if (off == 0u) {
+        v = sn_board_csr;
     }
-    if (off == 0u)
-        return sn_board_csr;
-    return 0;
+    sim_debug(0x0001, &sn_dev, "CSR RD off=0x%x -> 0x%x\n", off, v);
+    return v;
 }
+
+/* [NEWSOS421] Board CSR (PA 0x1E100000) interrupt status bit for DP83932 SONIC
+ * (sc->csr_mask = 1u << ((base & 0xFFFFFu) >> 18) = 0x0001 for 0xBE000000). */
+#define SN_CSR_SONIC_IRQ 0x0001u
 
 void news5000_sonic_csr_write(uint32 off, uint32 val)
 {
-    if ((off & 0xFFFFu) == 0u)
-        sn_board_csr = val;
+    off &= 0xFFFFu;
+    sim_debug(0x0001, &sn_dev, "CSR WR off=0x%x val=0x%x\n", off, val);
+    if (off == 0u)
+        sn_board_csr = (sn_board_csr & SN_CSR_SONIC_IRQ) | (val & ~SN_CSR_SONIC_IRQ);
 }
 
 static void sn_update_irq(void)
 {
-    if ((sn_regs[SN_ISR] & sn_regs[SN_IMR]) != 0u)
+    uint16 pending = (uint16)(sn_regs[SN_ISR] & sn_regs[SN_IMR]);
+    sim_debug(0x0001, &sn_dev, "IRQ ISR=0x%04x IMR=0x%04x pending=0x%04x\n",
+              sn_regs[SN_ISR], sn_regs[SN_IMR], pending);
+    if (pending != 0u) {
+        sn_board_csr |= SN_CSR_SONIC_IRQ;
         news5000_sonic_irq_set();
-    else
+    } else {
+        sn_board_csr &= ~SN_CSR_SONIC_IRQ;
         news5000_sonic_irq_clr();
+    }
 }
 
 static void sn_load_rra(void)
@@ -308,6 +323,10 @@ static void sn_do_tx(void)
         if (sn_unit.flags & UNIT_ATT)
             eth_write(&sn_eth, &pkt, NULL);
 
+        sim_debug(0x0002, &sn_dev, "TX tda=0x%x pkt_size=%u frag_cnt=%u len=%u dst=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                  tda, pkt_size, frag_cnt, pkt.len,
+                  pkt.msg[0], pkt.msg[1], pkt.msg[2], pkt.msg[3], pkt.msg[4], pkt.msg[5]);
+
         sram_wr32(tda + 0u, 0x0001u); /* PTX */
         {
             uint32 link = sram_rd32(tda + 16u + frag_cnt * 12u) & 0xFFFFu;
@@ -324,17 +343,22 @@ static void sn_do_tx(void)
 uint32 news5000_sonic_reg_read(uint32 off)
 {
     uint32 reg = (off >> 3) & 0x3Fu;
+    uint32 v;
     if (reg == SN_SR)
-        return 0x0004u;
-    if (reg == SN_RSC)
-        return ((uint32)sn_rba_seq << 8) | sn_pkt_seq;
-    return sn_regs[reg];
+        v = 0x0004u;
+    else if (reg == SN_RSC)
+        v = ((uint32)sn_rba_seq << 8) | sn_pkt_seq;
+    else
+        v = sn_regs[reg];
+    sim_debug(0x0001, &sn_dev, "REG RD r%u (off=0x%x) -> 0x%04x\n", reg, off, v);
+    return v;
 }
 
 void news5000_sonic_reg_write(uint32 off, uint32 val)
 {
     uint32 reg = (off >> 3) & 0x3Fu;
     uint16 v = (uint16)(val & 0xFFFFu);
+    sim_debug(0x0001, &sn_dev, "REG WR r%u (off=0x%x) <- 0x%04x\n", reg, off, v);
 
     if (reg == SN_ISR) {
         sn_regs[SN_ISR] &= (uint16)~v;
@@ -483,6 +507,9 @@ static t_stat sn_svc(UNIT *uptr)
             sn_regs[SN_CRDA] = (uint16)link;
         else
             sn_regs[SN_ISR] |= SN_ISR_RDE;
+
+        sim_debug(0x0002, &sn_dev, "RX rda=0x%x len=%u tot=%u status=0x%04x\n",
+                  rda, pkt.len, tot_len, status);
 
         sn_regs[SN_ISR] |= SN_ISR_PKTRX;
         sn_update_irq();
