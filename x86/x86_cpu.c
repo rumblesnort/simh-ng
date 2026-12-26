@@ -2726,11 +2726,34 @@ static t_stat x86_exec_0f (X86_CPU_CTX *ctx)
         }
         return SCPE_OK;
     }
-    case 0xC7: { /* CMPXCHG8B m64 (/1) */
+    case 0xC7: { /* CMPXCHG8B m64 (/1) [INTEL-SDM] Vol. 2A */
         modrm = fetch_u8 (ctx);
         if (((modrm >> 3) & 7) != 1)
             return STOP_INVOP;
         uint32 ea = ea_calc (ctx, modrm, NULL, NULL);
+        t_uint64 exp = (t_uint64)ctx->er[REG_AX] | ((t_uint64)ctx->er[REG_DX] << 32);
+        t_uint64 des = (t_uint64)ctx->er[REG_BX] | ((t_uint64)ctx->er[REG_CX] << 32);
+        uint32 pa = ea;
+        if ((ea & 7u) == 0u && lin_to_phys (ctx, ea, TRUE, &pa)) {
+            pa &= x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
+            if ((pa & 7u) == 0u && tlb_is_direct_ram_page (pa & 0xFFFFF000u)) {
+                /* Atomic 64-bit CAS so Windows 2000/NT4 SMP SLIST lookaside and pool
+                 * operations (ExInterlockedPop/PushEntrySList) cannot tear or race. */
+                t_uint64 *ptr = (t_uint64 *)(void *)(x86_sys.mem + pa);
+                t_bool ok = __atomic_compare_exchange_n (ptr, &exp, des, 0,
+                                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                if (ok) {
+                    ctx->eflags |= FL_ZF;
+                    x86_jit_invalidate_phys_range (pa, 8u);
+                } else {
+                    ctx->eflags &= ~FL_ZF;
+                    ctx->er[REG_AX] = (uint32)(exp & 0xFFFFFFFFu);
+                    ctx->er[REG_DX] = (uint32)(exp >> 32);
+                }
+                return SCPE_OK;
+            }
+        }
+        pthread_mutex_lock (&x86_atomic_fallback_lock);
         uint32 mlo = x86_lin_rd32 (ctx, ea);
         uint32 mhi = x86_lin_rd32 (ctx, ea + 4u);
         if (mlo == ctx->er[REG_AX] && mhi == ctx->er[REG_DX]) {
@@ -2742,6 +2765,7 @@ static t_stat x86_exec_0f (X86_CPU_CTX *ctx)
             ctx->er[REG_AX] = mlo;
             ctx->er[REG_DX] = mhi;
         }
+        pthread_mutex_unlock (&x86_atomic_fallback_lock);
         return SCPE_OK;
     }
 
