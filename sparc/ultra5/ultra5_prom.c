@@ -745,18 +745,6 @@ static void of_build_tree(void)
 #endif
     of_set_str(aliases_n, "host", "/hostfs");
 
-    {
-        uint32 hostfs_n = of_add_node(root, "hostfs", "/hostfs");
-        uint32 hfs_reg[3];
-        of_set_str(hostfs_n, "name", "hostfs");
-        of_set_str(hostfs_n, "device_type", "hostfs");
-        of_set_str(hostfs_n, "compatible", "simh-ng,hostfs-v1");
-        hfs_reg[0] = (uint32)(SPARC_HOSTFS_PA >> 32);
-        hfs_reg[1] = (uint32)(SPARC_HOSTFS_PA & 0xFFFFFFFFULL);
-        hfs_reg[2] = SPARC_HOSTFS_SIZE;
-        of_set_prop(hostfs_n, "reg", hfs_reg, (uint32)sizeof(hfs_reg));
-    }
-
     opts_n = of_add_node(root, "options", "/options");
     of_set_str(opts_n, "name", "options");
     /* Keep input-device on ttya until full Sun Type 5 kbd/mouse su protocol is wired;
@@ -1159,6 +1147,19 @@ static void of_build_tree(void)
         of_set_str(aliases_n, "net", "/pci@1f,0/pci@1,1/network@1,1");
     }
 #endif
+
+    {
+        uint32 hostfs_n = of_add_node(root, "hostfs", "/hostfs");
+        static const uint32 hfs_reg[3] = {
+            (uint32)(SPARC_HOSTFS_PA >> 32),
+            (uint32)(SPARC_HOSTFS_PA & 0xFFFFFFFFULL),
+            SPARC_HOSTFS_SIZE
+        };
+        of_set_str(hostfs_n, "name", "hostfs");
+        of_set_str(hostfs_n, "device_type", "hostfs");
+        of_set_str(hostfs_n, "compatible", "simh-ng,hostfs-v1");
+        of_set_u32_arr(hostfs_n, "reg", hfs_reg, 3);
+    }
 
     of_ihandles[1].used = TRUE; of_ihandles[1].phandle = of_stdout_ph; of_ihandles[1].ide_unit = -1;
     of_ihandles[2].used = TRUE; of_ihandles[2].phandle = of_stdout_ph; of_ihandles[2].ide_unit = -1;
@@ -2374,7 +2375,7 @@ t_stat ultra5_prom_boot_host(const char *rel_path, t_bool go)
     free(buf);
 
     if (go) {
-        char bmsg[256];
+        char bmsg[HOSTFS_MAX_PATH + 96];
         if (mmu_dev.reset != NULL)
             mmu_dev.reset(&mmu_dev);
         of_map_hwm = 0;

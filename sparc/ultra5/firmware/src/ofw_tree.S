@@ -34,11 +34,11 @@
 ! for runtime RAM sizing, bootargs/bootpath, TLB translations, and setprop state.
 
     .equ OFW_PH_BASE,       0xF0000000
-    .equ OFW_NNODES,        19
+    .equ OFW_NNODES,        20
     .equ OFW_NODE_SZ,       32
-    .equ OFW_NODES_BYTES,   608
+    .equ OFW_NODES_BYTES,   640
     .equ OFW_PROP_SZ,       16
-    .equ OFW_ALIASES_BYTES, 48
+    .equ OFW_ALIASES_BYTES, 56
 
     .align 8
 ofw_tree_base:
@@ -63,7 +63,7 @@ ofw_nodes_table:
     ! id 5: /aliases
     .word 0xF0000005, 0xF0000000, 0x00000000, 0xF0000006
     .word s_aliases_name - ofw_tree_base, s_aliases_path - ofw_tree_base
-    .word props_aliases - ofw_tree_base, 7
+    .word props_aliases - ofw_tree_base, 8
     ! id 6: /options (dynamic: setprop mutable NVRAM options)
     .word 0xF0000006, 0xF0000000, 0x00000000, 0xF0000007
     .word s_opts_name - ofw_tree_base, s_opts_path - ofw_tree_base, 0, 0
@@ -71,8 +71,8 @@ ofw_nodes_table:
     .word 0xF0000007, 0xF0000000, 0x00000000, 0xF0000008
     .word s_oprom_name - ofw_tree_base, s_oprom_path - ofw_tree_base
     .word props_openprom - ofw_tree_base, 3
-    ! id 8: /pci@1f,0 (Sabre; peer patched via cif_ramdisk_ph if /ramdisk-root exists)
-    .word 0xF0000008, 0xF0000000, 0xF0000009, 0x00000000
+    ! id 8: /pci@1f,0 (Sabre; peer is /hostfs, patched via cif_ramdisk_ph if /ramdisk-root exists)
+    .word 0xF0000008, 0xF0000000, 0xF0000009, 0xF0000013
     .word s_pci_name - ofw_tree_base, s_pci_path - ofw_tree_base
     .word props_sabre - ofw_tree_base, 16
     ! id 9: /pci@1f,0/pci@1,1 (Simba B)
@@ -115,6 +115,10 @@ ofw_nodes_table:
     .word 0xF0000012, 0xF0000009, 0x00000000, 0x00000000
     .word s_m64_name - ofw_tree_base, s_m64_path - ofw_tree_base
     .word props_m64 - ofw_tree_base, 16
+    ! id 19: /hostfs (simh-ng Tier 1 clean-room HostFS)
+    .word 0xF0000013, 0xF0000000, 0x00000000, 0x00000000
+    .word s_hostfs_name - ofw_tree_base, s_hostfs_path - ofw_tree_base
+    .word props_hostfs - ofw_tree_base, 4
 
 ! ==================== Per-Node Static Property Tables ====================
     .align 4
@@ -166,6 +170,15 @@ props_aliases:
     .word s_al_cdrom - ofw_tree_base,         v_al_cdrom - ofw_tree_base,        v_al_cdrom_end - v_al_cdrom, 0
     .word s_al_net - ofw_tree_base,           s_net_path - ofw_tree_base,        s_net_path_end - s_net_path, 0
     .word s_al_screen - ofw_tree_base,        s_m64_path - ofw_tree_base,        s_m64_path_end - s_m64_path, 0
+    .word s_al_host - ofw_tree_base,          s_hostfs_path - ofw_tree_base,     s_hostfs_path_end - s_hostfs_path, 0
+    .word 0
+
+! id 19: /hostfs (4 properties)
+props_hostfs:
+    .word pn_name - ofw_tree_base,            s_hostfs_name - ofw_tree_base,     s_hostfs_name_end - s_hostfs_name, 0
+    .word pn_device_type - ofw_tree_base,     s_hostfs_name - ofw_tree_base,     s_hostfs_name_end - s_hostfs_name, 0
+    .word pn_compatible - ofw_tree_base,      v_hostfs_compat - ofw_tree_base,   v_hostfs_compat_end - v_hostfs_compat, 0
+    .word pn_reg - ofw_tree_base,             v_hostfs_reg - ofw_tree_base,      12, 0
     .word 0
 
 ! id 7: /openprom (3 properties)
@@ -669,7 +682,7 @@ pn_charset:         .asciz "character-set"
     ! Alias table (8 bytes per entry):
     !   +0 : alias_name_off (uint32, relative to ofw_tree_base)
     !   +4 : target_phandle (uint32)
-    .equ OFW_NALIASES,  6
+    .equ OFW_NALIASES,  7
     .align 4
 ofw_aliases_table:
     .word s_al_ttya - ofw_tree_base,   0xF000000C
@@ -678,6 +691,7 @@ ofw_aliases_table:
     .word s_al_cdrom - ofw_tree_base,  0xF0000010
     .word s_al_net - ofw_tree_base,    0xF0000011
     .word s_al_screen - ofw_tree_base, 0xF0000012
+    .word s_al_host - ofw_tree_base,   0xF0000013
 
 s_al_ttya:      .asciz "ttya"
 s_al_ttyb:      .asciz "ttyb"
@@ -685,6 +699,16 @@ s_al_disk:      .asciz "disk"
 s_al_cdrom:     .asciz "cdrom"
 s_al_net:       .asciz "net"
 s_al_screen:    .asciz "screen"
+s_al_host:      .asciz "host"
+s_hostfs_name:  .asciz "hostfs"
+s_hostfs_name_end:
+s_hostfs_path:  .asciz "/hostfs"
+s_hostfs_path_end:
+v_hostfs_compat: .asciz "simh-ng,hostfs-v1"
+v_hostfs_compat_end:
+    .align 4
+v_hostfs_reg:
+    .word 0x000001FF, 0xF1500000, 0x00000010
 
     ! CIF service names handled natively in ofw_cif.S
     .align 4
