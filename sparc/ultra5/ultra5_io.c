@@ -44,6 +44,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#endif
 #if SPARC_HAS_PTHREAD
 #include <pthread.h>
 #endif
@@ -128,6 +133,38 @@ void ultra5_prom_zero_scratch(void)
     memset(prom_buf + U5_PROM_SCRATCH_OFF, 0, U5_PROM_SIZE - U5_PROM_SCRATCH_OFF);
 }
 
+static t_stat rom_load_exe_relative(void)
+{
+    char exe_path[1024];
+    char cand[1152];
+    char *slash;
+#if defined(__APPLE__)
+    uint32_t sz = (uint32_t)sizeof(exe_path);
+    if (_NSGetExecutablePath(exe_path, &sz) != 0)
+        return SCPE_OPENERR;
+#elif defined(__linux__)
+    ssize_t n = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+    if (n <= 0)
+        return SCPE_OPENERR;
+    exe_path[n] = '\0';
+#else
+    return SCPE_OPENERR;
+#endif
+    /* Expected layout: <repo>/BIN/<sim> -> <repo>/sparc/ultra5/firmware/build/ultra5_prom.bin */
+    slash = strrchr(exe_path, '/');
+    if (!slash)
+        return SCPE_OPENERR;
+    *slash = '\0';
+    slash = strrchr(exe_path, '/');
+    if (slash) {
+        *slash = '\0';
+        if (snprintf(cand, sizeof(cand), "%s/sparc/ultra5/firmware/build/ultra5_prom.bin", exe_path) < (int)sizeof(cand) &&
+            rom_load_file(cand) == SCPE_OK)
+            return SCPE_OK;
+    }
+    return SCPE_OPENERR;
+}
+
 static t_stat rom_reset(DEVICE *dptr)
 {
     t_stat st = SCPE_OK;
@@ -138,6 +175,12 @@ static t_stat rom_reset(DEVICE *dptr)
         st = SCPE_OK;
     else if (rom_load_file("firmware/build/ultra5_prom.bin") == SCPE_OK)
         st = SCPE_OK;
+    else if (rom_load_exe_relative() == SCPE_OK)
+        st = SCPE_OK;
+    else {
+        sim_printf("ROM: WARNING: could not locate ultra5_prom.bin (checked CWD and executable-relative path)\n");
+        st = SCPE_OPENERR;
+    }
 #if SPARC_MACH_BUS == SPARC_BUS_SABRE
     /*
      * Enable native SPARC v9 assembler Sabre device tree & CIF dispatcher
@@ -1250,16 +1293,22 @@ static uint32 ebus_dma_read(uint32 off)
 {
     uint32 ch = (off >> 13) & 3u;
     uint32 r = off & 0x1FFFu;
-    if (r == 0x00u) return ebus_dma[ch].dcsr;
-    if (r == 0x04u) return ebus_dma[ch].dacr;
-    if (r == 0x08u) return ebus_dma[ch].dbcr;
-    return 0u;
+    uint32 v = 0u;
+    if (r == 0x00u) v = ebus_dma[ch].dcsr;
+    else if (r == 0x04u) v = ebus_dma[ch].dacr;
+    else if (r == 0x08u) v = ebus_dma[ch].dbcr;
+    if (cs4231_trace_enabled())
+        fprintf(stderr, "[AUD] ebdma_rd ch=%u r=0x%02x -> 0x%08x\n", ch, r, v);
+    return v;
 }
 
 static void ebus_dma_write(uint32 off, uint32 val)
 {
     uint32 ch = (off >> 13) & 3u;
     uint32 r = off & 0x1FFFu;
+    if (cs4231_trace_enabled())
+        fprintf(stderr, "[AUD] ebdma ch=%u r=0x%02x val=0x%08x (dcsr=0x%08x)\n",
+                ch, r, val, ebus_dma[ch].dcsr);
     if (r == 0x00u) {
         if (val & EBDMA_DCSR_RESET) {
             ebus_dma[ch].dcsr = 0u;
@@ -2548,6 +2597,8 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
                 return TRUE;
             }
             if (eoff >= 0x722000u && eoff < 0x722004u) {
+                if (cs4231_trace_enabled())
+                    fprintf(stderr, "[AUD] auxio2_rd -> 0x%08x\n", cs4231.auxio2);
                 *val = cs4231.auxio2;
                 return TRUE;
             }
@@ -2866,6 +2917,8 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                 return TRUE;
             }
             if (eoff >= 0x722000u && eoff < 0x722004u) {
+                if (cs4231_trace_enabled())
+                    fprintf(stderr, "[AUD] auxio2_wr <- 0x%08x\n", (uint32)val);
                 cs4231.auxio2 = (uint32)val;
                 return TRUE;
             }

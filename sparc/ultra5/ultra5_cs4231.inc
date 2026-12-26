@@ -96,12 +96,22 @@ static struct {
     uint8  csr;
     uint8  iregs[32];
     uint32 auxio2;
+    int    trace;
 #ifdef USE_SIM_VIDEO
     SDL_AudioDeviceID dev_id;
     t_bool sdl_tried;
     t_bool sdl_ok;
 #endif
 } cs4231;
+
+static int cs4231_trace_enabled(void)
+{
+    if (cs4231.trace == 0) {
+        const char *e = getenv("SPARC_AUDIO_TRACE");
+        cs4231.trace = (e && e[0] && e[0] != '0') ? 1 : -1;
+    }
+    return cs4231.trace > 0;
+}
 
 static const uint16 cs4231_rates[8] = {
     8000u, 5510u, 16000u, 11025u, 27420u, 18900u, 32000u, 22050u
@@ -225,19 +235,27 @@ static void cs4231_reset(void)
 
 static uint8 cs4231_read(uint32 off)
 {
-    switch (off & 3u) {
-    case 0u: return cs4231.iar;
-    case 1u: return cs4231.iregs[cs4231.iar & CS_IAR_INDEX_MASK];
-    case 2u: return cs4231.csr;
-    case 3u: return 0u; /* PIO data */
-    default: return 0u;
+    uint8 v = 0u;
+    /* Sun Ultra 5 EBus2 maps SUNW,CS4231 with a 4-byte register stride (0x00/0x04/0x08/0x0C). */
+    switch ((off >> 2) & 3u) {
+    case 0u: v = cs4231.iar; break;
+    case 1u: v = cs4231.iregs[cs4231.iar & CS_IAR_INDEX_MASK]; break;
+    case 2u: v = cs4231.csr; break;
+    case 3u: v = 0u; break; /* PIO data */
+    default: v = 0u; break;
     }
+    if (cs4231_trace_enabled())
+        fprintf(stderr, "[AUD] rd off=0x%x (iar=0x%02x) -> 0x%02x\n", off, cs4231.iar, v);
+    return v;
 }
 
 static void cs4231_write(uint32 off, uint8 val)
 {
     uint32 idx;
-    switch (off & 3u) {
+    if (cs4231_trace_enabled())
+        fprintf(stderr, "[AUD] wr off=0x%x (iar=0x%02x) <- 0x%02x\n", off, cs4231.iar, val);
+    /* Sun Ultra 5 EBus2 maps SUNW,CS4231 with a 4-byte register stride (0x00/0x04/0x08/0x0C). */
+    switch ((off >> 2) & 3u) {
     case 0u:
         cs4231.iar = val;
         break;
@@ -258,6 +276,8 @@ static void cs4231_write(uint32 off, uint8 val)
             break;
         }
         cs4231.iregs[idx] = val;
+        if (cs4231_trace_enabled() && (idx == CS_I_FS_FORMAT || idx == CS_I_INTERFACE || idx == CS_I_PIN_CTRL))
+            fprintf(stderr, "[AUD] ireg[%u]=0x%02x\n", idx, val);
         if (idx == CS_I_PIN_CTRL)
             cs4231_update_irq();
         break;
@@ -369,8 +389,14 @@ void ultra5_cs4231_tick(void)
     chunk = ebus_dma[ch].dbcr;
     if (chunk > CS_CHUNK_BYTES)
         chunk = CS_CHUNK_BYTES;
-    if (ultra5_dma_copy_from_guest(ebus_dma[ch].dacr, buf, chunk))
+    if (ultra5_dma_copy_from_guest(ebus_dma[ch].dacr, buf, chunk)) {
+        if (cs4231_trace_enabled())
+            fprintf(stderr, "[AUD] tick dacr=0x%08x dbcr=%u chunk=%u dcsr=0x%08x\n",
+                    ebus_dma[ch].dacr, ebus_dma[ch].dbcr, chunk, dcsr);
         cs4231_queue_pcm(buf, chunk);
+    } else if (cs4231_trace_enabled()) {
+        fprintf(stderr, "[AUD] tick DMA FAIL dacr=0x%08x chunk=%u\n", ebus_dma[ch].dacr, chunk);
+    }
     ebus_dma[ch].dacr += chunk;
     ebus_dma[ch].dbcr -= chunk;
     if (ebus_dma[ch].dbcr == 0u) {
