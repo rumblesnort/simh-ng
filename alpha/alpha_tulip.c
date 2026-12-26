@@ -377,14 +377,23 @@ eth_filter (&nic->eth, nic->filter_cnt, nic->filter_macs,
 
 static void tu_handle_setup (TU_NIC *nic, const uint8 *frame)
 {
-int i, cnt = 0;
+int i, j, cnt = 0;
 for (i = 0; i < 16 && cnt < 16; i++) {
     const uint8 *p = frame + i * 12;
     ETH_MAC m;
+    t_bool dup = FALSE;
     m[0] = p[0]; m[1] = p[1];
     m[2] = p[4]; m[3] = p[5];
     m[4] = p[8]; m[5] = p[9];
-    if ((m[0] & m[1] & m[2] & m[3] & m[4] & m[5]) != 0xFFu) {
+    /* Preserve broadcast (FF:FF:FF:FF:FF:FF) when explicitly loaded by the guest
+       (e.g. Windows NT DC21X4.SYS) so eth_filter() passes broadcast ARP/DHCP frames. */
+    for (j = 0; j < cnt; j++) {
+        if (memcmp (nic->filter_macs[j], m, 6) == 0) {
+            dup = TRUE;
+            break;
+            }
+        }
+    if (!dup) {
         memcpy (nic->filter_macs[cnt], m, 6);
         cnt++;
         }
@@ -668,6 +677,15 @@ switch (idx) {
     case 9u:                                            /* CSR9: SROM / MII */
         nic->csr[9] = val;
         tu_srom_write (nic, val);
+        break;
+    case 13u:                                           /* CSR13: SIA Connectivity */
+        nic->csr[13] = val;
+        /* [21143-HRM] §4.3.6: SIA enabled with NWay auto-negotiation (CSR14 bit 7)
+           signals Link Pass / Auto-Negotiation Complete (CSR5 bit 4 LNPANC). */
+        if ((val & 1u) && (nic->csr[14] & 0x0080u)) {
+            nic->csr[5] |= 0x00000010u;
+            tu_eval_irq (nic);
+            }
         break;
     default:
         nic->csr[idx] = val;

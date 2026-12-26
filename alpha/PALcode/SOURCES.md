@@ -76,11 +76,19 @@ All assembly source files, definitions, simulator hardware models, and tooling u
 
 14. **`[EB164]` — _AlphaPC 164 (EB164) Motherboard Technical Reference Manual_ (`miata` `PAL_NT`)**
     - DEC Order No. `EC-QAEQB-TE` / `EC-QP99C-TE` (Digital Equipment Corporation)
-    - Used for: EB164 24-bit PLD interrupt mask/pending registers at ISA I/O `0x804..0x806` (bit 4 = SIO 8259A cascade, PCI slots 1-based interrupt-line mapping), EB164 PCI Bus 0 slot layout, and ISA memory `0x000F0000..0x000F1FFF` 8 KB ARC NVRAM window.
+    - Used for: EB164 24-bit PLD interrupt mask/pending registers at ISA I/O `0x804..0x806` (bit 4 = SIO 8259A cascade, PCI slots 1-based interrupt-line mapping), EB164 PCI Bus 0 slot layout, ARC 1980 MC146818 RTC year epoch (`CMOS[0x09] = year - 1980`), and ISA memory `0x000F0000..0x000F1FFF` 8 KB ARC NVRAM window.
 
 15. **`[28F008SA]` — _Intel 28F008SA 8-Mbit (1M × 8) FlashFile Memory Datasheet_**
     - Intel Order No. `290429`
     - Used for: Intelligent Identifier (`0x90` -> Manufacturer `0x89`, Device `0xA2`), Read Array (`0xFF`), Read/Clear Status (`0x70`/`0x50`), Byte Program (`0x40`/`0x10`), and Block Erase (`0x20`/`0xD0`) state machine backing the EB164 ARC NVRAM window in `alpha/miata/miata_io.c`.
+
+16. **`[IBM-VGA]` — _IBM PS/2 Video Subsystem Technical Reference_ & _S3 Trio64V+ Integrated Graphics/Video Accelerator Data Book_**
+    - IBM Doc. `S68X-2308-00` / S3 Doc. `DB014-B`
+    - Used for: Standard 4-plane 64 KB planar VGA Mode 12h (`640x480x16` at `0xA0000..0xAFFFF`, Write Modes 0–3, Read Modes 0–1, latches, Map Mask `SEQ[2]`, Graphics Controller `GR[0..8]`, Attribute Controller `0x3C0`/`0x3C1` flip-flop & 16-entry palette, 6-bit DAC `0x3C6..0x3C9`, and 16-bit index+data `OUTW` decomposition) in `alpha/alpha_periph.c`.
+
+17. **`[21143-HRM]` — _Digital Semiconductor 21143 PCI/CardBus 10/100Mb/s Ethernet LAN Controller Hardware Reference Manual_**
+    - DEC Order No. `EC-R2VZA-TE`
+    - Used for: Perfect-filtering 16-address Setup Frame broadcast retention (`FF:FF:FF:FF:FF:FF`) and SIA Connectivity (`CSR13`/`CSR14`) NWay Auto-Negotiation Complete (`CSR5` bit 4 `LNPANC`, §4.3.6) in `alpha/alpha_tulip.c`.
 
 ## 2. Permissive BSD / MIT Hardware Cross-References
 
@@ -91,4 +99,4 @@ Factual register-layout and quirk cross-verification only (no code copied or ada
 ## 3. Black-Box Guest-OS Test Targets
 
 Used exclusively as black-box boot/install verification targets (never disassembled or copied into repository sources):
-- Digital UNIX 4.0E / Tru64 UNIX, NetBSD 11.1, OpenBSD 8.0, OpenVMS Alpha V7.3 & V8.4, Debian 13 (`linux/alpha`), Windows NT 4.0 Alpha (in progress on `miata`).
+- Digital UNIX 4.0E / Tru64 UNIX, NetBSD 11.1, OpenBSD 8.0, OpenVMS Alpha V7.3 & V8.4, Debian 13 (`linux/alpha`), Windows NT 4.0 Workstation Alpha (`miata`).

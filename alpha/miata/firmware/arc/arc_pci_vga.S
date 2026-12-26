@@ -44,6 +44,20 @@ arc_pci_vga_init:
         LDA     $10, 0x08($31)
         STW     $10, 0x3E($9)
 
+        ; PCI0 Slot 3 (DEC 21143 Tulip Ethernet): dev = 3 << 11 = 0x1800
+        LDA     $9, 0x1800($31)
+        ADDQ    $8, $9, $9
+        LDA     $10, 0x8801($31)        ; BAR0 I/O = 0x8800
+        ZAPNOT  $10, 0x03, $10
+        STL     $10, 0x10($9)
+        LDA     $10, 0x0420($31)        ; BAR1 Mem = 0x04200000
+        SLL     $10, 16, $10
+        STL     $10, 0x14($9)
+        LDA     $10, 0x07($31)          ; Command: IO | MEM | Master
+        STW     $10, 0x04($9)
+        LDA     $10, 8($31)             ; Interrupt Line = 8 (EB164 PLD bit 7)
+        STB     $10, 0x3C($9)
+
         ; PCI0 Slot 6 (QLogic ISP1020): dev = 6 << 11 = 0x3000
         LDA     $9, 0x3000($31)
         ADDQ    $8, $9, $9

@@ -1883,8 +1883,10 @@ extern UNIT rtc_unit;
 static uint32 rtc_model = RTC_MODEL_DS1287;
 static uint32 rtc_tick_div = 0;
 
-/* DEC OSF/1 (Digital UNIX / Tru64) SRM TOY epoch offset: CMOS year = (year - 1952) */
+/* DEC OSF/1 SRM TOY epoch: CMOS year = (year - 1952).
+ * DEC Alpha ARC / Windows NT epoch ([EB164] / HALEB164.DLL): CMOS year = (year - 1980). */
 #define ALPHA_UNIX_YEAR_OFFSET  52
+#define ALPHA_ARC_YEAR_OFFSET   80
 #define RTC_EPOCH_AUTO          0
 #define RTC_EPOCH_SRM           1
 #define RTC_EPOCH_ARC           2
@@ -1925,7 +1927,9 @@ if (localtime_r (&t, &tm_val) == NULL)
     return;
 #endif
 yr_full = tm_val.tm_year + 1900;
-yr_srm = rtc_use_arc_epoch ()? (yr_full % 100):
+yr_srm = rtc_use_arc_epoch ()?
+         ((tm_val.tm_year >= ALPHA_ARC_YEAR_OFFSET)?
+          (tm_val.tm_year - ALPHA_ARC_YEAR_OFFSET): (yr_full % 100)):
          ((tm_val.tm_year >= ALPHA_UNIX_YEAR_OFFSET)?
           (tm_val.tm_year - ALPHA_UNIX_YEAR_OFFSET): (yr_full % 100));
 hr = tm_val.tm_hour;
@@ -1967,12 +1971,8 @@ tm_set.tm_hour = hr_raw;
 tm_set.tm_mday = rtc_dec (rtc_ram[0x07], bin);
 tm_set.tm_mon  = rtc_dec (rtc_ram[0x08], bin) - 1;
 yr = rtc_dec (rtc_ram[0x09], bin);
-if (rtc_use_arc_epoch ()) {
-    int cent = rtc_dec (rtc_ram[0x32], bin);
-    if (cent < 19 || cent > 21)
-        cent = (yr >= 80)? 19: 20;
-    tm_set.tm_year = (cent * 100 + yr) - 1900;
-    }
+if (rtc_use_arc_epoch ())
+    tm_set.tm_year = yr + ALPHA_ARC_YEAR_OFFSET;
 else
     tm_set.tm_year = yr + ALPHA_UNIX_YEAR_OFFSET;
 tm_set.tm_isdst = -1;
