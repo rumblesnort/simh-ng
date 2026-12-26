@@ -1517,6 +1517,8 @@ tick_advance:
             break;
         }
         if (stop_cpu) {
+            extern void ultra5_m64_handle_close(void);
+            ultra5_m64_handle_close();
             reason = SCPE_STOP;
             break;
         }

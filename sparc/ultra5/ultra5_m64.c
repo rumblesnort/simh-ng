@@ -32,6 +32,8 @@
 */
 
 #include "ultra5_defs.h"
+#include "sparc_hostfs.h"
+#include "sparc_macos_menu.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
 #endif
@@ -670,49 +672,9 @@ static uint8 m64_key_to_sun(uint32 key)
     default:                    return 0u;
     }
 }
-
-static void m64_poll_input(void)
-{
-    SIM_KEY_EVENT kev;
-    SIM_MOUSE_EVENT mev;
-    while (vid_poll_kb(&kev) == SCPE_OK) {
-        t_bool down = (kev.state == SIM_KEYPRESS_DOWN || kev.state == SIM_KEYPRESS_REPEAT);
-        uint8 sun_code = m64_key_to_sun(kev.key);
-        if (sun_code != 0u)
-            ultra5_kbd_event(sun_code, down);
-        if (kev.key == SIM_KEY_SHIFT_L || kev.key == SIM_KEY_SHIFT_R) {
-            m64.kbd_shift = down;
-            continue;
-        }
-        if (kev.key == SIM_KEY_CTRL_L || kev.key == SIM_KEY_CTRL_R) {
-            m64.kbd_ctrl = down;
-            continue;
-        }
-        if (down && !ultra5_m64_screen_console()) {
-            uint8 ch = m64_key_to_ascii(kev.key, m64.kbd_shift, m64.kbd_ctrl);
-            if (ch != 0u)
-                ultra5_se_inject_rx(ch);
-        }
-    }
-    while (vid_poll_mouse(&mev) == SCPE_OK) {
-        uint8 btns = (uint8)((mev.b1_state ? 0x04u : 0u) |
-                             (mev.b2_state ? 0x02u : 0u) |
-                             (mev.b3_state ? 0x01u : 0u));
-        int32 dx = 0, dy = 0;
-        if (m64.mse_have_pos) {
-            dx = mev.x_pos - m64.mse_last_x;
-            dy = -(mev.y_pos - m64.mse_last_y); /* Mouse Systems: +Y is up */
-        }
-        m64.mse_last_x = mev.x_pos;
-        m64.mse_last_y = mev.y_pos;
-        m64.mse_have_pos = TRUE;
-        if (dx != 0 || dy != 0 || btns != m64.mse_buttons) {
-            m64.mse_buttons = btns;
-            ultra5_mse_event(dx, dy, btns);
-        }
-    }
-}
 #endif
+
+static volatile int m64_close_req = 0;
 
 /* [MACH64] Composite 64x64 2-bpp hardware cursor from VRAM onto RGB framebuffer.
  * Pixel codes: 0=CUR_CLR0, 1=CUR_CLR1, 2=transparent, 3=XOR complement. */
@@ -755,6 +717,227 @@ static void m64_composite_cursor(uint32 *fb, uint32 width, uint32 height)
     }
 }
 
+static void m64_render_fb(uint32 *nz_out)
+{
+    uint32 y, x, nz = 0;
+    uint32 stride = (m64.pitch >= m64.width) ? m64.pitch : m64.width;
+    if (m64.vram == NULL || m64.fb_rgb == NULL)
+        return;
+    for (y = 0; y < m64.height; y++) {
+        uint32 row = m64.base_off + y * stride;
+        for (x = 0; x < m64.width; x++) {
+            uint32 vidx = row + x;
+            uint8 idx = (vidx < M64_VRAM_SIZE) ? m64.vram[vidx] : 0u;
+            if (idx != 0u)
+                nz++;
+            m64.fb_rgb[y * m64.width + x] =
+                ((uint32)m64.palette[idx][0] << 16) |
+                ((uint32)m64.palette[idx][1] << 8) |
+                (uint32)m64.palette[idx][2];
+        }
+    }
+    m64_composite_cursor(m64.fb_rgb, m64.width, m64.height);
+    if (nz_out)
+        *nz_out = nz;
+}
+
+void ultra5_m64_handle_close(void)
+{
+#ifdef USE_SIM_VIDEO
+    if (__atomic_exchange_n(&m64_close_req, 0, __ATOMIC_ACQ_REL)) {
+        if (m64.vid_open) {
+            vid_close();
+            m64.vid_open = FALSE;
+        }
+        m64.mse_have_pos = FALSE;
+        sim_printf("\nM64: Window closed; broke to sim>\n");
+        stop_cpu = 1;
+    }
+#endif
+}
+
+#ifdef USE_SIM_VIDEO
+static const SparcMenuConfig m64_menu_cfg = {
+    "ultra5-screenshot.png",
+    "IDE2",
+    1, /* has_stop_a */
+    1, /* has_ctrl_c */
+    1, /* has_console_toggle */
+    1, /* has_cd */
+    1  /* has_hostfs */
+};
+
+static void m64_quit_callback(void)
+{
+    /* Never call vid_close() here: vid_thread invokes this callback on the
+     * macOS main thread, so blocking on EVENT_CLOSE would deadlock. */
+    __atomic_store_n(&m64_close_req, 1, __ATOMIC_RELEASE);
+    stop_cpu = 1;
+    sparc_vcpu_wake(&sparc_cpu);
+}
+
+static t_bool m64_open_window(void)
+{
+    if (vid_open(&m64_dev, "Sun Ultra 5 Mach64 (m64B)", m64.width, m64.height,
+                 SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED) == SCPE_OK) {
+        m64.vid_open = TRUE;
+        m64.mse_have_pos = FALSE;
+        vid_register_quit_callback(&m64_quit_callback);
+        sparc_macos_menu_install(&m64_menu_cfg);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void m64_poll_menu(void)
+{
+    SparcMenuAction act = SPARC_MENU_NONE;
+    char path[1024];
+    while (sparc_macos_menu_pop(&act, path, sizeof(path))) {
+        switch (act) {
+        case SPARC_MENU_SEND_STOP_A:
+            /* Sun Type 5 Stop/L1 (0x01) + A (0x4D) break chord */
+            ultra5_kbd_event(0x01u, TRUE);
+            ultra5_kbd_event(0x4Du, TRUE);
+            ultra5_kbd_event(0x4Du, FALSE);
+            ultra5_kbd_event(0x01u, FALSE);
+            break;
+        case SPARC_MENU_SEND_CTRL_C:
+            if (ultra5_m64_screen_console()) {
+                ultra5_kbd_event(0x4Cu, TRUE);
+                ultra5_kbd_event(0x66u, TRUE);
+                ultra5_kbd_event(0x66u, FALSE);
+                ultra5_kbd_event(0x4Cu, FALSE);
+            } else {
+                ultra5_se_inject_rx(0x03u);
+            }
+            break;
+        case SPARC_MENU_TOGGLE_CONSOLE:
+            m64.screen_cons = !m64.screen_cons;
+            sim_printf("\nM64: Console toggled to %s (effective on next boot/reset)\n",
+                       m64.screen_cons ? "SCREENCONS" : "SERIALCONS");
+            break;
+        case SPARC_MENU_MOUNT_CD: {
+            UNIT *cd = &ide_dev.units[2];
+            t_stat st;
+            if (cd->flags & UNIT_ATT)
+                detach_unit(cd);
+            st = ide_dev.attach ? ide_dev.attach(cd, path) : attach_unit(cd, path);
+            if (st == SCPE_OK)
+                sim_printf("\nM64: Mounted CD-ROM (IDE2): %s\n", path);
+            else
+                sim_printf("\nM64: Failed to mount CD-ROM (IDE2): %s (status %d)\n", path, st);
+            break;
+        }
+        case SPARC_MENU_EJECT_CD: {
+            UNIT *cd = &ide_dev.units[2];
+            if (cd->flags & UNIT_ATT) {
+                detach_unit(cd);
+                sim_printf("\nM64: Ejected CD-ROM (IDE2)\n");
+            }
+            break;
+        }
+        case SPARC_MENU_SET_HOSTFS: {
+            UNIT *hu = hostfs_dev.units;
+            if (hu) {
+                t_stat st;
+                if ((hu->flags & UNIT_ATT) && hostfs_dev.detach)
+                    hostfs_dev.detach(hu);
+                st = hostfs_dev.attach ? hostfs_dev.attach(hu, path) : attach_unit(hu, path);
+                if (st == SCPE_OK)
+                    sim_printf("\nM64: Attached HOSTFS: %s\n", path);
+                else
+                    sim_printf("\nM64: Failed to attach HOSTFS: %s (status %d)\n", path, st);
+            }
+            break;
+        }
+        case SPARC_MENU_DETACH_HOSTFS: {
+            UNIT *hu = hostfs_dev.units;
+            if (hu && (hu->flags & UNIT_ATT)) {
+                if (hostfs_dev.detach)
+                    hostfs_dev.detach(hu);
+                else
+                    detach_unit(hu);
+                sim_printf("\nM64: Detached HOSTFS\n");
+            }
+            break;
+        }
+        case SPARC_MENU_SCREENSHOT:
+            m64_ensure_vram();
+            if (m64.vram && m64.fb_rgb) {
+                m64_render_fb(NULL);
+                if (sparc_macos_save_png(path, m64.fb_rgb, m64.width, m64.height) == 0)
+                    sim_printf("\nM64: Saved PNG screenshot: %s (%ux%u)\n", path, m64.width, m64.height);
+                else
+                    sim_printf("\nM64: Failed to save PNG screenshot: %s\n", path);
+            }
+            break;
+        case SPARC_MENU_BREAK:
+            sim_printf("\nM64: Break to sim> requested from menu\n");
+            stop_cpu = 1;
+            sparc_vcpu_wake(&sparc_cpu);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+static void m64_poll_input(void)
+{
+    SIM_KEY_EVENT kev;
+    SIM_MOUSE_EVENT mev;
+    ultra5_m64_handle_close();
+    m64_poll_menu();
+    if (!m64.vid_open)
+        return;
+    while (vid_poll_kb(&kev) == SCPE_OK) {
+        t_bool down = (kev.state == SIM_KEYPRESS_DOWN || kev.state == SIM_KEYPRESS_REPEAT);
+        uint8 sun_code = m64_key_to_sun(kev.key);
+        if (sun_code != 0u)
+            ultra5_kbd_event(sun_code, down);
+        if (kev.key == SIM_KEY_SHIFT_L || kev.key == SIM_KEY_SHIFT_R) {
+            m64.kbd_shift = down;
+            continue;
+        }
+        if (kev.key == SIM_KEY_CTRL_L || kev.key == SIM_KEY_CTRL_R) {
+            m64.kbd_ctrl = down;
+            continue;
+        }
+        if (down && !ultra5_m64_screen_console()) {
+            uint8 ch = m64_key_to_ascii(kev.key, m64.kbd_shift, m64.kbd_ctrl);
+            if (ch != 0u)
+                ultra5_se_inject_rx(ch);
+        }
+    }
+    while (vid_poll_mouse(&mev) == SCPE_OK) {
+        uint8 btns = (uint8)((mev.b1_state ? 0x04u : 0u) |
+                             (mev.b2_state ? 0x02u : 0u) |
+                             (mev.b3_state ? 0x01u : 0u));
+        int32 dx = mev.x_rel;
+        int32 dy = -mev.y_rel; /* Mouse Systems: +Y is up */
+        /* With SIM_VID_INPUTCAPTURED, SDL2 delivers relative x_rel/y_rel deltas.
+         * Reset mse_have_pos on capture/ungrab edges; fall back to x_pos/y_pos
+         * diffs only when rel is zero and absolute coords are provided. */
+        if (dx == 0 && dy == 0 && (mev.x_pos != 0 || mev.y_pos != 0)) {
+            if (m64.mse_have_pos) {
+                dx = mev.x_pos - m64.mse_last_x;
+                dy = -(mev.y_pos - m64.mse_last_y);
+            }
+            m64.mse_last_x = mev.x_pos;
+            m64.mse_last_y = mev.y_pos;
+            m64.mse_have_pos = TRUE;
+        } else {
+            m64.mse_have_pos = FALSE;
+        }
+        if (dx != 0 || dy != 0 || btns != m64.mse_buttons) {
+            m64.mse_buttons = btns;
+            ultra5_mse_event(dx, dy, btns);
+        }
+    }
+}
+#endif
+
 static t_stat m64_svc(UNIT *uptr)
 {
     uint32 crtc_int = m64.regs[0x018u >> 2];
@@ -767,31 +950,18 @@ static t_stat m64_svc(UNIT *uptr)
         m64_update_irq();
     }
 #ifdef USE_SIM_VIDEO
+    ultra5_m64_handle_close();
     if (m64.window_en && m64.geom_dirty && m64.vid_open) {
         vid_close();
         m64.vid_open = FALSE;
-        if (vid_open(&m64_dev, "Sun Ultra 5 Mach64 (m64B)", m64.width, m64.height, 0) == SCPE_OK)
-            m64.vid_open = TRUE;
+        m64_open_window();
         m64.geom_dirty = FALSE;
         m64.dirty = TRUE;
     }
     if (m64.vid_open)
         m64_poll_input();
     if (m64.vid_open && m64.dirty && m64.vram && m64.fb_rgb) {
-        uint32 y, x;
-        uint32 stride = (m64.pitch >= m64.width) ? m64.pitch : m64.width;
-        for (y = 0; y < m64.height; y++) {
-            uint32 row = m64.base_off + y * stride;
-            for (x = 0; x < m64.width; x++) {
-                uint32 vidx = row + x;
-                uint8 idx = (vidx < M64_VRAM_SIZE) ? m64.vram[vidx] : 0u;
-                m64.fb_rgb[y * m64.width + x] =
-                    ((uint32)m64.palette[idx][0] << 16) |
-                    ((uint32)m64.palette[idx][1] << 8) |
-                    (uint32)m64.palette[idx][2];
-            }
-        }
-        m64_composite_cursor(m64.fb_rgb, m64.width, m64.height);
+        m64_render_fb(NULL);
         vid_draw(0, 0, (int32)m64.width, (int32)m64.height, m64.fb_rgb);
         vid_refresh();
         m64.dirty = FALSE;
@@ -848,11 +1018,11 @@ static t_stat m64_reset(DEVICE *dptr)
     ultra5_set_irq(U5_INO_M64, FALSE);
 #ifdef USE_SIM_VIDEO
     if (m64.window_en && !m64.vid_open) {
-        if (vid_open(&m64_dev, "Sun Ultra 5 Mach64 (m64B)", m64.width, m64.height, 0) == SCPE_OK)
-            m64.vid_open = TRUE;
+        m64_open_window();
     } else if (!m64.window_en && m64.vid_open) {
         vid_close();
         m64.vid_open = FALSE;
+        m64.mse_have_pos = FALSE;
     }
 #endif
     sim_activate_after(&m64_unit, M64_REFRESH_TICKS);

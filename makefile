@@ -2320,6 +2320,10 @@ SPARC_CORE = ${SPARCD}/sparc_cpu.c ${SPARCD}/sparc_fpu.c ${SPARCD}/sparc_mmu.c $
 ULTRA5D = ${SPARCD}/ultra5
 ULTRA5 = ${ULTRA5D}/ultra5_syslist.c ${ULTRA5D}/ultra5_io.c ${ULTRA5D}/ultra5_prom.c ${ULTRA5D}/ultra5_hme.c ${ULTRA5D}/ultra5_m64.c ${SPARC_CORE}
 ULTRA5_OPT = -I ${ULTRA5D} -I ${SPARCD} -DUSE_ADDR64 -DUSE_INT64 ${NETWORK_OPT} ${VIDEO_CCDEFS} ${VIDEO_LDFLAGS} ${AIO_CCDEFS} $(if $(SPARC_JIT_ENABLE),-DSPARC_JIT_ENABLE=$(SPARC_JIT_ENABLE),)
+ifeq (Darwin,$(OSTYPE))
+ULTRA5 += ${SPARCD}/sparc_macos_menu.m
+ULTRA5_OPT += -framework AppKit
+endif
 
 SAGED = ${SIMHD}/SAGE
 SAGE = ${SAGED}/sage_cpu.c ${SAGED}/sage_sys.c ${SAGED}/sage_stddev.c \
