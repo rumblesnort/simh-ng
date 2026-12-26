@@ -36,8 +36,13 @@
 */
 
 #include "mips_defs.h"
+#include "mips_macos_menu.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
+static void pm_quit_callback(void)
+{
+    stop_cpu = 1;
+}
 #endif
 
 extern void mips_lk201_poll_video(void);
@@ -269,9 +274,15 @@ static t_stat pm_reset(DEVICE *dptr)
 
 #ifdef USE_SIM_VIDEO
     if (!(fb_dev.flags & DEV_DIS) && pm_window_en && !pm_vid_open) {
-        int flags = pm_capture_en ? SIM_VID_INPUTCAPTURED : 0;
-        if (vid_open(&fb_dev, "DECstation 3100 pm0", KN01_FB_W, KN01_FB_H, flags) == SCPE_OK)
+        int flags = SIM_VID_RESIZABLE | (pm_capture_en ? SIM_VID_INPUTCAPTURED : 0);
+        vid_register_quit_callback(pm_quit_callback);
+        if (vid_open(&fb_dev, "DECstation 3100 pm0", KN01_FB_W, KN01_FB_H, flags) == SCPE_OK) {
+            static const MipsMenuConfig mcfg = {
+                "simh-pmax-screenshot.png", "RZ4", 0, 0, 0, 0
+            };
             pm_vid_open = TRUE;
+            mips_macos_menu_install(&mcfg);
+        }
     }
     if (((fb_dev.flags & DEV_DIS) || !pm_window_en) && pm_vid_open) {
         vid_close();

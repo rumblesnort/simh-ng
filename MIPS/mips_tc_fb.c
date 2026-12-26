@@ -38,9 +38,14 @@
 */
 
 #include "mips_defs.h"
+#include "mips_macos_menu.h"
 #include "kn05/kn05_defs.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
+static void tc_fb_quit_callback(void)
+{
+    stop_cpu = 1;
+}
 #endif
 
 extern void mips_lk201_poll_video(void);
@@ -507,9 +512,15 @@ static t_stat fb_reset(DEVICE *dptr)
     if (!(fb_dev.flags & DEV_DIS) && fb_window_en && !fb_vid_open) {
         uint32 w = (fb_type == FB_TYPE_PMAG_AA || fb_type == FB_TYPE_PMAGB_BA) ? 1280u : 1024u;
         uint32 h = (fb_type == FB_TYPE_PMAG_AA || fb_type == FB_TYPE_PMAGB_BA) ? 1024u : 864u;
-        int flags = fb_capture_en ? SIM_VID_INPUTCAPTURED : 0;
-        if (vid_open(&fb_dev, "DECstation Framebuffer", w, h, flags) == SCPE_OK)
+        int flags = SIM_VID_RESIZABLE | (fb_capture_en ? SIM_VID_INPUTCAPTURED : 0);
+        vid_register_quit_callback(tc_fb_quit_callback);
+        if (vid_open(&fb_dev, "DECstation Framebuffer", w, h, flags) == SCPE_OK) {
+            static const MipsMenuConfig mcfg = {
+                "simh-decstation-screenshot.png", "RZ4", 0, 0, 1, 1
+            };
             fb_vid_open = TRUE;
+            mips_macos_menu_install(&mcfg);
+        }
     }
     if (((fb_dev.flags & DEV_DIS) || !fb_window_en) && fb_vid_open) {
         vid_close();

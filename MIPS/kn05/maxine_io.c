@@ -40,6 +40,7 @@
 */
 
 #include "kn05_defs.h"
+#include "mips_macos_menu.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
 #endif
@@ -398,9 +399,14 @@ static t_stat xcfb_reset(DEVICE *dptr)
 
 #ifdef USE_SIM_VIDEO
     if (!(xcfb_dev.flags & DEV_DIS) && xcfb_window_en && !xcfb_vid_open) {
-        int flags = xcfb_capture_en ? SIM_VID_INPUTCAPTURED : 0;
-        if (vid_open(&xcfb_dev, "Personal DECstation xcfb0", XCFB_W, XCFB_H, flags) == SCPE_OK)
+        int flags = SIM_VID_RESIZABLE | (xcfb_capture_en ? SIM_VID_INPUTCAPTURED : 0);
+        if (vid_open(&xcfb_dev, "Personal DECstation xcfb0", XCFB_W, XCFB_H, flags) == SCPE_OK) {
+            static const MipsMenuConfig mcfg = {
+                "simh-maxine-screenshot.png", "RZ4", 0, 0, 0, 0
+            };
             xcfb_vid_open = TRUE;
+            mips_macos_menu_install(&mcfg);
+        }
     }
     if (((xcfb_dev.flags & DEV_DIS) || !xcfb_window_en) && xcfb_vid_open) {
         vid_close();

@@ -248,9 +248,14 @@ static t_stat com_svc(UNIT *uptr)
 
 static t_stat tmr_svc(UNIT *uptr)
 {
-    /* R4030 interval timer asserts MIPS CPU IP6 (Int4 on Jazz/Magnum) [R4030] */
+    /* Pace R4030 interval timer against wall-clock microseconds so NT 4.0
+     * cursor blink and keyboard repeat run at authentic speed rather than
+     * ~36x too fast under the ARM64 JIT [R4030]. */
+    uint32 ms = (r4030_itimer_interval & 0x3FFu) + 1u;
+    if (ms > 100u)
+        ms = 100u;
     mips_irq_set(0, CAUSE_IP6);
-    sim_activate(uptr, (r4030_itimer_interval + 1u) * 5000u);
+    sim_activate_after(uptr, ms * 1000u);
     return SCPE_OK;
 }
 
@@ -1138,7 +1143,7 @@ static t_stat magnum_reset(DEVICE *dptr)
     magnum_nvram_init_env();
     magnum_kbc_reset();
     sim_activate(&com_unit, 2000);
-    sim_activate(&magnum_unit, 50000);
+    sim_activate_after(&magnum_unit, (r4030_itimer_interval + 1u) * 1000u);
     return SCPE_OK;
 }
 

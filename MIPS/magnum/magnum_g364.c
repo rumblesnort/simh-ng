@@ -36,6 +36,7 @@
 */
 
 #include "magnum_defs.h"
+#include "mips_macos_menu.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
 #endif
@@ -45,7 +46,7 @@
 
 #define G364_MAX_W          1280u
 #define G364_MAX_H          1024u
-#define G364_REFRESH_POLL   40000
+#define G364_VBLANK_US      16667u  /* ~60 Hz wall-clock VBlank / SDL2 poll */
 
 static uint8  *g364_vram = NULL;
 #ifdef USE_SIM_VIDEO
@@ -74,7 +75,7 @@ static t_stat fb_show_window(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat fb_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat fb_set_type(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
-static UNIT fb_unit = { UDATA(&fb_svc, 0, 0), G364_REFRESH_POLL };
+static UNIT fb_unit = { UDATA(&fb_svc, 0, 0), G364_VBLANK_US };
 
 static MTAB fb_mod[] = {
     { MTAB_XTD|MTAB_VDV, 1, "WINDOW", "WINDOW", &fb_set_window, &fb_show_window, NULL, "Open SDL2 G364 framebuffer window" },
@@ -233,6 +234,97 @@ static t_stat g364_save_ppm(const char *path)
     return SCPE_OK;
 }
 
+#ifdef USE_SIM_VIDEO
+static void g364_quit_callback(void)
+{
+    stop_cpu = 1;
+}
+
+static void g364_process_menu_actions(void)
+{
+    extern DEVICE rz_dev, hostfs_dev;
+    MipsMenuAction act = MIPS_MENU_NONE;
+    char path[1024];
+
+    while (mips_macos_menu_pop(&act, path, sizeof(path))) {
+        switch (act) {
+        case MIPS_MENU_SEND_CAD:
+            magnum_kbc_type_string("<cad>");
+            break;
+        case MIPS_MENU_SEND_CTRL_ESC:
+            magnum_kbc_type_string("<ctrl-esc>");
+            break;
+        case MIPS_MENU_MOUNT_CD: {
+            UNIT *u = &rz_dev.units[4];
+            if (u->flags & UNIT_ATT)
+                (void)rz_dev.detach(u);
+            int32 saved_sw = sim_switches;
+            sim_switches |= SWMASK('R');
+            t_stat st = rz_dev.attach(u, path);
+            sim_switches = saved_sw;
+            sim_printf("%%MAGNUM-MENU: RZ4 %s (%s)\n",
+                       (st == SCPE_OK) ? "mounted" : "mount failed", path);
+            break;
+        }
+        case MIPS_MENU_EJECT_CD: {
+            UNIT *u = &rz_dev.units[4];
+            if (u->flags & UNIT_ATT) {
+                (void)rz_dev.detach(u);
+                sim_printf("%%MAGNUM-MENU: RZ4 ejected\n");
+            }
+            break;
+        }
+        case MIPS_MENU_SET_HOSTFS: {
+            UNIT *u = &hostfs_dev.units[0];
+            if (u->flags & UNIT_ATT)
+                (void)hostfs_dev.detach(u);
+            t_stat st = hostfs_dev.attach(u, path);
+            sim_printf("%%MAGNUM-MENU: HostFS %s (%s)\n",
+                       (st == SCPE_OK) ? "mounted" : "mount failed", path);
+            break;
+        }
+        case MIPS_MENU_DETACH_HOSTFS: {
+            UNIT *u = &hostfs_dev.units[0];
+            if (u->flags & UNIT_ATT) {
+                (void)hostfs_dev.detach(u);
+                sim_printf("%%MAGNUM-MENU: HostFS detached\n");
+            }
+            break;
+        }
+        case MIPS_MENU_SCREENSHOT: {
+            size_t len = strlen(path);
+            if (len > 4 && (strcmp(path + len - 4, ".ppm") == 0 ||
+                            strcmp(path + len - 4, ".PPM") == 0)) {
+                t_stat st = g364_save_ppm(path);
+                sim_printf("%%MAGNUM-MENU: screenshot %s (%s)\n",
+                           (st == SCPE_OK) ? "saved" : "failed", path);
+            } else if (g364_vram) {
+                uint32 *argb = (uint32 *)malloc((size_t)g364_w * (size_t)g364_h * sizeof(uint32));
+                if (argb) {
+                    uint32 y, x;
+                    for (y = 0; y < g364_h; y++) {
+                        const uint8 *row = g364_vram + y * g364_w;
+                        for (x = 0; x < g364_w; x++)
+                            argb[y * g364_w + x] = 0xFF000000u | g364_pixel_rgb(x, y, row[x]);
+                    }
+                    int rc = mips_macos_save_png(path, argb, g364_w, g364_h);
+                    free(argb);
+                    sim_printf("%%MAGNUM-MENU: screenshot %s (%s)\n",
+                               (rc == 0) ? "saved" : "failed", path);
+                }
+            }
+            break;
+        }
+        case MIPS_MENU_BREAK:
+            stop_cpu = 1;
+            break;
+        default:
+            break;
+        }
+    }
+}
+#endif
+
 static t_stat fb_svc(UNIT *uptr)
 {
     /* Assert G364 VBlank interrupt when video is enabled so jazzg364.sys
@@ -247,16 +339,23 @@ static t_stat fb_svc(UNIT *uptr)
                 vid_close();
                 g364_vid_open = FALSE;
             }
-            if (vid_open(&fb_dev, "simh-ng MIPS Magnum G364", g364_w, g364_h, SIM_VID_INPUTCAPTURED) == SCPE_OK) {
+            vid_register_quit_callback(g364_quit_callback);
+            if (vid_open(&fb_dev, "simh-ng MIPS Magnum G364", g364_w, g364_h,
+                         SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED) == SCPE_OK) {
+                static const MipsMenuConfig mcfg = {
+                    "simh-magnum-screenshot.png", "RZ4", 1, 1, 1, 1
+                };
                 g364_vid_open = TRUE;
                 g364_vid_w = g364_w;
                 g364_vid_h = g364_h;
                 g364_dirty = TRUE;
+                mips_macos_menu_install(&mcfg);
             }
         }
         if (g364_vid_open) {
             SIM_KEY_EVENT kev;
             SIM_MOUSE_EVENT mev;
+            g364_process_menu_actions();
             while (vid_poll_kb(&kev) == SCPE_OK)
                 magnum_kbc_key_event(kev.key, kev.state);
             while (vid_poll_mouse(&mev) == SCPE_OK)
@@ -283,7 +382,7 @@ static t_stat fb_svc(UNIT *uptr)
         g364_vid_open = FALSE;
     }
 #endif
-    sim_activate(uptr, G364_REFRESH_POLL);
+    sim_activate_after(uptr, G364_VBLANK_US);
     return SCPE_OK;
 }
 
@@ -309,7 +408,7 @@ static t_stat fb_reset(DEVICE *dptr)
     memset(g364_cur_bmp, 0, sizeof(g364_cur_bmp));
     g364_cur_pos = 0;
     g364_dirty = TRUE;
-    sim_activate(&fb_unit, G364_REFRESH_POLL);
+    sim_activate_after(&fb_unit, G364_VBLANK_US);
     return SCPE_OK;
 }
 

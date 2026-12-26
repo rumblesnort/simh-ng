@@ -39,8 +39,13 @@
 */
 
 #include "ip22_defs.h"
+#include "mips_macos_menu.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
+static void ng1_quit_callback(void)
+{
+    stop_cpu = 1;
+}
 #endif
 
 #define NG1_W               1280u
@@ -1418,10 +1423,15 @@ static t_stat ng1_svc(UNIT *uptr)
 
 #ifdef USE_SIM_VIDEO
     if (!(ng1_dev.flags & DEV_DIS) && ng1.window_en && !ng1.vid_open) {
-        int flags = ng1.capture_en ? SIM_VID_INPUTCAPTURED : 0;
+        int flags = SIM_VID_RESIZABLE | (ng1.capture_en ? SIM_VID_INPUTCAPTURED : 0);
+        vid_register_quit_callback(ng1_quit_callback);
         if (vid_open(&ng1_dev, "SGI Indy Newport (NG1)", NG1_W, NG1_H, flags) == SCPE_OK) {
+            static const MipsMenuConfig mcfg = {
+                "simh-ip22-screenshot.png", "RZ4", 0, 0, 1, 1
+            };
             ng1.vid_open = TRUE;
             memset(ng1.dirty, 1, sizeof(ng1.dirty));
+            mips_macos_menu_install(&mcfg);
         }
     }
     if (((ng1_dev.flags & DEV_DIS) || !ng1.window_en) && ng1.vid_open) {
