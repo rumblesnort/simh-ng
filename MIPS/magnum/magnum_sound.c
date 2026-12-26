@@ -146,8 +146,10 @@ uint32 magnum_sound_read(uint32 off)
 {
     uint32 idx = off & (MAGNUM_SND_REGS - 1u);
     uint8 val = snd_state.regs[idx];
-    if (idx == 0x03u) {
-        /* Endian register: little-endian Jazz hardware reports 0 [R4030] */
+    if (idx == 0x02u || idx == 0x03u) {
+        /* Endian/control readback: little-endian Jazz hardware reports 0 [R4030]
+         * Verified against Windows NT 4.0 MIPS MIPSSND.SYS which writes 0xF8 to
+         * offset 0x2 and expects 0x00 back before continuing init. */
         val = 0x00u;
     }
     sim_debug(SND_DBG_REG, &sound_dev, "SND RD off=0x%X -> 0x%02X\n", idx, val);
@@ -161,9 +163,18 @@ void magnum_sound_write(uint32 off, uint32 val)
     snd_state.regs[idx] = b;
     sim_debug(SND_DBG_REG, &sound_dev, "SND WR off=0x%X <- 0x%02X\n", idx, b);
 
-    /* Acknowledge audio interrupt when driver clears control/status bit */
+    /* Jazz audio control/endian register at offset 0x02 [R4030]:
+     *   - NT 4.0 MIPSSND.SYS writes 0xF8 to reset/clear IRQ and expects readback 0x00.
+     *   - It then writes 0xFE and stalls 100 us expecting the audio IRQ (Vec 19) to fire
+     *     so SoundISR sets its interrupt-verified flag. */
     if (idx == 0x02u) {
-        if ((b & 0x01u) != 0u) {
+        if (b == 0xFEu) {
+            sim_debug(SND_DBG_IRQ, &sound_dev, "SND IRQ raised (ctrl 0xFE probe)\n");
+            magnum_irq_set(MAGNUM_IRQ_AUDIO);
+        } else if (b == 0xF8u || b == 0x00u) {
+            snd_state.playing = FALSE;
+            magnum_irq_clr(MAGNUM_IRQ_AUDIO);
+        } else if ((b & 0x01u) != 0u) {
             snd_state.playing = TRUE;
         } else {
             snd_state.playing = FALSE;

@@ -86,7 +86,7 @@ static MTAB fb_mod[] = {
     { MTAB_XTD|MTAB_VDV, 0, "MODE", "G364", &fb_set_mode, &fb_show_mode, NULL, "Select Jazz G364 video adapter (default)" },
     { MTAB_XTD|MTAB_VDV, 1, NULL, "VXL484", &fb_set_mode, NULL, NULL, "Select Jazz VXL484 (Bt484/Jaguar) video adapter" },
     { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, NULL, "SCREENSHOT", &fb_set_screenshot, NULL, NULL, "Save framebuffer to PPM file" },
-    { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, NULL, "TYPE", &fb_set_type, NULL, NULL, "Inject PS/2 keystrokes into i8042 keyboard" },
+    { MTAB_XTD|MTAB_VDV|MTAB_VALR|MTAB_NC, 0, NULL, "TYPE", &fb_set_type, NULL, NULL, "Inject PS/2 keystrokes into i8042 keyboard" },
     { 0 }
 };
 
