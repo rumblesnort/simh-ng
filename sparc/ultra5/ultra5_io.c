@@ -368,6 +368,12 @@ static void init_pci_cfg(void)
         c[0x10] = 0x00; c[0x11] = 0x00; c[0x12] = 0x00; c[0x13] = 0xE0; /* BAR0 */
         c[0x3D] = 0x01;
     }
+    /* 0:7.0 ALi M1533/M1535D+ ISA Bridge (10b9:1533) */
+    {
+        uint8 *c = sabre.pci_cfg[7][0];
+        c[0x00] = 0xB9; c[0x01] = 0x10; c[0x02] = 0x33; c[0x03] = 0x15;
+        c[0x04] = 0x07; c[0x0A] = 0x01; c[0x0B] = 0x06;
+    }
     /* 0:12.0 EBus2 / PCIO (108e:1000) */
     {
         uint8 *c = sabre.pci_cfg[12][0];
@@ -1835,6 +1841,16 @@ static void ide_atapi_exec(int ch)
     case 0x12: { /* INQUIRY */
         uint32 alloc = pkt[4] ? (uint32)pkt[4] : 36u;
         if (alloc > 96u) alloc = 96u;
+        /* [SPC-3] §6.4.2: Reject EVPD=1 queries cleanly with ILLEGAL REQUEST / INVALID FIELD IN CDB. */
+        if (pkt[1] & 0x01u) {
+            ide_ch.sense_key[ch] = 0x05; /* Illegal Request */
+            ide_ch.sense_asc[ch] = 0x24; /* Invalid Field in CDB */
+            ide_ch.error[ch] = 0x50;
+            ide_ch.status[ch] = 0x51;
+            ide_ch.nsect[ch] = 0x03;
+            ide_raise_irq(ch);
+            return;
+        }
         memset(b, 0, alloc);
         if (alloc >= 36u) {
             b[0] = 0x05; /* CD-ROM */

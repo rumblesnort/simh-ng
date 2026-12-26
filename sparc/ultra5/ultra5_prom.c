@@ -1091,6 +1091,31 @@ static void of_build_tree(void)
         of_set_str(aliases_n, "cdrom", "/pci@1f,0/ide@d/cdrom@2,0:f");
         of_set_str(aliases_n, "ttya", "/pci@1f,0/ebus@c/se@14,400000:a");
         of_set_str(aliases_n, "net", "/pci@1f,0/network@c,1");
+
+        /*
+         * [SB100SM] Solaris 9 SUNW,Sun-Blade-100 post_startup() requires the
+         * "isa" driver (ALi M1533/M1535D+ southbridge node) to exist in the tree.
+         */
+        {
+            uint32 isa_n = of_add_node(pci_n, "isa", "/pci@1f,0/isa@7");
+            static const uint32 isa_reg[5] = { 0x00003800u, 0u, 0u, 0u, 0u };
+            /* [SB100SM] IEEE 1275 PCI-ISA binding: map 64 KB ISA I/O space to PCI I/O space 0 */
+            static const uint32 isa_ranges[6] = {
+                0x00000001u, 0x00000000u,
+                0x01000000u, 0x00000000u, 0x00000000u,
+                0x00010000u
+            };
+            of_set_str(isa_n, "name", "isa");
+            of_set_str(isa_n, "device_type", "isa");
+            of_set_str(isa_n, "compatible", "pci10b9,1533");
+            of_set_u32(isa_n, "vendor-id", 0x10B9u);
+            of_set_u32(isa_n, "device-id", 0x1533u);
+            of_set_u32(isa_n, "class-code", 0x060100u);
+            of_set_u32(isa_n, "#address-cells", 2u);
+            of_set_u32(isa_n, "#size-cells", 1u);
+            of_set_u32_arr(isa_n, "reg", isa_reg, 5);
+            of_set_u32_arr(isa_n, "ranges", isa_ranges, 6);
+        }
     }
 #else /* SPARC_BUS_SABRE (Ultra 5) */
     {
