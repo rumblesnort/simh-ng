@@ -3882,12 +3882,24 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
                 x86_exception (ctx, 13, (uint32)(new_cs & 0xFFFCu), TRUE);
                 break;
             }
-            if (!(((hi >> 8) & 0x80u))) {
+            /* [INTEL-SDM Vol. 2A] IRET/IRETD: validate code segment type, DPL, and RPL.
+             * Windows NT 4.0 and 2000 (Ki386SetupAndExitToV86Code) intentionally set
+             * TrapFrame->SegCs = 0x000B (KGDT_R0_CODE | 3) and rely on IRETD raising
+             * #GP(0x0008) so KiTrap0D returns to Ki386BiosCallReturnAddress at CPL=0. */
+            uint8 acc = (uint8)((hi >> 8) & 0xFFu);
+            uint8 dpl = (uint8)((acc >> 5) & 3u);
+            uint8 rpl = (uint8)(new_cs & 3u);
+            if (!(acc & 0x10u) || !(acc & 0x08u) || rpl < old_cpl ||
+                ((acc & 0x04u) ? (dpl > rpl) : (dpl != rpl))) {
+                x86_exception (ctx, 13, (uint32)(new_cs & 0xFFFCu), TRUE);
+                break;
+            }
+            if (!(acc & 0x80u)) {
                 x86_exception (ctx, 11, (uint32)(new_cs & 0xFFFCu), TRUE);
                 break;
             }
-            if ((new_cs & 3u) > old_cpl) {
-                uint8 new_cpl = (uint8)(new_cs & 3u);
+            if (rpl > old_cpl) {
+                uint8 new_cpl = rpl;
                 uint32 new_sp = ctx->op32 ? pop32 (ctx) : pop16 (ctx);
                 uint16 new_ss = (uint16)(ctx->op32 ? pop32 (ctx) : pop16 (ctx));
                 if (!seg_load (ctx, SEG_SS, new_ss))
@@ -3898,9 +3910,9 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
                 static const int dregs[4] = { SEG_ES, SEG_DS, SEG_FS, SEG_GS };
                 for (int k = 0; k < 4; k++) {
                     int s = dregs[k];
-                    uint8 acc = ctx->segc[s].access;
-                    t_bool conforming = (acc & 0x0Cu) == 0x0Cu;
-                    if ((ctx->seg[s] & 0xFFFCu) != 0 && !conforming && (((acc >> 5) & 3u) < new_cpl))
+                    uint8 dacc = ctx->segc[s].access;
+                    t_bool conforming = (dacc & 0x0Cu) == 0x0Cu;
+                    if ((ctx->seg[s] & 0xFFFCu) != 0 && !conforming && (((dacc >> 5) & 3u) < new_cpl))
                         seg_load_raw (ctx, s, 0);
                 }
             }
