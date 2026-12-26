@@ -235,6 +235,27 @@ static struct {
     uint8    pci_cfg[256][8][256]; /* [bus*32 + dev][func][reg] */
 } sabre;
 
+#if SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
+#define U5_EBUS_BUS     0u
+#define U5_EBUS_DEV     12u
+#define U5_HME_BUS      0u
+#define U5_HME_DEV      12u
+#define U5_M64_BUS      0u
+#define U5_M64_DEV      2u
+#define U5_IDE_BUS      0u
+#define U5_IDE_DEV      13u
+#else
+#define U5_EBUS_BUS     1u
+#define U5_EBUS_DEV     1u
+#define U5_HME_BUS      1u
+#define U5_HME_DEV      1u
+#define U5_M64_BUS      1u
+#define U5_M64_DEV      2u
+#define U5_IDE_BUS      1u
+#define U5_IDE_DEV      3u
+#endif
+#define U5_IDE_CFG_SLOT (U5_IDE_BUS * 32u + U5_IDE_DEV)
+
 #if SPARC_HAS_PTHREAD
 static pthread_mutex_t sabre_iommu_lock = PTHREAD_MUTEX_INITIALIZER;
 #define IOMMU_LOCK()   pthread_mutex_lock(&sabre_iommu_lock)
@@ -339,51 +360,42 @@ static void init_pci_cfg(void)
         c[0x00] = 0x8E; c[0x01] = 0x10; c[0x02] = 0x01; c[0x03] = 0xA0;
         c[0x04] = 0x06; c[0x0A] = 0x00; c[0x0B] = 0x06;
     }
-    /* 0:3.0 ALi M7101 PMU (10b9:7101) */
+    /* 0:2.0 ATI Mach64 / 3D Rage II+ (1002:4754) */
     {
-        uint8 *c = sabre.pci_cfg[3][0];
-        c[0x00] = 0xB9; c[0x01] = 0x10; c[0x02] = 0x01; c[0x03] = 0x71;
-        c[0x0A] = 0x80; c[0x0B] = 0x06;
+        uint8 *c = sabre.pci_cfg[2][0];
+        c[0x00] = 0x02; c[0x01] = 0x10; c[0x02] = 0x54; c[0x03] = 0x47;
+        c[0x04] = 0x02; c[0x08] = 0x9A; c[0x0A] = 0x00; c[0x0B] = 0x03;
+        c[0x10] = 0x00; c[0x11] = 0x00; c[0x12] = 0x00; c[0x13] = 0xE0; /* BAR0 */
+        c[0x3D] = 0x01;
     }
-    /* 0:7.0 ALi M1533/M1535D+ ISA Bridge (10b9:1533) */
-    {
-        uint8 *c = sabre.pci_cfg[7][0];
-        c[0x00] = 0xB9; c[0x01] = 0x10; c[0x02] = 0x33; c[0x03] = 0x15;
-        c[0x04] = 0x07; c[0x0A] = 0x01; c[0x0B] = 0x06;
-    }
-    /* 0:12.0 Sun RIO EBus3 (108e:1100) */
+    /* 0:12.0 EBus2 / PCIO (108e:1000) */
     {
         uint8 *c = sabre.pci_cfg[12][0];
-        c[0x00] = 0x8E; c[0x01] = 0x10; c[0x02] = 0x00; c[0x03] = 0x11;
+        c[0x00] = 0x8E; c[0x01] = 0x10; c[0x02] = 0x00; c[0x03] = 0x10;
         c[0x04] = 0x07; c[0x0A] = 0x80; c[0x0B] = 0x06;
         c[0x10] = 0x00; c[0x11] = 0x00; c[0x12] = 0x00; c[0x13] = 0xF0;
         c[0x14] = 0x00; c[0x15] = 0x00; c[0x16] = 0x00; c[0x17] = 0xF1;
     }
-    /* 0:12.1 Sun ERI 10/100 Ethernet (108e:1101) */
+    /* 0:12.1 HME (108e:1001) */
     {
         uint8 *c = sabre.pci_cfg[12][1];
-        c[0x00] = 0x8E; c[0x01] = 0x10; c[0x02] = 0x01; c[0x03] = 0x11;
-        c[0x04] = 0x06; c[0x0A] = 0x00; c[0x0B] = 0x02;
+        c[0x00] = 0x8E; c[0x01] = 0x10; c[0x02] = 0x01; c[0x03] = 0x10;
+        c[0x04] = 0x06; c[0x08] = 0x01; c[0x0A] = 0x00; c[0x0B] = 0x02;
         c[0x10] = 0x00; c[0x11] = 0x00; c[0x12] = 0x00; c[0x13] = 0xF2;
         c[0x3D] = 0x01;
     }
-    /* 0:12.3 OHCI USB (10b9:5237) */
-    {
-        uint8 *c = sabre.pci_cfg[12][3];
-        c[0x00] = 0xB9; c[0x01] = 0x10; c[0x02] = 0x37; c[0x03] = 0x52;
-        c[0x0A] = 0x03; c[0x0B] = 0x0C;
-    }
-    /* 0:13.0 ALi M5229 PCI IDE (10b9:5229) */
+    /* 0:13.0 CMD646 IDE (1095:0646) */
     {
         uint8 *c = sabre.pci_cfg[13][0];
-        c[0x00] = 0xB9; c[0x01] = 0x10; c[0x02] = 0x29; c[0x03] = 0x52;
-        c[0x04] = 0x05; c[0x09] = 0x8F; c[0x0A] = 0x01; c[0x0B] = 0x01;
+        c[0x00] = 0x95; c[0x01] = 0x10; c[0x02] = 0x46; c[0x03] = 0x06;
+        c[0x04] = 0x05; c[0x08] = 0x03; c[0x09] = 0x8F; c[0x0A] = 0x01; c[0x0B] = 0x01;
         c[0x10] = 0xF1; c[0x11] = 0x01;
         c[0x14] = 0xF5; c[0x15] = 0x03;
         c[0x18] = 0x71; c[0x19] = 0x01;
         c[0x1C] = 0x75; c[0x1D] = 0x03;
         c[0x20] = 0x01; c[0x21] = 0xC0;
         c[0x3D] = 0x01;
+        c[0x51] = 0x4C; /* CNTRL: primary + secondary channels enabled */
     }
 #endif
 }
@@ -1679,7 +1691,7 @@ static pthread_mutex_t ide_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 static void ide_raise_irq_locked(int ch)
 {
     const char *it = getenv("SPARC_IDE_TRACE");
-    uint8 *c = sabre.pci_cfg[32 + 3][0];
+    uint8 *c = sabre.pci_cfg[U5_IDE_CFG_SLOT][0];
     /*
      * [CMD646] MRDMODE (PCI cfg 0x71 / BAR4 + 0x01): bit 4 (INT_BLOCK_CH0) and
      * bit 5 (INT_BLOCK_CH1) mask the respective channel's interrupt from driving
@@ -1716,7 +1728,7 @@ static void ide_raise_irq(int ch)
 /* [CMD646] MRDMODE (PCI cfg 0x71 / BAR4 + 0x01): bits 2..3 W1C intr status, bits 4..5 intr block */
 static void ide_mrdmode_write(uint8 b)
 {
-    uint8 *c = sabre.pci_cfg[32 + 3][0];
+    uint8 *c = sabre.pci_cfg[U5_IDE_CFG_SLOT][0];
     IDE_REG_LOCK();
     if (b & 0x04u) c[0x50] &= ~0x04u;
     if (b & 0x08u) c[0x57] &= ~0x10u;
@@ -2511,6 +2523,13 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
         else if (off == 0x2028) *val = sabre.pbm_tas;
         else if (off == 0x2800) *val = sabre.stc_ctrl[0];
         else if (off == 0x4800) *val = sabre.stc_ctrl[1];
+#if SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
+        /* [US2E]/[SB100SM] Hummingbird STICK MMIO: 0xF060/F068 = CMP lo/hi, 0xF070/F078 = STICK lo/hi */
+        else if (off == 0xF060) *val = sparc_cpu.stick_cmpr & 0xFFFFFFFFULL;
+        else if (off == 0xF068) *val = (sparc_cpu.stick_cmpr >> 32) & 0xFFFFFFFFULL;
+        else if (off == 0xF070) *val = sparc_cpu.tick & 0xFFFFFFFFULL;
+        else if (off == 0xF078) *val = (sparc_cpu.tick >> 32) & 0xFFFFFFFFULL;
+#endif
         else *val = 0;
         if (u5_io_trace() && u5_io_trace_cnt < 250u) {
             u5_io_trace_cnt++;
@@ -2562,7 +2581,7 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
         else if (port >= 0xC000 && port <= 0xC00F) {
             int ch = (port >= 0xC008) ? 1 : 0;
             uint32 r = port & 7u;
-            const uint8 *c = sabre.pci_cfg[32 + 3][0];
+            const uint8 *c = sabre.pci_cfg[U5_IDE_CFG_SLOT][0];
             /* [CMD646] BAR4+0x01 aliases PCI cfg 0x71 (MRDMODE); +0x03/+0x0B alias 0x73/0x7B (UDIDETCR0/1) */
             IDE_REG_LOCK();
             if (r == 0u) res = ide_ch.bm_cmd[ch];
@@ -2789,6 +2808,20 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
         else if (off == 0x2028) sabre.pbm_tas = val;
         else if (off == 0x2800) sabre.stc_ctrl[0] = val;
         else if (off == 0x4800) sabre.stc_ctrl[1] = val;
+#if SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
+        /* [US2E]/[SB100SM] Hummingbird STICK MMIO: 0xF060/F068 = CMP lo/hi, 0xF070/F078 = STICK lo/hi */
+        else if (off == 0xF060) {
+            sparc_cpu.stick_cmpr = (sparc_cpu.stick_cmpr & 0xFFFFFFFF00000000ULL) | (val & 0xFFFFFFFFULL);
+            sparc_irq_dirty = 1u;
+        } else if (off == 0xF068) {
+            sparc_cpu.stick_cmpr = (sparc_cpu.stick_cmpr & 0x00000000FFFFFFFFULL) | ((val & 0xFFFFFFFFULL) << 32);
+            sparc_irq_dirty = 1u;
+        } else if (off == 0xF070) {
+            sparc_cpu.tick = (sparc_cpu.tick & 0xFFFFFFFF00000000ULL) | (val & 0xFFFFFFFFULL);
+        } else if (off == 0xF078) {
+            sparc_cpu.tick = (sparc_cpu.tick & 0x00000000FFFFFFFFULL) | ((val & 0xFFFFFFFFULL) << 32);
+        }
+#endif
         else if (off == 0x2808 || off == 0x4808) { /* STC page flush */ }
         else if (off == 0x2810 || off == 0x4810) {
             t_uint64 sync_pa = val & ~0x3FULL;
@@ -2823,10 +2856,10 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                             ((v & 0xFF00u) << 8) | ((v & 0xFFu) << 24);
                 if ((le | 0xFu) == 0xFFFFFFFFu) {
                     uint32 mask = 0;
-                    if (bus == 1 && dev == 1 && fn == 0 && (reg == 0x10 || reg == 0x14)) mask = 0xFF000000u; /* EBus2 16M */
-                    else if (bus == 1 && dev == 1 && fn == 1 && reg == 0x10) mask = 0xFFFF8000u; /* HME 32K */
-                    else if (bus == 1 && dev == 2 && fn == 0 && reg == 0x10) mask = 0xFF000000u; /* M64 16M */
-                    else if (bus == 1 && dev == 3 && fn == 0) {
+                    if (bus == U5_EBUS_BUS && dev == U5_EBUS_DEV && fn == 0 && (reg == 0x10 || reg == 0x14)) mask = 0xFF000000u; /* EBus2 16M */
+                    else if (bus == U5_HME_BUS && dev == U5_HME_DEV && fn == 1 && reg == 0x10) mask = 0xFFFF8000u; /* HME 32K */
+                    else if (bus == U5_M64_BUS && dev == U5_M64_DEV && fn == 0 && reg == 0x10) mask = 0xFF000000u; /* M64 16M */
+                    else if (bus == U5_IDE_BUS && dev == U5_IDE_DEV && fn == 0) {
                         if (reg == 0x10 || reg == 0x18) mask = 0xFFFFFFF9u; /* 8B I/O */
                         else if (reg == 0x14 || reg == 0x1C) mask = 0xFFFFFFFDu; /* 4B I/O */
                         else if (reg == 0x20) mask = 0xFFFFFFF1u; /* 16B I/O */
@@ -2843,7 +2876,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                 for (i = 0; i < size; i++) {
                     uint8 b = (uint8)(val >> ((size - 1u - i) * 8u));
                     uint32 r = reg + i;
-                    if (bus == 1 && dev == 3 && fn == 0) {
+                    if (bus == U5_IDE_BUS && dev == U5_IDE_DEV && fn == 0) {
                         if (r == 0x50) {
                             IDE_REG_LOCK();
                             if (b & 0x04u) c[0x71] &= ~0x04u;
@@ -2903,7 +2936,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
         if (port >= 0xC000 && port <= 0xC00F) {
             int ch = (port >= 0xC008) ? 1 : 0;
             uint32 r = port & 7u;
-            uint8 *c = sabre.pci_cfg[32 + 3][0];
+            uint8 *c = sabre.pci_cfg[U5_IDE_CFG_SLOT][0];
             /* [CMD646] BAR4+0x01 aliases PCI cfg 0x71 (MRDMODE); +0x03/+0x0B alias 0x73/0x7B (UDIDETCR0/1) */
             if (r == 0u) {
                 IDE_REG_LOCK();

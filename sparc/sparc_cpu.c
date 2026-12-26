@@ -86,6 +86,7 @@ REG cpu_reg[] = {
     { HRDATAD(FSR,      sparc_cpu.fsr,        64, "FP state register") },
     { HRDATAD(TICK,     sparc_cpu.tick,       64, "Tick counter") },
     { HRDATAD(TICKCMPR, sparc_cpu.tick_cmpr,  64, "Tick compare") },
+    { HRDATAD(STICKCMP, sparc_cpu.stick_cmpr, 64, "Stick compare") },
     { HRDATAD(SOFTINT,  sparc_cpu.softint,    17, "Soft interrupt") },
     { HRDATAD(LSU,      sparc_cpu.lsu_ctrl,   64, "LSU control register") },
     { HRDATAD(G1,       sparc_cpu.r_g_norm[1],64, "Global 1") },
@@ -276,6 +277,7 @@ static t_stat cpu_reset(DEVICE *dptr)
     sparc_cpu.cleanwin = SPARC_MAXWIN;
     sparc_cpu.cansave = SPARC_MAXWIN - 1;
     sparc_cpu.tick_cmpr = (1ULL << 63); /* disabled */
+    sparc_cpu.stick_cmpr = (1ULL << 63); /* disabled */
     sparc_irq_dirty = 1u;
     sparc_jit_init(&sparc_cpu);
     mmu_reset(&mmu_dev);
@@ -849,6 +851,8 @@ static void exec_format3_alu(SPARC_CPU *cpu, uint32 insn)
         case 19: sparc_set_reg(cpu, rd, cpu->gsr); break;
         case 22: sparc_set_reg(cpu, rd, cpu->softint); break;
         case 23: sparc_set_reg(cpu, rd, cpu->tick_cmpr); break;
+        case 24: sparc_set_reg(cpu, rd, cpu->tick); break;       /* [US2E] STICK */
+        case 25: sparc_set_reg(cpu, rd, cpu->stick_cmpr); break; /* [US2E] STICK_CMPR */
         default: sparc_set_reg(cpu, rd, 0); break;
         }
         break;
@@ -917,6 +921,8 @@ static void exec_format3_alu(SPARC_CPU *cpu, uint32 insn)
         case 21: cpu->softint &= ~(uint32)(v & 0x1FFFFu); sparc_irq_dirty = 1u; break;
         case 22: cpu->softint = (uint32)(v & 0x1FFFFu); sparc_irq_dirty = 1u; break;
         case 23: cpu->tick_cmpr = v; break;
+        case 24: cpu->tick = v; break;       /* [US2E] STICK */
+        case 25: cpu->stick_cmpr = v; break; /* [US2E] STICK_CMPR */
         default: break;
         }
         break;
@@ -1359,7 +1365,7 @@ t_stat sim_instr(void)
             }
             {
                 uint32 pending = (sparc_cpu.softint & 0xFFFEu) |
-                                 ((sparc_cpu.softint & 1u) ? (1u << 14) : 0u);
+                                 ((sparc_cpu.softint & ((1u << 16) | 1u)) ? (1u << 14) : 0u);
                 if (pending) {
                     int lvl;
                     for (lvl = 15; lvl > (int)sparc_cpu.pil; lvl--) {
@@ -1389,14 +1395,26 @@ t_stat sim_instr(void)
                 else if (delta < (t_uint64)max_budget)
                     max_budget = (int32)delta;
             }
+            if (!(sparc_cpu.stick_cmpr & (1ULL << 63))) {
+                t_uint64 sdelta = (sparc_cpu.stick_cmpr - sparc_cpu.tick) & 0x7FFFFFFFFFFFFFFFULL;
+                if (sdelta <= (t_uint64)SPARC_JIT_MAX_INSNS)
+                    max_budget = 0;
+                else if (sdelta < (t_uint64)max_budget)
+                    max_budget = (int32)sdelta;
+            }
             if (max_budget >= (int32)SPARC_JIT_MAX_INSNS) {
                 t_uint64 pre_pc = sparc_cpu.pc;
                 t_uint64 pre_delta = (sparc_cpu.tick_cmpr - sparc_cpu.tick) & 0x7FFFFFFFFFFFFFFFULL;
+                t_uint64 pre_sdelta = (sparc_cpu.stick_cmpr - sparc_cpu.tick) & 0x7FFFFFFFFFFFFFFFULL;
                 uint32 n = sparc_jit_exec(&sparc_cpu, max_budget);
                 if (n > 0u) {
                     sparc_cpu.tick += n;
                     if (!(sparc_cpu.tick_cmpr & (1ULL << 63)) && pre_delta <= (t_uint64)n) {
                         sparc_cpu.softint |= 1u; /* TICK_INT */
+                        sparc_irq_dirty = 1u;
+                    }
+                    if (!(sparc_cpu.stick_cmpr & (1ULL << 63)) && pre_sdelta <= (t_uint64)n) {
+                        sparc_cpu.softint |= (1u << 16); /* [US2E] STICK_INT */
                         sparc_irq_dirty = 1u;
                     }
                     sim_interval -= (int32)n;
@@ -1479,15 +1497,21 @@ tick_advance:
             sparc_cpu.softint |= 1u; /* TICK_INT */
             sparc_irq_dirty = 1u;
         }
+        if (!(sparc_cpu.stick_cmpr & (1ULL << 63)) &&
+            ((sparc_cpu.tick & 0x7FFFFFFFFFFFFFFFULL) == (sparc_cpu.stick_cmpr & 0x7FFFFFFFFFFFFFFFULL))) {
+            sparc_cpu.softint |= (1u << 16); /* [US2E] STICK_INT */
+            sparc_irq_dirty = 1u;
+        }
         sim_interval--;
         if (trace_iv != 0u && ++trace_cnt >= trace_iv) {
             uint32 ti;
             trace_cnt = 0;
             fprintf(stderr,
-                    "[PC] pc=0x%llx npc=0x%llx tba=0x%llx tl=%u pstate=0x%x pil=%u tick=0x%llx cmpr=0x%llx softint=0x%x irx=0x%llx lsu=0x%llx traps=[",
+                    "[PC] pc=0x%llx npc=0x%llx tba=0x%llx tl=%u pstate=0x%x pil=%u tick=0x%llx cmpr=0x%llx scmpr=0x%llx softint=0x%x irx=0x%llx lsu=0x%llx traps=[",
                     (unsigned long long)sparc_cpu.pc, (unsigned long long)sparc_cpu.npc,
                     (unsigned long long)sparc_cpu.tba, sparc_cpu.tl, sparc_cpu.pstate, sparc_cpu.pil,
                     (unsigned long long)sparc_cpu.tick, (unsigned long long)sparc_cpu.tick_cmpr,
+                    (unsigned long long)sparc_cpu.stick_cmpr,
                     sparc_cpu.softint, (unsigned long long)sparc_cpu.intr_rx_reg,
                     (unsigned long long)sparc_cpu.lsu_ctrl);
             for (ti = 0; ti < 512u; ti++) {

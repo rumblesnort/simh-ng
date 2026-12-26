@@ -646,6 +646,14 @@ static void of_build_tree(void)
     of_set_u32(root, "#address-cells", 2);
     of_set_u32(root, "#size-cells", 2);
     of_set_u32(root, "clock-frequency", SPARC_MACH_CLOCK_HZ);
+#if SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
+    /*
+     * [US2E]/[SB100SM] Solaris 11 SUNW,UltraSPARC-IIe:cpu_init_tick_freq()
+     * reads root "stick-frequency" and panics with "invalid system_clock_freq
+     * 0x0" when absent.
+     */
+    of_set_u32(root, "stick-frequency", SPARC_MACH_CLOCK_HZ);
+#endif
     of_set_u32(root, "upa-portid", 0);
     of_set_str(root, "banner-name", SPARC_MACH_BANNER);
     /*
@@ -743,11 +751,21 @@ static void of_build_tree(void)
     of_set_str(aliases_n, "cdrom", "/pci@1f,0/pci@1,1/ide@3/cdrom@2,0:f");
     of_set_str(aliases_n, "net", "/pci@1f,0/pci@1,1/network@1,1");
     of_set_str(aliases_n, "screen", "/pci@1f,0/pci@1,1/SUNW,m64B@2");
+#elif SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
+    of_set_str(aliases_n, "ttya", "/pci@1f,0/ebus@c/se@14,400000:a");
+    of_set_str(aliases_n, "ttyb", "/pci@1f,0/ebus@c/se@14,400000:b");
+    of_set_str(aliases_n, "disk", "/pci@1f,0/ide@d/disk@0,0");
+    of_set_str(aliases_n, "cdrom", "/pci@1f,0/ide@d/cdrom@2,0:f");
+    of_set_str(aliases_n, "net", "/pci@1f,0/network@c,1");
+    of_set_str(aliases_n, "screen", "/pci@1f,0/SUNW,m64B@2");
 #endif
     of_set_str(aliases_n, "host", "/hostfs");
 #if SPARC_MACH_BUS == SPARC_BUS_SABRE
     of_set_str(aliases_n, "keyboard", "/pci@1f,0/pci@1,1/ebus@1/su@14,3083f8");
     of_set_str(aliases_n, "mouse", "/pci@1f,0/pci@1,1/ebus@1/su@14,3062f8");
+#elif SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
+    of_set_str(aliases_n, "keyboard", "/pci@1f,0/ebus@c/su@14,3083f8");
+    of_set_str(aliases_n, "mouse", "/pci@1f,0/ebus@c/su@14,3062f8");
 #endif
 
     opts_n = of_add_node(root, "options", "/options");
@@ -824,52 +842,254 @@ static void of_build_tree(void)
     }
 #elif SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
     {
-        uint32 pci_n, ebus_n, net_n, isa_n, ser_n, rtc_n, ide_n, disk_n, cd_n;
+        /*
+         * [US2I]/[SB100SM]/[SB150SM] Sun Blade 100/150 Hummingbird (108e:a001)
+         * shares Sabre's PA map (0x1FE00000000 / 0x1FE01000000 / 0x1FF00000000)
+         * with PCI bus 0 devices attached directly under /pci@1f,0 (no Simba).
+         * Expose the simulated PCIO/HME/Mach64/CMD646 PCI IDs so guest drivers
+         * match the simulator's implemented register sets cleanly.
+         */
+        uint32 pci_n, ebus_n, eeprom_n, se_n, su_n, ide_n, disk_n, cd_n, net_n, m64_n;
+        uint32 pci_ph;
+        uint8 mac[6] = { 0x08, 0x00, 0x20, 0xAA, 0x55, SPARC_MACH_IDPROM_MAC5 };
         pci_n = of_add_node(root, "pci", "/pci@1f,0");
+        pci_ph = of_nodes[pci_n].phandle;
         of_set_str(pci_n, "name", "pci");
         of_set_str(pci_n, "device_type", "pci");
         of_set_str(pci_n, "compatible", "pci108e,a001");
+        of_set_str(pci_n, "model", "SUNW,hummingbird");
+        of_set_u32(pci_n, "#address-cells", 3);
+        of_set_u32(pci_n, "#size-cells", 2);
+        of_set_u32(pci_n, "#interrupt-cells", 1);
+        of_set_u32(pci_n, "upa-portid", 0x1Fu);
+        of_set_u32(pci_n, "clock-frequency", 33000000u);
+        of_set_prop(pci_n, "no-streaming-cache", NULL, 0);
+        {
+            static const uint32 bus_r[2] = { 0u, 0u };
+            static const uint32 vdma[2] = { 0xC0000000u, 0x20000000u };
+            static const uint32 hb_reg[12] = {
+                0x000001FEu, 0x00000000u, 0u, 0x00010000u,
+                0x000001FEu, 0x01000000u, 0u, 0x01000000u,
+                0x000001FEu, 0x00000000u, 0u, 0x00010000u
+            };
+            static const uint32 hb_ranges[21] = {
+                0x00000000u, 0u, 0u,  0x000001FEu, 0x01000000u,  0u, 0x01000000u,
+                0x01000000u, 0u, 0u,  0x000001FEu, 0x02000000u,  0u, 0x01000000u,
+                0x02000000u, 0u, 0u,  0x000001FFu, 0x00000000u,  1u, 0x00000000u
+            };
+            static const uint32 hb_ints[4] = { 0x7F0u, 0x7EEu, 0x7EFu, 0x7E5u };
+            static const uint32 hb_avail[10] = {
+                0x01000000u, 0u, 0x00010000u,  0u, 0x00FF0000u,
+                0x02000000u, 0u, 0x00000000u,  0u, 0xDF000000u
+            };
+            static const uint32 hb_imap_mask[4] = { 0x0000FF00u, 0u, 0u, 0x00000007u };
+            uint32 hb_imap[18];
+            hb_imap[0]  = 0x00006800u; hb_imap[1]  = 0u; hb_imap[2]  = 0u;
+            hb_imap[3]  = 1u; hb_imap[4]  = pci_ph; hb_imap[5]  = U5_INO_IDE;
+            hb_imap[6]  = 0x00006100u; hb_imap[7]  = 0u; hb_imap[8]  = 0u;
+            hb_imap[9]  = 1u; hb_imap[10] = pci_ph; hb_imap[11] = U5_INO_HME;
+            hb_imap[12] = 0x00001000u; hb_imap[13] = 0u; hb_imap[14] = 0u;
+            hb_imap[15] = 1u; hb_imap[16] = pci_ph; hb_imap[17] = 0x22u;
+            of_set_u32_arr(pci_n, "bus-range", bus_r, 2);
+            of_set_u32_arr(pci_n, "virtual-dma", vdma, 2);
+            of_set_u32_arr(pci_n, "reg", hb_reg, 12);
+            of_set_u32_arr(pci_n, "ranges", hb_ranges, 21);
+            of_set_u32_arr(pci_n, "available", hb_avail, 10);
+            of_set_u32_arr(pci_n, "interrupts", hb_ints, 4);
+            of_set_u32_arr(pci_n, "interrupt-map-mask", hb_imap_mask, 4);
+            of_set_u32_arr(pci_n, "interrupt-map", hb_imap, 18);
+        }
 
         ebus_n = of_add_node(pci_n, "ebus", "/pci@1f,0/ebus@c");
+        su_kbd_parent = ebus_n;
         of_set_str(ebus_n, "name", "ebus");
-        of_set_str(ebus_n, "compatible", "pci108e,1100");
+        of_set_str(ebus_n, "compatible", "pci108e,1000");
+        of_set_u32(ebus_n, "vendor-id", U5_PCI_VID_SUN);
+        of_set_u32(ebus_n, "device-id", U5_PCI_DID_EBUS2);
+        of_set_u32(ebus_n, "revision-id", 0x01u);
+        of_set_u32(ebus_n, "class-code", 0x068000u);
+        of_set_u32(ebus_n, "#address-cells", 2);
+        of_set_u32(ebus_n, "#size-cells", 1);
+        of_set_u32(ebus_n, "#interrupt-cells", 1);
+        {
+            static const uint32 ebus_reg[15] = {
+                0x00006000u, 0u, 0u, 0u, 0u,
+                0x02006010u, 0u, 0u, 0u, 0x01000000u,
+                0x02006014u, 0u, 0u, 0u, 0x01000000u
+            };
+            static const uint32 ebus_aa[10] = {
+                0x82006010u, 0u, U5_EBUS_BAR0_BASE, 0u, 0x01000000u,
+                0x82006014u, 0u, U5_EBUS_BAR1_BASE, 0u, 0x01000000u
+            };
+            static const uint32 ebus_ranges[12] = {
+                0x10u, 0x00000000u, 0x82006010u, 0u, U5_EBUS_BAR0_BASE, 0x01000000u,
+                0x14u, 0x00000000u, 0x82006014u, 0u, U5_EBUS_BAR1_BASE, 0x01000000u
+            };
+            static const uint32 ebus_imap_mask[3] = { 0x1Fu, 0x00FFFFFFu, 0x00000007u };
+            uint32 ebus_imap[25];
+            ebus_imap[0]  = 0x14u; ebus_imap[1]  = 0x00400000u; ebus_imap[2]  = 1u;
+            ebus_imap[3]  = pci_ph; ebus_imap[4]  = U5_INO_SE;
+            ebus_imap[5]  = 0x14u; ebus_imap[6]  = 0x003062F8u; ebus_imap[7]  = 1u;
+            ebus_imap[8]  = pci_ph; ebus_imap[9]  = U5_INO_SU_MSE;
+            ebus_imap[10] = 0x14u; ebus_imap[11] = 0x003083F8u; ebus_imap[12] = 1u;
+            ebus_imap[13] = pci_ph; ebus_imap[14] = U5_INO_SU_KBD;
+            ebus_imap[15] = 0x14u; ebus_imap[16] = 0x00200000u; ebus_imap[17] = 1u;
+            ebus_imap[18] = pci_ph; ebus_imap[19] = U5_INO_CS4231_REC;
+            ebus_imap[20] = 0x14u; ebus_imap[21] = 0x00200000u; ebus_imap[22] = 2u;
+            ebus_imap[23] = pci_ph; ebus_imap[24] = U5_INO_CS4231_PLAY;
+            of_set_u32_arr(ebus_n, "reg", ebus_reg, 15);
+            of_set_u32_arr(ebus_n, "assigned-addresses", ebus_aa, 10);
+            of_set_u32_arr(ebus_n, "ranges", ebus_ranges, 12);
+            of_set_u32_arr(ebus_n, "interrupt-map-mask", ebus_imap_mask, 3);
+            of_set_u32_arr(ebus_n, "interrupt-map", ebus_imap, 25);
+        }
 
-        net_n = of_add_node(pci_n, "network", "/pci@1f,0/network@c,1");
-        of_set_str(net_n, "name", "network");
-        of_set_str(net_n, "device_type", "network");
-        of_set_str(net_n, "compatible", "SUNW,eri");
+        eeprom_n = of_add_node(ebus_n, "eeprom", "/pci@1f,0/ebus@c/eeprom@14,0");
+        of_set_str(eeprom_n, "name", "eeprom");
+        of_set_str(eeprom_n, "model", "mk48t59");
+        of_set_u32(eeprom_n, "address", (uint32)U5_OFW_EEPROM_VA);
+        {
+            static const uint32 eep_reg[3] = { 0x14u, 0x000000u, 0x2000u };
+            of_set_u32_arr(eeprom_n, "reg", eep_reg, 3);
+        }
 
-        isa_n = of_add_node(pci_n, "isa", "/pci@1f,0/isa@7");
-        of_set_str(isa_n, "name", "isa");
-        of_set_str(isa_n, "compatible", "pci10b9,1533");
+        se_n = of_add_node(ebus_n, "se", "/pci@1f,0/ebus@c/se@14,400000");
+        of_stdout_ph = of_nodes[se_n].phandle;
+        of_set_str(se_n, "name", "se");
+        of_set_str(se_n, "device_type", "serial");
+        of_set_str(se_n, "compatible", "sab82532");
+        {
+            static const uint32 se_reg[3] = { 0x14u, 0x400000u, 0x80u };
+            of_set_u32_arr(se_n, "reg", se_reg, 3);
+        }
+        of_set_u32(se_n, "interrupts", 1u);
+        of_set_prop(se_n, "port-a-ignore-cd", NULL, 0);
+        of_set_prop(se_n, "port-b-ignore-cd", NULL, 0);
 
-        ser_n = of_add_node(isa_n, "serial", "/pci@1f,0/isa@7/serial@0,3f8");
-        of_stdout_ph = of_nodes[ser_n].phandle;
-        of_set_str(ser_n, "name", "serial");
-        of_set_str(ser_n, "device_type", "serial");
-
-        rtc_n = of_add_node(isa_n, "rtc", "/pci@1f,0/isa@7/rtc@0,70");
-        of_set_str(rtc_n, "name", "rtc");
+        su_n = of_add_node(ebus_n, "su", "/pci@1f,0/ebus@c/su@14,3062f8");
+        of_set_str(su_n, "name", "su");
+        of_set_str(su_n, "device_type", "serial");
+        {
+            static const uint32 su_reg[3] = { 0x14u, 0x3062F8u, 0x8u };
+            of_set_u32_arr(su_n, "reg", su_reg, 3);
+        }
+        of_set_u32(su_n, "interrupts", 1u);
+        of_set_prop(su_n, "mouse", NULL, 0);
 
         ide_n = of_add_node(pci_n, "ide", "/pci@1f,0/ide@d");
         of_set_str(ide_n, "name", "ide");
         of_set_str(ide_n, "device_type", "ide");
-        of_set_str(ide_n, "compatible", "pci10b9,5229");
+        of_set_str(ide_n, "compatible", "pci1095,646");
+        of_set_u32(ide_n, "vendor-id", U5_PCI_VID_CMD);
+        of_set_u32(ide_n, "device-id", U5_PCI_DID_CMD646);
+        of_set_u32(ide_n, "revision-id", 0x03u);
+        of_set_u32(ide_n, "class-code", 0x01018Fu);
+        of_set_u32(ide_n, "#address-cells", 2);
+        of_set_u32(ide_n, "#size-cells", 0);
+        {
+            static const uint32 ide_reg[30] = {
+                0x00006800u, 0u, 0u, 0u, 0u,
+                0x01006810u, 0u, 0u, 0u, 8u,
+                0x01006814u, 0u, 0u, 0u, 4u,
+                0x01006818u, 0u, 0u, 0u, 8u,
+                0x0100681Cu, 0u, 0u, 0u, 4u,
+                0x01006820u, 0u, 0u, 0u, 16u
+            };
+            static const uint32 ide_aa[25] = {
+                0x81006810u, 0u, 0x01F0u, 0u, 8u,
+                0x81006814u, 0u, 0x03F4u, 0u, 4u,
+                0x81006818u, 0u, 0x0170u, 0u, 8u,
+                0x8100681Cu, 0u, 0x0374u, 0u, 4u,
+                0x81006820u, 0u, 0xC000u, 0u, 16u
+            };
+            of_set_u32_arr(ide_n, "reg", ide_reg, 30);
+            of_set_u32_arr(ide_n, "assigned-addresses", ide_aa, 25);
+        }
+        of_set_u32(ide_n, "interrupts", 1u);
 
         disk_n = of_add_node(ide_n, "disk", "/pci@1f,0/ide@d/disk");
         of_disk_ph = of_nodes[disk_n].phandle;
         of_set_str(disk_n, "name", "disk");
         of_set_str(disk_n, "device_type", "block");
+        of_set_str(disk_n, "compatible", "dad");
+        of_set_str(disk_n, "class_prop", "dada");
+        of_set_u32(disk_n, "target", 0u);
+        of_set_u32(disk_n, "lun", 0u);
+        {
+            static const uint32 d_reg[2] = { 0u, 0u };
+            of_set_u32_arr(disk_n, "reg", d_reg, 2);
+        }
 
         cd_n = of_add_node(ide_n, "cdrom", "/pci@1f,0/ide@d/cdrom");
         of_cd_ph = of_nodes[cd_n].phandle;
         of_set_str(cd_n, "name", "cdrom");
         of_set_str(cd_n, "device_type", "block");
+        of_set_str(cd_n, "compatible", "sd");
+        of_set_str(cd_n, "class_prop", "atapi");
+        of_set_u32(cd_n, "target", 2u);
+        of_set_u32(cd_n, "lun", 0u);
+        {
+            static const uint32 cd_reg[2] = { 2u, 0u };
+            of_set_u32_arr(cd_n, "reg", cd_reg, 2);
+        }
+
+        net_n = of_add_node(pci_n, "network", "/pci@1f,0/network@c,1");
+        of_set_str(net_n, "name", "network");
+        of_set_str(net_n, "device_type", "network");
+        of_set_str(net_n, "compatible", "SUNW,hme");
+        of_set_str(net_n, "model", "SUNW,cheerio");
+        of_set_u32(net_n, "vendor-id", U5_PCI_VID_SUN);
+        of_set_u32(net_n, "device-id", U5_PCI_DID_HME);
+        of_set_u32(net_n, "revision-id", 0x01u);
+        of_set_u32(net_n, "hm-rev", 0xC1u);
+        of_set_u32(net_n, "address-bits", 48u);
+        of_set_u32(net_n, "max-frame-size", 16384u);
+        of_set_u32(net_n, "class-code", 0x020000u);
+        {
+            static const uint32 net_reg[10] = {
+                0x00006100u, 0u, 0u, 0u, 0u,
+                0x02006110u, 0u, 0u, 0u, 0x8000u
+            };
+            static const uint32 net_aa[5] = {
+                0x82006110u, 0u, U5_HME_BAR0_BASE, 0u, 0x8000u
+            };
+            of_set_u32_arr(net_n, "reg", net_reg, 10);
+            of_set_u32_arr(net_n, "assigned-addresses", net_aa, 5);
+        }
+        of_set_u32(net_n, "interrupts", 1u);
+        of_set_prop(net_n, "local-mac-address", mac, 6);
+
+        m64_n = of_add_node(pci_n, "SUNW,m64B", "/pci@1f,0/SUNW,m64B@2");
+        of_set_str(m64_n, "name", "SUNW,m64B");
+        of_set_str(m64_n, "device_type", "display");
+        of_set_str(m64_n, "compatible", "SUNW,m64B");
+        of_set_str(m64_n, "model", "ATY,GT-B");
+        of_set_u32(m64_n, "vendor-id", U5_PCI_VID_ATI);
+        of_set_u32(m64_n, "device-id", U5_PCI_DID_M64);
+        of_set_u32(m64_n, "revision-id", 0x9Au);
+        of_set_u32(m64_n, "class-code", 0x030000u);
+        of_set_u32(m64_n, "width", 1152u);
+        of_set_u32(m64_n, "height", 900u);
+        of_set_u32(m64_n, "depth", 8u);
+        of_set_u32(m64_n, "linebytes", 1152u);
+        of_set_str(m64_n, "character-set", "ISO8859-1");
+        of_set_u32(m64_n, "interrupts", 1u);
+        {
+            static const uint32 m64_reg[10] = {
+                0x00001000u, 0u, 0u, 0u, 0u,
+                0x02001010u, 0u, 0u, 0u, U5_M64_BAR0_SIZE
+            };
+            static const uint32 m64_aa[5] = {
+                0x82001010u, 0u, U5_M64_BAR0_BASE, 0u, U5_M64_BAR0_SIZE
+            };
+            of_set_u32_arr(m64_n, "reg", m64_reg, 10);
+            of_set_u32_arr(m64_n, "assigned-addresses", m64_aa, 5);
+        }
 
         of_set_str(chosen_n, "bootpath", "/pci@1f,0/ide@d/cdrom@2,0:f");
         of_set_str(aliases_n, "disk", "/pci@1f,0/ide@d/disk@0,0");
         of_set_str(aliases_n, "cdrom", "/pci@1f,0/ide@d/cdrom@2,0:f");
-        of_set_str(aliases_n, "ttya", "/pci@1f,0/isa@7/serial@0,3f8");
+        of_set_str(aliases_n, "ttya", "/pci@1f,0/ebus@c/se@14,400000:a");
         of_set_str(aliases_n, "net", "/pci@1f,0/network@c,1");
     }
 #else /* SPARC_BUS_SABRE (Ultra 5) */
@@ -1176,16 +1396,21 @@ static void of_build_tree(void)
 
     {
         if (su_kbd_parent != 0xFFFFFFFFu) {
-            uint32 su_kbd_n = of_add_node(su_kbd_parent, "su", "/pci@1f,0/pci@1,1/ebus@1/su@14,3083f8");
+#if SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
+            const char *su_kbd_path = "/pci@1f,0/ebus@c/su@14,3083f8";
+            const char *cs_path = "/pci@1f,0/ebus@c/SUNW,CS4231@14,200000";
+#else
+            const char *su_kbd_path = "/pci@1f,0/pci@1,1/ebus@1/su@14,3083f8";
+            const char *cs_path = "/pci@1f,0/pci@1,1/ebus@1/SUNW,CS4231@14,200000";
+#endif
+            uint32 su_kbd_n = of_add_node(su_kbd_parent, "su", su_kbd_path);
             static const uint32 su_kbd_reg[3] = { 0x14u, 0x3083F8u, 0x8u };
             of_set_str(su_kbd_n, "name", "su");
             of_set_str(su_kbd_n, "device_type", "serial");
             of_set_u32_arr(su_kbd_n, "reg", su_kbd_reg, 3);
             of_set_u32(su_kbd_n, "interrupts", 1u);
             of_set_prop(su_kbd_n, "keyboard", NULL, 0);
-        }
-        if (su_kbd_parent != 0xFFFFFFFFu) {
-            uint32 cs_n = of_add_node(su_kbd_parent, "SUNW,CS4231", "/pci@1f,0/pci@1,1/ebus@1/SUNW,CS4231@14,200000");
+            uint32 cs_n = of_add_node(su_kbd_parent, "SUNW,CS4231", cs_path);
             static const uint32 cs_reg[12] = {
                 0x14u, 0x200000u, 0x10u,
                 0x14u, 0x702000u, 0x10u,
@@ -2088,7 +2313,7 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
         }
         of_map_add(0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, 0x0EULL);
         of_install_tte_range(0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, TRUE, TRUE);
-#if SPARC_MACH_BUS == SPARC_BUS_SABRE
+#if SPARC_MACH_BUS == SPARC_BUS_SABRE || SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
         of_map_add(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE, 0x2000ULL, 0x0EULL);
         of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE, 0x2000ULL, FALSE, TRUE);
 #endif
@@ -2154,7 +2379,7 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
         of_maps[0].va = 0ULL; of_maps[0].pa = 0ULL; of_maps[0].size = 0x00800000ULL; of_maps[0].mode = 0x36ULL; of_maps[0].valid = TRUE;
         of_maps[1].va = 0xF0000000ULL; of_maps[1].pa = U5_PHYS_PROM; of_maps[1].size = 0x00080000ULL; of_maps[1].mode = 0x0EULL; of_maps[1].valid = TRUE;
         of_install_tte_range(0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, TRUE, TRUE);
-#if SPARC_MACH_BUS == SPARC_BUS_SABRE
+#if SPARC_MACH_BUS == SPARC_BUS_SABRE || SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
         of_maps[2].va = U5_OFW_EEPROM_VA;
         of_maps[2].pa = U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE;
         of_maps[2].size = 0x2000ULL;
@@ -2746,7 +2971,7 @@ t_stat ultra5_prom_boot_device(int ide_unit)
                 of_maps[0].va = 0ULL; of_maps[0].pa = 0ULL; of_maps[0].size = 0x00800000ULL; of_maps[0].mode = 0x36ULL; of_maps[0].valid = TRUE;
                 of_maps[1].va = 0xF0000000ULL; of_maps[1].pa = U5_PHYS_PROM; of_maps[1].size = 0x00080000ULL; of_maps[1].mode = 0x0EULL; of_maps[1].valid = TRUE;
                 of_install_tte_range(0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, TRUE, TRUE);
-#if SPARC_MACH_BUS == SPARC_BUS_SABRE
+#if SPARC_MACH_BUS == SPARC_BUS_SABRE || SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
                 of_maps[2].va = U5_OFW_EEPROM_VA;
                 of_maps[2].pa = U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE;
                 of_maps[2].size = 0x2000ULL;

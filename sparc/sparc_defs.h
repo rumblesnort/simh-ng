@@ -352,6 +352,7 @@ typedef struct {
     uint32   pil;
     t_uint64 tick;
     t_uint64 tick_cmpr;
+    t_uint64 stick_cmpr; /* [US2E] ASR 25 STICK_CMPR (bit 63 = INT_DIS) */
     uint32   softint;
     uint32   fprs;
     t_uint64 gsr;
