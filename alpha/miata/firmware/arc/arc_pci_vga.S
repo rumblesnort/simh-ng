@@ -72,7 +72,8 @@ arc_pci_vga_init:
         LDA     $10, 16($31)            ; Interrupt Line = 16 (EB164 PLD bit 0)
         STB     $10, 0x3C($9)
 
-        ; PCI0 Slot 7 (VGA / S3 Trio64V+): dev = 7 << 11 = 0x3800
+        ; PCI0 Slot 7 (VGA / S3 Trio64V+ / 21030 TGA): dev = 7 << 11 = 0x3800
+        ; 32 MB-aligned (0x06000000) to fit within CIA sparse PCI memory (< 0x08000000).
         LDA     $9, 0x3800($31)
         ADDQ    $8, $9, $9
         LDA     $10, 0x0600($31)        ; BAR0 Mem = 0x06000000

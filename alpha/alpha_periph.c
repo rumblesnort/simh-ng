@@ -642,15 +642,142 @@ switch (cdb[0]) {
 static struct {
     uint16 addr[8];
     uint16 count[8];
+    uint16 base_addr[8];
+    uint16 base_count[8];
     uint8  page[8];
     uint8  ff;
+    uint8  ff2;
     uint8  mask;
     uint8  mode[8];
     } dma8237;
 
 static uint32 dma8237_ch_addr (uint32 ch)
 {
-return ((uint32) dma8237.page[ch & 7u] << 16) | dma8237.addr[ch & 7u];
+uint32 c = ch & 7u;
+if (c >= 4u)
+    return ((uint32) (dma8237.page[c] & 0xFEu) << 16) | ((uint32) dma8237.addr[c] << 1);
+return ((uint32) dma8237.page[c] << 16) | dma8237.addr[c];
+}
+
+t_bool dma8237_ch_enabled (int ch)
+{
+if (ch < 0 || ch > 7)
+    return FALSE;
+return (dma8237.mask & (1u << ch)) == 0u;
+}
+
+uint32 dma8237_read_ch (int ch, uint8 *buf, uint32 nbytes, t_bool *tc)
+{
+uint32 c, i = 0;
+extern t_uint64 *M;
+if (tc) *tc = FALSE;
+if (ch < 0 || ch > 7 || !buf || nbytes == 0u || !M)
+    return 0u;
+c = (uint32) ch;
+if (c >= 4u) {
+    /* 16-bit DMA channel (Ch 4..7): word address & word count [8237A] */
+    uint32 words = nbytes >> 1;
+    for (i = 0; i < words; i++) {
+        uint32 pa = dma8237_ch_addr (c);
+        if (ADDR_IS_MEM (pa + 1u)) {
+            buf[i * 2u]      = (uint8) ReadPB (pa);
+            buf[i * 2u + 1u] = (uint8) ReadPB (pa + 1u);
+            }
+        else {
+            buf[i * 2u] = buf[i * 2u + 1u] = 0u;
+            }
+        dma8237.addr[c] = (uint16) (dma8237.addr[c] + 1u);
+        if (dma8237.count[c] == 0u) {
+            if (tc) *tc = TRUE;
+            if (dma8237.mode[c] & 0x10u) {
+                dma8237.addr[c]  = dma8237.base_addr[c];
+                dma8237.count[c] = dma8237.base_count[c];
+                }
+            else {
+                i++;
+                break;
+                }
+            }
+        else {
+            dma8237.count[c] = (uint16) (dma8237.count[c] - 1u);
+            }
+        }
+    return i << 1;
+    }
+for (i = 0; i < nbytes; i++) {
+    uint32 pa = dma8237_ch_addr (c);
+    buf[i] = ADDR_IS_MEM (pa) ? (uint8) ReadPB (pa) : 0u;
+    dma8237.addr[c] = (uint16) (dma8237.addr[c] + 1u);
+    if (dma8237.count[c] == 0u) {
+        if (tc) *tc = TRUE;
+        if (dma8237.mode[c] & 0x10u) {
+            dma8237.addr[c]  = dma8237.base_addr[c];
+            dma8237.count[c] = dma8237.base_count[c];
+            }
+        else {
+            i++;
+            break;
+            }
+        }
+    else {
+        dma8237.count[c] = (uint16) (dma8237.count[c] - 1u);
+        }
+    }
+return i;
+}
+
+uint32 dma8237_write_ch (int ch, const uint8 *buf, uint32 nbytes)
+{
+uint32 c, i = 0;
+extern t_uint64 *M;
+if (ch < 0 || ch > 7 || !buf || nbytes == 0u || !M)
+    return 0u;
+c = (uint32) ch;
+if (c >= 4u) {
+    uint32 words = nbytes >> 1;
+    for (i = 0; i < words; i++) {
+        uint32 pa = dma8237_ch_addr (c);
+        if (ADDR_IS_MEM (pa + 1u)) {
+            WritePB (pa, buf[i * 2u]);
+            WritePB (pa + 1u, buf[i * 2u + 1u]);
+            }
+        dma8237.addr[c] = (uint16) (dma8237.addr[c] + 1u);
+        if (dma8237.count[c] == 0u) {
+            if (dma8237.mode[c] & 0x10u) {
+                dma8237.addr[c]  = dma8237.base_addr[c];
+                dma8237.count[c] = dma8237.base_count[c];
+                }
+            else {
+                i++;
+                break;
+                }
+            }
+        else {
+            dma8237.count[c] = (uint16) (dma8237.count[c] - 1u);
+            }
+        }
+    return i << 1;
+    }
+for (i = 0; i < nbytes; i++) {
+    uint32 pa = dma8237_ch_addr (c);
+    if (ADDR_IS_MEM (pa))
+        WritePB (pa, buf[i]);
+    dma8237.addr[c] = (uint16) (dma8237.addr[c] + 1u);
+    if (dma8237.count[c] == 0u) {
+        if (dma8237.mode[c] & 0x10u) {
+            dma8237.addr[c]  = dma8237.base_addr[c];
+            dma8237.count[c] = dma8237.base_count[c];
+            }
+        else {
+            i++;
+            break;
+            }
+        }
+    else {
+        dma8237.count[c] = (uint16) (dma8237.count[c] - 1u);
+        }
+    }
+return i;
 }
 
 uint32 dma8237_io_rd (uint32 port, uint32 lnt, t_bool *hit)
@@ -673,14 +800,26 @@ if (p <= 0x0Fu) {
 if (p >= 0x80u && p <= 0x8Fu) {
     *hit = TRUE;
     if (p == 0x81u) return dma8237.page[2];
+    if (p == 0x82u) return dma8237.page[3];
     if (p == 0x83u) return dma8237.page[1];
     if (p == 0x87u) return dma8237.page[0];
-    if (p == 0x82u) return dma8237.page[3];
+    if (p == 0x89u) return dma8237.page[6];
+    if (p == 0x8Au) return dma8237.page[7];
+    if (p == 0x8Bu) return dma8237.page[5];
+    if (p == 0x8Fu) return dma8237.page[4];
     return 0;
     }
 if (p >= 0xC0u && p <= 0xDFu) {
     *hit = TRUE;
-    return 0;
+    if (p < 0xD0u) {
+        uint32 ch = 4u + ((p - 0xC0u) >> 2);
+        uint16 v = ((p - 0xC0u) & 2u) ? dma8237.count[ch] : dma8237.addr[ch];
+        uint8 res = dma8237.ff2 ? (uint8) (v >> 8) : (uint8) (v & 0xFFu);
+        dma8237.ff2 ^= 1u;
+        return res;
+        }
+    if (p == 0xD0u) return 0;                           /* Slave status */
+    return 0xFFu;
     }
 return 0xFFFFFFFFu;
 }
@@ -696,8 +835,10 @@ if (p <= 0x0Fu) {
     if (p < 0x08u) {
         uint32 ch = p >> 1;
         uint16 *dst = (p & 1u) ? &dma8237.count[ch] : &dma8237.addr[ch];
+        uint16 *bdst = (p & 1u) ? &dma8237.base_count[ch] : &dma8237.base_addr[ch];
         if (dma8237.ff == 0) *dst = (*dst & 0xFF00u) | b;
         else *dst = (*dst & 0x00FFu) | ((uint16) b << 8);
+        *bdst = *dst;
         dma8237.ff ^= 1u;
         }
     else if (p == 0x0Au) {
@@ -707,19 +848,44 @@ if (p <= 0x0Fu) {
         }
     else if (p == 0x0Bu) dma8237.mode[b & 3u] = b;
     else if (p == 0x0Cu) dma8237.ff = 0;
-    else if (p == 0x0Du) { dma8237.ff = 0; dma8237.mask = 0x0Fu; }
+    else if (p == 0x0Du) { dma8237.ff = 0; dma8237.mask = (dma8237.mask & 0xF0u) | 0x0Fu; }
+    else if (p == 0x0Eu) dma8237.mask &= 0xF0u;
+    else if (p == 0x0Fu) dma8237.mask = (dma8237.mask & 0xF0u) | (b & 0x0Fu);
     return;
     }
 if (p >= 0x80u && p <= 0x8Fu) {
     *hit = TRUE;
     if (p == 0x81u) dma8237.page[2] = b;
+    else if (p == 0x82u) dma8237.page[3] = b;
     else if (p == 0x83u) dma8237.page[1] = b;
     else if (p == 0x87u) dma8237.page[0] = b;
-    else if (p == 0x82u) dma8237.page[3] = b;
+    else if (p == 0x89u) dma8237.page[6] = b;
+    else if (p == 0x8Au) dma8237.page[7] = b;
+    else if (p == 0x8Bu) dma8237.page[5] = b;
+    else if (p == 0x8Fu) dma8237.page[4] = b;
     return;
     }
 if (p >= 0xC0u && p <= 0xDFu) {
     *hit = TRUE;
+    if (p < 0xD0u) {
+        uint32 ch = 4u + ((p - 0xC0u) >> 2);
+        uint16 *dst = ((p - 0xC0u) & 2u) ? &dma8237.count[ch] : &dma8237.addr[ch];
+        uint16 *bdst = ((p - 0xC0u) & 2u) ? &dma8237.base_count[ch] : &dma8237.base_addr[ch];
+        if (dma8237.ff2 == 0) *dst = (*dst & 0xFF00u) | b;
+        else *dst = (*dst & 0x00FFu) | ((uint16) b << 8);
+        *bdst = *dst;
+        dma8237.ff2 ^= 1u;
+        }
+    else if (p == 0xD4u) {
+        uint8 ch = 4u + (b & 3u);
+        if (b & 4u) dma8237.mask |= (1u << ch);
+        else dma8237.mask &= ~(1u << ch);
+        }
+    else if (p == 0xD6u) dma8237.mode[4u + (b & 3u)] = b;
+    else if (p == 0xD8u) dma8237.ff2 = 0;
+    else if (p == 0xDAu) { dma8237.ff2 = 0; dma8237.mask = (dma8237.mask & 0x0Fu) | 0xF0u; }
+    else if (p == 0xDCu) dma8237.mask &= 0x0Fu;
+    else if (p == 0xDEu) dma8237.mask = (dma8237.mask & 0x0Fu) | ((b & 0x0Fu) << 4);
     return;
     }
 }
@@ -2291,43 +2457,694 @@ if (!ide_decode_port (p, &c, &reg, &is_bm))
 }
 
 /* ======================================================================
-   4. ESS1888 / SoundBlaster 16 ISA Audio (0x220..0x22F, IRQ 5)
+   4. Creative Sound Blaster 16 / ESS1888 ISA Audio (0x220..0x22F, IRQ 5)
+      Clean-room DSP v4.05, CT1745 Mixer, OPL3 stub, 8237A DMA Ch 1 & Ch 5,
+      SDL2 live audio output and optional RIFF WAV capture via ATTACH SB.
+      References: [SB16-HW] Creative Sound Blaster Series HW Programming Guide,
+                  [8237A] Intel 8237A Programmable DMA Controller Datasheet.
    ====================================================================== */
 
+#if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
+#include <SDL.h>
+#define ALPHA_HAS_SDL_AUDIO 1
+#else
+#define ALPHA_HAS_SDL_AUDIO 0
+#endif
+
+#define SB16_OUT_RATE       44100u
+#define SB16_READ_FIFO_SZ   64u
+#define SB16_POLL_INTERVAL  200000
+
 static struct {
-    uint8 dsp_res[8];
-    uint8 res_len;
-    uint8 res_pos;
-    uint8 mixer[256];
-    uint8 mixer_idx;
+    uint8  reset_reg;
+    uint8  cmd;
+    uint8  cmd_params[4];
+    uint32 cmd_need;
+    uint32 cmd_got;
+    uint8  read_fifo[SB16_READ_FIFO_SZ];
+    uint32 rf_head, rf_tail;
+    uint8  test_reg;
+    t_bool speaker_on;
+    uint8  e2_val;
+    uint32 e2_cnt;
+
+    uint8  mixer_idx;
+    uint8  mixer[256];
+    uint8  irq_stat;                                    /* Mixer 0x82: bit0=8-bit, bit1=16-bit */
+
+    uint8  opl_idx;
+    uint8  opl_regs[256];
+    uint8  opl_status;
+
+    t_bool dma_active;
+    t_bool dma_paused;
+    t_bool dma_auto;
+    t_bool dma_exit_auto;
+    t_bool dma_16bit;
+    t_bool dma_stereo;
+    t_bool dma_signed;
+    t_bool dma_input;
+    t_bool silence_active;
+    uint32 sample_rate;
+    uint32 block_samples;
+    uint32 dma_rem;
+    uint32 last_poll_ms;
+    uint32 frac_accum;
+
+    uint32 resamp_phase;
+    int16  prev_l, prev_r;
+
+    t_bool audio_enabled;
+    uint32 total_frames;
+    uint32 nonsilent_frames;
+    uint32 irqs_raised;
+    uint32 dsp_cmds;
+
+    FILE  *wav_fp;
+    uint32 wav_data_bytes;
+
+#if ALPHA_HAS_SDL_AUDIO
+    SDL_AudioDeviceID sdl_dev;
+    t_bool sdl_failed;
+#endif
     } sb_state;
 
-static UNIT sb_unit = { UDATA (NULL, 0, 0) };
+static t_stat sb_svc (UNIT *uptr);
+static UNIT sb_unit = { UDATA (&sb_svc, UNIT_ATTABLE, 0) };
 
-static t_stat sb_reset (DEVICE *dptr)
+static uint32 sb16_irq_num (void)
 {
-(void) dptr;
-memset (&sb_state, 0, sizeof (sb_state));
-/* OS QUIRK (Linux snd-sb16): probes mixer 0x80/0x81 for ISA IRQ 5 / DMA 1&5, triggers 0xF2 to verify IRQ delivery via 0x82, and ACKs 8/16-bit IRQs via 0x22E/0x22F. */
+uint8 v = sb_state.mixer[0x80];
+if (v & 0x01u) return 9u;
+if (v & 0x02u) return 5u;
+if (v & 0x04u) return 7u;
+if (v & 0x08u) return 10u;
+return 5u;
+}
+
+static int sb16_dma8_ch (void)
+{
+uint8 v = sb_state.mixer[0x81];
+if (v & 0x02u) return 1;
+if (v & 0x08u) return 3;
+if (v & 0x01u) return 0;
+return 1;
+}
+
+static int sb16_dma16_ch (void)
+{
+uint8 v = sb_state.mixer[0x81];
+if (v & 0x20u) return 5;
+if (v & 0x40u) return 6;
+if (v & 0x80u) return 7;
+return sb16_dma8_ch ();
+}
+
+static void sb16_update_irq (void)
+{
+isa_set_irq_ext (sb16_irq_num (), (sb_state.irq_stat & 0x07u) != 0);
+}
+
+static void sb16_raise_irq (uint8 bit)
+{
+sb_state.irq_stat |= bit;
+sb_state.irqs_raised++;
+sb16_update_irq ();
+}
+
+static void sb16_fifo_clear (void)
+{
+sb_state.rf_head = 0;
+sb_state.rf_tail = 0;
+}
+
+static void sb16_fifo_push (uint8 b)
+{
+uint32 next = (sb_state.rf_head + 1u) % SB16_READ_FIFO_SZ;
+if (next != sb_state.rf_tail) {
+    sb_state.read_fifo[sb_state.rf_head] = b;
+    sb_state.rf_head = next;
+    }
+}
+
+static t_bool sb16_fifo_has (void)
+{
+return sb_state.rf_head != sb_state.rf_tail;
+}
+
+static uint8 sb16_fifo_pop (void)
+{
+uint8 b;
+if (!sb16_fifo_has ())
+    return 0xAAu;
+b = sb_state.read_fifo[sb_state.rf_tail];
+sb_state.rf_tail = (sb_state.rf_tail + 1u) % SB16_READ_FIFO_SZ;
+return b;
+}
+
+#if ALPHA_HAS_SDL_AUDIO
+static void sb16_sdl_close (void)
+{
+if (sb_state.sdl_dev != 0) {
+    SDL_CloseAudioDevice (sb_state.sdl_dev);
+    sb_state.sdl_dev = 0;
+    }
+}
+
+static void sb16_sdl_ensure_open (void)
+{
+SDL_AudioSpec want, have;
+if (!sb_state.audio_enabled || sb_state.sdl_dev != 0 || sb_state.sdl_failed)
+    return;
+if (!(SDL_WasInit (SDL_INIT_AUDIO) & SDL_INIT_AUDIO)) {
+    if (SDL_InitSubSystem (SDL_INIT_AUDIO) < 0) {
+        sb_state.sdl_failed = TRUE;
+        return;
+        }
+    }
+memset (&want, 0, sizeof (want));
+want.freq     = (int) SB16_OUT_RATE;
+want.format   = AUDIO_S16SYS;
+want.channels = 2;
+want.samples  = 1024;
+sb_state.sdl_dev = SDL_OpenAudioDevice (NULL, 0, &want, &have, 0);
+if (sb_state.sdl_dev == 0) {
+    sb_state.sdl_failed = TRUE;
+    return;
+    }
+SDL_PauseAudioDevice (sb_state.sdl_dev, 0);
+}
+#endif
+
+static void sb16_wav_write_header (FILE *fp, uint32 data_bytes)
+{
+uint32 riff_sz = 36u + data_bytes;
+uint32 byte_rate = SB16_OUT_RATE * 4u;
+uint8 hdr[44] = {
+    'R','I','F','F',
+    (uint8) (riff_sz & 0xFFu), (uint8) ((riff_sz >> 8) & 0xFFu),
+    (uint8) ((riff_sz >> 16) & 0xFFu), (uint8) ((riff_sz >> 24) & 0xFFu),
+    'W','A','V','E','f','m','t',' ',
+    16, 0, 0, 0, 1, 0, 2, 0,
+    (uint8) (SB16_OUT_RATE & 0xFFu), (uint8) ((SB16_OUT_RATE >> 8) & 0xFFu),
+    (uint8) ((SB16_OUT_RATE >> 16) & 0xFFu), (uint8) ((SB16_OUT_RATE >> 24) & 0xFFu),
+    (uint8) (byte_rate & 0xFFu), (uint8) ((byte_rate >> 8) & 0xFFu),
+    (uint8) ((byte_rate >> 16) & 0xFFu), (uint8) ((byte_rate >> 24) & 0xFFu),
+    4, 0, 16, 0, 'd','a','t','a',
+    (uint8) (data_bytes & 0xFFu), (uint8) ((data_bytes >> 8) & 0xFFu),
+    (uint8) ((data_bytes >> 16) & 0xFFu), (uint8) ((data_bytes >> 24) & 0xFFu)
+    };
+fseek (fp, 0, SEEK_SET);
+fwrite (hdr, 1, sizeof (hdr), fp);
+}
+
+static void sb16_emit_stereo (const int16 *pcm, uint32 frames)
+{
+uint32 i;
+if (frames == 0u)
+    return;
+sb_state.total_frames += frames;
+for (i = 0; i < frames; i++) {
+    int32 l = pcm[i * 2u];
+    int32 r = pcm[i * 2u + 1u];
+    if (l > 32 || l < -32 || r > 32 || r < -32)
+        sb_state.nonsilent_frames++;
+    }
+if (sb_state.wav_fp) {
+    fwrite (pcm, 4u, frames, sb_state.wav_fp);
+    sb_state.wav_data_bytes += frames * 4u;
+    }
+#if ALPHA_HAS_SDL_AUDIO
+if (sb_state.audio_enabled) {
+    sb16_sdl_ensure_open ();
+    if (sb_state.sdl_dev != 0) {
+        uint32 max_q = (SB16_OUT_RATE * 4u * 160u) / 1000u;
+        if (SDL_GetQueuedAudioSize (sb_state.sdl_dev) < max_q)
+            SDL_QueueAudio (sb_state.sdl_dev, pcm, frames * 4u);
+        }
+    }
+#endif
+}
+
+static void sb16_mixer_reset (void)
+{
+memset (sb_state.mixer, 0, sizeof (sb_state.mixer));
+sb_state.mixer[0x04] = 0xCCu;
+sb_state.mixer[0x22] = 0xCCu;
+sb_state.mixer[0x26] = 0xCCu;
+sb_state.mixer[0x30] = 0xF8u;
+sb_state.mixer[0x31] = 0xF8u;
+sb_state.mixer[0x32] = 0xF8u;
+sb_state.mixer[0x33] = 0xF8u;
+sb_state.mixer[0x34] = 0xF8u;
+sb_state.mixer[0x35] = 0xF8u;
+sb_state.mixer[0x36] = 0xF8u;
+sb_state.mixer[0x37] = 0xF8u;
+sb_state.mixer[0x38] = 0xF8u;
+sb_state.mixer[0x39] = 0xF8u;
+sb_state.mixer[0x3C] = 0x1Fu;
+sb_state.mixer[0x44] = 0x80u;
+sb_state.mixer[0x45] = 0x80u;
+sb_state.mixer[0x46] = 0x80u;
+sb_state.mixer[0x47] = 0x80u;
+/* OS QUIRK (Linux snd-sb16): probes mixer 0x80/0x81 for ISA IRQ 5 / DMA 1&5,
+   triggers 0xF2 to verify IRQ delivery via 0x82, and ACKs via 0x22E/0x22F. */
 sb_state.mixer[0x80] = 0x02u;                           /* IRQ 5 */
 sb_state.mixer[0x81] = 0x22u;                           /* DMA 1 + DMA 5 */
 sb_state.mixer[0x82] = 0x00u;
+}
+
+static void sb16_dsp_reset (void)
+{
+sb_state.cmd = 0;
+sb_state.cmd_need = 0;
+sb_state.cmd_got = 0;
+sb_state.dma_active = FALSE;
+sb_state.dma_paused = FALSE;
+sb_state.dma_auto = FALSE;
+sb_state.dma_exit_auto = FALSE;
+sb_state.silence_active = FALSE;
+sb_state.sample_rate = 22050u;
+sb_state.block_samples = 2048u;
+sb_state.dma_rem = 0;
+sb_state.irq_stat = 0;
+sb_state.e2_val = 0xAAu;
+sb_state.e2_cnt = 0;
+sb_state.prev_l = 0;
+sb_state.prev_r = 0;
+sb_state.resamp_phase = 0;
+sb_state.frac_accum = 0;
+sb_state.last_poll_ms = sim_os_msec ();
+sb16_fifo_clear ();
+sb16_update_irq ();
+}
+
+static t_stat sb_reset (DEVICE *dptr)
+{
+FILE  *saved_wav = sb_state.wav_fp;
+uint32 saved_wav_bytes = sb_state.wav_data_bytes;
+t_bool saved_audio = sb_state.audio_enabled;
+#if ALPHA_HAS_SDL_AUDIO
+SDL_AudioDeviceID saved_dev = sb_state.sdl_dev;
+#endif
+(void) dptr;
+memset (&sb_state, 0, sizeof (sb_state));
+sb_state.wav_fp = saved_wav;
+sb_state.wav_data_bytes = saved_wav_bytes;
+sb_state.audio_enabled = saved_audio;
+#if ALPHA_HAS_SDL_AUDIO
+sb_state.sdl_dev = saved_dev;
+#endif
+sb16_mixer_reset ();
+sb16_dsp_reset ();
+if (sim_is_active (&sb_unit))
+    sim_cancel (&sb_unit);
+return SCPE_OK;
+}
+
+static uint32 sb16_cmd_param_count (uint8 cmd)
+{
+if ((cmd >= 0xB0u && cmd <= 0xBFu) || (cmd >= 0xC0u && cmd <= 0xCFu))
+    return 3u;
+switch (cmd) {
+    case 0x10u: case 0x40u: case 0xE0u: case 0xE2u: case 0xE4u:
+    case 0x04u: case 0x08u: case 0x0Fu:
+        return 1u;
+    case 0x05u: case 0x0Eu: case 0x14u: case 0x16u: case 0x17u:
+    case 0x24u: case 0x41u: case 0x42u: case 0x48u: case 0x74u:
+    case 0x75u: case 0x76u: case 0x77u: case 0x80u:
+        return 2u;
+    default:
+        return 0u;
+    }
+}
+
+static void sb16_exec_cmd (uint8 cmd)
+{
+const uint8 *p = sb_state.cmd_params;
+sb_state.dsp_cmds++;
+
+if ((cmd >= 0xB0u && cmd <= 0xBFu) || (cmd >= 0xC0u && cmd <= 0xCFu)) {
+    uint32 len = ((uint32) p[1] | ((uint32) p[2] << 8)) + 1u;
+    sb_state.dma_16bit      = (cmd < 0xC0u);
+    sb_state.dma_input      = (cmd & 0x08u) != 0;
+    sb_state.dma_auto       = (cmd & 0x04u) != 0;
+    sb_state.dma_exit_auto  = FALSE;
+    sb_state.dma_stereo     = (p[0] & 0x20u) != 0;
+    sb_state.dma_signed     = (p[0] & 0x10u) != 0;
+    sb_state.block_samples  = len;
+    sb_state.dma_rem        = len;
+    sb_state.dma_active     = TRUE;
+    sb_state.dma_paused     = FALSE;
+    sb_state.silence_active = FALSE;
+    sb_state.last_poll_ms   = sim_os_msec ();
+    sb_state.frac_accum     = 0;
+    sim_activate (&sb_unit, SB16_POLL_INTERVAL);
+    return;
+    }
+
+switch (cmd) {
+    case 0x10u: {
+        int16 s = (int16) (((int32) p[0] - 128) << 8);
+        int16 pair[2] = { s, s };
+        sb16_emit_stereo (pair, 1u);
+        break;
+        }
+    case 0x14u:
+    case 0x24u:
+        sb_state.dma_16bit      = FALSE;
+        sb_state.dma_input      = (cmd == 0x24u);
+        sb_state.dma_auto       = FALSE;
+        sb_state.dma_exit_auto  = FALSE;
+        sb_state.dma_stereo     = FALSE;
+        sb_state.dma_signed     = FALSE;
+        sb_state.block_samples  = ((uint32) p[0] | ((uint32) p[1] << 8)) + 1u;
+        sb_state.dma_rem        = sb_state.block_samples;
+        sb_state.dma_active     = TRUE;
+        sb_state.dma_paused     = FALSE;
+        sb_state.silence_active = FALSE;
+        sb_state.last_poll_ms   = sim_os_msec ();
+        sb_state.frac_accum     = 0;
+        sim_activate (&sb_unit, SB16_POLL_INTERVAL);
+        break;
+    case 0x1Cu:
+    case 0x90u:
+    case 0x91u:
+        sb_state.dma_16bit      = FALSE;
+        sb_state.dma_input      = FALSE;
+        sb_state.dma_auto       = (cmd != 0x91u);
+        sb_state.dma_exit_auto  = FALSE;
+        sb_state.dma_stereo     = FALSE;
+        sb_state.dma_signed     = FALSE;
+        sb_state.dma_rem        = sb_state.block_samples ? sb_state.block_samples : 1024u;
+        sb_state.dma_active     = TRUE;
+        sb_state.dma_paused     = FALSE;
+        sb_state.silence_active = FALSE;
+        sb_state.last_poll_ms   = sim_os_msec ();
+        sb_state.frac_accum     = 0;
+        sim_activate (&sb_unit, SB16_POLL_INTERVAL);
+        break;
+    case 0x40u: {
+        uint32 d = 256u - (uint32) p[0];
+        uint32 r = d ? (1000000u / d) : 44100u;
+        if (r < 4000u) r = 4000u;
+        if (r > 48000u) r = 48000u;
+        sb_state.sample_rate = r;
+        break;
+        }
+    case 0x41u:
+    case 0x42u: {
+        uint32 r = ((uint32) p[0] << 8) | (uint32) p[1];
+        if (r < 4000u) r = 4000u;
+        if (r > 48000u) r = 48000u;
+        sb_state.sample_rate = r;
+        break;
+        }
+    case 0x48u:
+        sb_state.block_samples = ((uint32) p[0] | ((uint32) p[1] << 8)) + 1u;
+        break;
+    case 0x80u:
+        sb_state.dma_16bit      = FALSE;
+        sb_state.dma_auto       = FALSE;
+        sb_state.dma_active     = TRUE;
+        sb_state.dma_paused     = FALSE;
+        sb_state.silence_active = TRUE;
+        sb_state.dma_rem        = ((uint32) p[0] | ((uint32) p[1] << 8)) + 1u;
+        sb_state.last_poll_ms   = sim_os_msec ();
+        sb_state.frac_accum     = 0;
+        sim_activate (&sb_unit, SB16_POLL_INTERVAL);
+        break;
+    case 0xD0u: case 0xD5u: sb_state.dma_paused = TRUE; break;
+    case 0xD4u: case 0xD6u:
+        sb_state.dma_paused = FALSE;
+        sb_state.last_poll_ms = sim_os_msec ();
+        sim_activate (&sb_unit, SB16_POLL_INTERVAL);
+        break;
+    case 0xD9u: case 0xDAu:
+        sb_state.dma_exit_auto = TRUE;
+        sb_state.dma_auto = FALSE;
+        break;
+    case 0xD1u: sb_state.speaker_on = TRUE; break;
+    case 0xD3u: sb_state.speaker_on = FALSE; break;
+    case 0xD8u: sb16_fifo_push (sb_state.speaker_on ? 0xFFu : 0x00u); break;
+    case 0xE0u: sb16_fifo_push ((uint8) (~p[0])); break;
+    case 0xE1u:                                         /* DSP Version 4.05 (SB16) */
+        sb16_fifo_push (0x04u);
+        sb16_fifo_push (0x05u);
+        break;
+    case 0xE2u: {
+        static const uint8 e2_tbl[2][4] = {
+            { 0x96u, 0xA5u, 0x69u, 0x5Au },
+            { 0x69u, 0x5Au, 0x96u, 0xA5u }
+            };
+        sb_state.e2_val = (uint8) (sb_state.e2_val +
+            (p[0] ^ e2_tbl[sb_state.e2_cnt & 1u][(sb_state.e2_cnt >> 1) & 3u]));
+        sb_state.e2_cnt++;
+        dma8237_write_ch (sb16_dma8_ch (), &sb_state.e2_val, 1u);
+        break;
+        }
+    case 0xE3u: {
+        static const char cstr[] = "COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.";
+        size_t i;
+        for (i = 0; i <= sizeof (cstr) - 1u; i++)
+            sb16_fifo_push ((uint8) cstr[i]);
+        break;
+        }
+    case 0xE4u: sb_state.test_reg = p[0]; break;
+    case 0xE8u: sb16_fifo_push (sb_state.test_reg); break;
+    case 0xF2u: sb16_raise_irq (0x01u); break;
+    case 0xF3u: sb16_raise_irq (0x02u); break;
+    case 0x08u: case 0x0Fu: case 0xF9u: sb16_fifo_push (0xFFu); break;
+    case 0xFBu: case 0xFCu: case 0xFDu: sb16_fifo_push (0x00u); break;
+    default: break;
+    }
+}
+
+static t_stat sb_svc (UNIT *uptr)
+{
+uint32 now, dt_ms, rate, spf, bps, bpf, want_frames, vol_l, vol_r, step;
+int ch;
+uint8 raw[1024];
+int16 out_pcm[2048 * 2];
+uint32 out_cnt = 0u;
+(void) uptr;
+
+if (!sb_state.dma_active || sb_state.dma_paused)
+    return SCPE_OK;
+
+now = sim_os_msec ();
+dt_ms = now - sb_state.last_poll_ms;
+if (dt_ms == 0u) {
+    sim_activate (&sb_unit, SB16_POLL_INTERVAL);
+    return SCPE_OK;
+    }
+sb_state.last_poll_ms = now;
+if (dt_ms > 40u)
+    dt_ms = 40u;
+
+rate = sb_state.sample_rate ? sb_state.sample_rate : 22050u;
+spf  = sb_state.dma_stereo ? 2u : 1u;
+bps  = sb_state.dma_16bit  ? 2u : 1u;
+bpf  = spf * bps;
+
+sb_state.frac_accum += rate * dt_ms;
+want_frames = sb_state.frac_accum / 1000u;
+sb_state.frac_accum %= 1000u;
+if (want_frames == 0u) {
+    sim_activate (&sb_unit, SB16_POLL_INTERVAL);
+    return SCPE_OK;
+    }
+if (want_frames > 2048u)
+    want_frames = 2048u;
+
+vol_l = ((((uint32) (sb_state.mixer[0x30] >> 3) + 1u) *
+          ((uint32) (sb_state.mixer[0x32] >> 3) + 1u)) >> 2);
+vol_r = ((((uint32) (sb_state.mixer[0x31] >> 3) + 1u) *
+          ((uint32) (sb_state.mixer[0x33] >> 3) + 1u)) >> 2);
+if (vol_l > 256u) vol_l = 256u;
+if (vol_r > 256u) vol_r = 256u;
+
+ch = sb_state.dma_16bit ? sb16_dma16_ch () : sb16_dma8_ch ();
+step = (uint32) (((t_uint64) rate << 16) / SB16_OUT_RATE);
+if (step == 0u) step = 1u;
+
+while (want_frames > 0u && sb_state.dma_active && !sb_state.dma_paused) {
+    uint32 rem_frames = (sb_state.dma_rem + spf - 1u) / spf;
+    uint32 chunk = want_frames;
+    uint32 max_chunk = sizeof (raw) / bpf;
+    uint32 nbytes, consumed;
+    if (chunk > rem_frames) chunk = rem_frames;
+    if (chunk > max_chunk) chunk = max_chunk;
+    if (chunk == 0u) break;
+
+    nbytes = chunk * bpf;
+    if (sb_state.silence_active) {
+        memset (raw, sb_state.dma_signed ? 0x00 : 0x80, nbytes);
+        }
+    else if (sb_state.dma_input) {
+        memset (raw, sb_state.dma_signed ? 0x00 : 0x80, nbytes);
+        dma8237_write_ch (ch, raw, nbytes);
+        }
+    else {
+        t_bool tc = FALSE;
+        uint32 got;
+        if (!dma8237_ch_enabled (ch))
+            break;
+        got = dma8237_read_ch (ch, raw, nbytes, &tc);
+        if (got < nbytes)
+            memset (raw + got, sb_state.dma_signed ? 0x00 : 0x80, nbytes - got);
+        }
+
+    if (!sb_state.dma_input) {
+        uint32 i;
+        for (i = 0; i < chunk; i++) {
+            int32 sl = 0, sr = 0;
+            const uint8 *p = raw + i * bpf;
+            if (sb_state.dma_16bit) {
+                uint16 ul = (uint16) p[0] | ((uint16) p[1] << 8);
+                sl = sb_state.dma_signed ? (int16) ul : (int32) ul - 32768;
+                if (sb_state.dma_stereo) {
+                    uint16 ur = (uint16) p[2] | ((uint16) p[3] << 8);
+                    sr = sb_state.dma_signed ? (int16) ur : (int32) ur - 32768;
+                    }
+                else sr = sl;
+                }
+            else {
+                sl = sb_state.dma_signed ? ((int32) (int8) p[0] << 8)
+                                         : (((int32) p[0] - 128) << 8);
+                if (sb_state.dma_stereo)
+                    sr = sb_state.dma_signed ? ((int32) (int8) p[1] << 8)
+                                             : (((int32) p[1] - 128) << 8);
+                else sr = sl;
+                }
+            sl = (sl * (int32) vol_l) >> 8;
+            sr = (sr * (int32) vol_r) >> 8;
+            if (sl > 32767) sl = 32767; else if (sl < -32768) sl = -32768;
+            if (sr > 32767) sr = 32767; else if (sr < -32768) sr = -32768;
+
+            while (sb_state.resamp_phase < 0x10000u) {
+                uint32 f = sb_state.resamp_phase;
+                int32 ol = ((int32) sb_state.prev_l * (int32) (0x10000u - f) + sl * (int32) f) >> 16;
+                int32 or_ = ((int32) sb_state.prev_r * (int32) (0x10000u - f) + sr * (int32) f) >> 16;
+                out_pcm[out_cnt * 2u + 0u] = (int16) ol;
+                out_pcm[out_cnt * 2u + 1u] = (int16) or_;
+                out_cnt++;
+                if (out_cnt >= 2048u) {
+                    sb16_emit_stereo (out_pcm, out_cnt);
+                    out_cnt = 0u;
+                    }
+                sb_state.resamp_phase += step;
+                }
+            sb_state.resamp_phase -= 0x10000u;
+            sb_state.prev_l = (int16) sl;
+            sb_state.prev_r = (int16) sr;
+            }
+        }
+
+    consumed = chunk * spf;
+    if (consumed >= sb_state.dma_rem) {
+        sb_state.dma_rem = 0u;
+        sb16_raise_irq (sb_state.dma_16bit ? 0x02u : 0x01u);
+        if (sb_state.dma_auto && !sb_state.dma_exit_auto)
+            sb_state.dma_rem = sb_state.block_samples ? sb_state.block_samples : 1024u;
+        else {
+            sb_state.dma_active = FALSE;
+            sb_state.silence_active = FALSE;
+            }
+        }
+    else {
+        sb_state.dma_rem -= consumed;
+        }
+    want_frames -= chunk;
+    }
+
+if (out_cnt > 0u)
+    sb16_emit_stereo (out_pcm, out_cnt);
+if (sb_state.dma_active && !sb_state.dma_paused)
+    sim_activate (&sb_unit, SB16_POLL_INTERVAL);
+return SCPE_OK;
+}
+
+static t_stat sb_attach (UNIT *uptr, CONST char *cptr)
+{
+FILE *fp;
+if (!cptr || !*cptr)
+    return SCPE_ARG;
+if (sb_state.wav_fp) {
+    sb16_wav_write_header (sb_state.wav_fp, sb_state.wav_data_bytes);
+    fclose (sb_state.wav_fp);
+    sb_state.wav_fp = NULL;
+    sb_state.wav_data_bytes = 0u;
+    }
+fp = fopen (cptr, "wb");
+if (!fp)
+    return SCPE_OPENERR;
+sb_state.wav_data_bytes = 0u;
+sb16_wav_write_header (fp, 0u);
+sb_state.wav_fp = fp;
+uptr->filename = (char *) calloc (1, strlen (cptr) + 1u);
+if (uptr->filename)
+    strcpy (uptr->filename, cptr);
+uptr->flags |= UNIT_ATT;
+return SCPE_OK;
+}
+
+static t_stat sb_detach (UNIT *uptr)
+{
+if (sb_state.wav_fp) {
+    sb16_wav_write_header (sb_state.wav_fp, sb_state.wav_data_bytes);
+    fclose (sb_state.wav_fp);
+    sb_state.wav_fp = NULL;
+    }
+if (uptr->filename) {
+    free (uptr->filename);
+    uptr->filename = NULL;
+    }
+uptr->flags &= ~UNIT_ATT;
+return SCPE_OK;
+}
+
+static t_stat sb_set_audio (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+(void) uptr;
+(void) cptr;
+(void) desc;
+sb_state.audio_enabled = (val != 0);
+#if ALPHA_HAS_SDL_AUDIO
+if (!sb_state.audio_enabled)
+    sb16_sdl_close ();
+#endif
+return SCPE_OK;
+}
+
+static t_stat sb_show_state (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+(void) uptr;
+(void) val;
+(void) desc;
+fprintf (st, "Sound Blaster 16 (DSP 4.05) | IO=0x220 IRQ=%u DMA8=%d DMA16=%d | audio=%s | active=%s (%uHz %ubit %s) | cmds=%u irqs=%u frames=%u nonsilent=%u wav=%uB\n",
+         sb16_irq_num (), sb16_dma8_ch (), sb16_dma16_ch (),
+         sb_state.audio_enabled ? (ALPHA_HAS_SDL_AUDIO ? "SDL2" : "NO-SDL") : "OFF",
+         sb_state.dma_active ? "PLAY" : "IDLE",
+         sb_state.sample_rate, sb_state.dma_16bit ? 16u : 8u,
+         sb_state.dma_stereo ? "stereo" : "mono",
+         sb_state.dsp_cmds, sb_state.irqs_raised, sb_state.total_frames,
+         sb_state.nonsilent_frames, sb_state.wav_data_bytes);
 return SCPE_OK;
 }
 
 static const char *sb_description (DEVICE *dptr)
 {
 (void) dptr;
-return "ESS ES1888 / Sound Blaster 16 (DSP 4.5) audio interface (ISA 0x220-0x22F, AdLib 0x388, IRQ 5)";
+return "Creative Sound Blaster 16 / ESS1888 (DSP 4.05, ISA 0x220-0x22F, AdLib 0x388, IRQ 5, DMA 1/5)";
 }
 
 static MTAB sb_mod[] = {
-    { MTAB_XTD|MTAB_VDV, 0, "ESS ES1888 / SB16 (DSP 4.5)", NULL,
-      NULL, NULL, NULL, "Display audio controller model" },
-    { MTAB_XTD|MTAB_VDV, 0, "ISA 0x220-0x22F, AdLib 0x388, IRQ 5", NULL,
-      NULL, NULL, NULL, "Display audio I/O ports and IRQ" },
-    { MTAB_XTD|MTAB_VDV, 0, "S/N=ESS1888-01", NULL,
-      NULL, NULL, NULL, "Display audio controller serial number" },
+    { MTAB_XTD|MTAB_VDV, 1, NULL, "AUDIO",   &sb_set_audio, NULL, NULL, "Enable SDL2 audio output" },
+    { MTAB_XTD|MTAB_VDV, 0, NULL, "NOAUDIO", &sb_set_audio, NULL, NULL, "Disable SDL2 audio output" },
+    { MTAB_XTD|MTAB_VDV, 0, "STATE", NULL,   NULL, &sb_show_state, NULL, "Show Sound Blaster 16 status" },
+    { MTAB_XTD|MTAB_VDV, 0, "ISA 0x220-0x22F, AdLib 0x388, IRQ 5, DMA 1/5", NULL,
+      NULL, NULL, NULL, "Display audio I/O ports, IRQ and DMA" },
     { 0 }
     };
 
@@ -2335,10 +3152,7 @@ DEVICE sb_dev = {
     "SB", &sb_unit, NULL, sb_mod,
     1, 16, 8, 1, 16, 8,
     NULL, NULL, &sb_reset,
-    NULL, NULL, NULL,
-    /* Enabled by default: Miata (PWS 433au) has onboard ESS1888 @ 0x220..0x22F;
-       Linux sys_miata es1888_init() unconditionally polls inb(0x22c) & 0x80 and
-       soft-locks if disabled I/O space floats at 0xFF. SET SB DISABLE turns off. */
+    NULL, &sb_attach, &sb_detach,
     NULL, DEV_DISABLE, 0, NULL,
     NULL, NULL, NULL, NULL, NULL, &sb_description
     };
@@ -2350,27 +3164,36 @@ uint32 p = port & 0xFFFFu;
 (void) lnt;
 if ((sb_dev.flags & DEV_DIS) || (sb_unit.flags & UNIT_DIS))
     return 0xFFFFFFFFu;
-if (p >= 0x388u && p <= 0x38Bu) { *hit = TRUE; return 0x06u; }
+if ((p >= 0x388u && p <= 0x38Bu) || (p >= 0x220u && p <= 0x223u) ||
+    p == 0x228u || p == 0x229u) {
+    *hit = TRUE;
+    return ((p & 1u) == 0u) ? sb_state.opl_status : 0xFFu;
+    }
 if (p < 0x220u || p > 0x22Fu)
     return 0xFFFFFFFFu;
 *hit = TRUE;
-if (p == 0x225u) return sb_state.mixer[sb_state.mixer_idx];
-if (p == 0x22Au) {
-    uint8 v = (sb_state.res_pos < sb_state.res_len)? sb_state.dsp_res[sb_state.res_pos++]: 0xAAu;
-    return v;
+switch (p) {
+    case 0x224u: return sb_state.mixer_idx;
+    case 0x225u:
+        return (sb_state.mixer_idx == 0x82u) ? (0x20u | (sb_state.irq_stat & 0x07u))
+                                             : sb_state.mixer[sb_state.mixer_idx];
+    case 0x22Au: return sb16_fifo_pop ();
+    case 0x22Cu: return 0x7Fu;
+    case 0x22Eu:
+        if (sb_state.irq_stat & 0x01u) {
+            sb_state.irq_stat &= (uint8) ~0x01u;
+            sb16_update_irq ();
+            }
+        return sb16_fifo_has () ? 0xAAu : 0x2Au;
+    case 0x22Fu:
+        if (sb_state.irq_stat & 0x02u) {
+            sb_state.irq_stat &= (uint8) ~0x02u;
+            sb16_update_irq ();
+            }
+        return 0xFFu;
+    default:
+        return 0xFFu;
     }
-if (p == 0x22Cu) return 0x7Fu;                          /* DSP ready for write */
-if (p == 0x22Eu) {
-    sb_state.mixer[0x82] &= ~0x01u;
-    isa_set_irq_ext (5u, FALSE);
-    return (sb_state.res_pos < sb_state.res_len)? 0x80u: 0x00u;
-    }
-if (p == 0x22Fu) {
-    sb_state.mixer[0x82] &= ~0x02u;
-    isa_set_irq_ext (5u, FALSE);
-    return 0x00u;
-    }
-return 0x00u;
 }
 
 void sb_io_wr (uint32 port, uint32 val, uint32 lnt, t_bool *hit)
@@ -2381,28 +3204,74 @@ uint8 b = (uint8) (val & 0xFFu);
 (void) lnt;
 if ((sb_dev.flags & DEV_DIS) || (sb_unit.flags & UNIT_DIS))
     return;
-if (p >= 0x388u && p <= 0x38Bu) { *hit = TRUE; return; }
+if ((p >= 0x388u && p <= 0x38Bu) || (p >= 0x220u && p <= 0x223u) ||
+    p == 0x228u || p == 0x229u) {
+    *hit = TRUE;
+    if ((p & 1u) == 0u) sb_state.opl_idx = b;
+    else {
+        sb_state.opl_regs[sb_state.opl_idx] = b;
+        if (sb_state.opl_idx == 0x04u) {
+            if (b & 0x80u) sb_state.opl_status = 0x00u;
+            else {
+                if ((b & 0x01u) && !(b & 0x40u)) sb_state.opl_status |= 0xC0u;
+                if ((b & 0x02u) && !(b & 0x20u)) sb_state.opl_status |= 0xA0u;
+                }
+            }
+        }
+    return;
+    }
 if (p < 0x220u || p > 0x22Fu)
     return;
 *hit = TRUE;
-if (p == 0x224u) sb_state.mixer_idx = b;
-else if (p == 0x225u) sb_state.mixer[sb_state.mixer_idx] = b;
-else if (p == 0x226u && b == 0) {
-    sb_state.dsp_res[0] = 0xAAu;
-    sb_state.res_len = 1u;
-    sb_state.res_pos = 0;
-    }
-else if (p == 0x22Cu) {
-    if (b == 0xE1u) {                                   /* DSP Get Version */
-        sb_state.dsp_res[0] = 0x04u;
-        sb_state.dsp_res[1] = 0x05u;                    /* SB16 4.5 */
-        sb_state.res_len = 2u;
-        sb_state.res_pos = 0;
-        }
-    else if (b == 0xF2u) {                              /* SB16 Trigger 8-bit IRQ */
-        sb_state.mixer[0x82] |= 0x01u;
-        isa_set_irq_ext (5u, TRUE);
-        }
+switch (p) {
+    case 0x224u: sb_state.mixer_idx = b; break;
+    case 0x225u:
+        if (sb_state.mixer_idx == 0x00u) sb16_mixer_reset ();
+        else if (sb_state.mixer_idx == 0x80u) {
+            sb_state.mixer[0x80] = b & 0x0Fu;
+            sb16_update_irq ();
+            }
+        else if (sb_state.mixer_idx == 0x81u) sb_state.mixer[0x81] = b & 0xEBu;
+        else if (sb_state.mixer_idx != 0x82u) {
+            sb_state.mixer[sb_state.mixer_idx] = b;
+            if (sb_state.mixer_idx == 0x22u) {
+                sb_state.mixer[0x30] = (uint8) ((b & 0xF0u) | 0x08u);
+                sb_state.mixer[0x31] = (uint8) (((b & 0x0Fu) << 4) | 0x08u);
+                }
+            else if (sb_state.mixer_idx == 0x04u) {
+                sb_state.mixer[0x32] = (uint8) ((b & 0xF0u) | 0x08u);
+                sb_state.mixer[0x33] = (uint8) (((b & 0x0Fu) << 4) | 0x08u);
+                }
+            }
+        break;
+    case 0x226u:
+        if (b & 0x01u) {
+            sb_state.reset_reg = 1u;
+            sb16_dsp_reset ();
+            }
+        else if (sb_state.reset_reg) {
+            sb_state.reset_reg = 0u;
+            sb16_dsp_reset ();
+            sb16_fifo_push (0xAAu);
+            }
+        break;
+    case 0x22Cu:
+        if (sb_state.cmd_need == 0u) {
+            sb_state.cmd = b;
+            sb_state.cmd_need = sb16_cmd_param_count (b);
+            sb_state.cmd_got = 0u;
+            if (sb_state.cmd_need == 0u)
+                sb16_exec_cmd (b);
+            }
+        else {
+            sb_state.cmd_params[sb_state.cmd_got++] = b;
+            if (sb_state.cmd_got >= sb_state.cmd_need) {
+                sb_state.cmd_need = 0u;
+                sb16_exec_cmd (sb_state.cmd);
+                }
+            }
+        break;
+    default: break;
     }
 }
 
@@ -3120,6 +3989,7 @@ static uint32 vga_vram_writes = 0u;
 static t_bool vga_dirty[1024];
 static t_bool vga_cmap_dirty = TRUE;
 static t_bool vga_lfb_written = FALSE;
+static t_bool tga_active = FALSE;
 static uint32 vga_asserted_irq = 0u;
 #ifdef USE_SIM_VIDEO
 static uint32 vga_scan_buf[1280u * 1024u];
@@ -3155,9 +4025,18 @@ static uint8 vga_misc_out = 0x67u;
 static uint8 vga_status_flip = 0;
 static uint32 vga_mmio_regs[256];
 
+/* Keep PBXGA rendering legacy VGA text / Mode 12h until the guest OS actually
+ * writes to the 21030 ASIC MMIO or linear framebuffer (+0x200000). This keeps
+ * ARC/AlphaBIOS/OSLOADER boot screens visible on Windows NT 4.0 Miata prior to
+ * TGA.SYS initialization without affecting SRM/Unix guests that program TGA. */
+static t_bool vga_is_pbxga_active (void)
+{
+return (vga_model_idx == VGA_MODEL_PBXGA) && tga_active;
+}
+
 static t_bool vga_is_planar (void)
 {
-return (vga_model_idx != VGA_MODEL_PBXGA) &&
+return !vga_is_pbxga_active () &&
        ((vga_gr[6] & 1u) != 0u) &&
        ((vga_seq[4] & 0x08u) == 0u) &&
        !vga_lfb_written;
@@ -3315,8 +4194,17 @@ static uint32 vga_pbxga_vbase (void)
 {
 uint32 vb = (vga_mmio_regs[0x58u >> 2] & 0x1FFu) << 12u;
 /* OS QUIRK (OpenVMS GYDRIVER / sfb+): sets VHCR<31>=1 (ODD) with VIDEO_BASE=0
-   and maps scanline 0 at VRAM +0x1000 (4 KB). */
+   and maps scanline 0 at VRAM +0x1000 (4 KB).
+   OS QUIRK (Windows NT 4.0 Alpha TGA.SYS/TGA.DLL): leaves VIDEO_BASE=0 and
+   VHCR<31>=0 but maps scanline 0 at VRAM +0x1000 (4 KB, leaving +0x0000..+0x0FFF
+   for the hardware cursor/scratch). */
+#if !defined(ALPHA_CLIPPER) && !defined(ALPHA_ALCOR)
+extern uint32 pal_type;
+if (vb == 0u && ((vga_mmio_regs[0x64u >> 2] & 0x80000000u) != 0u ||
+                 pal_type == PAL_NT))
+#else
 if (vb == 0u && (vga_mmio_regs[0x64u >> 2] & 0x80000000u) != 0u)
+#endif
     vb = 0x1000u;
 return (vb < 0x100000u)? vb: 0u;
 }
@@ -3533,7 +4421,7 @@ static void vga_get_dims (uint32 *w_out, uint32 *h_out)
 {
 uint32 w = 640u, h = 480u;
 /* OS QUIRK (NetBSD tga_init / OpenBSD tga_getdevconfig): reads GREV (0x54) and VHCR/VVCR/VVVR at attach; panics ("TGA Revision not recognized") if 0. */
-if (vga_model_idx == VGA_MODEL_PBXGA) {
+if (vga_is_pbxga_active ()) {
     uint32 vw = vga_pbxga_stride () & ~7u;
     uint32 vh = vga_mmio_regs[0x68u >> 2] & 0x7FFu;
     w = (vw >= 640u && vw <= 1280u)? vw: 640u;
@@ -3675,6 +4563,7 @@ vga_dac_wr_idx = 0;
 vga_dac_rd_idx = 0;
 vga_status_flip = 0;
 vga_lfb_written = FALSE;
+tga_active = FALSE;
 vga_vram_writes = 0u;
 memset (vga_dirty, 1, sizeof (vga_dirty));
 vga_cmap_dirty = TRUE;
@@ -3858,7 +4747,7 @@ if (f == NULL)
     return SCPE_OPENERR;
 fprintf (f, "P6\n%u %u\n255\n", w, h);
 {
-t_bool text_mode = (vga_model_idx != VGA_MODEL_PBXGA) &&
+t_bool text_mode = !vga_is_pbxga_active () &&
                    ((vga_gr[6] & 1u) == 0u) && !vga_lfb_written;
 t_bool planar_mode = vga_is_planar ();
 uint32 start_addr = (((uint32) vga_crtc[0x0C]) << 8) | vga_crtc[0x0D];
@@ -3893,7 +4782,7 @@ for (y = 0; y < h; y++) {
             g = (uint8) ((g6 << 2) | (g6 >> 4));
             b = (uint8) ((b6 << 2) | (b6 >> 4));
             }
-        else if (vga_model_idx == VGA_MODEL_PBXGA) {
+        else if (vga_is_pbxga_active ()) {
             uint32 stride = vga_pbxga_stride ();
             uint32 off = 0x200000u + vga_pbxga_vbase () + y * stride + x;
             uint8 idx = (off < VGA_FB_SIZE)? vga_fb[off]: 0u;
@@ -4024,7 +4913,7 @@ static t_stat vga_svc (UNIT *uptr)
 {
 if (alpha_vga_enabled ()) {
     uint32 w, h;
-    t_bool cur_en = (vga_model_idx == VGA_MODEL_PBXGA) && ((tga_bt485_cmd[2] & 0x03u) != 0u);
+    t_bool cur_en = vga_is_pbxga_active () && ((tga_bt485_cmd[2] & 0x03u) != 0u);
     if (cur_en) {
         vga_cur_x = (int32) tga_bt485_cur_x - 64;
         vga_cur_y = (int32) tga_bt485_cur_y - 64;
@@ -4053,7 +4942,7 @@ if (alpha_vga_enabled ()) {
     if (vga_vid_open) {
         uint32 y, span = 0;
         t_bool any = FALSE;
-        t_bool text_mode = (vga_model_idx != VGA_MODEL_PBXGA) &&
+        t_bool text_mode = !vga_is_pbxga_active () &&
                            ((vga_gr[6] & 1u) == 0u) && !vga_lfb_written;
         if (vga_cmap_dirty || !vga_lut_valid) {
             uint32 ci;
@@ -4120,7 +5009,7 @@ if (alpha_vga_enabled ()) {
                         }
                     }
                 else /* OS QUIRK (NetBSD tga_init / OpenBSD tga_getdevconfig): reads GREV (0x54) and VHCR/VVCR/VVVR at attach; panics ("TGA Revision not recognized") if 0. */
-if (vga_model_idx == VGA_MODEL_PBXGA) {
+if (vga_is_pbxga_active ()) {
                     uint32 stride = vga_pbxga_stride ();
                     uint32 roff = 0x200000u + vga_pbxga_vbase () + y * stride;
                     const uint8 *src = (roff + w <= VGA_FB_SIZE)? &vga_fb[roff]: &vga_fb[0x200000u];
@@ -4257,12 +5146,46 @@ if (!alpha_vga_enabled () ||
     return;
 *hit = TRUE;
 {
+    static uint32 tga_saved_bar0 = 0u;
+    static t_bool tga_cfg_shift_skip = FALSE;
     uint32 r = reg & 0xFFu;
+    if (r == 0x06u && lnt == L_WORD && vga_model_idx == VGA_MODEL_PBXGA &&
+        val == m->vendor_id) {
+        /* OS QUIRK (Windows NT 4.0 Alpha HALEB164.DLL / TGA.SYS):
+         * After sizing slot 7 with 0xFFFFFFFF, NT writes the saved 64-byte
+         * PCI_COMMON_CONFIG starting from buffer offset 0x00 into register 0x06
+         * (putting VendorID 0x1011 at 0x06, Class/Lat at 0x10, and 0x0000 at
+         * IntLine/IntPin 0x3C-0x3D), then writes regs 0x00/0x02/0x04 normally.
+         * Ignore the shifted 0x06..0x3C burst and restore pre-probe BAR0. */
+        tga_cfg_shift_skip = TRUE;
+        if (tga_saved_bar0 != 0u) {
+            sim_debug (0x0001u, &vga_dev, "cfg_wr shifted burst @0x06 -> restore BAR0=0x%08X\n",
+                       tga_saved_bar0);
+            vga_write_bar (0x10u, tga_saved_bar0);
+            }
+        return;
+        }
+    if (tga_cfg_shift_skip) {
+        if (r == 0x3Cu)
+            tga_cfg_shift_skip = FALSE;
+        else if (r == 0x00u)
+            tga_cfg_shift_skip = FALSE;
+        else
+            return;
+        if (r == 0x3Cu)
+            return;
+        }
     if (r == 0x10u && lnt == L_LONG) {
         uint32 mask = ~(m->bar0_size - 1u);
-        uint32 b = (val == 0xFFFFFFFFu)? mask: (val & mask);
+        uint32 b;
+        if (vga_model_idx == VGA_MODEL_PBXGA && val == 0xFFFFFFFFu)
+            tga_saved_bar0 = vga_read_bar (0x10u);
+        b = (val == 0xFFFFFFFFu)? mask: (val & mask);
         if (vga_model_idx == VGA_MODEL_PBXGA)
             b |= 0x08u;
+        if (vga_model_idx == VGA_MODEL_PBXGA && val != 0xFFFFFFFFu)
+            tga_saved_bar0 = b;
+        sim_debug (0x0001u, &vga_dev, "cfg_wr BAR0 val=0x%08X -> 0x%08X\n", val, b);
         vga_write_bar (0x10u, b);
         return;
         }
@@ -4278,6 +5201,13 @@ if (!alpha_vga_enabled () ||
             vga_write_bar (0x14u, b);
             return;
         }
+        }
+    /* Unimplemented BAR2..BAR5 (0x18..0x24) are hardwired to 0 (PCI spec §6.2.5.1).
+     * Without this, NT 4.0 HalAssignSlotResources reads back 0xFFFFFFFF on
+     * BAR2..BAR5 after sizing and fails TGA.SYS with System error 31. */
+    if (r >= 0x18u && r <= 0x24u && lnt == L_LONG) {
+        vga_write_bar (r, 0u);
+        return;
         }
     alpha_pci_cfg_wr_bytes (vga_cfg, r, val, lnt, 0x30u, 0x33u);
 }
@@ -4483,31 +5413,35 @@ if (!vga_decode_mem (addr, &off, &is_mmio, &mreg))
     return 0xFFFFFFFFu;
 *hit = TRUE;
 if (is_mmio) {
+    uint32 rv;
     if (vga_model_idx == VGA_MODEL_MILLENNIUM && (mreg == 0x1E10u || mreg == 0x1E14u))
-        return (mreg == 0x1E10u)? 0x000000FFu: 0x00000000u; /* MGA FIFOSTATUS=empty, STATUS=idle */
-    if (vga_model_idx == VGA_MODEL_PBXGA && (mreg & 0x3FCu) < 0x0020u) {
+        rv = (mreg == 0x1E10u)? 0x000000FFu: 0x00000000u; /* MGA FIFOSTATUS=empty, STATUS=idle */
+    else if (vga_model_idx == VGA_MODEL_PBXGA && (mreg & 0x3FCu) < 0x0020u) {
         uint32 ci = mreg & 0x1Cu;
-        return ((uint32) tga_copy_buf[ci]) | ((uint32) tga_copy_buf[ci + 1u] << 8) |
-               ((uint32) tga_copy_buf[ci + 2u] << 16) | ((uint32) tga_copy_buf[ci + 3u] << 24);
+        rv = ((uint32) tga_copy_buf[ci]) | ((uint32) tga_copy_buf[ci + 1u] << 8) |
+             ((uint32) tga_copy_buf[ci + 2u] << 16) | ((uint32) tga_copy_buf[ci + 3u] << 24);
         }
-    if (vga_model_idx == VGA_MODEL_PBXGA && mreg == 0x0050u)
-        return 0x00000000u;                             /* TGA Deep: 8bpp packed */
-    if (vga_model_idx == VGA_MODEL_PBXGA && (mreg & 0x3FCu) == 0x0054u)
-        return 0x00000003u;                             /* TGA GREV: TGA1 rev 3 */
-    if (vga_model_idx == VGA_MODEL_PBXGA && (mreg & 0x3FCu) == 0x01F0u)
-        return ((uint32) tga_bt485_read (tga_epsr_reg)) << 16; /* TGA EPDR */
-    if (vga_model_idx == VGA_MODEL_MACH64 && (mreg & 0x3FCu) == 0x3E0u)
-        return 0x00004354u;                             /* Mach64 CONFIG_CHIP_ID */
-    if (vga_model_idx == VGA_MODEL_4D40T && mreg == 0x0000u)
-        return 0x10910020u;                             /* PowerStorm 4D40T Board ID */
-    return vga_mmio_regs[(mreg >> 2) & 0xFFu];
+    else if (vga_model_idx == VGA_MODEL_PBXGA && mreg == 0x0050u)
+        rv = 0x00000000u;                               /* TGA Deep: 8bpp packed */
+    else if (vga_model_idx == VGA_MODEL_PBXGA && (mreg & 0x3FCu) == 0x0054u)
+        rv = 0x00000003u;                               /* TGA GREV: TGA1 rev 3 */
+    else if (vga_model_idx == VGA_MODEL_PBXGA && (mreg & 0x3FCu) == 0x01F0u)
+        rv = ((uint32) tga_bt485_read (tga_epsr_reg)) << 16; /* TGA EPDR */
+    else if (vga_model_idx == VGA_MODEL_MACH64 && (mreg & 0x3FCu) == 0x3E0u)
+        rv = 0x00004354u;                               /* Mach64 CONFIG_CHIP_ID */
+    else if (vga_model_idx == VGA_MODEL_4D40T && mreg == 0x0000u)
+        rv = 0x10910020u;                               /* PowerStorm 4D40T Board ID */
+    else
+        rv = vga_mmio_regs[(mreg >> 2) & 0xFFu];
+    sim_debug (0x0001u, &vga_dev, "mmio_rd addr=0x%08X reg=0x%04X -> 0x%08X\n", addr, mreg, rv);
+    return rv;
     }
 /* OS QUIRK (Windows NT 4.0 Alpha VGA.SYS): calls HAL x86 BIOS INT 10h AX=0x0012
  * to enter 640x480x4bpp Mode 12h, which is a no-op without an x86 Option ROM at
  * 0xC0000, leaving GR[6]=0x0E (0xB8000 text window) before VGA.DLL starts planar
  * 4-plane drawing at 0xA0000..0xAFFFF. Promote GR[6] to Mode 12h (0x05) on such writes. */
 if (addr >= 0xA0000u && addr < 0xB0000u &&
-    vga_model_idx != VGA_MODEL_PBXGA && !vga_lfb_written &&
+    !vga_is_pbxga_active () && !vga_lfb_written &&
     (vga_gr[6] & 1u) == 0u && (vga_gr[6] & 0x0Cu) == 0x0Cu) {
     vga_gr[6] = 0x05u;
     vga_seq[4] &= (uint8) (~0x08u);
@@ -4547,8 +5481,14 @@ if (!vga_decode_mem (addr, &off, &is_mmio, &mreg))
 *hit = TRUE;
 if (is_mmio) {
     uint32 r = mreg & 0x3FCu;
+    sim_debug (0x0001u, &vga_dev, "mmio_wr addr=0x%08X reg=0x%04X val=0x%08X\n", addr, mreg, val);
     /* OS QUIRK (NetBSD tga_init / OpenBSD tga_getdevconfig): reads GREV (0x54) and VHCR/VVCR/VVVR at attach; panics ("TGA Revision not recognized") if 0. */
 if (vga_model_idx == VGA_MODEL_PBXGA) {
+        if (!tga_active) {
+            tga_active = TRUE;
+            vga_cmap_dirty = TRUE;
+            memset (vga_dirty, 1, sizeof (vga_dirty));
+            }
         if (r == 0x00C0u) {
             tga_epsr_reg = (uint8) ((val >> 1) & 0x0Fu);
             return;
@@ -4653,6 +5593,11 @@ if (vga_model_idx == VGA_MODEL_PBXGA && off >= 0x200000u) {
     uint32 mode = tga_mode & 0x7Fu;
     uint8 pm = (uint8) (tga_planemask & 0xFFu);
     uint8 rop = (uint8) (tga_rop & 0x0Fu);
+    if (!tga_active) {
+        tga_active = TRUE;
+        vga_cmap_dirty = TRUE;
+        memset (vga_dirty, 1, sizeof (vga_dirty));
+        }
     vga_vram_writes++;
     vga_get_dims (&w, &h);
     if (mode != 0x00u)
@@ -4699,20 +5644,21 @@ if (vga_model_idx == VGA_MODEL_PBXGA && off >= 0x200000u) {
             }
         }
     else if (mode == 0x07u) { /* COPY */
-        uint32 base = foff & ~7u;
         if (tga_copy_phase == 0u) {
-            if (base + 64u <= 0x200000u)
-                memcpy (tga_copy_buf, &vga_fb[0x200000u + base], 64u);
+            uint32 sbase = foff & ~7u;
+            if (sbase + 64u <= 0x200000u)
+                memcpy (tga_copy_buf, &vga_fb[0x200000u + sbase], 64u);
             tga_copy_phase = 1u;
             }
         else {
+            uint32 dbase = foff & ~3u;
             uint32 mask = val & tga_pmask_oneshot;
             uint32 i;
             tga_copy_phase = 0u;
             tga_pmask_oneshot = tga_pmask_persist;
             for (i = 0; i < 32u; i++) {
                 if ((mask >> i) & 1u)
-                    tga_write_px (base + i, tga_copy_buf[((int32) i + tga_pixelshift) & 63], pm, rop, w, h);
+                    tga_write_px (dbase + i, tga_copy_buf[((int32) i + tga_pixelshift) & 63], pm, rop, w, h);
                 }
             }
         }
@@ -4741,7 +5687,7 @@ if (vga_model_idx == VGA_MODEL_PBXGA && off >= 0x200000u) {
  * 0xC0000, leaving GR[6]=0x0E (0xB8000 text window) before VGA.DLL starts planar
  * 4-plane drawing at 0xA0000..0xAFFFF. Promote GR[6] to Mode 12h (0x05) on such writes. */
 if (addr >= 0xA0000u && addr < 0xB0000u &&
-    vga_model_idx != VGA_MODEL_PBXGA && !vga_lfb_written &&
+    !vga_is_pbxga_active () && !vga_lfb_written &&
     (vga_gr[6] & 1u) == 0u && (vga_gr[6] & 0x0Cu) == 0x0Cu) {
     vga_gr[6] = 0x05u;
     vga_seq[4] &= (uint8) (~0x08u);

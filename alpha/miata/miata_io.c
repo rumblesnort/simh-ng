@@ -256,6 +256,10 @@ DEVICE rom_dev = {
         TRUE if read succeeds, else FALSE
 */
 
+extern uint32 pal_type;
+uint32 pci_mem_rd (uint32 addr, uint32 lnt);
+void pci_mem_wr (uint32 addr, uint32 val, uint32 lnt);
+
 t_bool ReadIO (t_uint64 pa, t_uint64 *dat, uint32 lnt)
 {
 DEVICE *dptr;
@@ -263,6 +267,22 @@ uint32 i;
 
 if (alpha_hostfs_read (pa, dat, lnt))
     return TRUE;
+
+/* OS QUIRK (Windows NT 4.0 Alpha HALEB164.DLL / TGA.DLL): maps DEC 21030
+ * dense PCI memory via PA 0xFE_0000_0000..0xFE_FFFF_FFFF in addition to CIA
+ * dense PCI memory (0x86_0000_0000). Split 64-bit LDQ into two 32-bit reads. */
+if (pal_type == PAL_NT && pa >= 0x000000FE00000000ULL && pa < 0x000000FF00000000ULL) {
+    uint32 paddr = (uint32) (pa & M32);
+    if (lnt == L_QUAD) {
+        t_uint64 lo = (t_uint64) pci_mem_rd (paddr, L_LONG);
+        t_uint64 hi = (t_uint64) pci_mem_rd (paddr + 4u, L_LONG);
+        *dat = lo | (hi << 32);
+        }
+    else {
+        *dat = (t_uint64) pci_mem_rd (paddr, lnt);
+        }
+    return TRUE;
+    }
 
 for (i = 0; sim_devices[i] != NULL; i++) {
     dptr = sim_devices[i];
@@ -295,6 +315,21 @@ uint32 i;
 
 if (alpha_hostfs_write (pa, dat, lnt))
     return TRUE;
+
+/* OS QUIRK (Windows NT 4.0 Alpha HALEB164.DLL / TGA.DLL): maps DEC 21030
+ * dense PCI memory via PA 0xFE_0000_0000..0xFE_FFFF_FFFF in addition to CIA
+ * dense PCI memory (0x86_0000_0000). Split 64-bit STQ into two 32-bit writes. */
+if (pal_type == PAL_NT && pa >= 0x000000FE00000000ULL && pa < 0x000000FF00000000ULL) {
+    uint32 paddr = (uint32) (pa & M32);
+    if (lnt == L_QUAD) {
+        pci_mem_wr (paddr, (uint32) (dat & M32), L_LONG);
+        pci_mem_wr (paddr + 4u, (uint32) ((dat >> 32) & M32), L_LONG);
+        }
+    else {
+        pci_mem_wr (paddr, (uint32) (dat & M32), lnt);
+        }
+    return TRUE;
+    }
 
 for (i = 0; sim_devices[i] != NULL; i++) {
     dptr = sim_devices[i];
@@ -1337,7 +1372,15 @@ if ((pa >= CIA_SPARSE_IO_A_BASE) && (pa < CIA_SPARSE_IO_B_END)) {
 
 /* 3. Dense PCI Memory Space (0x86_0000_0000 - 0x86_FFFF_FFFF) */
 if ((pa >= CIA_DENSE_MEM_BASE) && (pa < CIA_DENSE_MEM_END)) {
-    *val = pci_mem_rd ((uint32) (pa & M32), lnt);
+    uint32 paddr = (uint32) (pa & M32);
+    if (lnt == L_QUAD) {
+        t_uint64 lo = (t_uint64) pci_mem_rd (paddr, L_LONG);
+        t_uint64 hi = (t_uint64) pci_mem_rd (paddr + 4u, L_LONG);
+        *val = lo | (hi << 32);
+        }
+    else {
+        *val = pci_mem_rd (paddr, lnt);
+        }
     return TRUE;
     }
 
@@ -1522,7 +1565,14 @@ if ((pa >= CIA_SPARSE_IO_A_BASE) && (pa < CIA_SPARSE_IO_B_END)) {
 
 /* 3. Dense PCI Memory Space */
 if ((pa >= CIA_DENSE_MEM_BASE) && (pa < CIA_DENSE_MEM_END)) {
-    pci_mem_wr ((uint32) (pa & M32), v32, lnt);
+    uint32 paddr = (uint32) (pa & M32);
+    if (lnt == L_QUAD) {
+        pci_mem_wr (paddr, (uint32) (val & M32), L_LONG);
+        pci_mem_wr (paddr + 4u, (uint32) ((val >> 32) & M32), L_LONG);
+        }
+    else {
+        pci_mem_wr (paddr, v32, lnt);
+        }
     return TRUE;
     }
 
