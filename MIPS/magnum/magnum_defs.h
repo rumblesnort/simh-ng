@@ -189,6 +189,7 @@ void magnum_vxl_reset(void);
 t_bool magnum_vxl_dirty(void);
 void magnum_vxl_clear_dirty(void);
 void magnum_vxl_get_mode(uint32 *w, uint32 *h, uint32 *bpp);
+t_bool magnum_vxl_irq_en(void);
 uint32 magnum_vxl_pixel_rgb(uint32 x, uint32 y, const uint8 *vram, uint32 vram_size);
 t_uint64 magnum_vxl_reg_read(uint32 off);
 void magnum_vxl_reg_write(uint32 off, uint32 val);

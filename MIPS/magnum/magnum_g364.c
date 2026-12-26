@@ -231,15 +231,18 @@ static t_stat g364_save_ppm(const char *path)
 {
     FILE *fp;
     uint32 y, x;
+    uint32 w = g364_w, h = g364_h;
     if (!g364_vram)
         return SCPE_UNATT;
+    if (g364_fb_mode == 1u)
+        magnum_vxl_get_mode(&w, &h, NULL);
     fp = fopen(path, "wb");
     if (!fp)
         return SCPE_OPENERR;
-    fprintf(fp, "P6\n%u %u\n255\n", g364_w, g364_h);
-    for (y = 0; y < g364_h; y++) {
-        const uint8 *row = g364_vram + y * g364_w;
-        for (x = 0; x < g364_w; x++) {
+    fprintf(fp, "P6\n%u %u\n255\n", w, h);
+    for (y = 0; y < h; y++) {
+        const uint8 *row = g364_vram + y * w;
+        for (x = 0; x < w; x++) {
             uint32 rgb = g364_pixel_rgb(x, y, row[x]);
             uint8 px[3];
             /* G364 RAMDAC entry format: [23:16]=R, [15:8]=G, [7:0]=B [G364] */
@@ -346,13 +349,21 @@ static void g364_process_menu_actions(void)
 
 static t_stat fb_svc(UNIT *uptr)
 {
-    /* Assert G364 VBlank interrupt when video is enabled so jazzg364.sys
-     * ISR updates RAMDAC palette & hardware cursor during vertical blank [G364] */
-    if ((g364_ctrl & 0x01u) != 0u)
+    /* Assert VBlank interrupt when video is enabled so jazzg364.sys / jzvxl484.sys
+     * ISR updates RAMDAC palette & hardware cursor during vertical blank [G364] [BT484] */
+    if ((g364_fb_mode == 1u) ? magnum_vxl_irq_en() : ((g364_ctrl & 0x01u) != 0u))
         magnum_irq_set(MAGNUM_IRQ_VIDEO);
 
 #ifdef USE_SIM_VIDEO
     if (!(fb_dev.flags & DEV_DIS) && g364_window_en) {
+        if (g364_fb_mode == 1u) {
+            uint32 vw = g364_w, vh = g364_h;
+            magnum_vxl_get_mode(&vw, &vh, NULL);
+            if (vw >= 320u && vw <= G364_MAX_W && vh >= 200u && vh <= G364_MAX_H) {
+                g364_w = vw;
+                g364_h = vh;
+            }
+        }
         if (!g364_vid_open || g364_vid_w != g364_w || g364_vid_h != g364_h) {
             if (g364_vid_open) {
                 vid_close();

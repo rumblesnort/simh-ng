@@ -191,7 +191,10 @@ static t_stat snd_svc(UNIT *uptr)
         if (want > sizeof(buf))
             want = sizeof(buf);
         if (want > 0u) {
-            if (!magnum_dma_is_dev_to_mem(R4030_DMA_CH_AUDIO)) {
+            /* On R4030, DMA_ENABLE bit 1 (0x02) indicates a memory-read (playback)
+             * transfer: confirmed live with Windows NT 4.0 MIPSSND.SYS playing
+             * chimes.wav via sndrec32 (2756-byte chunk on DMA ch 2). */
+            if (magnum_dma_is_dev_to_mem(R4030_DMA_CH_AUDIO)) {
                 uint32 got = magnum_dma_from_mem(R4030_DMA_CH_AUDIO, buf, want);
                 if (got > 0u) {
                     snd_state.dma_frames += got;

@@ -70,6 +70,7 @@ typedef struct {
     uint32 w;
     uint32 h;
     uint32 bpp;
+    t_bool irq_en;
     t_bool dirty;
 } MAGNUM_VXL_STATE;
 
@@ -105,6 +106,11 @@ void magnum_vxl_get_mode(uint32 *w, uint32 *h, uint32 *bpp)
     if (w) *w = vxl.w;
     if (h) *h = vxl.h;
     if (bpp) *bpp = vxl.bpp;
+}
+
+t_bool magnum_vxl_irq_en(void)
+{
+    return vxl.irq_en;
 }
 
 uint32 magnum_vxl_pixel_rgb(uint32 x, uint32 y, const uint8 *vram, uint32 vram_size)
@@ -262,10 +268,28 @@ void magnum_vxl_reg_write(uint32 off, uint32 val)
         vxl.clock_regs[((off - VXL_CLOCK_BASE) >> 2) & 63u] = val;
         vxl.dirty = TRUE;
     } else if (off >= VXL_BOARD_BASE && off < VXL_BOARD_END) {
-        uint32 idx = ((off - VXL_BOARD_BASE) >> 2) & 127u;
+        uint32 rel = off - VXL_BOARD_BASE;
+        uint32 idx = (rel >> 2) & 127u;
         vxl.board_regs[idx] = val;
         if (idx == 0u)
             magnum_irq_clr(MAGNUM_IRQ_VIDEO);
+        /* Jaguar VBlank / palette-flush interrupt register (0x300068) observed in
+         * Windows NT 4.0 MIPS JZVXL484.SYS. */
+        if (rel == 0x68u) {
+            vxl.irq_en = ((val & 1u) != 0u);
+            if (!vxl.irq_en)
+                magnum_irq_clr(MAGNUM_IRQ_VIDEO);
+        }
+        /* Jaguar horizontal active width (0x300058) and vertical total (0x3000C8)
+         * observed from Windows NT 4.0 MIPS JZVXL484.SYS mode programming. */
+        if (rel == 0x58u && val >= 320u && val <= 1280u)
+            vxl.w = val;
+        else if (rel == 0xC8u && val >= 480u) {
+            if (val <= 540u)      vxl.h = 480u;
+            else if (val <= 660u) vxl.h = 600u;
+            else if (val <= 820u) vxl.h = 768u;
+            else                  vxl.h = 1024u;
+        }
         vxl.dirty = TRUE;
     }
 }
