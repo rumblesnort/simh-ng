@@ -5817,7 +5817,8 @@ if (vga_model_idx == VGA_MODEL_PBXGA && off >= 0x200000u) {
     vga_vram_writes++;
     vga_get_dims (&w, &h);
     if (mode != 0x00u)
-        tga_record_log (mode, foff, val, tga_block_color[0]);
+        tga_record_log (mode, foff, val,
+                        (mode == 0x07u)? (((uint32) tga_copy_phase << 16) | ((uint32) tga_pixelshift & 0xFFFFu)): tga_block_color[0]);
     if (mode == 0x00u) { /* SIMPLE */
         uint32 nb = (lnt >= L_LONG)? 4u: (lnt >= L_WORD)? 2u: 1u;
         uint32 pmo = (lnt >= L_LONG)? tga_pmask_oneshot: 0xFFFFFFFFu;
@@ -5872,9 +5873,14 @@ if (vga_model_idx == VGA_MODEL_PBXGA && off >= 0x200000u) {
             uint32 i;
             tga_copy_phase = 0u;
             tga_pmask_oneshot = tga_pmask_persist;
+            /* OS QUIRK (Windows NT 4.0 Alpha TGA.SYS): issues COPY (0x07) with
+               (src & 7) == (dst & 7) == 0 alongside COPY64 (0x160..0x17C) for
+               SaveBits/window repaints while leaving PIXELSHIFT (0x38) non-zero
+               (e.g. 5). Applying tga_pixelshift here shifts dialog text and
+               borders off-alignment; index tga_copy_buf[i] directly. */
             for (i = 0; i < 32u; i++) {
                 if ((mask >> i) & 1u)
-                    tga_write_px (dbase + i, tga_copy_buf[((int32) i + tga_pixelshift) & 63], pm, rop, w, h);
+                    tga_write_px (dbase + i, tga_copy_buf[i], pm, rop, w, h);
                 }
             }
         }

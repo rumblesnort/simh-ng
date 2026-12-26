@@ -35,6 +35,7 @@
 #include "alpha_ev5_defs.h"
 #include "sim_timer.h"
 #include "sim_tmxr.h"
+#include "alpha_digi.h"
 #include <ctype.h>
 #include <errno.h>
 #include <time.h>
@@ -1122,6 +1123,7 @@ else {
     if (!hit) tv = dma8237_io_rd (p, lnt, &hit);
     if (!hit) tv = ide_pci_io_rd (p, lnt, &hit);
     if (!hit) tv = sb_io_rd (p, lnt, &hit);
+    if (!hit && digi_io_is_port (p)) { tv = digi_io_rd (p); hit = TRUE; }
     if (!hit) tv = kbd_io_rd (p, lnt, &hit);
     if (!hit) tv = vga_pci_io_rd (p, lnt, &hit);
     if (hit) v = tv;
@@ -1202,6 +1204,7 @@ else {
     if (!hit) dma8237_io_wr (p, val, lnt, &hit);
     if (!hit) ide_pci_io_wr (p, val, lnt, &hit);
     if (!hit) sb_io_wr (p, val, lnt, &hit);
+    if (!hit && digi_io_is_port (p)) { digi_io_wr (p, val); hit = TRUE; }
     if (!hit) kbd_io_wr (p, val, lnt, &hit);
     if (!hit) vga_pci_io_wr (p, val, lnt, &hit);
     }
@@ -1223,6 +1226,15 @@ if (pal_type == PAL_NT && addr >= EB164_NVRAM_BASE && addr < (EB164_NVRAM_BASE +
     if (lnt >= L_LONG) {
         v |= ((uint32) eb164_flash_rd (off + 2u)) << 16;
         v |= ((uint32) eb164_flash_rd (off + 3u)) << 24;
+        }
+    return v;
+    }
+if (digi_mem_is_addr (addr)) {
+    uint32 v = digi_mem_rd_byte (addr);
+    if (lnt >= L_WORD) v |= ((uint32) digi_mem_rd_byte (addr + 1u)) << 8;
+    if (lnt >= L_LONG) {
+        v |= ((uint32) digi_mem_rd_byte (addr + 2u)) << 16;
+        v |= ((uint32) digi_mem_rd_byte (addr + 3u)) << 24;
         }
     return v;
     }
@@ -1248,6 +1260,15 @@ void pci_mem_wr (uint32 addr, uint32 val, uint32 lnt)
 {
 if (pal_type == PAL_NT && addr >= EB164_NVRAM_BASE && addr < (EB164_NVRAM_BASE + 0x10000u)) {
     eb164_flash_wr (addr - EB164_NVRAM_BASE, (uint8) (val & 0xFFu));
+    return;
+    }
+if (digi_mem_is_addr (addr)) {
+    digi_mem_wr_byte (addr, (uint8) (val & 0xFFu));
+    if (lnt >= L_WORD) digi_mem_wr_byte (addr + 1u, (uint8) ((val >> 8) & 0xFFu));
+    if (lnt >= L_LONG) {
+        digi_mem_wr_byte (addr + 2u, (uint8) ((val >> 16) & 0xFFu));
+        digi_mem_wr_byte (addr + 3u, (uint8) ((val >> 24) & 0xFFu));
+        }
     return;
     }
 if ((isp_cfg[0x04] & 2) && ((addr & ~0xFFFu) == (isp_bar1 () & ~0xFFFu))) {

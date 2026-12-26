@@ -42,6 +42,7 @@ extern DEVICE tz_dev;
 extern DEVICE fd_dev;
 extern DEVICE ide_dev;
 extern DEVICE sb_dev;
+extern DEVICE digi_dev;
 extern DEVICE kbd_dev;
 extern DEVICE vga_dev;
 extern DEVICE kz_dev;
@@ -73,6 +74,7 @@ DEVICE *sim_devices[] = {
     &fd_dev,
     &ide_dev,
     &sb_dev,
+    &digi_dev,
     &kbd_dev,
     &vga_dev,
     &kz_dev,
