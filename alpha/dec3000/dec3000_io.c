@@ -48,6 +48,24 @@ static t_bool cfb_irq = FALSE;
 static uint32 tcds_cir = 0;
 static uint32 tcds_imer = 0;
 
+/* Debug flags for TCDS / NCR 53C94 / SCSI / DMA / IRQ tracing (set dka debug=...) */
+#define TCDS_DBG_REG    0x0001u
+#define TCDS_DBG_ASC    0x0002u
+#define TCDS_DBG_SCSI   0x0004u
+#define TCDS_DBG_DMA    0x0008u
+#define TCDS_DBG_IRQ    0x0010u
+
+static DEBTAB dka_debug[] = {
+    { "TCDS", TCDS_DBG_REG,  "TCDS CSR and DMA register accesses" },
+    { "ASC",  TCDS_DBG_ASC,  "NCR 53C94 register reads/writes and commands" },
+    { "SCSI", TCDS_DBG_SCSI, "SCSI CDB execution, status, and sense" },
+    { "DMA",  TCDS_DBG_DMA,  "TCDS DMA transfers and S/G translations" },
+    { "IRQ",  TCDS_DBG_IRQ,  "TCDS and KN15AA interrupt transitions" },
+    { NULL,   0 }
+    };
+
+extern DEVICE dka_dev;
+
 static uint8 dec3000_rom[ROMSIZE];
 
 static uint32 kn15aa_read_ir_val (void)
@@ -65,6 +83,9 @@ static void kn15aa_eval_irq (void)
 uint32 ir = kn15aa_read_ir_val ();
 uint32 act = ((ir & (~kn15aa_imr & 0xFFu)) != 0u) ? 1u : 0u;
 if (int_req[1] != act) {
+    sim_debug (TCDS_DBG_IRQ, &dka_dev,
+               "KN15AA IRQ %u->%u (ir=0x%02X imr=0x%02X tcds_cir=0x%08X tcds_imer=0x%08X ioasic_sir=0x%08X ioasic_simr=0x%08X)\n",
+               int_req[1], act, ir, kn15aa_imr, tcds_cir, tcds_imer, ioasic_sir, ioasic_simr);
     int_req[1] = act;
     alpha_irq_dirty = 1u;
     }
@@ -983,7 +1004,8 @@ static MTAB dka_mod[] = {
 
 DEVICE dka_dev = {
     "DKA", dka_units, NULL, dka_mod, 8, 10, 31, 1, 8, 8,
-    NULL, NULL, &dka_reset, NULL, &dka_attach, &alpha_disk_detach, NULL, DEV_DISK, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+    NULL, NULL, &dka_reset, NULL, &dka_attach, &alpha_disk_detach, NULL,
+    DEV_DISK | DEV_DEBUG, 0, dka_debug, NULL, NULL, NULL, NULL, NULL, NULL
     };
 
 /* TCDS DMA & NCR 53C94 state */
@@ -1004,10 +1026,15 @@ static uint8 asc_sense[18];
 
 static void tcds_eval_irq (void)
 {
+uint32 old_cir = tcds_cir;
 uint32 cir_hi = tcds_cir & 0xFFF30000u;
 if (asc[0].irq) cir_hi |= 0x00040000u;                  /* SCSI0_C94 */
 if (asc[1].irq) cir_hi |= 0x00080000u;                  /* SCSI1_C94 */
 tcds_cir = (tcds_cir & 0x0000FFFFu) | cir_hi;
+if (tcds_cir != old_cir)
+    sim_debug (TCDS_DBG_IRQ, &dka_dev,
+               "TCDS CIR 0x%08X->0x%08X (imer=0x%08X asc0_irq=%d asc1_irq=%d)\n",
+               old_cir, tcds_cir, tcds_imer, asc[0].irq, asc[1].irq);
 kn15aa_eval_irq ();
 }
 
@@ -1016,28 +1043,38 @@ static void tcds_dma_rw (uint32 ch, uint8 *buf, uint32 len, t_bool to_host)
 t_uint64 cur_addr = (((t_uint64) asc[ch].dma_addr) << 2) | (t_uint64) (asc[ch].dma_sdic & 3u);
 uint32 i = 0;
 t_bool use_sg = ((kn15aa_ioslot >> 18) & 1u) != 0u;
+sim_debug (TCDS_DBG_DMA, &dka_dev,
+           "TCDS[%u] DMA %s len=%u dma_addr=0x%08X sdic=0x%08X cur=0x%09llX sg=%d pte0=0x%08X ioslot=0x%08X\n",
+           ch, to_host ? "TO_HOST" : "FROM_HOST", len,
+           asc[ch].dma_addr, asc[ch].dma_sdic, (unsigned long long) cur_addr, use_sg,
+           kn15aa_sgmap[0], kn15aa_ioslot);
 while (i < len) {
     t_uint64 pa;
     uint32 chunk = 8192u - (uint32) (cur_addr & 0x1FFFu);
+    uint32 pte_idx = (uint32) ((cur_addr >> 13) & 0x7FFFu);
+    uint32 pte = kn15aa_sgmap[pte_idx];
     if (chunk > (len - i)) chunk = len - i;
-    if (use_sg) {
-        uint32 pte_idx = (uint32) ((cur_addr >> 13) & 0x7FFFu);
-        uint32 pte = kn15aa_sgmap[pte_idx];
-        /* Fall back to direct physical DMA when no valid S/G PTE is populated. */
-        if ((pte & 0x001FFFFFu) != 0u)
-            pa = (((t_uint64) (pte & 0x001FFFFFu)) << 13) | (cur_addr & 0x1FFFu);
-        else
-            pa = cur_addr & PA_MASK;
-        }
-    else {
+    /*
+     * OS QUIRK (OpenVMS Alpha V7.3 PKZDRIVER on DEC 3000): populates valid
+     * KN15AA S/G PTEs via SGMAP2 (0x1D5000000, V=bit<23>) without setting
+     * KN15AA_IOSLOT bit 18. Translate whenever a valid PTE is present and
+     * fall back to direct physical DMA when the PTE is empty (Digital UNIX).
+     */
+    if ((pte & 0x001FFFFFu) != 0u)
+        pa = (((t_uint64) (pte & 0x001FFFFFu)) << 13) | (cur_addr & 0x1FFFu);
+    else
         pa = cur_addr & PA_MASK;
-        }
     if (ADDR_IS_MEM (pa) && ADDR_IS_MEM (pa + chunk - 1u)) {
         if (to_host) {
             memcpy ((uint8 *) M + pa, buf + i, chunk);
             alpha_ifetch_invalidate_phys (pa, chunk);
             }
         else         memcpy (buf + i, (const uint8 *) M + pa, chunk);
+        }
+    else {
+        sim_debug (TCDS_DBG_DMA, &dka_dev,
+                   "TCDS[%u] DMA OOB pa=0x%09llX chunk=%u\n",
+                   ch, (unsigned long long) pa, chunk);
         }
     cur_addr += chunk;
     i += chunk;
@@ -1255,37 +1292,57 @@ switch (op) {
         asc_sense[0] = 0x70u; asc_sense[2] = 0x05u; asc_sense[12] = 0x20u;
         break;
     }
+sim_debug (TCDS_DBG_SCSI, &dka_dev,
+           "SCSI[%u] tgt=%u lun=%u op=0x%02X cdb=[%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X] -> st=0x%02X len=%u out=%d sec_sz=%u\n",
+           ch, tgt, lun, op,
+           a->cmd[0], a->cmd[1], a->cmd[2], a->cmd[3], a->cmd[4],
+           a->cmd[5], a->cmd[6], a->cmd[7], a->cmd[8], a->cmd[9],
+           a->status, a->data_len, a->data_out, sec_sz);
 }
 
 static uint32 asc_reg_rd (uint32 ch, uint32 reg)
 {
 ASC_CH *a = &asc[ch];
+uint32 rv;
 switch (reg & 15u) {
-    case 0u: return a->tc_cnt & 0xFFu;
-    case 1u: return (a->tc_cnt >> 8) & 0xFFu;
+    case 0u: rv = a->tc_cnt & 0xFFu; break;
+    case 1u: rv = (a->tc_cnt >> 8) & 0xFFu; break;
     case 2u:
-        if (a->fifo_pos < a->fifo_len) return a->fifo[a->fifo_pos++];
-        return 0u;
-    case 3u: return a->regs[3];
-    case 4u: return (a->regs[4] & 0x7Fu) | (a->irq ? 0x80u : 0x00u);
+        rv = (a->fifo_pos < a->fifo_len) ? a->fifo[a->fifo_pos++] : 0u;
+        break;
+    case 3u: rv = a->regs[3]; break;
+    case 4u: rv = (a->regs[4] & 0x7Fu) | (a->irq ? 0x80u : 0x00u); break;
     case 5u: {
         uint8 v = a->regs[5];
         a->regs[5] = 0;
         a->regs[4] &= ~0x80u;
         a->irq = FALSE;
         tcds_eval_irq ();
-        return v;
+        rv = v;
+        break;
         }
-    case 6u: return a->regs[6];
-    case 7u: return (uint32) (a->fifo_len - a->fifo_pos) & 0x1Fu;
-    case 14u: return (a->tc_cnt >> 16) & 0xFFu;
-    default: return a->regs[reg & 15u];
+    case 6u: rv = a->regs[6]; break;
+    case 7u:
+        /* NCR 53C94 FFLAG (r7): bits <7:5> mirror SEQSTEP (r6<2:0>), bits <4:0> = FIFO count. */
+        rv = ((uint32) (a->regs[6] & 7u) << 5) | ((uint32) (a->fifo_len - a->fifo_pos) & 0x1Fu);
+        break;
+    case 14u: rv = (a->tc_cnt >> 16) & 0xFFu; break;
+    default: rv = a->regs[reg & 15u]; break;
     }
+sim_debug (TCDS_DBG_ASC, &dka_dev,
+           "ASC[%u] RD r%u -> 0x%02X (stat=0x%02X irq=%d fifo=%u tc=%u)\n",
+           ch, reg & 15u, rv, a->regs[4], a->irq,
+           (uint32) (a->fifo_len - a->fifo_pos), a->tc_cnt);
+return rv;
 }
 
 static void asc_reg_wr (uint32 ch, uint32 reg, uint8 v)
 {
 ASC_CH *a = &asc[ch];
+sim_debug (TCDS_DBG_ASC, &dka_dev,
+           "ASC[%u] WR r%u <- 0x%02X (tgt=%u tc=%u fifo=%u stat=0x%02X)\n",
+           ch, reg & 15u, v, a->target, a->tc_cnt,
+           (uint32) (a->fifo_len - a->fifo_pos), a->regs[4]);
 switch (reg & 15u) {
     case 0u: a->tc_cnt = (a->tc_cnt & 0xFFFF00u) | v; break;
     case 1u: a->tc_cnt = (a->tc_cnt & 0xFF00FFu) | ((uint32) v << 8); break;
@@ -1553,14 +1610,23 @@ return TRUE;
 static void tcds_reg_rd (uint32 off, t_uint64 *val)
 {
 if (off == 0x08u) { *val = 0x0000007Fu; return; }         /* host_ids */
-if (off == 0x40000u) { *val = tcds_cir; return; }
-if (off == 0x40004u) { *val = tcds_imer; return; }
+if (off == 0x40000u) {
+    *val = tcds_cir;
+    sim_debug (TCDS_DBG_REG, &dka_dev, "TCDS RD CIR -> 0x%08X\n", tcds_cir);
+    return;
+    }
+if (off == 0x40004u) {
+    *val = tcds_imer;
+    sim_debug (TCDS_DBG_REG, &dka_dev, "TCDS RD IMER -> 0x%08X\n", tcds_imer);
+    return;
+    }
 if (off >= 0x41000u && off < 0x41200u) {
     uint32 ch = (off >> 8) & 1u, r = off & 0xFFu;
     if (r == 0x00u) *val = asc[ch].dma_addr;
     else if (r == 0x04u) *val = asc[ch].dma_sdic;
     else if (r == 0x08u) *val = asc[ch].dma_unaln0;
     else if (r == 0x0Cu) *val = asc[ch].dma_unaln1;
+    sim_debug (TCDS_DBG_REG, &dka_dev, "TCDS[%u] RD DMA+0x%02X -> 0x%08X\n", ch, r, (uint32) *val);
     return;
     }
 if (off >= 0x80000u && off < 0x80200u) {
@@ -1574,13 +1640,20 @@ if (off >= 0x80000u && off < 0x80200u) {
 static void tcds_reg_wr (uint32 off, t_uint64 dat)
 {
 if (off == 0x40000u) {
+    sim_debug (TCDS_DBG_REG, &dka_dev, "TCDS WR CIR <- 0x%08X (was 0x%08X)\n", (uint32) dat, tcds_cir);
     tcds_cir = (tcds_cir & ~((uint32) dat & 0xFFFF0000u)) | ((uint32) dat & 0x0000FFFFu);
     tcds_eval_irq ();
     return;
     }
-if (off == 0x40004u) { tcds_imer = (uint32) dat; tcds_eval_irq (); return; }
+if (off == 0x40004u) {
+    sim_debug (TCDS_DBG_REG, &dka_dev, "TCDS WR IMER <- 0x%08X (was 0x%08X)\n", (uint32) dat, tcds_imer);
+    tcds_imer = (uint32) dat;
+    tcds_eval_irq ();
+    return;
+    }
 if (off >= 0x41000u && off < 0x41200u) {
     uint32 ch = (off >> 8) & 1u, r = off & 0xFFu;
+    sim_debug (TCDS_DBG_REG, &dka_dev, "TCDS[%u] WR DMA+0x%02X <- 0x%08X\n", ch, r, (uint32) dat);
     if (r == 0x00u) asc[ch].dma_addr = (uint32) dat;
     else if (r == 0x04u) asc[ch].dma_sdic = (uint32) dat;
     else if (r == 0x08u) asc[ch].dma_unaln0 = (uint32) dat;
@@ -1775,18 +1848,26 @@ t_bool WriteIO (t_uint64 pa, t_uint64 dat, uint32 lnt)
 (void) lnt;
 if (alpha_hostfs_write (pa, dat, lnt))
     return TRUE;
-if (pa == KN15AA_IOSLOT)      { kn15aa_ioslot = (uint32) dat; return TRUE; }
+if (pa == KN15AA_IOSLOT)      {
+    sim_debug (TCDS_DBG_DMA, &dka_dev, "KN15AA WR IOSLOT <- 0x%08X\n", (uint32) dat);
+    kn15aa_ioslot = (uint32) dat;
+    return TRUE;
+    }
 if (pa == KN15AA_IOSLOT_MASK) { kn15aa_ioslot_mask = (uint32) dat; return TRUE; }
 if (pa == KN15AA_IMR_WR)      { kn15aa_imr = (uint32) dat & 0xFFu; kn15aa_eval_irq (); return TRUE; }
 if (pa == KN15AA_ERR)         { return TRUE; }
 if (pa >= KN15AA_SGMAP_BASE && pa < KN15AA_IMR_WR) {
     uint32 idx = (uint32) ((pa - KN15AA_SGMAP_BASE) >> 2) & 0x7FFFu;
+    if (idx < 8u)
+        sim_debug (TCDS_DBG_DMA, &dka_dev, "KN15AA WR SGMAP[%u] <- 0x%08X\n", idx, (uint32) dat);
     kn15aa_sgmap[idx] = (uint32) dat;
     return TRUE;
     }
 if (pa >= KN15AA_SGMAP2_BASE && pa < KN15AA_SGMAP2_END) {
     /* OpenBSD/alpha 8.0 writes KN15AA TC S/G PTEs at 0x1D5000000 (stride 8, V=bit<23>, PFN=bits<22:4>). */
     uint32 idx = (uint32) ((pa - KN15AA_SGMAP2_BASE) >> 3) & 0x7FFFu;
+    if (idx < 8u)
+        sim_debug (TCDS_DBG_DMA, &dka_dev, "KN15AA WR SGMAP2[%u] <- 0x%08X\n", idx, (uint32) dat);
     kn15aa_sgmap[idx] = ((uint32) dat & 0x00800000u) ? (((uint32) dat >> 4) & 0x0007FFFFu) : 0u;
     return TRUE;
     }
