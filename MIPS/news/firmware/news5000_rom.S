@@ -780,6 +780,8 @@ _sip:
     .asciiz "kb"
 .org 0xBFC20490
     .asciiz "ms"
+.org 0xBFC204A0
+    .asciiz "bitmap"
 
 # APcall entry at 0xBFC20500
 # ABI: $a0 = cmd, $a1 = fd, $a2 = buf, $a3 = count
@@ -903,9 +905,31 @@ apr_done:
     .word   0xBFC20490          # +0x00: name -> "ms"
 .org 0xBFC20A54
     .word   0xBFC20A80          # +0x54: ctl
-    .word   0x00000000          # +0x58: next (end of list)
+    .word   0xBFC20B00          # +0x58: next -> bitmap
 .org 0xBFC20A80
     .word   0x00000000          # +0x00
 .org 0xBFC20A94
     .word   0xBF900100          # +0x14: base address
+
+# apdev[8]: bitmap -> apctl[8] (0xB4900000) for NEWS-OS 4.2.1R fb_register()
+# [NEWSOS421] fb_register searches apdev for "bitmap" and reads
+#   ctl->devspec (+0x28): unit (+0x00) and drvname_ptr (+0x1C -> "xa")
+# so slot 0 is matched to xa0 instead of leaving slot 0 NULL in fbprobe().
+.org 0xBFC20B00
+    .word   0xBFC204A0          # +0x00: name -> "bitmap"
+.org 0xBFC20B54
+    .word   0xBFC20B80          # +0x54: ctl
+    .word   0x00000000          # +0x58: next (end of list)
+.org 0xBFC20B80
+    .word   0x00000000          # +0x00
+.org 0xBFC20B94
+    .word   0xB4900000          # +0x14: base address
+.org 0xBFC20BA8
+    .word   0xBFC20BC0          # +0x28: devspec
+.org 0xBFC20BC0
+    .word   0x00000000          # +0x00: unit 0
+.org 0xBFC20BDC
+    .word   0xBFC20BE0          # +0x1C: pointer to driver name string pointer
+.org 0xBFC20BE0
+    .word   0xBFC20470          # -> "xa"
 
