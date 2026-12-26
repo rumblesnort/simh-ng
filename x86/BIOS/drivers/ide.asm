@@ -306,6 +306,74 @@ ide_read_lba28:
 	pop ax
 	ret
 
+; ide_write_lba28
+; Write one 512-byte sector from ES:BX to Primary Master using LBA28.
+; In:
+;   DX:AX - 32-bit LBA (bits 27:0 used)
+;   ES:BX - source buffer
+; Out:
+;   CF = 0 on success, CF = 1 on error
+ide_write_lba28:
+	push ax
+	push bx
+	push cx
+	push dx
+	push si
+
+	mov si, dx		; save LBA[31:16]
+	mov cx, ax		; save LBA[15:0]
+
+	call ide_clear_irq_flag
+
+	mov al, 1
+	mov dx, IDE_PORT_COUNT
+	out dx, al
+
+	mov al, cl		; LBA[7:0]
+	mov dx, IDE_PORT_SECTOR
+	out dx, al
+
+	mov al, ch		; LBA[15:8]
+	mov dx, IDE_PORT_CYL_LOW
+	out dx, al
+
+	mov ax, si
+	mov dx, IDE_PORT_CYL_HIGH
+	out dx, al		; LBA[23:16]
+
+	mov al, ah
+	and al, 0x0F
+	or al, 0xE0		; Master, LBA mode, LBA[27:24]
+	mov dx, IDE_PORT_HEAD_DRV_LBA
+	out dx, al
+
+	mov al, IDE_HDD_WRITE
+	mov dx, IDE_PORT_CMD
+	out dx, al
+
+	call ide_wait
+	jc .fail
+
+	mov cx, 256
+	mov dx, IDE_PORT_DATA
+.data:
+	mov ax, [es:bx]
+	out dx, ax
+	add bx, 2
+	loop .data
+	call ide_wait_irq
+	clc
+	jmp .done
+.fail:
+	stc
+.done:
+	pop si
+	pop dx
+	pop cx
+	pop bx
+	pop ax
+	ret
+
 ; ide_identify_lba_sectors
 ; Query Primary Master ATA IDENTIFY (0xEC) words 60-61 (LBA28 sector count).
 ; Out:

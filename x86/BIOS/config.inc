@@ -96,3 +96,8 @@
 ; Set to 1 if your CPU contains cache memory and you need to enable it
 %define ENABLE_CACHE		0
 
+; [ELTORITO] Emulated floppy state (16B) and 2 KB ATAPI sector bounce buffer
+; in reserved top-of-base-RAM (below FDC bounce 0x9F800 & MP 1.4 table 0x9FC00).
+%define ELTORITO_BUF_SEG	0x9EE0
+%define ELTORITO_STATE_SEG	0x9F60
+

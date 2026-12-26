@@ -2158,9 +2158,10 @@ static void vga_poll_sdl_input (void)
                              (mev.b3_state ? 2u : 0u) |
                              (mev.b2_state ? 4u : 0u));
         kbd.mouse_buttons = btns;
-        uint8 imr1 = 0xFFu;
-        x86_pic_get_debug (NULL, NULL, NULL, &imr1, NULL, NULL);
-        if (!kbd.mouse_enabled || (kbd.cmd_byte & 0x20u) || !(kbd.cmd_byte & 0x02u) || (imr1 & 0x10u)) {
+        if (!kbd.mouse_enabled || (kbd.cmd_byte & 0x20u) || !(kbd.cmd_byte & 0x02u) ||
+            !x86_irq_is_unmasked (12u)) {
+            uint8 imr1 = 0xFFu;
+            x86_pic_get_debug (NULL, NULL, NULL, &imr1, NULL, NULL);
             sim_debug (SIM_VID_DBG_MOUSE, &vga_dev, "SDL mouse dropped (en=%d cmd=%02X imr1=%02X) rel=(%d,%d) btn=%u\n",
                        (int)kbd.mouse_enabled, kbd.cmd_byte, imr1, mev.x_rel, mev.y_rel, btns);
             continue;

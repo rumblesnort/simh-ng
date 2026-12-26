@@ -432,6 +432,71 @@ begin_memory_test:
 	jc .boot_loaded
 	cmp byte [es:0x20], 0x88	; Bootable entry?
 	jne .boot_loaded
+	; [ELTORITO] Check boot media type (0=no emulation, 1=1.2M, 2=1.44M, 3=2.88M)
+	mov bl, [es:0x21]
+	and bl, 0x0F
+	cmp bl, 1
+	jb .cd_no_emul
+	cmp bl, 3
+	ja .cd_no_emul
+	; Floppy emulation: record state at 0x9F60:0000 and load sector 0 (512B) to 0000:7C00
+	mov ax, [es:0x28]		; Boot image LBA low16
+	mov dx, [es:0x2A]		; Boot image LBA high16
+	push ds
+	mov cx, ELTORITO_STATE_SEG
+	mov ds, cx
+	mov byte [0], 1			; active = 1
+	mov byte [1], bl		; media type (1/2/3)
+	mov byte [2], 18		; default 1.44M: 18 spt
+	cmp bl, 1
+	jne .et_chk_288
+	mov byte [2], 15		; 1.2M: 15 spt
+	jmp .et_spt_ok
+.et_chk_288:
+	cmp bl, 3
+	jne .et_spt_ok
+	mov byte [2], 36		; 2.88M: 36 spt
+.et_spt_ok:
+	mov byte [3], 2			; heads = 2
+	mov word [4], 80		; cylinders = 80
+	mov [6], ax			; base CD LBA low16
+	mov [8], dx			; base CD LBA high16
+	pop ds
+	; Read first 2048-byte CD sector into 0x9EE0:0000 and copy first 512B to 0000:7C00
+	push ax
+	mov ax, ELTORITO_BUF_SEG
+	mov es, ax
+	xor bx, bx
+	pop ax
+	call atapi_read_sector
+	jc .cd_emul_fail
+	push ds
+	push es
+	push si
+	push di
+	mov ax, ELTORITO_BUF_SEG
+	mov ds, ax
+	xor si, si
+	xor ax, ax
+	mov es, ax
+	mov di, 0x7C00
+	mov cx, 256
+	cld
+	rep movsw
+	pop di
+	pop si
+	pop es
+	pop ds
+	mov dx, 0x0000			; Boot emulated floppy as DL=0x00
+	jmp .boot_loaded
+.cd_emul_fail:
+	push ds
+	mov cx, ELTORITO_STATE_SEG
+	mov ds, cx
+	mov byte [0], 0
+	pop ds
+	jmp .boot_loaded
+.cd_no_emul:
 	mov cx, [es:0x26]		; 512-byte sector count
 	add cx, 3
 	shr cx, 1

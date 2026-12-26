@@ -1027,24 +1027,49 @@ static void atapi_exec_cdb (int ch, UNIT *u, const uint8 *cdb)
         break;
     }
 
-    case 0x43u: {               /* READ TOC */
+    case 0x43u: {               /* READ TOC ([MMC-2] / SFF-8020i) */
         uint32 blocks = (uint32)(u->capac / 2048u);
+        uint32 alloc_len = ((uint32)cdb[7] << 8) | (uint32)cdb[8];
+        uint8 fmt = (uint8)((cdb[2] & 0x0Fu) ? (cdb[2] & 0x0Fu) : ((cdb[9] >> 6) & 0x03u));
+        uint32 resp_len;
         memset (ide->buf, 0, 20);
-        ide->buf[0]  = 0x00u;
-        ide->buf[1]  = 0x12u;   /* data length = 18 */
-        ide->buf[2]  = 1u;      /* first track */
-        ide->buf[3]  = 1u;      /* last track */
-        /* Track 1 entry */
-        ide->buf[5]  = 0x14u;   /* data track */
-        ide->buf[6]  = 1u;
-        /* Lead-out track 0xAA */
-        ide->buf[13] = 0x14u;
-        ide->buf[14] = 0xAAu;
-        ide->buf[16] = (uint8)((blocks >> 24) & 0xFFu);
-        ide->buf[17] = (uint8)((blocks >> 16) & 0xFFu);
-        ide->buf[18] = (uint8)((blocks >> 8)  & 0xFFu);
-        ide->buf[19] = (uint8)(blocks & 0xFFu);
-        atapi_set_data (ch, 20);
+        if (fmt == 1u) {        /* Format 1: Session Info (12 bytes) */
+            ide->buf[0] = 0x00u;
+            ide->buf[1] = 0x0Au;    /* data length = 10 */
+            ide->buf[2] = 1u;       /* first complete session */
+            ide->buf[3] = 1u;       /* last complete session */
+            ide->buf[5] = 0x14u;    /* ADR/CONTROL: data track */
+            ide->buf[6] = 1u;       /* first track number in last complete session */
+            resp_len = 12u;
+        } else {                /* Format 0: Formatted TOC (20 bytes) */
+            ide->buf[0]  = 0x00u;
+            ide->buf[1]  = 0x12u;   /* data length = 18 */
+            ide->buf[2]  = 1u;      /* first track */
+            ide->buf[3]  = 1u;      /* last track */
+            /* Track 1 entry */
+            ide->buf[5]  = 0x14u;   /* data track */
+            ide->buf[6]  = 1u;
+            /* Lead-out track 0xAA */
+            ide->buf[13] = 0x14u;
+            ide->buf[14] = 0xAAu;
+            ide->buf[16] = (uint8)((blocks >> 24) & 0xFFu);
+            ide->buf[17] = (uint8)((blocks >> 16) & 0xFFu);
+            ide->buf[18] = (uint8)((blocks >> 8)  & 0xFFu);
+            ide->buf[19] = (uint8)(blocks & 0xFFu);
+            resp_len = 20u;
+        }
+        /* Clamp transfer length to CDB Allocation Length so the guest does not
+         * leave trailing bytes stuck with DRQ=1 (Windows 2000 ATAPI.SYS sends
+         * READ TOC with alloc_len=12, cdb[9]=0x40 and waits for completion). */
+        if (resp_len > alloc_len)
+            resp_len = alloc_len;
+        if (resp_len == 0u) {
+            ide->sec_cnt = 0x03u;
+            ide->status = IDE_SR_DRDY | IDE_SR_DSC;
+            ide_raise_irq (ch);
+        } else {
+            atapi_set_data (ch, resp_len);
+        }
         break;
     }
 
@@ -2163,6 +2188,35 @@ static void lapic_try_route_irq (uint32 irq)
         if (targets[c])
             x86_lapic_raise_vec (c, vec);
     }
+}
+
+/* Return TRUE if legacy IRQ (0..15) is unmasked on either the 8259 PIC or
+ * the I/O APIC (when LAPIC software enable bit 8 is set). Used so PS/2 mouse
+ * polling does not silently drop packets on SMP/IOAPIC guests (NT 4.0 MPS,
+ * Windows 2000 HALMPS) where 8259 IMRs are both 0xFF. */
+t_bool x86_irq_is_unmasked (uint32 irq)
+{
+    if (irq < 16u) {
+        t_bool pic_unmasked;
+        x86_io_lock_acquire ();
+        if (irq < 8u)
+            pic_unmasked = (pic[0].imr & (1u << irq)) == 0u;
+        else
+            pic_unmasked = (pic[1].imr & (1u << (irq - 8u))) == 0u;
+        x86_io_lock_release ();
+        if (pic_unmasked)
+            return TRUE;
+    }
+    if (irq < 24u) {
+        t_bool apic_unmasked;
+        pthread_mutex_lock (&x86_apic_lock);
+        apic_unmasked = ((lapic_svr[0] & 0x100u) != 0u) &&
+                        ((ioapic_redir[irq * 2u] & (1u << 16)) == 0u);
+        pthread_mutex_unlock (&x86_apic_lock);
+        if (apic_unmasked)
+            return TRUE;
+    }
+    return FALSE;
 }
 
 static t_bool lapic_has_pending_irq (const X86_CPU_CTX *ctx)
