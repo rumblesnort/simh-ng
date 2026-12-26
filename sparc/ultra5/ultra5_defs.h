@@ -77,6 +77,8 @@
 #define U5_INO_IDE          0x1C
 #define U5_INO_HME          0x21
 #define U5_INO_M64          0x22
+#define U5_INO_CS4231_PLAY  0x23
+#define U5_INO_CS4231_REC   0x24
 #define U5_INO_POWER        0x25
 #define U5_INO_SU_KBD       0x29
 #define U5_INO_SU_MSE       0x2A
@@ -101,6 +103,8 @@ void ultra5_hme_write(uint32 off, uint32 size, t_uint64 val);
 t_uint64 ultra5_m64_read(uint32 off, uint32 size);
 void ultra5_m64_write(uint32 off, uint32 size, t_uint64 val);
 t_bool ultra5_m64_screen_console(void);
+t_bool ultra5_m64_window_open(void);
+void ultra5_cs4231_tick(void);
 void ultra5_se_inject_rx(uint8 c);
 void ultra5_kbd_event(uint8 sun_code, t_bool down);
 void ultra5_mse_event(int32 dx, int32 dy, uint8 buttons);

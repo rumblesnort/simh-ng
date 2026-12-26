@@ -34,9 +34,9 @@
 ! for runtime RAM sizing, bootargs/bootpath, TLB translations, and setprop state.
 
     .equ OFW_PH_BASE,       0xF0000000
-    .equ OFW_NNODES,        21
+    .equ OFW_NNODES,        22
     .equ OFW_NODE_SZ,       32
-    .equ OFW_NODES_BYTES,   672
+    .equ OFW_NODES_BYTES,   704
     .equ OFW_PROP_SZ,       16
     .equ OFW_ALIASES_BYTES, 72
 
@@ -120,9 +120,13 @@ ofw_nodes_table:
     .word s_hostfs_name - ofw_tree_base, s_hostfs_path - ofw_tree_base
     .word props_hostfs - ofw_tree_base, 4
     ! id 20: /pci@1f,0/pci@1,1/ebus@1/su@14,3083f8 (NS87317 UART, keyboard)
-    .word 0xF0000014, 0xF000000A, 0x00000000, 0x00000000
+    .word 0xF0000014, 0xF000000A, 0x00000000, 0xF0000015
     .word s_su_name - ofw_tree_base, s_su_kbd_path - ofw_tree_base
     .word props_su_kbd - ofw_tree_base, 5
+    ! id 21: /pci@1f,0/pci@1,1/ebus@1/SUNW,CS4231@14,200000 (CS4231A audio)
+    .word 0xF0000015, 0xF000000A, 0x00000000, 0x00000000
+    .word s_cs_name - ofw_tree_base, s_cs_path - ofw_tree_base
+    .word props_cs - ofw_tree_base, 4
 
 ! ==================== Per-Node Static Property Tables ====================
     .align 4
@@ -248,7 +252,7 @@ props_ebus:
     .word pn_assigned_addr - ofw_tree_base,   v_ebus_aa - ofw_tree_base,         40, 0
     .word pn_ranges - ofw_tree_base,          v_ebus_ranges - ofw_tree_base,     48, 0
     .word pn_imap_mask - ofw_tree_base,       v_ebus_imask - ofw_tree_base,      12, 0
-    .word pn_imap - ofw_tree_base,            v_ebus_imap - ofw_tree_base,       60, 0
+    .word pn_imap - ofw_tree_base,            v_ebus_imap - ofw_tree_base,       100, 0
     .word 0
 
 ! id 11: /pci@1f,0/pci@1,1/ebus@1/eeprom@14,0 (4 properties)
@@ -286,6 +290,14 @@ props_su_kbd:
     .word pn_reg - ofw_tree_base,             v_su_kbd_reg - ofw_tree_base,      12, 0
     .word pn_interrupts - ofw_tree_base,      v_u32_1 - ofw_tree_base,           4, 0
     .word s_al_kbd - ofw_tree_base,           0,                                 0, 0
+    .word 0
+
+! id 21: /pci@1f,0/pci@1,1/ebus@1/SUNW,CS4231@14,200000 (4 properties, audio)
+props_cs:
+    .word pn_name - ofw_tree_base,            s_cs_name - ofw_tree_base,         s_cs_name_end - s_cs_name, 0
+    .word pn_compatible - ofw_tree_base,      s_cs_name - ofw_tree_base,         s_cs_name_end - s_cs_name, 0
+    .word pn_reg - ofw_tree_base,             v_cs_reg - ofw_tree_base,          48, 0
+    .word pn_interrupts - ofw_tree_base,      v_cs_irq - ofw_tree_base,          8, 0
     .word 0
 
 ! id 14: /pci@1f,0/pci@1,1/ide@3 (12 properties)
@@ -482,6 +494,8 @@ v_ebus_imap:
     .word 0x00000014, 0x00400000, 1, 0xF0000008, 0x0000002B
     .word 0x00000014, 0x003062F8, 1, 0xF0000008, 0x0000002A
     .word 0x00000014, 0x003083F8, 1, 0xF0000008, 0x00000029
+    .word 0x00000014, 0x00200000, 1, 0xF0000008, 0x00000023
+    .word 0x00000014, 0x00200000, 2, 0xF0000008, 0x00000024
 
 v_eep_reg:
     .word 0x00000014, 0x00000000, 0x00002000
@@ -494,6 +508,15 @@ v_su_reg:
 
 v_su_kbd_reg:
     .word 0x00000014, 0x003083F8, 0x00000008
+
+v_cs_reg:
+    .word 0x00000014, 0x00200000, 0x00000010
+    .word 0x00000014, 0x00702000, 0x00000010
+    .word 0x00000014, 0x00704000, 0x00000010
+    .word 0x00000014, 0x00722000, 0x00000004
+
+v_cs_irq:
+    .word 1, 2
 
 v_ide_reg:
     .word 0x00011800, 0, 0, 0, 0
@@ -570,6 +593,9 @@ s_su_path:      .asciz "/pci@1f,0/pci@1,1/ebus@1/su@14,3062f8"
 s_su_path_end:
 s_su_kbd_path:  .asciz "/pci@1f,0/pci@1,1/ebus@1/su@14,3083f8"
 s_su_kbd_path_end:
+s_cs_name:      .asciz "SUNW,CS4231"
+s_cs_name_end:
+s_cs_path:      .asciz "/pci@1f,0/pci@1,1/ebus@1/SUNW,CS4231@14,200000"
 s_ide_name:     .asciz "ide"
 s_ide_name_end:
 s_ide_path:     .asciz "/pci@1f,0/pci@1,1/ide@3"

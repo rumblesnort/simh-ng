@@ -992,18 +992,22 @@ static void of_build_tree(void)
                 0x14u, 0x00000000u, 0x82010814u, 0u, U5_EBUS_BAR1_BASE, 0x01000000u
             };
             static const uint32 ebus_imap_mask[3] = { 0x1Fu, 0x00FFFFFFu, 0x00000007u };
-            uint32 ebus_imap[15];
-            ebus_imap[0] = 0x14u; ebus_imap[1] = 0x00400000u; ebus_imap[2] = 1u;
-            ebus_imap[3] = pci_ph; ebus_imap[4] = U5_INO_SE;
-            ebus_imap[5] = 0x14u; ebus_imap[6] = 0x003062F8u; ebus_imap[7] = 1u;
-            ebus_imap[8] = pci_ph; ebus_imap[9] = U5_INO_SU_MSE;
+            uint32 ebus_imap[25];
+            ebus_imap[0]  = 0x14u; ebus_imap[1]  = 0x00400000u; ebus_imap[2]  = 1u;
+            ebus_imap[3]  = pci_ph; ebus_imap[4]  = U5_INO_SE;
+            ebus_imap[5]  = 0x14u; ebus_imap[6]  = 0x003062F8u; ebus_imap[7]  = 1u;
+            ebus_imap[8]  = pci_ph; ebus_imap[9]  = U5_INO_SU_MSE;
             ebus_imap[10] = 0x14u; ebus_imap[11] = 0x003083F8u; ebus_imap[12] = 1u;
             ebus_imap[13] = pci_ph; ebus_imap[14] = U5_INO_SU_KBD;
+            ebus_imap[15] = 0x14u; ebus_imap[16] = 0x00200000u; ebus_imap[17] = 1u;
+            ebus_imap[18] = pci_ph; ebus_imap[19] = U5_INO_CS4231_PLAY;
+            ebus_imap[20] = 0x14u; ebus_imap[21] = 0x00200000u; ebus_imap[22] = 2u;
+            ebus_imap[23] = pci_ph; ebus_imap[24] = U5_INO_CS4231_REC;
             of_set_u32_arr(ebus_n, "reg", ebus_reg, 15);
             of_set_u32_arr(ebus_n, "assigned-addresses", ebus_aa, 10);
             of_set_u32_arr(ebus_n, "ranges", ebus_ranges, 12);
             of_set_u32_arr(ebus_n, "interrupt-map-mask", ebus_imap_mask, 3);
-            of_set_u32_arr(ebus_n, "interrupt-map", ebus_imap, 15);
+            of_set_u32_arr(ebus_n, "interrupt-map", ebus_imap, 25);
         }
 
         eeprom_n = of_add_node(ebus_n, "eeprom", "/pci@1f,0/pci@1,1/ebus@1/eeprom@14,0");
@@ -1179,6 +1183,20 @@ static void of_build_tree(void)
             of_set_u32_arr(su_kbd_n, "reg", su_kbd_reg, 3);
             of_set_u32(su_kbd_n, "interrupts", 1u);
             of_set_prop(su_kbd_n, "keyboard", NULL, 0);
+        }
+        if (su_kbd_parent != 0xFFFFFFFFu) {
+            uint32 cs_n = of_add_node(su_kbd_parent, "SUNW,CS4231", "/pci@1f,0/pci@1,1/ebus@1/SUNW,CS4231@14,200000");
+            static const uint32 cs_reg[12] = {
+                0x14u, 0x200000u, 0x10u,
+                0x14u, 0x702000u, 0x10u,
+                0x14u, 0x704000u, 0x10u,
+                0x14u, 0x722000u, 0x04u
+            };
+            static const uint32 cs_irq[2] = { 1u, 2u };
+            of_set_str(cs_n, "name", "SUNW,CS4231");
+            of_set_str(cs_n, "compatible", "SUNW,CS4231");
+            of_set_u32_arr(cs_n, "reg", cs_reg, 12);
+            of_set_u32_arr(cs_n, "interrupts", cs_irq, 2);
         }
     }
 

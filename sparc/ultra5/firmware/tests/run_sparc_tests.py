@@ -710,7 +710,7 @@ s_pci:        .asciz "/pci@1f,0"
         r_asm = run_ofw_parity(False)
         r_c = run_ofw_parity(True)
         assert r_asm == r_c, f"C-vs-ASM OFW parity mismatch: ASM={r_asm} C={r_c}"
-        assert r_asm["G2"] == 21, f"Expected 21 nodes, got {r_asm['G2']}"
+        assert r_asm["G2"] == 22, f"Expected 22 nodes, got {r_asm['G2']}"
         assert r_asm["G4"] == 0x11223344 and r_asm["G5"] == 0x55667788
         assert r_asm["G6"] == 0x99AABBCC and r_asm["G7"] == 0xDDEEFF01
         print(f"[PASS] cif_asm_ofw_parity ({r_asm['G2']} nodes, {r_asm['G3']} props, hash={r_asm['G1']:#x})")

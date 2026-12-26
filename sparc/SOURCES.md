@@ -58,7 +58,13 @@ All source files, definitions, Open Firmware PROM, assembler tooling, and tests 
     - Volume descriptors, directory records, and SUSP `NM` / `SL` / `CE` extensions for clean-room HSFS `boot_archive` loading in SPARC Newboot (`ultra5_prom.c`).
 
 15. **`[ATYM64]` — _ATI 3D RAGE II+ / Mach64 Register Reference_**
-    - ATI Technologies (`1002:4754` Mach64 PCI framebuffer BAR0/MMIO registers at `0xE0000000`, `SUNW,m64B` OFW display properties).
+    - ATI Technologies (`1002:4754` Mach64 PCI framebuffer BAR0/MMIO registers at `0xE0000000`, `SUNW,m64B` OFW display properties, 64×64 2-bpp hardware cursor).
+
+16. **`[CS4231A]` — _Crystal Semiconductor CS4231A Parallel Sound Interface Data Sheet_**
+    - Crystal Semiconductor / Cirrus Logic (`SUNW,CS4231@14,200000` direct/indirect registers `I0..I31`, `MODE_ID=0x8A`, `VERSION_ID=0xA0`, `FS` sample rate/format table, EBus2 DMA play/record channels `INOs 0x23/0x24`).
+
+17. **`[G711]` — _ITU-T Recommendation G.711: Pulse Code Modulation (PCM) of Voice Frequencies_**
+    - ITU-T (1988) — standard μ-law and A-law 8-bit companding decode tables used to convert Solaris `audiocs` audio samples to 16-bit linear PCM for SDL2 playback.
 
 ## Clean-Room SPARC v9 Assembler Firmware (`sparc/ultra5/firmware/`)
 

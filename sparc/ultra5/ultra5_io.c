@@ -754,7 +754,11 @@ static struct {
     uint32 dcsr;
     uint32 dacr;
     uint32 dbcr;
+    uint32 next_dacr;
+    uint32 next_dbcr;
 } ebus_dma[4];
+
+#include "ultra5_cs4231.inc"
 
 /*
  * NS87317 / PC87317 SuperIO minimal register stubs:
@@ -867,6 +871,7 @@ static t_stat se_reset(DEVICE *dptr)
     su_mse.msr = 0xB0u; /* DCD|DSR|CTS asserted */
     ultra5_set_irq(U5_INO_SU_KBD, FALSE);
     ultra5_set_irq(U5_INO_SU_MSE, FALSE);
+    cs4231_reset();
     sim_activate(&se_unit, se_unit.wait);
     return SCPE_OK;
 }
@@ -1243,8 +1248,8 @@ static void su_dev_write(SU_DEV *d, uint32 r, uint8 val, t_bool is_kbd, uint32 i
 
 static uint32 ebus_dma_read(uint32 off)
 {
-    uint32 ch = (off >> 12) & 3u;
-    uint32 r = off & 0xFFFu;
+    uint32 ch = (off >> 13) & 3u;
+    uint32 r = off & 0x1FFFu;
     if (r == 0x00u) return ebus_dma[ch].dcsr;
     if (r == 0x04u) return ebus_dma[ch].dacr;
     if (r == 0x08u) return ebus_dma[ch].dbcr;
@@ -1253,20 +1258,45 @@ static uint32 ebus_dma_read(uint32 off)
 
 static void ebus_dma_write(uint32 off, uint32 val)
 {
-    uint32 ch = (off >> 12) & 3u;
-    uint32 r = off & 0xFFFu;
+    uint32 ch = (off >> 13) & 3u;
+    uint32 r = off & 0x1FFFu;
     if (r == 0x00u) {
-        if (val & 0x80u) { /* RESET bit */
+        if (val & EBDMA_DCSR_RESET) {
             ebus_dma[ch].dcsr = 0u;
             ebus_dma[ch].dacr = 0u;
             ebus_dma[ch].dbcr = 0u;
+            ebus_dma[ch].next_dacr = 0u;
+            ebus_dma[ch].next_dbcr = 0u;
         } else {
-            ebus_dma[ch].dcsr = val;
+            uint32 cur = ebus_dma[ch].dcsr;
+            uint32 w1c = val & (EBDMA_DCSR_TC | EBDMA_DCSR_ERR_PEND);
+            uint32 keep = cur & (EBDMA_DCSR_A_LOADED | EBDMA_DCSR_NA_LOADED |
+                                 EBDMA_DCSR_TC | EBDMA_DCSR_ERR_PEND |
+                                 EBDMA_DCSR_INT_PEND);
+            keep &= ~w1c;
+            if (w1c & EBDMA_DCSR_TC)
+                keep &= ~EBDMA_DCSR_INT_PEND;
+            ebus_dma[ch].dcsr = (val & ~(EBDMA_DCSR_A_LOADED | EBDMA_DCSR_NA_LOADED |
+                                         EBDMA_DCSR_TC | EBDMA_DCSR_ERR_PEND |
+                                         EBDMA_DCSR_INT_PEND)) | keep;
         }
+        if (ch == EBDMA_CH_AUDIO_PLAY || ch == EBDMA_CH_AUDIO_REC)
+            cs4231_update_irq();
     } else if (r == 0x04u) {
-        ebus_dma[ch].dacr = val;
+        if ((ebus_dma[ch].dcsr & EBDMA_DCSR_A_LOADED) &&
+            (ebus_dma[ch].dcsr & EBDMA_DCSR_NEXT_EN))
+            ebus_dma[ch].next_dacr = val;
+        else
+            ebus_dma[ch].dacr = val;
     } else if (r == 0x08u) {
-        ebus_dma[ch].dbcr = val;
+        if ((ebus_dma[ch].dcsr & EBDMA_DCSR_A_LOADED) &&
+            (ebus_dma[ch].dcsr & EBDMA_DCSR_NEXT_EN)) {
+            ebus_dma[ch].next_dbcr = val;
+            ebus_dma[ch].dcsr |= EBDMA_DCSR_NA_LOADED;
+        } else {
+            ebus_dma[ch].dbcr = val;
+            ebus_dma[ch].dcsr |= EBDMA_DCSR_A_LOADED;
+        }
     }
 }
 
@@ -2502,13 +2532,25 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
 #else
         if (addr >= U5_EBUS_BAR0_BASE && addr < U5_EBUS_BAR0_BASE + 0x01000000u) {
             uint32 eoff = addr - U5_EBUS_BAR0_BASE;
-            if (eoff >= 0x700000u && eoff < 0x704000u) {
+            if (eoff >= 0x700000u && eoff < 0x708000u) {
                 *val = ebus_dma_read(eoff - 0x700000u);
                 return TRUE;
             }
         }
         if (addr >= U5_EBUS_BAR1_BASE && addr < U5_EBUS_BAR1_BASE + 0x01000000u) {
             uint32 eoff = addr - U5_EBUS_BAR1_BASE;
+            if (eoff >= 0x200000u && eoff < 0x200010u) {
+                *val = cs4231_read(eoff - 0x200000u);
+                return TRUE;
+            }
+            if (eoff >= 0x700000u && eoff < 0x708000u) {
+                *val = ebus_dma_read(eoff - 0x700000u);
+                return TRUE;
+            }
+            if (eoff >= 0x722000u && eoff < 0x722004u) {
+                *val = cs4231.auxio2;
+                return TRUE;
+            }
             if (eoff < 0x2000u) {
                 t_uint64 v = 0;
                 uint32 i;
@@ -2808,13 +2850,25 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
 #else
         if (addr >= U5_EBUS_BAR0_BASE && addr < U5_EBUS_BAR0_BASE + 0x01000000u) {
             uint32 eoff = addr - U5_EBUS_BAR0_BASE;
-            if (eoff >= 0x700000u && eoff < 0x704000u) {
+            if (eoff >= 0x700000u && eoff < 0x708000u) {
                 ebus_dma_write(eoff - 0x700000u, (uint32)val);
                 return TRUE;
             }
         }
         if (addr >= U5_EBUS_BAR1_BASE && addr < U5_EBUS_BAR1_BASE + 0x01000000u) {
             uint32 eoff = addr - U5_EBUS_BAR1_BASE;
+            if (eoff >= 0x200000u && eoff < 0x200010u) {
+                cs4231_write(eoff - 0x200000u, (uint8)val);
+                return TRUE;
+            }
+            if (eoff >= 0x700000u && eoff < 0x708000u) {
+                ebus_dma_write(eoff - 0x700000u, (uint32)val);
+                return TRUE;
+            }
+            if (eoff >= 0x722000u && eoff < 0x722004u) {
+                cs4231.auxio2 = (uint32)val;
+                return TRUE;
+            }
             if (eoff < 0x2000u) {
                 uint32 i;
                 for (i = 0; i < size; i++) {
