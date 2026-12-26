@@ -57,12 +57,12 @@
 #define R4030_LOCAL_INT_SRC     0x0000u   /* Read: (irq_bit + 1) << 2, 0 if none */
 #define R4030_LOCAL_INT_ENABLE  0x0002u   /* R/W 16-bit local IRQ enable mask */
 
-/* Jazz G364 Video Framebuffer & Control physical windows [R4030] [NETBSD-ARC] */
+/* Jazz G364 / VXL484 Video Framebuffer & Control physical windows [R4030] [NETBSD-ARC] */
 #define MAGNUM_FB_PHYS_BASE     0x40000000ULL
-#define MAGNUM_FB_RAM_SIZE      (2u * 1024u * 1024u) /* 2 MB VRAM */
+#define MAGNUM_FB_RAM_SIZE      (4u * 1024u * 1024u) /* 4 MB VRAM (G364 uses 2 MB, VXL484 uses 4 MB) */
 #define MAGNUM_FB_PHYS_SIZE     0x01000000ULL        /* 16 MB window */
 #define MAGNUM_G364_PHYS_BASE   0x60000000ULL
-#define MAGNUM_G364_PHYS_SIZE   0x00200000ULL
+#define MAGNUM_G364_PHYS_SIZE   0x00400000ULL        /* Covers G364 + VXL484 (0x60000000..0x603FFFFF) */
 
 /* EISA I/O and Memory windows [R4030] [NETBSD-ARC] */
 #define MAGNUM_EISA_IO_BASE     0x90000000ULL
@@ -92,8 +92,9 @@
 #define MAGNUM_NVRAM_OFF        0x9000u   /* 8 KB battery-backed NVRAM (0x9000..0xAFFF) [R4030] */
 #define MAGNUM_NVRAM_SIZE       0x2000u
 #define MAGNUM_MAC_OFF          0xB000u   /* Jazz SONIC Ethernet MAC address PROM (8 bytes) [R4030] */
+#define MAGNUM_SOUND_OFF        0xC000u   /* Jazz audio controller (16 bytes) [R4030] [NETBSD-ARC] */
 #define MAGNUM_HOSTFS_OFF       0xE000u   /* Clean-room Firmware HOSTFS doorbell [SIMH-HOSTFS] */
-#define MAGNUM_LED_OFF          0xF000u   /* Diagnostic LED register */
+#define MAGNUM_LED_OFF          0xF000u   /* Diagnostic LED register (+4: FB mode ID for ARC) */
 
 /* R4030 register offsets from MAGNUM_IO_PHYS_BASE [R4030] */
 #define R4030_GCONFIG           0x0000u   /* Global configuration */
@@ -177,11 +178,24 @@ void magnum_sonic_get_mac(uint8 out[6]);
 uint32 magnum_scsi_read(uint32 reg);
 void magnum_scsi_write(uint32 reg, uint32 val);
 
-/* Jazz G364 framebuffer hooks (magnum_g364.c) */
+/* Jazz G364 / VXL484 framebuffer hooks (magnum_g364.c, magnum_vxl.c) */
 t_uint64 magnum_g364_vram_read(uint32 off, uint32 width);
 void magnum_g364_vram_write(uint32 off, uint32 width, t_uint64 val);
 t_uint64 magnum_g364_reg_read(uint32 off);
 void magnum_g364_reg_write(uint32 off, uint32 val);
+uint32 magnum_fb_get_mode(void);
+
+void magnum_vxl_reset(void);
+t_bool magnum_vxl_dirty(void);
+void magnum_vxl_clear_dirty(void);
+void magnum_vxl_get_mode(uint32 *w, uint32 *h, uint32 *bpp);
+uint32 magnum_vxl_pixel_rgb(uint32 x, uint32 y, const uint8 *vram, uint32 vram_size);
+t_uint64 magnum_vxl_reg_read(uint32 off);
+void magnum_vxl_reg_write(uint32 off, uint32 val);
+
+/* Jazz Audio controller hooks (magnum_sound.c) */
+uint32 magnum_sound_read(uint32 off);
+void magnum_sound_write(uint32 off, uint32 val);
 
 /* i8042 PS/2 keyboard / mouse hooks (magnum_io.c) */
 void magnum_kbc_key_event(uint32 sim_key, uint32 state);

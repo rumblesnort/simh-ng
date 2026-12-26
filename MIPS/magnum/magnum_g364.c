@@ -67,20 +67,25 @@ static uint32  g364_cur_pos = 0;
 static uint16  g364_cur_bmp[512];    /* 64x64 x 2bpp hardware cursor [G364] */
 static t_bool  g364_dirty = FALSE;
 static t_bool  g364_window_en = FALSE;
+static uint32  g364_fb_mode = 0u;    /* 0 = Jazz G364, 1 = Jazz VXL484 */
 
 static t_stat fb_svc(UNIT *uptr);
 static t_stat fb_reset(DEVICE *dptr);
 static t_stat fb_set_window(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat fb_show_window(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+static t_stat fb_set_mode(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat fb_show_mode(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat fb_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat fb_set_type(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
 static UNIT fb_unit = { UDATA(&fb_svc, 0, 0), G364_VBLANK_US };
 
 static MTAB fb_mod[] = {
-    { MTAB_XTD|MTAB_VDV, 1, "WINDOW", "WINDOW", &fb_set_window, &fb_show_window, NULL, "Open SDL2 G364 framebuffer window" },
-    { MTAB_XTD|MTAB_VDV, 0, NULL, "NOWINDOW", &fb_set_window, NULL, NULL, "Disable SDL2 G364 framebuffer window" },
-    { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, NULL, "SCREENSHOT", &fb_set_screenshot, NULL, NULL, "Save G364 framebuffer to PPM file" },
+    { MTAB_XTD|MTAB_VDV, 1, "WINDOW", "WINDOW", &fb_set_window, &fb_show_window, NULL, "Open SDL2 framebuffer window" },
+    { MTAB_XTD|MTAB_VDV, 0, NULL, "NOWINDOW", &fb_set_window, NULL, NULL, "Disable SDL2 framebuffer window" },
+    { MTAB_XTD|MTAB_VDV, 0, "MODE", "G364", &fb_set_mode, &fb_show_mode, NULL, "Select Jazz G364 video adapter (default)" },
+    { MTAB_XTD|MTAB_VDV, 1, NULL, "VXL484", &fb_set_mode, NULL, NULL, "Select Jazz VXL484 (Bt484/Jaguar) video adapter" },
+    { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, NULL, "SCREENSHOT", &fb_set_screenshot, NULL, NULL, "Save framebuffer to PPM file" },
     { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, NULL, "TYPE", &fb_set_type, NULL, NULL, "Inject PS/2 keystrokes into i8042 keyboard" },
     { 0 }
 };
@@ -134,8 +139,15 @@ void magnum_g364_vram_write(uint32 off, uint32 width, t_uint64 val)
     g364_dirty = TRUE;
 }
 
+uint32 magnum_fb_get_mode(void)
+{
+    return g364_fb_mode;
+}
+
 t_uint64 magnum_g364_reg_read(uint32 off)
 {
+    if (g364_fb_mode == 1u)
+        return magnum_vxl_reg_read(off);
     if (off == 0x080000u)
         return g364_boot;
     if (off == 0x080118u)
@@ -157,6 +169,10 @@ t_uint64 magnum_g364_reg_read(uint32 off)
 
 void magnum_g364_reg_write(uint32 off, uint32 val)
 {
+    if (g364_fb_mode == 1u) {
+        magnum_vxl_reg_write(off, val);
+        return;
+    }
     if (off == 0x080000u) {
         g364_boot = val;
     } else if (off == 0x080118u) {
@@ -188,7 +204,10 @@ void magnum_g364_reg_write(uint32 off, uint32 val)
 /* Sample G364 64x64 2bpp hardware cursor pixel (0 = transparent, 1..3 = cur_pal[0..2]) [G364] */
 static inline uint32 g364_pixel_rgb(uint32 x, uint32 y, uint8 idx)
 {
-    uint32 rgb = g364_palette[idx];
+    uint32 rgb;
+    if (g364_fb_mode == 1u)
+        return magnum_vxl_pixel_rgb(x, y, g364_vram, MAGNUM_FB_RAM_SIZE);
+    rgb = g364_palette[idx];
     if ((g364_ctrl & 0x00800000u) == 0u) { /* Bit 23 = 0 => hardware cursor enabled */
         int32 cx = (int32)((g364_cur_pos >> 12) & 0xFFFu);
         int32 cy = (int32)(g364_cur_pos & 0xFFFu);
@@ -360,7 +379,7 @@ static t_stat fb_svc(UNIT *uptr)
                 magnum_kbc_key_event(kev.key, kev.state);
             while (vid_poll_mouse(&mev) == SCPE_OK)
                 magnum_kbc_mouse_event(mev.x_rel, mev.y_rel, mev.b1_state, mev.b2_state, mev.b3_state);
-            if (g364_dirty && g364_vram && g364_scan) {
+            if ((g364_dirty || (g364_fb_mode == 1u && magnum_vxl_dirty())) && g364_vram && g364_scan) {
                 uint32 y, x;
                 for (y = 0; y < g364_h; y++) {
                     const uint8 *src = g364_vram + y * g364_w;
@@ -375,6 +394,7 @@ static t_stat fb_svc(UNIT *uptr)
                 vid_draw(0, 0, (int32)g364_w, (int32)g364_h, g364_scan);
                 vid_refresh();
                 g364_dirty = FALSE;
+                magnum_vxl_clear_dirty();
             }
         }
     } else if (g364_vid_open) {
@@ -407,8 +427,24 @@ static t_stat fb_reset(DEVICE *dptr)
     memset(g364_cur_pal, 0, sizeof(g364_cur_pal));
     memset(g364_cur_bmp, 0, sizeof(g364_cur_bmp));
     g364_cur_pos = 0;
+    magnum_vxl_reset();
     g364_dirty = TRUE;
     sim_activate_after(&fb_unit, G364_VBLANK_US);
+    return SCPE_OK;
+}
+
+static t_stat fb_set_mode(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr; (void)cptr; (void)desc;
+    g364_fb_mode = (val != 0) ? 1u : 0u;
+    g364_dirty = TRUE;
+    return SCPE_OK;
+}
+
+static t_stat fb_show_mode(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr; (void)val; (void)desc;
+    fprintf(st, "%s", (g364_fb_mode == 1u) ? "VXL484" : "G364");
     return SCPE_OK;
 }
 

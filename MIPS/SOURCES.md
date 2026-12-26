@@ -100,6 +100,7 @@ All source files, definitions, REX PROM firmware, assembler tooling, and tests u
 - **[SPIFI3]**: Hewlett-Packard, *SPIFI3-SE (1TV3-0302) SCSI-2 Protocol Controller* & Sony *CXD8403Q DMAC3* Architecture.
 - **[DP83932]**: National Semiconductor, *DP83932B SONIC (Systems-Oriented Network Interface Controller)* Data Sheet (`news_sonic.c`, `magnum_sonic.c`).
 - **[G364]**: INMOS *IMS G364 Colour Video Controller* Data Sheet — 256-entry CLUT, boot/control/VBlank IRQ registers, and 64×64×2bpp hardware cursor (`magnum_g364.c`).
+- **[BT484]**: Brooktree *Bt484/Bt485 170 MHz Monolithic CMOS True-Color RAMDAC* Data Sheet — indexed palette, CR0..CR3 pixel/cursor control, and 64×64 hardware cursor (`magnum_vxl.c`).
 - **[I8042]**: IBM / Intel *8042 Universal Peripheral Interface (PS/2 Keyboard & Auxiliary Mouse Controller)* Specification — dual-channel keyboard/mouse FIFOs, Set 2 scancodes, and 3-byte PS/2 mouse packets (`magnum_io.c`).
 - **[NETBSD-NEWS]**: NetBSD 11.1 `newsmips` (`news5000.c`, `apbus.c`, `zsc_ap.c`, `mkclock_ap.c`, `dmac3.c`, `spifi.c`, `if_sn_ap.c`, `if_sn.c`) — factual register and `bootinfo` cross-reference.
 - **[NEWSOS421]**: Sony *NEWS-OS 4.2.1R* (`vmunix_50`, `scsi_spifi.c`) — factual cross-reference.

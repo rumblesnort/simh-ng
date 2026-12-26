@@ -1288,11 +1288,14 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
                 *val = 0;
             return TRUE;
         }
+        case MAGNUM_SOUND_OFF:
+            *val = magnum_sound_read(sub);
+            return TRUE;
         case MAGNUM_HOSTFS_OFF:
             *val = mips_hostfs_read(sub);
             return TRUE;
         case MAGNUM_LED_OFF:
-            *val = magnum_led;
+            *val = (sub == 4u) ? magnum_fb_get_mode() : magnum_led;
             return TRUE;
         default:
             *val = 0;
@@ -1419,6 +1422,9 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
         }
         case MAGNUM_MAC_OFF:
             /* Station-address PROM is read-only. */
+            return TRUE;
+        case MAGNUM_SOUND_OFF:
+            magnum_sound_write(sub, (uint32)val);
             return TRUE;
         case MAGNUM_HOSTFS_OFF:
             mips_hostfs_write(sub, (uint32)val);

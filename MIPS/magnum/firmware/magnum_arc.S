@@ -1507,7 +1507,7 @@ zcomp_lp:
     addiu   $t1, $t0, 0x1C0
     sw      $t1, 0x30($t2)          # Peer = Node 7 (ScsiAdapter)
 
-    # Node 5 (+0x140): ControllerClass(4), DisplayController(19) "Jazz G364"
+    # Node 5 (+0x140): ControllerClass(4), DisplayController(19) "Jazz G364" or "VXL"
     addiu   $t2, $t0, 0x140
     li      $t1, 4
     sw      $t1, 0x00($t2)          # Class = ControllerClass (4)
@@ -1517,20 +1517,33 @@ zcomp_lp:
     sw      $t1, 0x08($t2)
     li      $t1, 0xFFFFFFFF
     sw      $t1, 0x14($t2)
-    li      $t1, 32                 # sizeof(cfg_g364) (JAZZ_VIDEO_CONFIGURATION_DATA)
+    li      $t1, 32                 # sizeof(cfg_g364/cfg_vxl) (JAZZ_VIDEO_CONFIGURATION_DATA)
     sw      $t1, 0x18($t2)
+    li      $t3, 0xE000F004         # Read board FB mode (0=G364, 1=VXL484)
+    lw      $t3, 0($t3)
+    beqz    $t3, node5_g364
+    nop
+    li      $t1, 3
+    sw      $t1, 0x1C($t2)          # len("VXL") [ARC] §4.3.2
+    la      $t1, str_vxl_ident
+    sw      $t1, 0x20($t2)
+    la      $t1, cfg_vxl
+    beq     $zero, $zero, node5_done
+    nop
+node5_g364:
     li      $t1, 9
     sw      $t1, 0x1C($t2)          # len("Jazz G364") [ARC] §4.3.2
     la      $t1, str_g364_ident
     sw      $t1, 0x20($t2)
+    la      $t1, cfg_g364
+node5_done:
+    sw      $t1, 0x34($t2)          # CfgDataPtr
     addiu   $t1, $t0, 0x100
     sw      $t1, 0x28($t2)          # Parent = Node 4
     addiu   $t1, $t0, 0x180
     sw      $t1, 0x2C($t2)          # Child = Node 6 (MonitorPeripheral)
     addiu   $t1, $t0, 0x200
     sw      $t1, 0x30($t2)          # Peer = Node 8 (KeyboardController)
-    la      $t1, cfg_g364
-    sw      $t1, 0x34($t2)          # CfgDataPtr
 
     # Node 6 (+0x180): PeripheralClass(5), MonitorPeripheral(29) "MAGNUM-MONITOR"
     addiu   $t2, $t0, 0x180
@@ -3566,6 +3579,8 @@ str_mfa_ident:
     .asciiz "Jazz-Internal Bus"
 str_g364_ident:
     .asciiz "Jazz G364"
+str_vxl_ident:
+    .asciiz "VXL"
 str_mon_ident:
     .asciiz "MAGNUM-MONITOR"
 str_scsi_ident:
@@ -3605,6 +3620,17 @@ cfg_g364:
     .word   0x00001000              # CursorSize
     .word   0x40000000              # FrameBase (VRAM)
     .word   0x00200000              # FrameSize (2 MB)
+
+# Jazz VXL484 DisplayController ConfigurationData (32 bytes) [ARC] [R4030] [BT484]
+cfg_vxl:
+    .word   0x00000001              # Version=1, Revision=0
+    .word   0x00140004              # Irql=4 (DEVICE_LEVEL), Vector=20 (0x14, Video IRQ 3)
+    .word   0x60000000              # ControlBase (4 MB VXL/Jaguar window)
+    .word   0x00400000              # ControlSize
+    .word   0x60300000              # CursorBase / Board registers
+    .word   0x00000148              # CursorSize
+    .word   0x40000000              # FrameBase (4 MB VRAM)
+    .word   0x00400000              # FrameSize (4 MB)
 
 # CM_PARTIAL_RESOURCE_LIST + CM_SCSI_DEVICE_DATA for NCR 53C94 SCSI (80 bytes) [ARC] [R4030]
 cfg_scsi:
