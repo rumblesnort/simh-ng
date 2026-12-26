@@ -896,8 +896,12 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
         if (status != NFS_OK) { nfsd_out_u32(out, status); return 1u; }
         fd = open(abs_p, O_CREAT | O_RDWR, (mode == 0xFFFFFFFFu) ? 0644 : (mode_t)(mode & 0777u));
         if (fd < 0) { nfsd_out_u32(out, nfsd_errno_to_nfs(errno)); return 1u; }
-        if (size == 0u)
-            (void)ftruncate(fd, 0);
+        if (size == 0u && ftruncate(fd, 0) != 0) {
+            int e = errno;
+            close(fd);
+            nfsd_out_u32(out, nfsd_errno_to_nfs(e));
+            return 1u;
+        }
         if (fstat(fd, &st) != 0) {
             int e = errno;
             close(fd);
