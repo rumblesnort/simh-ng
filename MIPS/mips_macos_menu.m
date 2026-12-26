@@ -71,6 +71,7 @@ int mips_macos_menu_pop (MipsMenuAction *act, char *path_out, size_t path_sz)
 @interface MipsMenuTarget : NSObject
 - (void)onSendCAD:(id)sender;
 - (void)onSendCtrlEsc:(id)sender;
+- (void)onSendBreak:(id)sender;
 - (void)onMountCD:(id)sender;
 - (void)onEjectCD:(id)sender;
 - (void)onSetHostFS:(id)sender;
@@ -91,6 +92,12 @@ int mips_macos_menu_pop (MipsMenuAction *act, char *path_out, size_t path_sz)
 {
     (void)sender;
     menu_enqueue (MIPS_MENU_SEND_CTRL_ESC, NULL);
+}
+
+- (void)onSendBreak:(id)sender
+{
+    (void)sender;
+    menu_enqueue (MIPS_MENU_SEND_BREAK, NULL);
 }
 
 - (void)onMountCD:(id)sender
@@ -198,7 +205,7 @@ static void install_on_main_thread (MipsMenuConfig cfg)
         g_cd_label[sizeof (g_cd_label) - 1] = '\0';
     }
 
-    if (cfg.has_cad || cfg.has_ctrl_esc) {
+    if (cfg.has_cad || cfg.has_ctrl_esc || cfg.has_break) {
         NSMenuItem *keysTop = [[NSMenuItem alloc] initWithTitle:@"Keys" action:nil keyEquivalent:@""];
         NSMenu *keysMenu = [[NSMenu alloc] initWithTitle:@"Keys"];
         if (cfg.has_cad) {
@@ -207,6 +214,9 @@ static void install_on_main_thread (MipsMenuConfig cfg)
         }
         if (cfg.has_ctrl_esc) {
             [keysMenu addItem:make_item (@"Send Ctrl+Esc (Start Menu)", @selector(onSendCtrlEsc:), @"", 0)];
+        }
+        if (cfg.has_break) {
+            [keysMenu addItem:make_item (@"Send Break (Console Interrupt)", @selector(onSendBreak:), @"", 0)];
         }
         keysTop.submenu = keysMenu;
         [mainMenu addItem:keysTop];

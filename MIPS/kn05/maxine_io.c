@@ -41,8 +41,17 @@
 
 #include "kn05_defs.h"
 #include "mips_macos_menu.h"
+#include "mips_async_io.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
+static _Atomic int xcfb_close_req = 0;
+
+static void xcfb_quit_callback(void)
+{
+    atomic_store_explicit(&xcfb_close_req, 1, memory_order_release);
+    stop_cpu = 1;
+    mips_idle_wake();
+}
 #endif
 
 #define XCFB_W          1024u
@@ -347,12 +356,62 @@ void maxine_fdc_write(uint32 off, uint32 data)
     }
 }
 
+#ifdef USE_SIM_VIDEO
+static void xcfb_handle_close_req(void)
+{
+    if (atomic_exchange_explicit(&xcfb_close_req, 0, memory_order_acq_rel)) {
+        if (xcfb_vid_open) {
+            vid_close();
+            xcfb_vid_open = FALSE;
+        }
+        sim_printf("%%XCFB0: Window closed; broke to sim>\n");
+        stop_cpu = 1;
+    }
+}
+
+static void xcfb_process_menu_actions(void)
+{
+    MipsMenuAction act = MIPS_MENU_NONE;
+    char path[1024];
+
+    while (mips_macos_menu_pop(&act, path, sizeof(path))) {
+        switch (act) {
+        case MIPS_MENU_SCREENSHOT: {
+            if (xcfb_vram != NULL) {
+                uint32 *argb = (uint32 *)malloc((size_t)XCFB_W * (size_t)XCFB_H * sizeof(uint32));
+                if (argb) {
+                    uint32 y, x;
+                    for (y = 0; y < XCFB_H; y++) {
+                        const uint8 *src = &xcfb_vram[y * XCFB_W];
+                        for (x = 0; x < XCFB_W; x++)
+                            argb[y * XCFB_W + x] = 0xFF000000u | ims_cmap[src[x]];
+                    }
+                    int rc = mips_macos_save_png(path, argb, XCFB_W, XCFB_H);
+                    free(argb);
+                    sim_printf("%%XCFB0-MENU: screenshot %s (%s)\n",
+                               (rc == 0) ? "saved" : "failed", path);
+                }
+            }
+            break;
+        }
+        case MIPS_MENU_BREAK:
+            stop_cpu = 1;
+            break;
+        default:
+            break;
+        }
+    }
+}
+#endif
+
 static t_stat xcfb_svc(UNIT *uptr)
 {
     if (!(xcfb_dev.flags & DEV_DIS)) {
         maxine_dtop_poll_video();
 #ifdef USE_SIM_VIDEO
+        xcfb_handle_close_req();
         if (xcfb_vid_open && xcfb_vram != NULL) {
+            xcfb_process_menu_actions();
             uint32 y, span = 0;
             t_bool any = FALSE;
             for (y = 0; y < XCFB_H; y++) {
@@ -400,9 +459,11 @@ static t_stat xcfb_reset(DEVICE *dptr)
 #ifdef USE_SIM_VIDEO
     if (!(xcfb_dev.flags & DEV_DIS) && xcfb_window_en && !xcfb_vid_open) {
         int flags = SIM_VID_RESIZABLE | (xcfb_capture_en ? SIM_VID_INPUTCAPTURED : 0);
+        vid_register_quit_callback(xcfb_quit_callback);
+        mips_vid_register_close_hook(xcfb_handle_close_req);
         if (vid_open(&xcfb_dev, "Personal DECstation xcfb0", XCFB_W, XCFB_H, flags) == SCPE_OK) {
             static const MipsMenuConfig mcfg = {
-                "simh-maxine-screenshot.png", "RZ4", 0, 0, 0, 0
+                "simh-maxine-screenshot.png", "RZ4", 0, 0, 0, 0, 0
             };
             xcfb_vid_open = TRUE;
             mips_macos_menu_install(&mcfg);

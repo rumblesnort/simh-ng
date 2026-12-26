@@ -37,6 +37,7 @@
 
 #include "magnum_defs.h"
 #include "mips_macos_menu.h"
+#include "mips_async_io.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
 #endif
@@ -257,9 +258,28 @@ static t_stat g364_save_ppm(const char *path)
 }
 
 #ifdef USE_SIM_VIDEO
+static _Atomic int g364_close_req = 0;
+
+/* Thread-safe 2-step window close: quit_callback runs on macOS main thread
+ * (vid_thread), where calling vid_close() would deadlock. Set the request flag,
+ * wake parked idle vCPUs, and let the simulator thread call vid_close(). */
 static void g364_quit_callback(void)
 {
+    atomic_store_explicit(&g364_close_req, 1, memory_order_release);
     stop_cpu = 1;
+    mips_idle_wake();
+}
+
+static void g364_handle_close_req(void)
+{
+    if (atomic_exchange_explicit(&g364_close_req, 0, memory_order_acq_rel)) {
+        if (g364_vid_open) {
+            vid_close();
+            g364_vid_open = FALSE;
+        }
+        sim_printf("%%MAGNUM-FB: Window closed; broke to sim>\n");
+        stop_cpu = 1;
+    }
 }
 
 static void g364_process_menu_actions(void)
@@ -355,7 +375,8 @@ static t_stat fb_svc(UNIT *uptr)
         magnum_irq_set(MAGNUM_IRQ_VIDEO);
 
 #ifdef USE_SIM_VIDEO
-    if (!(fb_dev.flags & DEV_DIS) && g364_window_en) {
+    g364_handle_close_req();
+    if (!(fb_dev.flags & DEV_DIS) && g364_window_en && !stop_cpu) {
         if (g364_fb_mode == 1u) {
             uint32 vw = g364_w, vh = g364_h;
             magnum_vxl_get_mode(&vw, &vh, NULL);
@@ -370,10 +391,11 @@ static t_stat fb_svc(UNIT *uptr)
                 g364_vid_open = FALSE;
             }
             vid_register_quit_callback(g364_quit_callback);
+            mips_vid_register_close_hook(g364_handle_close_req);
             if (vid_open(&fb_dev, "simh-ng MIPS Magnum G364", g364_w, g364_h,
                          SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED) == SCPE_OK) {
                 static const MipsMenuConfig mcfg = {
-                    "simh-magnum-screenshot.png", "RZ4", 1, 1, 1, 1
+                    "simh-magnum-screenshot.png", "RZ4", 1, 1, 0, 1, 1
                 };
                 g364_vid_open = TRUE;
                 g364_vid_w = g364_w;

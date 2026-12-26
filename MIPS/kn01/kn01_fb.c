@@ -37,11 +37,16 @@
 
 #include "mips_defs.h"
 #include "mips_macos_menu.h"
+#include "mips_async_io.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
+static _Atomic int pm_close_req = 0;
+
 static void pm_quit_callback(void)
 {
+    atomic_store_explicit(&pm_close_req, 1, memory_order_release);
     stop_cpu = 1;
+    mips_idle_wake();
 }
 #endif
 
@@ -209,12 +214,70 @@ void kn01_vdac_write(uint32 off, uint32 data)
     }
 }
 
+#ifdef USE_SIM_VIDEO
+static void pm_handle_close_req(void)
+{
+    if (atomic_exchange_explicit(&pm_close_req, 0, memory_order_acq_rel)) {
+        if (pm_vid_open) {
+            vid_close();
+            pm_vid_open = FALSE;
+        }
+        sim_printf("%%PM0: Window closed; broke to sim>\n");
+        stop_cpu = 1;
+    }
+}
+
+static void pm_process_menu_actions(void)
+{
+    MipsMenuAction act = MIPS_MENU_NONE;
+    char path[1024];
+
+    while (mips_macos_menu_pop(&act, path, sizeof(path))) {
+        switch (act) {
+        case MIPS_MENU_SCREENSHOT: {
+            if (pm_vram != NULL) {
+                uint32 *argb = (uint32 *)malloc((size_t)KN01_FB_W * (size_t)KN01_FB_H * sizeof(uint32));
+                if (argb) {
+                    uint32 y, x;
+                    for (y = 0; y < KN01_FB_H; y++) {
+                        if (pm_color) {
+                            const uint8 *src = &pm_vram[y * KN01_FB_W];
+                            for (x = 0; x < KN01_FB_W; x++)
+                                argb[y * KN01_FB_W + x] = 0xFF000000u | pm_cmap[src[x] & pm_dac_mask];
+                        } else {
+                            const uint8 *src = &pm_vram[y * 256u];
+                            for (x = 0; x < KN01_FB_W; x++) {
+                                uint8 bit = (src[x >> 3] >> (x & 7u)) & 1u;
+                                argb[y * KN01_FB_W + x] = bit ? 0xFFFFFFFFu : 0xFF000000u;
+                            }
+                        }
+                    }
+                    int rc = mips_macos_save_png(path, argb, KN01_FB_W, KN01_FB_H);
+                    free(argb);
+                    sim_printf("%%PM0-MENU: screenshot %s (%s)\n",
+                               (rc == 0) ? "saved" : "failed", path);
+                }
+            }
+            break;
+        }
+        case MIPS_MENU_BREAK:
+            stop_cpu = 1;
+            break;
+        default:
+            break;
+        }
+    }
+}
+#endif
+
 static t_stat pm_svc(UNIT *uptr)
 {
     if (!(fb_dev.flags & DEV_DIS)) {
         mips_lk201_poll_video();
 #ifdef USE_SIM_VIDEO
+        pm_handle_close_req();
         if (pm_vid_open && pm_vram != NULL) {
+            pm_process_menu_actions();
             uint32 y, span = 0;
             t_bool any = FALSE;
             for (y = 0; y < KN01_FB_H; y++) {
@@ -276,9 +339,10 @@ static t_stat pm_reset(DEVICE *dptr)
     if (!(fb_dev.flags & DEV_DIS) && pm_window_en && !pm_vid_open) {
         int flags = SIM_VID_RESIZABLE | (pm_capture_en ? SIM_VID_INPUTCAPTURED : 0);
         vid_register_quit_callback(pm_quit_callback);
+        mips_vid_register_close_hook(pm_handle_close_req);
         if (vid_open(&fb_dev, "DECstation 3100 pm0", KN01_FB_W, KN01_FB_H, flags) == SCPE_OK) {
             static const MipsMenuConfig mcfg = {
-                "simh-pmax-screenshot.png", "RZ4", 0, 0, 0, 0
+                "simh-pmax-screenshot.png", "RZ4", 0, 0, 0, 0, 0
             };
             pm_vid_open = TRUE;
             mips_macos_menu_install(&mcfg);

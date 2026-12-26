@@ -65,4 +65,11 @@ t_uint64 mips_async_io_count(void);
 /* Wake any vCPU parked in cond_timedwait (defined in mips_cpu.c). */
 void mips_idle_wake(void);
 
+#ifdef USE_SIM_VIDEO
+/* Register a simulator-thread video close hook invoked before sim_instr()
+ * returns so closing the SDL2 window closes it immediately even when stop_cpu
+ * breaks out of the execution loop before the next FB service tick. */
+void mips_vid_register_close_hook(void (*fn)(void));
+#endif
+
 #endif /* MIPS_ASYNC_IO_H */

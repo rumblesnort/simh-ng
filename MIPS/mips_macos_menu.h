@@ -22,6 +22,7 @@ typedef enum {
     MIPS_MENU_NONE = 0,
     MIPS_MENU_SEND_CAD,
     MIPS_MENU_SEND_CTRL_ESC,
+    MIPS_MENU_SEND_BREAK,
     MIPS_MENU_MOUNT_CD,
     MIPS_MENU_EJECT_CD,
     MIPS_MENU_SET_HOSTFS,
@@ -35,6 +36,7 @@ typedef struct {
     const char *cd_label;
     int has_cad;
     int has_ctrl_esc;
+    int has_break;
     int has_cd;
     int has_hostfs;
 } MipsMenuConfig;

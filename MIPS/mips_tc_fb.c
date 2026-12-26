@@ -39,12 +39,17 @@
 
 #include "mips_defs.h"
 #include "mips_macos_menu.h"
+#include "mips_async_io.h"
 #include "kn05/kn05_defs.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
+static _Atomic int tc_fb_close_req = 0;
+
 static void tc_fb_quit_callback(void)
 {
+    atomic_store_explicit(&tc_fb_close_req, 1, memory_order_release);
     stop_cpu = 1;
+    mips_idle_wake();
 }
 #endif
 
@@ -394,6 +399,104 @@ void mips_tc_fb_write(uint32 slot_off, uint32 width, uint32 data)
         bt459_write((slot_off >> 2) & 3u, data);
 }
 
+#ifdef USE_SIM_VIDEO
+static void tc_fb_handle_close_req(void)
+{
+    if (atomic_exchange_explicit(&tc_fb_close_req, 0, memory_order_acq_rel)) {
+        if (fb_vid_open) {
+            vid_close();
+            fb_vid_open = FALSE;
+        }
+        sim_printf("%%FB: Window closed; broke to sim>\n");
+        stop_cpu = 1;
+    }
+}
+
+static void tc_fb_process_menu_actions(void)
+{
+    extern DEVICE rz_dev, hostfs_dev;
+    MipsMenuAction act = MIPS_MENU_NONE;
+    char path[1024];
+
+    while (mips_macos_menu_pop(&act, path, sizeof(path))) {
+        switch (act) {
+        case MIPS_MENU_SEND_BREAK:
+            sim_printf("%%FB-MENU: Console break requested; broke to sim>\n");
+            stop_cpu = 1;
+            break;
+        case MIPS_MENU_MOUNT_CD: {
+            UNIT *u = &rz_dev.units[4];
+            if (u->flags & UNIT_ATT)
+                (void)rz_dev.detach(u);
+            int32 saved_sw = sim_switches;
+            sim_switches |= SWMASK('R');
+            t_stat st = rz_dev.attach(u, path);
+            sim_switches = saved_sw;
+            sim_printf("%%FB-MENU: RZ4 %s (%s)\n",
+                       (st == SCPE_OK) ? "mounted" : "mount failed", path);
+            break;
+        }
+        case MIPS_MENU_EJECT_CD: {
+            UNIT *u = &rz_dev.units[4];
+            if (u->flags & UNIT_ATT) {
+                (void)rz_dev.detach(u);
+                sim_printf("%%FB-MENU: RZ4 ejected\n");
+            }
+            break;
+        }
+        case MIPS_MENU_SET_HOSTFS: {
+            UNIT *u = &hostfs_dev.units[0];
+            if (u->flags & UNIT_ATT)
+                (void)hostfs_dev.detach(u);
+            t_stat st = hostfs_dev.attach(u, path);
+            sim_printf("%%FB-MENU: HostFS %s (%s)\n",
+                       (st == SCPE_OK) ? "mounted" : "mount failed", path);
+            break;
+        }
+        case MIPS_MENU_DETACH_HOSTFS: {
+            UNIT *u = &hostfs_dev.units[0];
+            if (u->flags & UNIT_ATT) {
+                (void)hostfs_dev.detach(u);
+                sim_printf("%%FB-MENU: HostFS detached\n");
+            }
+            break;
+        }
+        case MIPS_MENU_SCREENSHOT: {
+            if (fb_vram != NULL) {
+                uint32 w = (fb_type == FB_TYPE_PMAG_AA || fb_type == FB_TYPE_PMAGB_BA) ? 1280u : 1024u;
+                uint32 h = (fb_type == FB_TYPE_PMAG_AA || fb_type == FB_TYPE_PMAGB_BA) ? 1024u : 864u;
+                uint32 stride = (fb_type == FB_TYPE_PMAG_AA) ? 2048u :
+                                (fb_type == FB_TYPE_PMAGB_BA) ? 1280u : 1024u;
+                uint32 *argb = (uint32 *)malloc((size_t)w * (size_t)h * sizeof(uint32));
+                if (argb) {
+                    uint32 y, x;
+                    for (y = 0; y < h; y++) {
+                        const uint8 *src = &fb_vram[y * stride];
+                        for (x = 0; x < w; x++) {
+                            uint32 rgb = (fb_type == FB_TYPE_PMAG_AA)
+                                ? ((src[x] & 1u) ? fb_bt455_cmap[1] : fb_bt455_cmap[0])
+                                : fb_cmap[src[x]];
+                            argb[y * w + x] = 0xFF000000u | rgb;
+                        }
+                    }
+                    int rc = mips_macos_save_png(path, argb, w, h);
+                    free(argb);
+                    sim_printf("%%FB-MENU: screenshot %s (%s)\n",
+                               (rc == 0) ? "saved" : "failed", path);
+                }
+            }
+            break;
+        }
+        case MIPS_MENU_BREAK:
+            stop_cpu = 1;
+            break;
+        default:
+            break;
+        }
+    }
+}
+#endif
+
 static t_stat fb_svc(UNIT *uptr)
 {
     if (!(fb_dev.flags & DEV_DIS)) {
@@ -404,7 +507,9 @@ static t_stat fb_svc(UNIT *uptr)
         }
         mips_lk201_poll_video();
 #ifdef USE_SIM_VIDEO
+        tc_fb_handle_close_req();
         if (fb_vid_open && fb_vram != NULL) {
+            tc_fb_process_menu_actions();
             uint32 w = (fb_type == FB_TYPE_PMAG_AA || fb_type == FB_TYPE_PMAGB_BA) ? 1280u : 1024u;
             uint32 h = (fb_type == FB_TYPE_PMAG_AA || fb_type == FB_TYPE_PMAGB_BA) ? 1024u : 864u;
             uint32 stride = (fb_type == FB_TYPE_PMAG_AA) ? 2048u :
@@ -514,9 +619,10 @@ static t_stat fb_reset(DEVICE *dptr)
         uint32 h = (fb_type == FB_TYPE_PMAG_AA || fb_type == FB_TYPE_PMAGB_BA) ? 1024u : 864u;
         int flags = SIM_VID_RESIZABLE | (fb_capture_en ? SIM_VID_INPUTCAPTURED : 0);
         vid_register_quit_callback(tc_fb_quit_callback);
+        mips_vid_register_close_hook(tc_fb_handle_close_req);
         if (vid_open(&fb_dev, "DECstation Framebuffer", w, h, flags) == SCPE_OK) {
             static const MipsMenuConfig mcfg = {
-                "simh-decstation-screenshot.png", "RZ4", 0, 0, 1, 1
+                "simh-decstation-screenshot.png", "RZ4", 0, 0, 1, 1, 1
             };
             fb_vid_open = TRUE;
             mips_macos_menu_install(&mcfg);

@@ -40,11 +40,16 @@
 
 #include "ip22_defs.h"
 #include "mips_macos_menu.h"
+#include "mips_async_io.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
+static _Atomic int ng1_close_req = 0;
+
 static void ng1_quit_callback(void)
 {
+    atomic_store_explicit(&ng1_close_req, 1, memory_order_release);
     stop_cpu = 1;
+    mips_idle_wake();
 }
 #endif
 
@@ -1412,6 +1417,101 @@ void ip22_ng1_write(uint32 off, uint32 width, uint32 val)
         ng1_exec_go();
 }
 
+#ifdef USE_SIM_VIDEO
+static void ng1_handle_close_req(void)
+{
+    if (atomic_exchange_explicit(&ng1_close_req, 0, memory_order_acq_rel)) {
+        if (ng1.vid_open) {
+            vid_close();
+            ng1.vid_open = FALSE;
+        }
+        sim_printf("%%NG1: Window closed; broke to sim>\n");
+        stop_cpu = 1;
+    }
+}
+
+static void ng1_process_menu_actions(void)
+{
+    extern DEVICE hostfs_dev;
+    MipsMenuAction act = MIPS_MENU_NONE;
+    char path[1024];
+
+    while (mips_macos_menu_pop(&act, path, sizeof(path))) {
+        switch (act) {
+        case MIPS_MENU_SEND_BREAK:
+            sim_printf("%%NG1-MENU: Console break requested; broke to sim>\n");
+            stop_cpu = 1;
+            break;
+        case MIPS_MENU_MOUNT_CD: {
+            UNIT *u = &rz_dev.units[4];
+            if (u->flags & UNIT_ATT)
+                (void)rz_dev.detach(u);
+            int32 saved_sw = sim_switches;
+            sim_switches |= SWMASK('R');
+            t_stat st = rz_dev.attach(u, path);
+            sim_switches = saved_sw;
+            sim_printf("%%NG1-MENU: RZ4 %s (%s)\n",
+                       (st == SCPE_OK) ? "mounted" : "mount failed", path);
+            break;
+        }
+        case MIPS_MENU_EJECT_CD: {
+            UNIT *u = &rz_dev.units[4];
+            if (u->flags & UNIT_ATT) {
+                (void)rz_dev.detach(u);
+                sim_printf("%%NG1-MENU: RZ4 ejected\n");
+            }
+            break;
+        }
+        case MIPS_MENU_SET_HOSTFS: {
+            UNIT *u = &hostfs_dev.units[0];
+            if (u->flags & UNIT_ATT)
+                (void)hostfs_dev.detach(u);
+            t_stat st = hostfs_dev.attach(u, path);
+            sim_printf("%%NG1-MENU: HostFS %s (%s)\n",
+                       (st == SCPE_OK) ? "mounted" : "mount failed", path);
+            break;
+        }
+        case MIPS_MENU_DETACH_HOSTFS: {
+            UNIT *u = &hostfs_dev.units[0];
+            if (u->flags & UNIT_ATT) {
+                (void)hostfs_dev.detach(u);
+                sim_printf("%%NG1-MENU: HostFS detached\n");
+            }
+            break;
+        }
+        case MIPS_MENU_SCREENSHOT: {
+            if (ng1.vram != NULL) {
+                uint32 *argb = (uint32 *)malloc((size_t)NG1_W * (size_t)NG1_H * sizeof(uint32));
+                if (argb) {
+                    uint32 y, x;
+                    for (y = 0; y < NG1_H; y++) {
+                        const uint32 *src = &ng1.vram[y * NG1_W];
+                        const uint8 *osrc = (ng1.olay != NULL) ? &ng1.olay[y * NG1_W] : NULL;
+                        const uint8 *csrc = (ng1.cid != NULL) ? &ng1.cid[y * NG1_W] : NULL;
+                        const uint8 *psrc = (ng1.pup != NULL) ? &ng1.pup[y * NG1_W] : NULL;
+                        for (x = 0; x < NG1_W; x++) {
+                            argb[y * NG1_W + x] = 0xFF000000u | ng1_resolve_pixel(
+                                src[x], osrc ? osrc[x] : 0u, csrc ? csrc[x] : 0u, psrc ? psrc[x] : 0u);
+                        }
+                    }
+                    int rc = mips_macos_save_png(path, argb, NG1_W, NG1_H);
+                    free(argb);
+                    sim_printf("%%NG1-MENU: screenshot %s (%s)\n",
+                               (rc == 0) ? "saved" : "failed", path);
+                }
+            }
+            break;
+        }
+        case MIPS_MENU_BREAK:
+            stop_cpu = 1;
+            break;
+        default:
+            break;
+        }
+    }
+}
+#endif
+
 static t_stat ng1_svc(UNIT *uptr)
 {
     if (!(ng1_dev.flags & DEV_DIS) &&
@@ -1422,12 +1522,14 @@ static t_stat ng1_svc(UNIT *uptr)
     sim_activate_after(uptr, uptr->wait);
 
 #ifdef USE_SIM_VIDEO
-    if (!(ng1_dev.flags & DEV_DIS) && ng1.window_en && !ng1.vid_open) {
+    ng1_handle_close_req();
+    if (!(ng1_dev.flags & DEV_DIS) && ng1.window_en && !ng1.vid_open && !stop_cpu) {
         int flags = SIM_VID_RESIZABLE | (ng1.capture_en ? SIM_VID_INPUTCAPTURED : 0);
         vid_register_quit_callback(ng1_quit_callback);
+        mips_vid_register_close_hook(ng1_handle_close_req);
         if (vid_open(&ng1_dev, "SGI Indy Newport (NG1)", NG1_W, NG1_H, flags) == SCPE_OK) {
             static const MipsMenuConfig mcfg = {
-                "simh-ip22-screenshot.png", "RZ4", 0, 0, 1, 1
+                "simh-ip22-screenshot.png", "RZ4", 0, 0, 1, 1, 1
             };
             ng1.vid_open = TRUE;
             memset(ng1.dirty, 1, sizeof(ng1.dirty));
@@ -1444,6 +1546,7 @@ static t_stat ng1_svc(UNIT *uptr)
         SIM_KEY_EVENT kev;
         SIM_MOUSE_EVENT mev;
 
+        ng1_process_menu_actions();
         while (vid_poll_kb(&kev) == SCPE_OK) {
             if (kev.state == SIM_KEYPRESS_DOWN || kev.state == SIM_KEYPRESS_UP) {
                 t_bool dn = (kev.state == SIM_KEYPRESS_DOWN);
@@ -1755,11 +1858,17 @@ static t_stat ng1_reset(DEVICE *dptr)
         ng1.capture_en = TRUE;
 #ifdef USE_SIM_VIDEO
     if (!(ng1_dev.flags & DEV_DIS) && ng1.window_en && !ng1.vid_open) {
-        int flags = ng1.capture_en ? SIM_VID_INPUTCAPTURED : 0;
+        int flags = SIM_VID_RESIZABLE | (ng1.capture_en ? SIM_VID_INPUTCAPTURED : 0);
+        vid_register_quit_callback(ng1_quit_callback);
+        mips_vid_register_close_hook(ng1_handle_close_req);
         t_stat st = vid_open(&ng1_dev, "SGI Indy Newport (NG1)", NG1_W, NG1_H, flags);
         if (st == SCPE_OK) {
+            static const MipsMenuConfig mcfg = {
+                "simh-ip22-screenshot.png", "RZ4", 0, 0, 1, 1, 1
+            };
             ng1.vid_open = TRUE;
             memset(ng1.dirty, 1, sizeof(ng1.dirty));
+            mips_macos_menu_install(&mcfg);
         } else {
             sim_printf("NG1: vid_open() failed (status=%d)\n", st);
         }

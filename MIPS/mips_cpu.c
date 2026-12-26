@@ -96,6 +96,34 @@ void mips_idle_wake(void)
 #endif
 }
 
+#ifdef USE_SIM_VIDEO
+#define MIPS_MAX_VID_CLOSE_HOOKS 4
+static void (*mips_vid_close_hooks[MIPS_MAX_VID_CLOSE_HOOKS])(void);
+static int mips_vid_close_hook_count = 0;
+
+void mips_vid_register_close_hook(void (*fn)(void))
+{
+    int i;
+    if (fn == NULL)
+        return;
+    for (i = 0; i < mips_vid_close_hook_count; i++) {
+        if (mips_vid_close_hooks[i] == fn)
+            return;
+    }
+    if (mips_vid_close_hook_count < MIPS_MAX_VID_CLOSE_HOOKS)
+        mips_vid_close_hooks[mips_vid_close_hook_count++] = fn;
+}
+
+static void mips_vid_run_close_hooks(void)
+{
+    int i;
+    for (i = 0; i < mips_vid_close_hook_count; i++) {
+        if (mips_vid_close_hooks[i] != NULL)
+            mips_vid_close_hooks[i]();
+    }
+}
+#endif
+
 static void mips_idle_park(MIPS_CPU *c, uint32 max_us)
 {
 #if MIPS_HAS_PTHREAD
@@ -2295,6 +2323,9 @@ t_stat sim_instr(void)
 
     reason = mips_cpu_run_loop(c, FALSE);
     mips_smp_join_all();
+#ifdef USE_SIM_VIDEO
+    mips_vid_run_close_hooks();
+#endif
     return reason;
 }
 
