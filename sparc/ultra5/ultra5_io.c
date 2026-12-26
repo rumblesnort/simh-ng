@@ -38,6 +38,7 @@
 */
 
 #include "ultra5_defs.h"
+#include "sparc_hostfs.h"
 #include "sparc_jit.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -2266,6 +2267,10 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
             *val = rtc_read(addr - 0xF1200000u);
             return TRUE;
         }
+        if (addr >= SPARC_HOSTFS_PCI_MEM && addr < SPARC_HOSTFS_PCI_MEM + SPARC_HOSTFS_SIZE) {
+            *val = sparc_hostfs_read(addr - SPARC_HOSTFS_PCI_MEM, size);
+            return TRUE;
+        }
 #else
         if (addr >= U5_EBUS_BAR0_BASE && addr < U5_EBUS_BAR0_BASE + 0x01000000u) {
             uint32 eoff = addr - U5_EBUS_BAR0_BASE;
@@ -2310,6 +2315,10 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
             }
             if (eoff == 0x300398u || eoff == 0x300399u) {
                 *val = sio_read(eoff & 1u);
+                return TRUE;
+            }
+            if (eoff >= SPARC_HOSTFS_EBUS_OFF && eoff < SPARC_HOSTFS_EBUS_OFF + SPARC_HOSTFS_SIZE) {
+                *val = sparc_hostfs_read(eoff - SPARC_HOSTFS_EBUS_OFF, size);
                 return TRUE;
             }
         }
@@ -2556,6 +2565,10 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             rtc_write(addr - 0xF1200000u, (uint8)val);
             return TRUE;
         }
+        if (addr >= SPARC_HOSTFS_PCI_MEM && addr < SPARC_HOSTFS_PCI_MEM + SPARC_HOSTFS_SIZE) {
+            sparc_hostfs_write(addr - SPARC_HOSTFS_PCI_MEM, size, val);
+            return TRUE;
+        }
 #else
         if (addr >= U5_EBUS_BAR0_BASE && addr < U5_EBUS_BAR0_BASE + 0x01000000u) {
             uint32 eoff = addr - U5_EBUS_BAR0_BASE;
@@ -2598,6 +2611,10 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             }
             if (eoff == 0x300398u || eoff == 0x300399u) {
                 sio_write(eoff & 1u, (uint8)val);
+                return TRUE;
+            }
+            if (eoff >= SPARC_HOSTFS_EBUS_OFF && eoff < SPARC_HOSTFS_EBUS_OFF + SPARC_HOSTFS_SIZE) {
+                sparc_hostfs_write(eoff - SPARC_HOSTFS_EBUS_OFF, size, val);
                 return TRUE;
             }
         }

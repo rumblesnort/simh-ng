@@ -110,6 +110,21 @@ cif_ramdisk_ph:
 cif_dirty_mask:
     .word   0
 
+    ! Fixed Tier 1 HostFS SPARC v9 vector table (PA 0x1FFF0002030 / VA 0xF0002030)
+    .org 0x1FFF0002030
+    ba,a    hostfs_probe
+    nop
+    ba,a    hostfs_call
+    nop
+    ba,a    hostfs_open
+    nop
+    ba,a    hostfs_read
+    nop
+    ba,a    hostfs_close
+    nop
+    ba,a    hostfs_readdir
+    nop
+
     ! ==================== Native SPARC v9 IMMU / DMMU TLB Miss Handlers ====================
     ! Runs with PSTATE.MG = 1 (dedicated MMU globals %g1..%g7) and PRIV = 1.
     ! Reads OBP runtime scratch SRAM at PA 0x1FFF0070000 via ASI_PHYS_USE_EC (0x14):
@@ -329,3 +344,4 @@ fill_32:
     .org 0x1FFF0005000
     .include "ofw_cif.S"
     .include "ofw_tree.S"
+    .include "ofw_hostfs.S"

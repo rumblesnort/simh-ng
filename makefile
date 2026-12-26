@@ -2316,7 +2316,7 @@ DS5900_OPT = -I ${KN05D} -I ${MIPSD} -DUSE_ADDR64 -DUSE_INT64 ${NETWORK_OPT} ${V
 KN210_OPT = ${DS5900_OPT} -I ${KN210D} -I ${PDP11D} -DVM_VAX
 
 SPARCD = ${SIMHD}/sparc
-SPARC_CORE = ${SPARCD}/sparc_cpu.c ${SPARCD}/sparc_fpu.c ${SPARCD}/sparc_mmu.c ${SPARCD}/sparc_sys.c ${SPARCD}/sparc_jit.c
+SPARC_CORE = ${SPARCD}/sparc_cpu.c ${SPARCD}/sparc_fpu.c ${SPARCD}/sparc_mmu.c ${SPARCD}/sparc_sys.c ${SPARCD}/sparc_jit.c ${SPARCD}/sparc_hostfs.c
 ULTRA5D = ${SPARCD}/ultra5
 ULTRA5 = ${ULTRA5D}/ultra5_syslist.c ${ULTRA5D}/ultra5_io.c ${ULTRA5D}/ultra5_prom.c ${ULTRA5D}/ultra5_hme.c ${ULTRA5D}/ultra5_m64.c ${SPARC_CORE}
 ULTRA5_OPT = -I ${ULTRA5D} -I ${SPARCD} -DUSE_ADDR64 -DUSE_INT64 ${NETWORK_OPT} ${VIDEO_CCDEFS} ${VIDEO_LDFLAGS} ${AIO_CCDEFS} $(if $(SPARC_JIT_ENABLE),-DSPARC_JIT_ENABLE=$(SPARC_JIT_ENABLE),)

@@ -36,6 +36,7 @@
 */
 
 #include "ultra5_defs.h"
+#include "sparc_hostfs.h"
 #include "sparc_jit.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -742,6 +743,19 @@ static void of_build_tree(void)
     of_set_str(aliases_n, "net", "/pci@1f,0/pci@1,1/network@1,1");
     of_set_str(aliases_n, "screen", "/pci@1f,0/pci@1,1/SUNW,m64B@2");
 #endif
+    of_set_str(aliases_n, "host", "/hostfs");
+
+    {
+        uint32 hostfs_n = of_add_node(root, "hostfs", "/hostfs");
+        uint32 hfs_reg[3];
+        of_set_str(hostfs_n, "name", "hostfs");
+        of_set_str(hostfs_n, "device_type", "hostfs");
+        of_set_str(hostfs_n, "compatible", "simh-ng,hostfs-v1");
+        hfs_reg[0] = (uint32)(SPARC_HOSTFS_PA >> 32);
+        hfs_reg[1] = (uint32)(SPARC_HOSTFS_PA & 0xFFFFFFFFULL);
+        hfs_reg[2] = SPARC_HOSTFS_SIZE;
+        of_set_prop(hostfs_n, "reg", hfs_reg, (uint32)sizeof(hfs_reg));
+    }
 
     opts_n = of_add_node(root, "options", "/options");
     of_set_str(opts_n, "name", "options");
@@ -2188,6 +2202,225 @@ static t_stat prom_boot_newboot_archive(const uint8 *archive_buf, t_bool is_ramd
     return st;
 }
 
+/* Clean-room Tier 1 HostFS loader (HOSTFS_FIRMWARE_SPEC.md §2).
+   Supports ELF64 (big-endian SPARC v9), ELF32 (big-endian SPARC), Sun a.out,
+   and raw binary images loaded straight from the attached host directory.
+   Every write into guest RAM invalidates ARM64 JIT SMC tracking atomically. */
+static uint16 hfs_be16(const uint8 *p)
+{
+    return (uint16)(((uint16)p[0] << 8) | (uint16)p[1]);
+}
+
+static uint32 hfs_be32(const uint8 *p)
+{
+    return ((uint32)p[0] << 24) | ((uint32)p[1] << 16) |
+           ((uint32)p[2] << 8)  | (uint32)p[3];
+}
+
+static t_uint64 hfs_be64(const uint8 *p)
+{
+    return ((t_uint64)hfs_be32(p) << 32) | (t_uint64)hfs_be32(p + 4);
+}
+
+static t_bool hfs_load_seg(t_uint64 pa, const uint8 *src, t_uint64 filesz, t_uint64 memsz)
+{
+    if (sparc_mem == NULL || pa > sparc_mem_size || memsz > sparc_mem_size - pa || filesz > memsz)
+        return FALSE;
+    if (filesz > 0 && src != NULL)
+        memcpy(sparc_mem + pa, src, (size_t)filesz);
+    if (memsz > filesz)
+        memset(sparc_mem + pa + filesz, 0, (size_t)(memsz - filesz));
+    if (memsz > 0)
+        sparc_jit_invalidate_phys(pa, memsz);
+    return TRUE;
+}
+
+static void hfs_emit_line(const char *line)
+{
+    prom_puts(line);
+}
+
+t_stat ultra5_prom_boot_host(const char *rel_path, t_bool go)
+{
+    uint8 *buf = NULL;
+    size_t len = 0;
+    t_uint64 entry = 0x4000ULL;
+    t_stat st;
+    char clean_path[HOSTFS_MAX_PATH];
+    const char *p = rel_path;
+
+    if (!of_initialized)
+        of_build_tree();
+    if (!sparc_hostfs_is_attached()) {
+        prom_puts("HOSTFS: not attached\n");
+        return SCPE_UNATT;
+    }
+    if (p == NULL)
+        return SCPE_ARG;
+    if (strncmp(p, "host:", 5) == 0)
+        p += 5;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    {
+        size_t n = 0;
+        while (p[n] != '\0' && p[n] != ' ' && p[n] != '\t' && n + 1 < sizeof(clean_path)) {
+            clean_path[n] = p[n];
+            n++;
+        }
+        clean_path[n] = '\0';
+    }
+    if (clean_path[0] == '\0') {
+        prom_puts("HOSTFS: missing filename\n");
+        return SCPE_ARG;
+    }
+
+    st = sparc_hostfs_read_file(clean_path, &buf, &len);
+    if (st != SCPE_OK) {
+        prom_puts("HOSTFS: cannot open host:");
+        prom_puts(clean_path);
+        prom_puts("\n");
+        return st;
+    }
+
+    if (len >= 64 && buf[0] == 0x7F && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F' &&
+        buf[4] == 2 && buf[5] == 2) {
+        /* ELF64 big-endian */
+        t_uint64 phoff = hfs_be64(buf + 32);
+        uint16 phentsz = hfs_be16(buf + 54);
+        uint16 phnum = hfs_be16(buf + 56);
+        uint16 i;
+        entry = hfs_be64(buf + 24);
+        for (i = 0; i < phnum; i++) {
+            const uint8 *ph;
+            t_uint64 p_type, p_off, p_pa, p_va, p_filesz, p_memsz;
+            if (phoff + (t_uint64)(i + 1) * phentsz > len || phentsz < 56) {
+                free(buf);
+                return SCPE_FMT;
+            }
+            ph = buf + phoff + (t_uint64)i * phentsz;
+            p_type = hfs_be32(ph + 0);
+            if (p_type != 1u) /* PT_LOAD */
+                continue;
+            p_off = hfs_be64(ph + 8);
+            p_va = hfs_be64(ph + 16);
+            p_pa = hfs_be64(ph + 24);
+            p_filesz = hfs_be64(ph + 32);
+            p_memsz = hfs_be64(ph + 40);
+            if (p_pa == 0ULL)
+                p_pa = p_va;
+            if (p_off + p_filesz > len || !hfs_load_seg(p_pa, buf + p_off, p_filesz, p_memsz)) {
+                free(buf);
+                prom_puts("HOSTFS: ELF64 segment out of range\n");
+                return SCPE_MEM;
+            }
+        }
+    } else if (len >= 52 && buf[0] == 0x7F && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F' &&
+               buf[4] == 1 && buf[5] == 2) {
+        /* ELF32 big-endian */
+        uint32 phoff = hfs_be32(buf + 28);
+        uint16 phentsz = hfs_be16(buf + 42);
+        uint16 phnum = hfs_be16(buf + 44);
+        uint16 i;
+        entry = (t_uint64)hfs_be32(buf + 24);
+        for (i = 0; i < phnum; i++) {
+            const uint8 *ph;
+            uint32 p_type, p_off, p_pa, p_va, p_filesz, p_memsz;
+            if ((size_t)phoff + (size_t)(i + 1) * phentsz > len || phentsz < 32) {
+                free(buf);
+                return SCPE_FMT;
+            }
+            ph = buf + phoff + (size_t)i * phentsz;
+            p_type = hfs_be32(ph + 0);
+            if (p_type != 1u)
+                continue;
+            p_off = hfs_be32(ph + 4);
+            p_va = hfs_be32(ph + 8);
+            p_pa = hfs_be32(ph + 12);
+            p_filesz = hfs_be32(ph + 16);
+            p_memsz = hfs_be32(ph + 20);
+            if (p_pa == 0u)
+                p_pa = p_va;
+            if ((size_t)p_off + p_filesz > len || !hfs_load_seg((t_uint64)p_pa, buf + p_off, p_filesz, p_memsz)) {
+                free(buf);
+                prom_puts("HOSTFS: ELF32 segment out of range\n");
+                return SCPE_MEM;
+            }
+        }
+    } else if (len >= 32 && ((hfs_be32(buf) & 0xFFFFu) == 0x0103u || (hfs_be32(buf) & 0xFFFFu) == 0x0107u ||
+                             hfs_be32(buf) == 0x01030107u || hfs_be32(buf) == 0x01030108u || hfs_be32(buf) == 0x0103010Bu)) {
+        /* Sun a.out header (32 bytes), payload loaded at 0x4000 */
+        uint32 a_text = hfs_be32(buf + 4);
+        uint32 a_data = hfs_be32(buf + 8);
+        uint32 a_bss = hfs_be32(buf + 12);
+        entry = (t_uint64)hfs_be32(buf + 20);
+        if (entry == 0ULL)
+            entry = 0x4000ULL;
+        if (32u + (size_t)a_text + (size_t)a_data > len ||
+            !hfs_load_seg(0x4000ULL, buf + 32, (t_uint64)a_text + a_data, (t_uint64)a_text + a_data + a_bss)) {
+            free(buf);
+            prom_puts("HOSTFS: a.out image out of range\n");
+            return SCPE_MEM;
+        }
+    } else {
+        /* Raw binary loaded at 0x4000 */
+        entry = 0x4000ULL;
+        if (!hfs_load_seg(0x4000ULL, buf, len, len)) {
+            free(buf);
+            prom_puts("HOSTFS: raw image out of range\n");
+            return SCPE_MEM;
+        }
+    }
+
+    free(buf);
+
+    if (go) {
+        char bmsg[256];
+        if (mmu_dev.reset != NULL)
+            mmu_dev.reset(&mmu_dev);
+        of_map_hwm = 0;
+        memset(of_maps, 0, sizeof(of_maps));
+        of_maps[0].va = 0ULL;
+        of_maps[0].pa = 0ULL;
+        of_maps[0].size = sparc_mem_size;
+        of_maps[0].mode = 0x06ULL;
+        of_maps[0].valid = TRUE;
+        of_maps[1].va = 0xF0000000ULL;
+        of_maps[1].pa = U5_PHYS_PROM;
+        of_maps[1].size = 0x00080000ULL;
+        of_maps[1].mode = 0x0EULL;
+        of_maps[1].valid = TRUE;
+        of_map_hwm = 2;
+        of_sync_all_to_sram();
+        of_install_tte_range(0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, TRUE, TRUE);
+
+        sparc_cpu.lsu_ctrl = LSU_IM | LSU_DM;
+        sparc_cpu.tba = 0xF0000000ULL;
+        sparc_cpu.pstate = PSTATE_PRIV | PSTATE_PEF;
+        sparc_cpu.tl = 0;
+        sparc_cpu.cwp = 0;
+        sparc_cpu.cansave = 6;
+        sparc_cpu.canrestore = 0;
+        sparc_cpu.cleanwin = 7;
+        sparc_cpu.otherwin = 0;
+        sparc_cpu.wstate = 0;
+
+        sparc_set_reg(&sparc_cpu, 8, 0);
+        sparc_set_reg(&sparc_cpu, 9, 0);
+        sparc_set_reg(&sparc_cpu, 10, 0);
+        sparc_set_reg(&sparc_cpu, 11, 0);
+        sparc_set_reg(&sparc_cpu, 12, 0xF0002000ULL);
+        sparc_set_reg(&sparc_cpu, 14, 0x000FE000ULL - 2047ULL);
+        sparc_cpu.pc = entry;
+        sparc_cpu.npc = entry + 4;
+        sparc_halt_req = FALSE;
+
+        snprintf(bmsg, sizeof(bmsg), "simh-ng HostFS booting host:%s (entry=0x%llx)\n",
+                 clean_path, (unsigned long long)entry);
+        prom_puts(bmsg);
+    }
+    return SCPE_OK;
+}
+
 t_stat ultra5_prom_boot_device(int ide_unit)
 {
     UFS_FS fs;
@@ -3156,6 +3389,15 @@ static void handle_cif(SPARC_CPU *cpu)
                         fprintf(stderr, "[OFW] kmem64 hook installed: [0x%llx..0x%llx) mask=0x%llx tmpl=0x%llx\n",
                                 kbase, kend, kmask, ktmpl);
                 }
+            } else if (strncmp(cmd, "dir host:", 9) == 0 || strncmp(cmd, "ls host:", 8) == 0) {
+                const char *sub = (cmd[0] == 'd') ? (cmd + 9) : (cmd + 8);
+                t_stat rst = sparc_hostfs_list_dir(sub, hfs_emit_line);
+                if (rst != SCPE_OK)
+                    prom_puts("HOSTFS: dir failed\n");
+            } else if (strncmp(cmd, "boot host:", 10) == 0 || strncmp(cmd, "load host:", 10) == 0) {
+                t_bool go = (cmd[0] == 'b');
+                if (ultra5_prom_boot_host(cmd + 10, go) != SCPE_OK && nrets >= 1)
+                    sparc_asi_store(cpu, ret_va, ASI_P, 8, (t_uint64)-1LL);
             } else if (strcmp(cmd, "my-self") == 0) {
                 /*
                  * IEEE 1275 Forth words used by NetBSD/sparc64 ofwboot to query
@@ -3399,6 +3641,14 @@ static void handle_cif(SPARC_CPU *cpu)
             read_guest_str(a[0], bspec, sizeof(bspec));
         if (of_trace_enabled())
             fprintf(stderr, "[OFW] %s('%s')\n", svc, bspec);
+        if (strncmp(bspec, "host:", 5) == 0) {
+            if (ultra5_prom_boot_host(bspec + 5, TRUE) == SCPE_OK) {
+                const char *sp = strchr(bspec, ' ');
+                of_set_str(of_chosen_id, "bootargs", (sp && sp[1]) ? (sp + 1) : "");
+                return;
+            }
+            sparc_halt_req = TRUE;
+        } else {
         if (strstr(bspec, "cdrom") != NULL || strstr(bspec, "ide2") != NULL)
             target_unit = 2;
         else if (ultra5_ide_is_attached(0))
@@ -3417,6 +3667,7 @@ static void handle_cif(SPARC_CPU *cpu)
             return;
         }
         sparc_halt_req = TRUE;
+        }
     } else if (strcmp(svc, "SUNW,power-off") == 0 || strcmp(svc, "exit") == 0 || strcmp(svc, "enter") == 0) {
         if (of_trace_enabled())
             fprintf(stderr, "[OFW] %s() o7=0x%llx i7=0x%llx sp=0x%llx fp=0x%llx\n",

@@ -29,6 +29,7 @@
 */
 
 #include "ultra5_defs.h"
+#include "sparc_hostfs.h"
 
 char sim_name[] = SPARC_MACH_BANNER;
 
@@ -43,5 +44,6 @@ DEVICE *sim_devices[] = {
     &ide_dev,
     &hme_dev,
     &m64_dev,
+    &hostfs_dev,
     NULL
 };

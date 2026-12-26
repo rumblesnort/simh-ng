@@ -62,8 +62,8 @@ All source files, definitions, Open Firmware PROM, assembler tooling, and tests 
 
 ## Clean-Room SPARC v9 Assembler Firmware (`sparc/ultra5/firmware/`)
 
-- **`src/ultra5_prom.S`**, **`src/ofw_cif.S`**, **`src/ofw_tree.S`**, assembled by **`tools/sparc_asm.py`** into **`build/ultra5_prom.bin`**:
-  - Implements the SPARC v9 reset/trap table (`POR`, `clean_window`, `spill_*`/`fill_*`, `fast_immu_miss`/`fast_dmmu_miss`), the complete static Ultra 5 Sabre IEEE 1275 device tree (15 static nodes, 156 properties), and a position-independent leaf SPARC v9 CIF dispatcher (`peer`, `child`, `parent`, `finddevice`, `package-to-path`, `getproplen`, `getprop`, `nextprop`, `test`, `test-method`, `set-symbol-lookup`, `canon`, `milliseconds`, `SUNW,set-trap-table`, `SUNW,itlb-load`, `SUNW,dtlb-load`), with clean fallback to host `hcall 1` for dynamic nodes (`/memory`, `/virtual-memory`, `/chosen`, `/options`, `/ramdisk-root`) and stateful device/MMU/storage services.
+- **`src/ultra5_prom.S`**, **`src/ofw_cif.S`**, **`src/ofw_tree.S`**, **`src/ofw_hostfs.S`**, assembled by **`tools/sparc_asm.py`** into **`build/ultra5_prom.bin`**:
+  - Implements the SPARC v9 reset/trap table (`POR`, `clean_window`, `spill_*`/`fill_*`, `fast_immu_miss`/`fast_dmmu_miss`), the complete static Ultra 5 Sabre IEEE 1275 device tree (15 static nodes, 156 properties), a position-independent leaf SPARC v9 CIF dispatcher (`peer`, `child`, `parent`, `finddevice`, `package-to-path`, `getproplen`, `getprop`, `nextprop`, `test`, `test-method`, `set-symbol-lookup`, `canon`, `milliseconds`, `SUNW,set-trap-table`, `SUNW,itlb-load`, `SUNW,dtlb-load`), and the clean-room Tier 1 HostFS SPARC v9 MMIO doorbell driver (`ofw_hostfs.S`, vector table at `0x1FFF0002030`, driving `0x1FFF1500000` per `[HOSTFS]` `HOSTFS_FIRMWARE_SPEC.md` §2), with clean fallback to host `hcall 1` for dynamic nodes (`/memory`, `/virtual-memory`, `/chosen`, `/options`, `/ramdisk-root`, `/hostfs`) and stateful device/MMU/storage services.
 
 ## Open-Source OS & Emulator Hardware Cross-References (Factual Register/Bitmask/Device-Tree Verification Only — No Code Copied)
 
