@@ -274,7 +274,7 @@ arc_comp_multi:
         .long   12                      ; MultiFunctionAdapter
         .long   0
         .long   0x00020001
-        .long   0
+        .long   0                       ; Key = 0 (multi(0) ISA console/video/kbd)
         .long   1
         .long   0
         .long   3
@@ -367,14 +367,22 @@ arc_comp_ptrp:
         .long   0
         .long   0
 
+; Windows NT 4.0 Alpha HAL (HALEB164.DLL) discovers PCI buses by calling
+; KeFindConfigurationEntry(AdapterClass, MultiFunctionAdapter, &Key) for
+; Key = 0, 1, ... and matching Identifier == "PCI". Key must therefore be
+; unique across MultiFunctionAdapter peers (Key = 1 here, distinct from
+; ISA Key = 0). Leaving ConfigurationDataSize = 0 instructs the Alpha HAL
+; to assign PCI Bus 0 and probe all 32 slots directly (a non-zero length is
+; interpreted as a 48-byte Alpha PCI bus descriptor, not an x86
+; CM_PARTIAL_RESOURCE_LIST / PCI_REGISTRY_INFO block).
 arc_comp_pcibios:
         .long   3                       ; AdapterClass
         .long   12                      ; MultiFunctionAdapter
         .long   0
         .long   0x00030001              ; Ver 1, Rev 3
-        .long   0                       ; Key = 0
+        .long   1                       ; Key = 1 (unique MultiFunctionAdapter peer key)
         .long   1
-        .long   28
+        .long   0                       ; CfgDataSize = 0 (probe PCI Bus 0 directly)
         .long   3
         .long   (str_pci_id | 0x80000000)
         .long   (arc_comp_root | 0x80000000)

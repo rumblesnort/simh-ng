@@ -565,7 +565,7 @@ arc_default_env:
         .asciz  "CONSOLEIN=multi(0)key(0)keyboard(0)"
         .asciz  "CONSOLEOUT=multi(0)video(0)monitor(0)"
         .asciz  "SYSTEMPARTITION=scsi(0)disk(0)rdisk(0)partition(1)"
-        .asciz  "OSLOADER=scsi(0)disk(0)rdisk(0)partition(1)\\os\\nt40\\osloader.exe"
+        .asciz  "OSLOADER=scsi(0)disk(0)rdisk(0)partition(1)\\os\\winnt40\\osloader.exe"
         .asciz  "OSLOADPARTITION=scsi(0)disk(0)rdisk(0)partition(1)"
         .asciz  "OSLOADFILENAME=\\WINNT"
         .asciz  "OSLOADOPTIONS="
@@ -576,7 +576,7 @@ arc_default_env_end:
 arc_cd_env:
         .asciz  "CONSOLEIN=multi(0)key(0)keyboard(0)"
         .asciz  "CONSOLEOUT=multi(0)video(0)monitor(0)"
-        .asciz  "SYSTEMPARTITION=scsi(0)cdrom(4)fdisk(0)"
+        .asciz  "SYSTEMPARTITION=scsi(0)disk(0)rdisk(0)partition(1)"
         .asciz  "OSLOADER=scsi(0)cdrom(4)fdisk(0)\\alpha\\setupldr"
         .asciz  "OSLOADPARTITION=scsi(0)cdrom(4)fdisk(0)"
         .asciz  "OSLOADFILENAME=\\alpha"
@@ -590,7 +590,7 @@ arc_cd_env_end:
 arc_ide_cd_env:
         .asciz  "CONSOLEIN=multi(0)key(0)keyboard(0)"
         .asciz  "CONSOLEOUT=multi(0)video(0)monitor(0)"
-        .asciz  "SYSTEMPARTITION=scsi(0)cdrom(1)fdisk(0)"
+        .asciz  "SYSTEMPARTITION=scsi(0)disk(0)rdisk(0)partition(1)"
         .asciz  "OSLOADER=scsi(0)cdrom(1)fdisk(0)\\alpha\\setupldr"
         .asciz  "OSLOADPARTITION=scsi(0)cdrom(1)fdisk(0)"
         .asciz  "OSLOADFILENAME=\\alpha"

@@ -38,15 +38,50 @@ arc_fat_open:
 2:      BIS     $11, $31, $9
         LDBU    $14, 0($9)
         BNE     $14, fat_not_raw
-        ; Raw SCSI disk open (scsi(0)disk(0)rdisk(0)partition(0))
+        ; Raw SCSI disk / partition open:
+        ;   partition(0) -> whole disk (LBA 0)
+        ;   partition(1..4) -> MBR partition entry 0..3 start LBA & byte size
+        ;   (OSLOADER.EXE opens scsi(0)disk(0)rdisk(0)partition(1) raw to mount FAT16.)
         LDA     $14, 2($31)
         STQ     $14, FD_IN_USE($10)     ; 2 = raw SCSI disk
         STQ     $31, FD_SCSI_ID($10)
         STQ     $31, FD_START_LBA($10)
         LDA     $14, 0x2000($31)
-        SLL     $14, 16, $14            ; 512 MB
+        SLL     $14, 16, $14            ; default 512 MB
         STQ     $14, FD_FILE_SIZE($10)
         STQ     $31, FD_FILE_POS($10)
+        LDBU    $14, -2($9)             ; digit right before ')'
+        SUBQ    $14, 0x31, $14          ; '1'..'4' -> 0..3
+        CMPULT  $14, 4, $15
+        BEQ     $15, fat_raw_done
+        ; Read MBR at LBA 0 and extract partition ($14) start LBA and sector count
+        BIS     $14, $31, $12           ; save part_idx (0..3)
+        BIS     $31, $31, $16
+        BIS     $31, $31, $17
+        LDA     $18, 1($31)
+        BSR     $27, 99f
+99:     LDQ     $19, (arc_fs_buf_pa - 99b)($27)
+        LDA     $20, 512($31)
+        BSR     $26, arc_isp_read_sectors
+        BNE     $0, 9f
+        BSR     $27, 99f
+99:     LDQ     $11, (arc_fs_buf_va - 99b)($27)
+        SLL     $12, 4, $12             ; part_idx * 16
+        ADDQ    $11, $12, $11
+        LDA     $13, 0x1C6($11)         ; Start LBA (unaligned 32-bit LE)
+        LDWU    $14, 0($13)
+        LDWU    $15, 2($13)
+        SLL     $15, 16, $15
+        BIS     $14, $15, $14
+        STQ     $14, FD_START_LBA($10)
+        LDA     $13, 0x1CA($11)         ; Sector count (unaligned 32-bit LE)
+        LDWU    $14, 0($13)
+        LDWU    $15, 2($13)
+        SLL     $15, 16, $15
+        BIS     $14, $15, $14
+        SLL     $14, 9, $14             ; bytes = sectors * 512
+        STQ     $14, FD_FILE_SIZE($10)
+fat_raw_done:
         LDA     $0, ESUCCESS($31)
         BR      $31, 9f
 fat_not_raw:

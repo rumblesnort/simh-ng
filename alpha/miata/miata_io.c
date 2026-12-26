@@ -510,6 +510,95 @@ extern uint32 pal_type;
  * bit 4 = SIO 8259A cascade, other bits = PCI IRQ 16+bit). */
 static uint8 eb164_irq_mask[3] = { 0xFF, 0xFF, 0xFF };
 
+/* [EB164] [28F008SA] OS quirk: Windows NT HALEB164.DLL reads/writes ARC
+ * environment variables (SYSTEMPARTITION, OSLOADER, etc.) from an 8 KB Intel
+ * 28F008SA Flash/NVRAM window at ISA/PCI memory 0x000F0000..0x000F1FFF
+ * (ID 0x89/0xA2, ARC NVRAM header magic 0x06201993, 3 KB checksummed block). */
+#define EB164_NVRAM_BASE        0x000F0000u
+#define EB164_NVRAM_SIZE        0x00002000u
+static uint8 eb164_nvram[EB164_NVRAM_SIZE];
+static uint8 eb164_flash_mode = 0xFFu;                  /* 0xFF=array, 0x90=ID, 0x70=status, 0x40=prog, 0x20=erase */
+static uint8 eb164_flash_stat = 0x80u;                  /* Ready, no error */
+
+static void eb164_nvram_init (void)
+{
+static const char *const env_init[] = {
+    "SYSTEMPARTITION=scsi(0)disk(0)rdisk(0)partition(1)",
+    "OSLOADER=scsi(0)disk(0)rdisk(0)partition(1)\\os\\winnt40\\osloader.exe",
+    "OSLOADPARTITION=scsi(0)disk(0)rdisk(0)partition(1)",
+    "OSLOADFILENAME=\\WINNT",
+    "OSLOADOPTIONS=",
+    "LOADIDENTIFIER=Windows NT Server Version 4.00",
+    "CONSOLEIN=multi(0)key(0)keyboard(0)",
+    "CONSOLEOUT=multi(0)video(0)monitor(0)",
+    "AUTOLOAD=NO",
+    "COUNTDOWN=5",
+    NULL
+    };
+uint32 pos = 0x0020u, sum = 0, csum, i;
+
+memset (eb164_nvram, 0, sizeof (eb164_nvram));
+eb164_nvram[0x00] = 0x93u; eb164_nvram[0x01] = 0x19u;
+eb164_nvram[0x02] = 0x20u; eb164_nvram[0x03] = 0x06u;   /* Magic 0x06201993 */
+eb164_nvram[0x04] = 0x01u;                              /* Version = 1 */
+eb164_nvram[0x0A] = 0x20u; eb164_nvram[0x0B] = 0x00u;   /* EnvOffset = 0x0020 */
+eb164_nvram[0x0C] = 0x00u; eb164_nvram[0x0D] = 0x08u;   /* EnvEnd = 0x0800 */
+for (i = 0; env_init[i] != NULL; i++) {
+    uint32 len = (uint32) strlen (env_init[i]) + 1u;
+    if (pos + len < 0x0800u) {
+        memcpy (eb164_nvram + pos, env_init[i], len);
+        pos += len;
+        }
+    }
+for (i = 0; i < 0x0BFCu; i++) {
+    uint32 carry = (sum >> 31) & 1u;
+    sum = (sum << 1) + eb164_nvram[i] + carry;
+    }
+csum = ~sum;
+eb164_nvram[0x0BFC] = (uint8) (csum & 0xFFu);
+eb164_nvram[0x0BFD] = (uint8) ((csum >> 8) & 0xFFu);
+eb164_nvram[0x0BFE] = (uint8) ((csum >> 16) & 0xFFu);
+eb164_nvram[0x0BFF] = (uint8) ((csum >> 24) & 0xFFu);
+eb164_flash_mode = 0xFFu;
+eb164_flash_stat = 0x80u;
+}
+
+static uint8 eb164_flash_rd (uint32 off)
+{
+if (eb164_flash_mode == 0x90u)
+    return (off & 1u) ? 0xA2u : 0x89u;                  /* Intel 28F008SA ID */
+if (eb164_flash_mode == 0x70u)
+    return eb164_flash_stat;
+return (off < EB164_NVRAM_SIZE) ? eb164_nvram[off] : 0xFFu;
+}
+
+static void eb164_flash_wr (uint32 off, uint8 val)
+{
+if (eb164_flash_mode == 0x40u || eb164_flash_mode == 0x10u) {
+    if (off < EB164_NVRAM_SIZE)
+        eb164_nvram[off] = val;
+    eb164_flash_stat = 0x80u;
+    eb164_flash_mode = 0x70u;
+    return;
+    }
+if (eb164_flash_mode == 0x20u && val == 0xD0u) {
+    memset (eb164_nvram, 0xFF, sizeof (eb164_nvram));
+    eb164_flash_stat = 0x80u;
+    eb164_flash_mode = 0x70u;
+    return;
+    }
+switch (val) {
+    case 0xFFu: eb164_flash_mode = 0xFFu; break;        /* Read Array */
+    case 0x90u: eb164_flash_mode = 0x90u; break;        /* Read ID */
+    case 0x70u: eb164_flash_mode = 0x70u; break;        /* Read Status */
+    case 0x50u: eb164_flash_stat = 0x80u; break;        /* Clear Status */
+    case 0x40u:
+    case 0x10u: eb164_flash_mode = 0x40u; break;        /* Byte Program */
+    case 0x20u: eb164_flash_mode = 0x20u; break;        /* Block Erase Setup */
+    default:    eb164_flash_mode = 0xFFu; break;
+    }
+}
+
 static uint32 eb164_pld_pending (void)
 {
 uint32 mask24 = (uint32) eb164_irq_mask[0] |
@@ -566,10 +655,11 @@ pyxis_eval_irq ();
 uint32 pyxis_resolve_pci_irq (uint8 cfg3c, uint32 default_bit)
 {
 if (pal_type == PAL_NT) {
-    if (cfg3c >= 16u && cfg3c < 40u)
-        return (cfg3c - 16u) + 8u;
-    if (cfg3c > 0u && cfg3c < 16u)
-        return cfg3c + 8u;
+    /* OS quirk: Windows NT HALEB164.DLL maps PCI Interrupt Line (cfg3c, 1-based)
+     * via GetInterruptVector (vector = cfg3c + 0x63) and EnablePciInterrupt
+     * (EB164 PLD bit = vector - 0x64 = cfg3c - 1) onto I/O ports 0x804..0x806. */
+    if (cfg3c >= 1u && cfg3c <= 24u)
+        return (cfg3c - 1u) + 8u;
     return default_bit;
     }
 uint32 lbit = (cfg3c >= 16u) ? ((cfg3c & 0x3Fu) - 16u) : 64u;
@@ -1091,6 +1181,16 @@ return;
 
 uint32 pci_mem_rd (uint32 addr, uint32 lnt)
 {
+if (pal_type == PAL_NT && addr >= EB164_NVRAM_BASE && addr < (EB164_NVRAM_BASE + 0x10000u)) {
+    uint32 off = addr - EB164_NVRAM_BASE;
+    uint32 v = eb164_flash_rd (off);
+    if (lnt >= L_WORD) v |= ((uint32) eb164_flash_rd (off + 1u)) << 8;
+    if (lnt >= L_LONG) {
+        v |= ((uint32) eb164_flash_rd (off + 2u)) << 16;
+        v |= ((uint32) eb164_flash_rd (off + 3u)) << 24;
+        }
+    return v;
+    }
 if ((isp_cfg[0x04] & 2) && ((addr & ~0xFFFu) == (isp_bar1 () & ~0xFFFu)))
     return isp_reg_rd (addr & 0xFFu, lnt);
 {
@@ -1111,6 +1211,10 @@ switch (lnt) {
 
 void pci_mem_wr (uint32 addr, uint32 val, uint32 lnt)
 {
+if (pal_type == PAL_NT && addr >= EB164_NVRAM_BASE && addr < (EB164_NVRAM_BASE + 0x10000u)) {
+    eb164_flash_wr (addr - EB164_NVRAM_BASE, (uint8) (val & 0xFFu));
+    return;
+    }
 if ((isp_cfg[0x04] & 2) && ((addr & ~0xFFFu) == (isp_bar1 () & ~0xFFFu))) {
     isp_reg_wr (addr & 0xFFu, val, lnt);
     return;
@@ -2472,6 +2576,7 @@ for (i = 0; i < 3; i++) {
     }
 port_b_61 = 0x20;
 eb164_irq_mask[0] = eb164_irq_mask[1] = eb164_irq_mask[2] = 0xFFu;
+eb164_nvram_init ();
 int_req[0] = 0;
 /* Initialize SMC FDC37C935 Ultra Super I/O configuration table */
 superio_unlocked = 0;

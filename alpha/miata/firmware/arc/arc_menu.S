@@ -33,9 +33,39 @@ arc_menu_loop:
         BR      $31, arc_menu_loop
 
 arc_boot_osloader:
+        ; OSLOADER.EXE parses boot parameters from argv[1..] (ARC v1.2 Execute).
+        BSR     $27, 99f
+99:     LDQ     $8, (arc_vars_va - 99b)($27)
+        LDA     $18, 0x2B0($8)          ; argv table (up to 16 entries)
         BSR     $16, 1f
 1:      LDA     $16, (arc_osloader_path - 1b)($16)
-        BR      $31, arc_boot_exec
+        STL     $16, 0($18)             ; argv[0] = osloader path
+        BSR     $10, 2f
+2:      LDA     $10, (arc_arg_osloader - 2b)($10)
+        STL     $10, 4($18)             ; argv[1] = OSLOADER=...
+        BSR     $10, 3f
+3:      LDA     $10, (arc_arg_syspart - 3b)($10)
+        STL     $10, 8($18)             ; argv[2] = SYSTEMPARTITION=...
+        BSR     $10, 4f
+4:      LDA     $10, (arc_arg_loadpart - 4b)($10)
+        STL     $10, 12($18)            ; argv[3] = OSLOADPARTITION=...
+        BSR     $10, 5f
+5:      LDA     $10, (arc_arg_loadfile - 5b)($10)
+        STL     $10, 16($18)            ; argv[4] = OSLOADFILENAME=\WINNT
+        BSR     $10, 6f
+6:      LDA     $10, (arc_arg_loadopts - 6b)($10)
+        STL     $10, 20($18)            ; argv[5] = OSLOADOPTIONS=
+        BSR     $10, 7f
+7:      LDA     $10, (arc_arg_conin - 7b)($10)
+        STL     $10, 24($18)            ; argv[6] = CONSOLEIN=...
+        BSR     $10, 8f
+8:      LDA     $10, (arc_arg_conout - 8b)($10)
+        STL     $10, 28($18)            ; argv[7] = CONSOLEOUT=...
+        STL     $31, 32($18)            ; argv[8] = NULL
+        LDA     $17, 8($31)             ; argc = 8
+        LDA     $19, 0x300($8)          ; envp
+        BSR     $26, arc_execute
+        BR      $31, arc_menu_loop
 
 arc_boot_setupldr:
         BSR     $16, 1f
@@ -74,7 +104,21 @@ arc_banner_str:
 arc_prompt_str:
         .asciz  "ARC> "
 arc_osloader_path:
-        .asciz  "scsi(0)disk(0)rdisk(0)partition(1)\\os\\nt40\\osloader.exe"
+        .asciz  "scsi(0)disk(0)rdisk(0)partition(1)\\os\\winnt40\\osloader.exe"
+arc_arg_osloader:
+        .asciz  "OSLOADER=scsi(0)disk(0)rdisk(0)partition(1)\\os\\winnt40\\osloader.exe"
+arc_arg_syspart:
+        .asciz  "SYSTEMPARTITION=scsi(0)disk(0)rdisk(0)partition(1)"
+arc_arg_loadpart:
+        .asciz  "OSLOADPARTITION=scsi(0)disk(0)rdisk(0)partition(1)"
+arc_arg_loadfile:
+        .asciz  "OSLOADFILENAME=\\WINNT"
+arc_arg_loadopts:
+        .asciz  "OSLOADOPTIONS="
+arc_arg_conin:
+        .asciz  "CONSOLEIN=multi(0)key(0)keyboard(0)"
+arc_arg_conout:
+        .asciz  "CONSOLEOUT=multi(0)video(0)monitor(0)"
 arc_setupldr_path:
         .asciz  "scsi(0)cdrom(4)fdisk(0)\\alpha\\setupldr"
 arc_setupldr_ide_path:

@@ -2495,6 +2495,34 @@ kbd_push (0xECu, TRUE);
 return SCPE_OK;
 }
 
+/* Inject a PS/2 Set-1 scancode make+break sequence (hex, e.g. 1C=Enter, E050=Down)
+ * for headless automated testing of i8042 keyboard guests (Windows NT, BSD, Linux). */
+static t_stat kbd_set_scan (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+t_value sc;
+t_stat r;
+(void) uptr; (void) val; (void) desc;
+if (!cptr || !*cptr)
+    return SCPE_ARG;
+sc = get_uint (cptr, 16, 0xFFFFu, &r);
+if (r != SCPE_OK)
+    return r;
+if (sc > 0xFFu) {
+    uint8 pfx = (uint8) ((sc >> 8) & 0xFFu);
+    uint8 code = (uint8) (sc & 0x7Fu);
+    kbd_push (pfx, FALSE);
+    kbd_push (code, FALSE);
+    kbd_push (pfx, FALSE);
+    kbd_push ((uint8) (code | 0x80u), FALSE);
+    }
+else {
+    uint8 code = (uint8) (sc & 0x7Fu);
+    kbd_push (code, FALSE);
+    kbd_push ((uint8) (code | 0x80u), FALSE);
+    }
+return SCPE_OK;
+}
+
 static REG kbd_reg[] = {
     { HRDATA (CCB, kbd8042.ccb, 8) },
     { FLDATA (AUX_REP, kbd8042.aux_reporting, 0) },
@@ -2511,6 +2539,8 @@ static MTAB kbd_mod[] = {
       NULL, NULL, NULL, "Display keyboard controller ports and IRQs" },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "TESTMOUSE",
       &kbd_set_testmouse, NULL, NULL, "Inject a synthetic PS/2 mouse packet" },
+    { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, NULL, "SCAN",
+      &kbd_set_scan, NULL, NULL, "Inject a PS/2 Set-1 scancode make+break (hex)" },
     { 0 }
     };
 

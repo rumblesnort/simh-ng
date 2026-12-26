@@ -1,5 +1,5 @@
 0000000000400088  arc_copy_len
-000000000041A938  arc_payload_end
+000000000041AB58  arc_payload_end
 0000000000400090  arc_payload_start
 0000000000400040  arc_stub_start
 0000000000400000  rom_hdr

@@ -74,6 +74,14 @@ All assembly source files, definitions, simulator hardware models, and tooling u
     - Order No. `DS-0026A-TE` (Compaq Computer Corporation)
     - Used for: 44-bit physical address map (`0x801_8000_0000` Pchip0, `0x801_A000_0000` Cchip, `0x801_FC00_0000` PCI0 I/O, `0x801_FE00_0000` PCI0 Config), Pchip0 DMA windows, and ES40/ES45 PCI/ISA interrupt routing.
 
+14. **`[EB164]` — _AlphaPC 164 (EB164) Motherboard Technical Reference Manual_ (`miata` `PAL_NT`)**
+    - DEC Order No. `EC-QAEQB-TE` / `EC-QP99C-TE` (Digital Equipment Corporation)
+    - Used for: EB164 24-bit PLD interrupt mask/pending registers at ISA I/O `0x804..0x806` (bit 4 = SIO 8259A cascade, PCI slots 1-based interrupt-line mapping), EB164 PCI Bus 0 slot layout, and ISA memory `0x000F0000..0x000F1FFF` 8 KB ARC NVRAM window.
+
+15. **`[28F008SA]` — _Intel 28F008SA 8-Mbit (1M × 8) FlashFile Memory Datasheet_**
+    - Intel Order No. `290429`
+    - Used for: Intelligent Identifier (`0x90` -> Manufacturer `0x89`, Device `0xA2`), Read Array (`0xFF`), Read/Clear Status (`0x70`/`0x50`), Byte Program (`0x40`/`0x10`), and Block Erase (`0x20`/`0xD0`) state machine backing the EB164 ARC NVRAM window in `alpha/miata/miata_io.c`.
+
 ## 2. Permissive BSD / MIT Hardware Cross-References
 
 Factual register-layout and quirk cross-verification only (no code copied or adapted):
