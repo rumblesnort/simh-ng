@@ -707,6 +707,54 @@ f_s8:
     assert parse_reg(out, "G3") == 0x99, f"G3={hex(parse_reg(out, 'G3'))}"  # N=1,Z=0,V=0,C=1 in both xcc & icc
     print("[PASS] jit_nzcv_fusion")
 
+    # 11. 128-byte sub-page SMC filter: writes to unrelated data on the same 8 KB
+    #     code page must produce zero SMC invalidations, while a true write into
+    #     compiled code still invalidates and executes the patched instruction.
+    subpage_src = """
+    .org 0x1FFF0000020
+    wrpr    %g0, 0x14, %pstate
+    wrpr    %g0, 0, %tl
+    set     0x100000, %g5
+    set     0x101930, %g4           ! same 8 KB page, different 128 B sub-page
+    ! Store loop function at 0x100000:
+    !   +0x00: stx %g2, [%g4]
+    !   +0x04: subcc %g2, 1, %g2
+    !   +0x08: bne -8
+    !   +0x0C: nop
+    !   +0x10: retl
+    !   +0x14: add %g1, 1, %g1      (patched to add %g1, 7, %g1 later!)
+    set     0xC4710000, %o0         ! stx %g2, [%g4]
+    st      %o0, [%g5 + 0x00]
+    set     0x84A0A001, %o0         ! subcc %g2, 1, %g2
+    st      %o0, [%g5 + 0x04]
+    set     0x12BFFFFE, %o0         ! bne -8
+    st      %o0, [%g5 + 0x08]
+    set     0x01000000, %o0         ! nop
+    st      %o0, [%g5 + 0x0C]
+    set     0x81C3E008, %o0         ! retl
+    st      %o0, [%g5 + 0x10]
+    set     0x82006001, %o0         ! add %g1, 1, %g1
+    st      %o0, [%g5 + 0x14]
+    flush   [%g5]
+    mov     0, %g1
+    mov     200, %g2
+    jmpl    [%g5], %o7
+    nop
+    mov     %g1, %g3                ! g3 should be 1
+    ! True SMC overwrite inside sub-page 0 (+0x14): add %g1, 1 -> add %g1, 7
+    set     0x82006007, %o0
+    st      %o0, [%g5 + 0x14]
+    flush   [%g5]
+    mov     20, %g2
+    jmpl    [%g5], %o7
+    nop
+    hcall   2
+"""
+    out = run_asm(args.simh, subpage_src)
+    assert parse_reg(out, "G3") == 1, f"G3={parse_reg(out, 'G3')}"
+    assert parse_reg(out, "G1") == 8, f"G1={parse_reg(out, 'G1')}"
+    print("[PASS] jit_subpage_smc_filter")
+
     print("All SPARC JIT/TLB/CPU tests PASSED.")
 
 

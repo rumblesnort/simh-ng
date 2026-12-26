@@ -171,8 +171,23 @@ struct SPARC_JIT_STATE {
     t_uint64        stat_arena_resets;
 };
 
-/* Shared atomic page-presence bitmap for SMC and async DMA coherency. */
+/*
+ * Shared atomic page-presence bitmap + 128-byte sub-page mask (64 bits per 8 KB
+ * page) for SMC and async DMA coherency. The sub-page mask filters out false
+ * sharing when guest data/stack lives on the same 8 KB page as compiled code,
+ * avoiding O(SPARC_JIT_CACHE_SIZE) smc_ring scans on unrelated writes.
+ */
 static t_uint64 jit_code_bitmap[JIT_BITMAP_WORDS];
+static t_uint64 jit_subpage_bitmap[JIT_BITMAP_PAGES];
+
+static SIM_INLINE t_uint64 jit_subpage_mask(uint32 off0, uint32 off1)
+{
+    uint32 b0 = (off0 >> 7) & 63u;
+    uint32 b1 = (off1 >> 7) & 63u;
+    uint32 width = (b1 >= b0) ? (b1 - b0 + 1u) : 64u;
+    t_uint64 m = (width >= 64u) ? ~0ULL : ((1ULL << width) - 1ULL);
+    return m << b0;
+}
 
 #if SPARC_HAS_PTHREAD
 static pthread_mutex_t jit_bitmap_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -234,8 +249,17 @@ static void jit_clear_bitmap_all(void)
 {
     uint32 i;
     JIT_BITMAP_LOCK();
-    for (i = 0; i < JIT_BITMAP_WORDS; i++)
-        __atomic_store_n(&jit_code_bitmap[i], 0ULL, __ATOMIC_RELEASE);
+    for (i = 0; i < JIT_BITMAP_WORDS; i++) {
+        t_uint64 word = __atomic_load_n(&jit_code_bitmap[i], __ATOMIC_RELAXED);
+        if (word != 0ULL) {
+            uint32 b;
+            for (b = 0u; b < 64u; b++) {
+                if (word & (1ULL << b))
+                    __atomic_store_n(&jit_subpage_bitmap[(i << 6) + b], 0ULL, __ATOMIC_RELEASE);
+            }
+            __atomic_store_n(&jit_code_bitmap[i], 0ULL, __ATOMIC_RELEASE);
+        }
+    }
     JIT_BITMAP_UNLOCK();
 }
 
@@ -385,17 +409,19 @@ static void jit_apply_inval_range(SPARC_CPU *cpu, t_uint64 pa, t_uint64 len)
     if (!any_evicted)
         return;
     st->stat_invals++;
-    /* Only clear jit_code_bitmap[p] once no live compiled slot remains on page p. */
+    /* Only clear jit_subpage_bitmap[p] / jit_code_bitmap[p] once live slots are rebuilt. */
     JIT_BITMAP_LOCK();
     for (p = p0; p <= p1; p++) {
-        t_bool still_has_code = FALSE;
+        t_uint64 live_mask = 0ULL;
         for (i = 0; i < SPARC_JIT_CACHE_SIZE; i++) {
             if (st->cache[i].entry != NULL && (st->cache[i].ppage >> SPARC_PAGE_SHIFT) == p) {
-                still_has_code = TRUE;
-                break;
+                uint32 off0 = (uint32)(st->cache[i].start_pc & SPARC_PAGE_MASK);
+                uint32 off1 = off0 + (uint32)st->cache[i].code_bytes - 1u;
+                live_mask |= jit_subpage_mask(off0, off1);
             }
         }
-        if (!still_has_code)
+        __atomic_store_n(&jit_subpage_bitmap[p], live_mask, __ATOMIC_RELEASE);
+        if (live_mask == 0ULL)
             __atomic_fetch_and(&jit_code_bitmap[p >> 6], ~(1ULL << (p & 63u)), __ATOMIC_ACQ_REL);
     }
     JIT_BITMAP_UNLOCK();
@@ -442,8 +468,15 @@ void sparc_jit_invalidate_phys(t_uint64 pa, t_uint64 len)
     for (p = p0; p <= p1; p++) {
         if (__atomic_load_n(&jit_code_bitmap[p >> 6], __ATOMIC_ACQUIRE) &
             (1ULL << (p & 63u))) {
-            hit = TRUE;
-            break;
+            t_uint64 pbase = p << SPARC_PAGE_SHIFT;
+            uint32 off0 = (pa > pbase) ? (uint32)(pa - pbase) : 0u;
+            uint32 off1 = (end < (pbase + SPARC_PAGE_MASK))
+                              ? (uint32)(end - pbase) : (uint32)SPARC_PAGE_MASK;
+            t_uint64 sub = __atomic_load_n(&jit_subpage_bitmap[p], __ATOMIC_ACQUIRE);
+            if (sub & jit_subpage_mask(off0, off1)) {
+                hit = TRUE;
+                break;
+            }
         }
     }
     if (!hit)
@@ -2241,8 +2274,14 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
     {
         t_uint64 p = ppage >> SPARC_PAGE_SHIFT;
         if (p < JIT_BITMAP_PAGES) {
+            uint32 off0 = (uint32)(start_pc & SPARC_PAGE_MASK);
+            uint32 off1 = off0 + (uint32)(n * 4u) - 1u;
+            t_uint64 smask = jit_subpage_mask(off0, off1);
             t_uint64 bit = 1ULL << (p & 63u);
-            t_uint64 prev = __atomic_fetch_or(&jit_code_bitmap[p >> 6], bit, __ATOMIC_ACQ_REL);
+            t_uint64 prev;
+            /* Publish sub-page bits before coarse page bit & utlb_write eviction. */
+            __atomic_fetch_or(&jit_subpage_bitmap[p], smask, __ATOMIC_ACQ_REL);
+            prev = __atomic_fetch_or(&jit_code_bitmap[p >> 6], bit, __ATOMIC_ACQ_REL);
             if ((prev & bit) == 0ULL)
                 sparc_utlb_evict_write_phys(cpu, ppage);
         }
