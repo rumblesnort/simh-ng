@@ -695,7 +695,7 @@ typedef struct {
     uint8  out;
     } PIT_CH;
 
-static PIT_CH pit_ch[3];
+static ALPHA_PIT_CTX miata_pit = { { { 0 }, { 0 }, { 0 } }, 0, 0x0Cu };
 static uint8 port_b_61 = 0;
 
 /* MC146818 TOY RTC & CMOS NVRAM State (Ports 0x70-0x73) */
@@ -941,27 +941,28 @@ else if (p == 0x0061) {
     /* Toggle refresh bit <4> on read; reflect Timer 2 out on bit <5> */
     port_b_61 ^= 0x10;
     if (port_b_61 & 1) {
-        uint16 rld = pit_ch[2].reload ? pit_ch[2].reload : 0xFFFFu;
-        if (pit_ch[2].mode == 2 || pit_ch[2].mode == 3) {
-            if (pit_ch[2].count > 16u) pit_ch[2].count -= 16u;
-            else pit_ch[2].count = rld;
-            if (pit_ch[2].mode == 3)
-                pit_ch[2].out = (pit_ch[2].count > (rld >> 1)) ? 1 : 0;
+        ALPHA_PIT_CH *c2 = &miata_pit.ch[2];
+        uint16 rld = c2->reload ? c2->reload : 0xFFFFu;
+        if (c2->mode == 2 || c2->mode == 3) {
+            if (c2->count > 16u) c2->count -= 16u;
+            else c2->count = rld;
+            if (c2->mode == 3)
+                c2->out = (c2->count > (rld >> 1)) ? 1 : 0;
             else
-                pit_ch[2].out = (pit_ch[2].count <= 16u) ? 0 : 1;
+                c2->out = (c2->count <= 16u) ? 0 : 1;
             }
         else {
-            if (pit_ch[2].count > 16u) {
-                pit_ch[2].count -= 16u;
-                pit_ch[2].out = 0;
+            if (c2->count > 16u) {
+                c2->count -= 16u;
+                c2->out = 0;
                 }
             else {
-                pit_ch[2].count = 0;
-                pit_ch[2].out = 1;
+                c2->count = 0;
+                c2->out = 1;
                 }
             }
         }
-    if (pit_ch[2].out) port_b_61 |= 0x20;
+    if (miata_pit.ch[2].out) port_b_61 |= 0x20;
     else port_b_61 &= ~0x20;
     v = port_b_61;
     }
@@ -1028,11 +1029,11 @@ else if ((p >= 0x0040) && (p <= 0x0043))
     pit_wr (p, b);
 else if (p == 0x0061) {
     uint8 prev_gate = port_b_61 & 1;
-    sim_debug (CIA_DBG_IO, &cia_dev, "wr port 0x61 <- 0x%02X (mode=%u cnt=%u)\n", b, pit_ch[2].mode, pit_ch[2].count);
+    sim_debug (CIA_DBG_IO, &cia_dev, "wr port 0x61 <- 0x%02X (mode=%u cnt=%u)\n", b, miata_pit.ch[2].mode, miata_pit.ch[2].count);
     port_b_61 = (port_b_61 & 0x30) | (b & 0x0F);
     if (!prev_gate && (b & 1)) {
-        pit_ch[2].count = pit_ch[2].reload ? pit_ch[2].reload : 0xFFFFu;
-        pit_ch[2].out = (pit_ch[2].mode == 0 || pit_ch[2].mode == 1) ? 0 : 1;
+        miata_pit.ch[2].count = miata_pit.ch[2].reload ? miata_pit.ch[2].reload : 0xFFFFu;
+        miata_pit.ch[2].out = (miata_pit.ch[2].mode == 0 || miata_pit.ch[2].mode == 1) ? 0 : 1;
         }
     }
 else if (p >= 0x0804 && p <= 0x0806) {
@@ -1756,8 +1757,7 @@ else {
 pic_eval_irq ();
 }
 
-/* 8254 PIT Read / Write (shared alpha_isa.c) */
-static ALPHA_PIT_CTX miata_pit = { { { 0 }, { 0 }, { 0 } }, 0, 0x0Cu };
+/* 8254 PIT Read / Write (shared alpha_isa.c; state declared above) */
 
 static uint8 pit_rd (uint32 port)
 {
@@ -2464,11 +2464,11 @@ pic_slave.imr = 0xFF;
 pic_elcr[0] = 0;
 pic_elcr[1] = 0;
 for (i = 0; i < 3; i++) {
-    memset (&pit_ch[i], 0, sizeof (PIT_CH));
-    pit_ch[i].reload = 0xFFFF;
-    pit_ch[i].count = 0xFFFF;
-    pit_ch[i].rw_mode = 3;
-    pit_ch[i].out = 1;
+    memset (&miata_pit.ch[i], 0, sizeof (ALPHA_PIT_CH));
+    miata_pit.ch[i].reload = 0xFFFF;
+    miata_pit.ch[i].count = 0xFFFF;
+    miata_pit.ch[i].rw_mode = 3;
+    miata_pit.ch[i].out = 1;
     }
 port_b_61 = 0x20;
 eb164_irq_mask[0] = eb164_irq_mask[1] = eb164_irq_mask[2] = 0xFFu;
