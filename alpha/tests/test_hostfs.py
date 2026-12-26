@@ -5,6 +5,7 @@
 
 import os
 import pty
+import re
 import select
 import struct
 import subprocess
@@ -145,12 +146,10 @@ def test_security_and_ro(host_dir, outside_file):
         if rc != 0:
             raise AssertionError(f"{label}: rc={rc}\n{out}")
         # Parse R0 line (64-bit hex, signed 32-bit status)
-        r0 = None
-        for line in out.splitlines():
-            if line.strip().startswith("R0:"):
-                r0 = int(line.split(":")[1].strip().split()[0], 16)
-        if r0 is None:
+        m = re.search(r"R0:\s*([0-9A-Fa-f]+)", out)
+        if not m:
             raise AssertionError(f"{label}: R0 not found in output:\n{out}")
+        r0 = int(m.group(1), 16)
         # Sign-extend 32-bit ldl result
         st = r0 & 0xFFFFFFFF
         if st >= 0x80000000:
