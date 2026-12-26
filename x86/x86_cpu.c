@@ -4658,6 +4658,7 @@ t_stat sim_instr (void)
     if (ap_started)
         pthread_join (ap_thread, NULL);
     x86_io_stop_and_join ();
+    x86_vga_check_close ();
     return reason;
 }
 

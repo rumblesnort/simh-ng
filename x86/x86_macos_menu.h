@@ -33,15 +33,27 @@ typedef enum {
     X86_MENU_BREAK
 } X86MenuAction;
 
+typedef struct {
+    const char *default_png_name;
+    const char *cd_label;
+    const char *fd_label;
+    const char *hostfs_label;
+    int has_cad;
+    int has_ctrl_esc;
+    int has_cd;
+    int has_fd;
+    int has_hostfs;
+} X86MenuConfig;
+
 #if defined(__APPLE__) && defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
 
-void x86_macos_menu_install (void);
+void x86_macos_menu_install (const X86MenuConfig *cfg);
 int  x86_macos_menu_pop (X86MenuAction *act, char *path_out, size_t path_sz);
 int  x86_macos_save_png (const char *path, const uint32_t *argb, uint32_t w, uint32_t h);
 
 #else
 
-static inline void x86_macos_menu_install (void) {}
+static inline void x86_macos_menu_install (const X86MenuConfig *cfg) { (void)cfg; }
 static inline int  x86_macos_menu_pop (X86MenuAction *act, char *path_out, size_t path_sz)
 {
     (void)act; (void)path_out; (void)path_sz;

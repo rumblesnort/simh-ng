@@ -29,6 +29,15 @@ static X86MenuEvent g_menu_q[X86_MENU_QSIZE];
 static unsigned g_menu_head = 0;
 static unsigned g_menu_tail = 0;
 static BOOL g_menu_installed = NO;
+static char g_png_name[128] = "simh-x86-screenshot.png";
+static char g_cd_label[64] = "IDE1";
+static char g_fd_label[64] = "FD0";
+static char g_hostfs_label[64] = "Z:";
+static int g_has_cad = 1;
+static int g_has_ctrl_esc = 1;
+static int g_has_cd = 1;
+static int g_has_fd = 1;
+static int g_has_hostfs = 1;
 
 static void menu_enqueue (X86MenuAction act, const char *path)
 {
@@ -98,7 +107,7 @@ int x86_macos_menu_pop (X86MenuAction *act, char *path_out, size_t path_sz)
     (void)sender;
     [NSApp activateIgnoringOtherApps:YES];
     NSOpenPanel *panel = [NSOpenPanel openPanel];
-    panel.title = @"Mount CD-ROM Image (IDE1)";
+    panel.title = [NSString stringWithFormat:@"Mount CD-ROM Image (%s)", g_cd_label];
     panel.prompt = @"Mount";
     panel.canChooseFiles = YES;
     panel.canChooseDirectories = NO;
@@ -121,7 +130,7 @@ int x86_macos_menu_pop (X86MenuAction *act, char *path_out, size_t path_sz)
     (void)sender;
     [NSApp activateIgnoringOtherApps:YES];
     NSOpenPanel *panel = [NSOpenPanel openPanel];
-    panel.title = @"Insert Floppy A: Image (FD0)";
+    panel.title = [NSString stringWithFormat:@"Insert Floppy A: Image (%s)", g_fd_label];
     panel.prompt = @"Insert";
     panel.canChooseFiles = YES;
     panel.canChooseDirectories = NO;
@@ -144,7 +153,7 @@ int x86_macos_menu_pop (X86MenuAction *act, char *path_out, size_t path_sz)
     (void)sender;
     [NSApp activateIgnoringOtherApps:YES];
     NSOpenPanel *panel = [NSOpenPanel openPanel];
-    panel.title = @"Choose HostFS Shared Folder (Z:)";
+    panel.title = [NSString stringWithFormat:@"Choose HostFS Shared Folder (%s)", g_hostfs_label];
     panel.prompt = @"Select";
     panel.canChooseFiles = NO;
     panel.canChooseDirectories = YES;
@@ -168,7 +177,7 @@ int x86_macos_menu_pop (X86MenuAction *act, char *path_out, size_t path_sz)
     [NSApp activateIgnoringOtherApps:YES];
     NSSavePanel *panel = [NSSavePanel savePanel];
     panel.title = @"Save Screenshot";
-    panel.nameFieldStringValue = @"simh-x86-screenshot.png";
+    panel.nameFieldStringValue = [NSString stringWithUTF8String:g_png_name];
     if ([panel runModal] == NSModalResponseOK && panel.URL) {
         const char *p = panel.URL.path.fileSystemRepresentation;
         if (p)
@@ -213,27 +222,49 @@ static void install_on_main_thread (void)
         g_menu_target = [[X86MenuTarget alloc] init];
 
     /* Keys menu */
-    NSMenuItem *keysTop = [[NSMenuItem alloc] initWithTitle:@"Keys" action:nil keyEquivalent:@""];
-    NSMenu *keysMenu = [[NSMenu alloc] initWithTitle:@"Keys"];
-    [keysMenu addItem:make_item (@"Send Ctrl+Alt+Del", @selector(onSendCAD:), @"\x7f",
-                                 NSEventModifierFlagCommand | NSEventModifierFlagControl)];
-    [keysMenu addItem:make_item (@"Send Ctrl+Esc (Start Menu)", @selector(onSendCtrlEsc:), @"", 0)];
-    keysTop.submenu = keysMenu;
-    [mainMenu addItem:keysTop];
+    if (g_has_cad || g_has_ctrl_esc) {
+        NSMenuItem *keysTop = [[NSMenuItem alloc] initWithTitle:@"Keys" action:nil keyEquivalent:@""];
+        NSMenu *keysMenu = [[NSMenu alloc] initWithTitle:@"Keys"];
+        if (g_has_cad) {
+            [keysMenu addItem:make_item (@"Send Ctrl+Alt+Del", @selector(onSendCAD:), @"\x7f",
+                                         NSEventModifierFlagCommand | NSEventModifierFlagControl)];
+        }
+        if (g_has_ctrl_esc) {
+            [keysMenu addItem:make_item (@"Send Ctrl+Esc (Start Menu)", @selector(onSendCtrlEsc:), @"", 0)];
+        }
+        keysTop.submenu = keysMenu;
+        [mainMenu addItem:keysTop];
+    }
 
     /* Media menu */
-    NSMenuItem *mediaTop = [[NSMenuItem alloc] initWithTitle:@"Media" action:nil keyEquivalent:@""];
-    NSMenu *mediaMenu = [[NSMenu alloc] initWithTitle:@"Media"];
-    [mediaMenu addItem:make_item (@"Mount CD-ROM (IDE1)...", @selector(onMountCD:), @"", 0)];
-    [mediaMenu addItem:make_item (@"Eject CD-ROM (IDE1)", @selector(onEjectCD:), @"", 0)];
-    [mediaMenu addItem:[NSMenuItem separatorItem]];
-    [mediaMenu addItem:make_item (@"Insert Floppy A: (FD0)...", @selector(onMountFD0:), @"", 0)];
-    [mediaMenu addItem:make_item (@"Eject Floppy A: (FD0)", @selector(onEjectFD0:), @"", 0)];
-    [mediaMenu addItem:[NSMenuItem separatorItem]];
-    [mediaMenu addItem:make_item (@"Choose HostFS Folder (Z:)...", @selector(onSetHostFS:), @"", 0)];
-    [mediaMenu addItem:make_item (@"Detach HostFS (Z:)", @selector(onDetachHostFS:), @"", 0)];
-    mediaTop.submenu = mediaMenu;
-    [mainMenu addItem:mediaTop];
+    if (g_has_cd || g_has_fd || g_has_hostfs) {
+        NSMenuItem *mediaTop = [[NSMenuItem alloc] initWithTitle:@"Media" action:nil keyEquivalent:@""];
+        NSMenu *mediaMenu = [[NSMenu alloc] initWithTitle:@"Media"];
+        if (g_has_cd) {
+            [mediaMenu addItem:make_item ([NSString stringWithFormat:@"Mount CD-ROM (%s)...", g_cd_label],
+                                          @selector(onMountCD:), @"", 0)];
+            [mediaMenu addItem:make_item ([NSString stringWithFormat:@"Eject CD-ROM (%s)", g_cd_label],
+                                          @selector(onEjectCD:), @"", 0)];
+        }
+        if (g_has_fd) {
+            if (mediaMenu.numberOfItems > 0)
+                [mediaMenu addItem:[NSMenuItem separatorItem]];
+            [mediaMenu addItem:make_item ([NSString stringWithFormat:@"Insert Floppy A: (%s)...", g_fd_label],
+                                          @selector(onMountFD0:), @"", 0)];
+            [mediaMenu addItem:make_item ([NSString stringWithFormat:@"Eject Floppy A: (%s)", g_fd_label],
+                                          @selector(onEjectFD0:), @"", 0)];
+        }
+        if (g_has_hostfs) {
+            if (mediaMenu.numberOfItems > 0)
+                [mediaMenu addItem:[NSMenuItem separatorItem]];
+            [mediaMenu addItem:make_item ([NSString stringWithFormat:@"Choose HostFS Folder (%s)...", g_hostfs_label],
+                                          @selector(onSetHostFS:), @"", 0)];
+            [mediaMenu addItem:make_item ([NSString stringWithFormat:@"Detach HostFS (%s)", g_hostfs_label],
+                                          @selector(onDetachHostFS:), @"", 0)];
+        }
+        mediaTop.submenu = mediaMenu;
+        [mainMenu addItem:mediaTop];
+    }
 
     /* Machine menu */
     NSMenuItem *machTop = [[NSMenuItem alloc] initWithTitle:@"Machine" action:nil keyEquivalent:@""];
@@ -247,8 +278,31 @@ static void install_on_main_thread (void)
     g_menu_installed = YES;
 }
 
-void x86_macos_menu_install (void)
+void x86_macos_menu_install (const X86MenuConfig *cfg)
 {
+    if (cfg) {
+        if (cfg->default_png_name && *cfg->default_png_name) {
+            strncpy (g_png_name, cfg->default_png_name, sizeof (g_png_name) - 1);
+            g_png_name[sizeof (g_png_name) - 1] = '\0';
+        }
+        if (cfg->cd_label && *cfg->cd_label) {
+            strncpy (g_cd_label, cfg->cd_label, sizeof (g_cd_label) - 1);
+            g_cd_label[sizeof (g_cd_label) - 1] = '\0';
+        }
+        if (cfg->fd_label && *cfg->fd_label) {
+            strncpy (g_fd_label, cfg->fd_label, sizeof (g_fd_label) - 1);
+            g_fd_label[sizeof (g_fd_label) - 1] = '\0';
+        }
+        if (cfg->hostfs_label && *cfg->hostfs_label) {
+            strncpy (g_hostfs_label, cfg->hostfs_label, sizeof (g_hostfs_label) - 1);
+            g_hostfs_label[sizeof (g_hostfs_label) - 1] = '\0';
+        }
+        g_has_cad      = cfg->has_cad;
+        g_has_ctrl_esc = cfg->has_ctrl_esc;
+        g_has_cd       = cfg->has_cd;
+        g_has_fd       = cfg->has_fd;
+        g_has_hostfs   = cfg->has_hostfs;
+    }
     if ([NSThread isMainThread]) {
         install_on_main_thread ();
     } else {

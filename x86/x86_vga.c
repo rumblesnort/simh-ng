@@ -23,6 +23,7 @@
 #include "x86_defs.h"
 #include "x86_macos_menu.h"
 #include "sim_video.h"
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1967,12 +1968,49 @@ static uint8 vga_sim_key_to_xt (uint32 k, t_bool *is_ext)
     }
 }
 
+static _Atomic int vga_close_req = 0;
+
 static void vga_quit_callback (void)
 {
-    /* Break cleanly to sim> on window close / Cmd+Q so guest disks are not
-     * torn down mid-write. */
+    /* Called on vid_thread (macOS main thread) on window close / Cmd+Q.
+     * NEVER call vid_close() here (deadlocks waiting on vid_thread).
+     * Flag the close request, break to sim>, and wake any parked idle vCPU. */
+    atomic_store_explicit (&vga_close_req, 1, memory_order_release);
     stop_cpu = 1;
+    x86_cpu_wake (0u);
+    x86_cpu_wake (1u);
 }
+
+static t_bool vga_check_close_request (void)
+{
+    if (!atomic_exchange_explicit (&vga_close_req, 0, memory_order_acq_rel))
+        return FALSE;
+    if (vga_vid_open) {
+        vid_close ();
+        vga_vid_open = FALSE;
+        vga_win_w = vga_win_h = 0;
+    }
+    sim_printf ("%%X86-VIDEO: Window closed; broke to sim>\n");
+    stop_cpu = 1;
+    return TRUE;
+}
+
+void x86_vga_check_close (void)
+{
+    (void)vga_check_close_request ();
+}
+
+static const X86MenuConfig x86_menu_cfg = {
+    "simh-x86-screenshot.png",
+    "IDE1",
+    "FD0",
+    "Z:",
+    1, /* has_cad */
+    1, /* has_ctrl_esc */
+    1, /* has_cd */
+    1, /* has_fd */
+    1  /* has_hostfs */
+};
 
 t_stat x86_vga_open_window (DEVICE *dptr)
 {
@@ -1995,7 +2033,7 @@ t_stat x86_vga_open_window (DEVICE *dptr)
         vga_win_w = w;
         vga_win_h = h;
         vga.dirty = TRUE;
-        x86_macos_menu_install ();
+        x86_macos_menu_install (&x86_menu_cfg);
     }
     return r;
 }
@@ -2095,6 +2133,8 @@ static void vga_process_menu_actions (void)
 
 static void vga_poll_sdl_input (void)
 {
+    if (vga_check_close_request ())
+        return;
     if (!vga_vid_open)
         return;
     vga_process_menu_actions ();
@@ -2140,6 +2180,8 @@ static void vga_poll_sdl_input (void)
 
 void x86_vga_refresh (void)
 {
+    if (vga_check_close_request ())
+        return;
     if (!vga_vid_open)
         return;
     vga_poll_sdl_input ();
@@ -2155,14 +2197,8 @@ void x86_vga_refresh (void)
     if (!fb)
         return;
     if (w != vga_win_w || h != vga_win_h) {
-        vid_close ();
-        vga_vid_open = FALSE;
-        if (vid_open (&vga_dev, "SIMH-NG Dual Pentium Pro 200 SVGA", w, h,
-                      SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED) != SCPE_OK)
+        if (x86_vga_open_window (&vga_dev) != SCPE_OK)
             return;
-        vga_vid_open = TRUE;
-        vga_win_w = w;
-        vga_win_h = h;
     }
     vid_draw (0, 0, (int32)w, (int32)h, fb);
     vid_refresh ();
@@ -2183,6 +2219,10 @@ t_stat x86_vga_set_window (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
     return SCPE_OK;
 }
 #else
+void x86_vga_check_close (void)
+{
+}
+
 t_stat x86_vga_set_window (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 {
     (void)uptr;
