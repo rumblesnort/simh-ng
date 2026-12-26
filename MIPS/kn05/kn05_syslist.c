@@ -141,6 +141,7 @@ extern DEVICE news5000_dev;
 extern DEVICE sn_dev;
 extern DEVICE scc0_dev;
 extern DEVICE rz_dev;
+extern DEVICE hostfs_dev;
 
 DEVICE *sim_devices[] = {
     &cpu_dev,
@@ -150,6 +151,7 @@ DEVICE *sim_devices[] = {
     &scc0_dev,
     &rz_dev,
     &sn_dev,
+    &hostfs_dev,
     &cr_dev,
     &lp_dev,
     NULL
@@ -162,6 +164,7 @@ extern DEVICE sq_dev;
 extern DEVICE ng1_dev;
 extern DEVICE midi_dev;
 extern DEVICE hal2_dev;
+extern DEVICE hostfs_dev;
 
 DEVICE *sim_devices[] = {
     &cpu_dev,
@@ -174,6 +177,7 @@ DEVICE *sim_devices[] = {
     &ng1_dev,
     &midi_dev,
     &hal2_dev,
+    &hostfs_dev,
     &cr_dev,
     &lp_dev,
     NULL
@@ -182,6 +186,7 @@ DEVICE *sim_devices[] = {
 extern DEVICE magnum_dev;
 extern DEVICE com_dev;
 extern DEVICE rz_dev;
+extern DEVICE hostfs_dev;
 
 DEVICE *sim_devices[] = {
     &cpu_dev,
@@ -190,11 +195,14 @@ DEVICE *sim_devices[] = {
     &magnum_dev,
     &com_dev,
     &rz_dev,
+    &hostfs_dev,
     &cr_dev,
     &lp_dev,
     NULL
 };
 #else
+extern DEVICE hostfs_dev;
+
 DEVICE *sim_devices[] = {
     &cpu_dev,
     &tlb_dev,
@@ -217,6 +225,7 @@ DEVICE *sim_devices[] = {
     &bba_dev,
     &fd_dev,
 #endif
+    &hostfs_dev,
     &cr_dev,
     &lp_dev,
     NULL

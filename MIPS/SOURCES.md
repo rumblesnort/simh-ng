@@ -113,7 +113,7 @@ All source files, definitions, REX PROM firmware, assembler tooling, and tests u
 - **[NS16550A]**: National Semiconductor *PC16550D Universal Asynchronous Receiver/Transmitter* Data Sheet — COM1/COM2 UART registers (`magnum_io.c`).
 - **[NETBSD-ARC]**: NetBSD `arc` (`sys/arch/arc/jazz/`) — factual register/offset cross-reference only; no code copied.
 - **[SIMH-HOSTFS]**: `simh-ng` Clean-Room Firmware `HOSTFS` Specification (`HOSTFS_FIRMWARE_SPEC.md`) — target-endian 4-register MMIO doorbell (`MAGIC=0x48463031` `'HF01'`, `REQ_PA_LO`, `REQ_PA_HI`, `DOORBELL/STATUS`) and 64-byte `HOSTFS_REQ` descriptor (`MIPS/mips_hostfs.{h,c}`), mapped into unused board MMIO slots:
-  - `kn05` / `ds5900` (`3MAX+`): `PA 0x1FB00000` (unused gap inside Slot 3 system module between ROM/IOASIC `0x1F800000..0x1FAFFFFF` and MCR `0x1FD00000`).
+  - `kn05` / `ds5900` (`3MAX+`): `PA 0x1FBF0000` (unused gap inside Slot 3 system module between SCSI `0x1FB00000..0x1FB3FFFF` and Boot ROM `0x1FC00000`).
   - `ip22`: `PA 0x1FBF0000` (unused gap below Boot PROM `0x1FC00000` and above HPC3/INT2/IOC `0x1FB80000..0x1FBDFFFF`).
   - `news5000`: `PA 0x1FBF0000` (unused gap below Boot PROM `0x1FC00000` and above APbus/local I/O).
   - `magnum`: `PA 0x8000E000` (`MAGNUM_HOSTFS_OFF = 0xE000` inside wired 128 KB R4030 local I/O window `VA 0xE0000000 -> PA 0x80000000`, unused page right below LED `0xF000`).

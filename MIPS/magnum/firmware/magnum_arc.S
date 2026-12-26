@@ -50,6 +50,8 @@
 .equ COM1_RBR,        0xE0006000
 .equ COM1_THR,        0xE0006000
 .equ COM1_LSR,        0xE0006005
+.equ HOSTFS_BASE,     0xE000E000     # Clean-room Firmware HOSTFS doorbell [SIMH-HOSTFS]
+.equ HOSTFS_MAGIC,    0x48463031
 .equ LED_VA,          0xE000F000
 
 # NCR 53C94 register offsets (1-byte stride) [NCR53C94]
@@ -83,6 +85,10 @@
 .equ ARC_ARGV_BASE,   0x80002200
 .equ ARC_ENVP_BASE,   0x80002300
 .equ ARC_RELTIME_VA,  0x80002400
+.equ WS_HFS_REQ,      0xA0002500     # 64-byte HOSTFS_REQ (PA 0x00002500)
+.equ WS_HFS_NAME,     0xA0002580     # 256-byte READDIR/magic buffer (PA 0x00002580)
+.equ WS_HFS_PATH,     0xA0002680     # 256-byte relative path buffer (PA 0x00002680)
+.equ WS_HFS_RAW,      0x80100000     # Flat raw binary load address (PA 0x00100000)
 .equ ARC_STACK_TOP,   0x8000FFF0
 .equ ARC_STAGE_BUF,   0xA3F00000     # Uncached DMA scratch buffer (top 1 MB of 64 MB RAM)
 .equ ARC_LDR_BUF,     0x83E00000     # Staging buffer for raw COFF SETUPLDR (1 MB)
@@ -1833,6 +1839,22 @@ arc_exec_cmd:
     nop
 
     move    $a0, $s0
+    la      $a1, cmd_ls_host
+    li      $a2, 8
+    jal     arc_strneq
+    nop
+    bnez    $v0, aec_ls_host
+    nop
+
+    move    $a0, $s0
+    la      $a1, cmd_boot_host
+    li      $a2, 10
+    jal     arc_strneq
+    nop
+    bnez    $v0, aec_boot_host
+    nop
+
+    move    $a0, $s0
     la      $a1, cmd_halt
     jal     arc_streq
     nop
@@ -1890,11 +1912,542 @@ aec_spb:
 aec_boot:
     jal     cmd_boot_nt
     nop
+    b       aec_done
+    nop
+
+aec_ls_host:
+    addiu   $a0, $s0, 8
+    jal     cmd_ls_host_fn
+    nop
+    b       aec_done
+    nop
+
+aec_boot_host:
+    addiu   $a0, $s0, 10
+    jal     cmd_boot_host_fn
+    nop
 
 aec_done:
     lw      $s0, 4($sp)
     lw      $ra, 0($sp)
     addiu   $sp, $sp, 16
+    jr      $ra
+    nop
+
+# arc_strneq($a0, $a1, $a2=len) -> $v0 = 1 if first $a2 bytes equal, 0 otherwise
+arc_strneq:
+asne_lp:
+    beqz    $a2, asne_yes
+    nop
+    lbu     $t0, 0($a0)
+    lbu     $t1, 0($a1)
+    bne     $t0, $t1, asne_no
+    nop
+    beqz    $t0, asne_yes
+    nop
+    addiu   $a0, $a0, 1
+    addiu   $a1, $a1, 1
+    addiu   $a2, $a2, -1
+    b       asne_lp
+    nop
+asne_yes:
+    li      $v0, 1
+    jr      $ra
+    nop
+asne_no:
+    li      $v0, 0
+    jr      $ra
+    nop
+
+# arc_put_uint($a0=u32) -> print unsigned decimal
+arc_put_uint:
+    addiu   $sp, $sp, -32
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    sw      $s1, 8($sp)
+    move    $s0, $a0
+    li      $s1, 0
+    bnez    $s0, apu_div
+    nop
+    li      $a0, 48
+    jal     arc_putchar
+    nop
+    b       apu_done
+    nop
+apu_div:
+    li      $t0, 10
+    divu    $s0, $t0
+    mflo    $s0
+    mfhi    $t1
+    addiu   $t1, $t1, 48
+    addiu   $t2, $sp, 12
+    addu    $t2, $t2, $s1
+    sb      $t1, 0($t2)
+    addiu   $s1, $s1, 1
+    bnez    $s0, apu_div
+    nop
+apu_emit:
+    addiu   $s1, $s1, -1
+    addiu   $t2, $sp, 12
+    addu    $t2, $t2, $s1
+    lbu     $a0, 0($t2)
+    jal     arc_putchar
+    nop
+    bnez    $s1, apu_emit
+    nop
+apu_done:
+    lw      $ra, 0($sp)
+    lw      $s0, 4($sp)
+    lw      $s1, 8($sp)
+    addiu   $sp, $sp, 32
+    jr      $ra
+    nop
+
+# ============================================================================
+# Clean-Room Firmware HOSTFS: ls host:[path] & boot host:<file> [SIMH-HOSTFS]
+# Supports ELF32, COFF 0x0166 (NT SETUPLDR), PE/COFF MZ (OSLOADER.EXE), & raw.
+# Little-endian 64-bit descriptor word order: low word at +0, high word at +4.
+# ============================================================================
+mhfs_copy_relpath:
+    li      $t0, WS_HFS_PATH
+    li      $t1, 0
+mhcr_lp:
+    lbu     $t2, 0($a0)
+    beqz    $t2, mhcr_end
+    nop
+    li      $t3, 32
+    beq     $t2, $t3, mhcr_end
+    nop
+    li      $t3, 250
+    slt     $t4, $t1, $t3
+    beqz    $t4, mhcr_end
+    nop
+    sb      $t2, 0($t0)
+    addiu   $a0, $a0, 1
+    addiu   $t0, $t0, 1
+    addiu   $t1, $t1, 1
+    b       mhcr_lp
+    nop
+mhcr_end:
+    sb      $zero, 0($t0)
+    jr      $ra
+    nop
+
+mhfs_zero_req:
+    li      $t0, WS_HFS_REQ
+    li      $t1, 16
+mhzr_lp:
+    sw      $zero, 0($t0)
+    addiu   $t0, $t0, 4
+    addiu   $t1, $t1, -1
+    bnez    $t1, mhzr_lp
+    nop
+    jr      $ra
+    nop
+
+mhfs_call:
+    li      $t0, HOSTFS_BASE
+    li      $t1, 0x00002500         # PA(WS_HFS_REQ)
+    sw      $t1, 4($t0)
+    sw      $zero, 8($t0)
+    li      $t1, 1
+    sw      $t1, 12($t0)
+    lw      $v0, 12($t0)
+    jr      $ra
+    nop
+
+cmd_ls_host_fn:
+    addiu   $sp, $sp, -24
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    sw      $s1, 8($sp)
+    sw      $s2, 12($sp)
+    move    $s0, $a0
+    li      $t0, HOSTFS_BASE
+    lw      $t1, 0($t0)
+    li      $t2, HOSTFS_MAGIC
+    bne     $t1, $t2, mlh_nohost
+    nop
+    move    $a0, $s0
+    jal     mhfs_copy_relpath
+    nop
+    li      $s1, 0
+mlh_lp:
+    jal     mhfs_zero_req
+    nop
+    li      $t0, WS_HFS_REQ
+    li      $t1, 6                  # HOSTFS_OP_READDIR
+    sw      $t1, 0x00($t0)
+    sw      $s1, 0x10($t0)          # LE offset.lo
+    li      $t1, 0x00002580         # PA(WS_HFS_NAME)
+    sw      $t1, 0x18($t0)
+    li      $t1, 255
+    sw      $t1, 0x20($t0)
+    li      $t1, 0x00002680         # PA(WS_HFS_PATH)
+    sw      $t1, 0x28($t0)
+    jal     mhfs_call
+    nop
+    bltz    $v0, mlh_err
+    nop
+    beqz    $v0, mlh_done
+    nop
+    li      $a0, WS_HFS_NAME
+    jal     arc_puts
+    nop
+    li      $t0, WS_HFS_REQ
+    lw      $t1, 0x38($t0)          # mode
+    lw      $s2, 0x30($t0)          # LE file_size.lo
+    li      $t2, 2
+    beq     $t1, $t2, mlh_dir
+    nop
+    la      $a0, str_hfs_sp2
+    jal     arc_puts
+    nop
+    move    $a0, $s2
+    jal     arc_put_uint
+    nop
+    la      $a0, str_crlf
+    jal     arc_puts
+    nop
+    b       mlh_next
+    nop
+mlh_dir:
+    la      $a0, str_hfs_dir
+    jal     arc_puts
+    nop
+mlh_next:
+    addiu   $s1, $s1, 1
+    b       mlh_lp
+    nop
+mlh_nohost:
+    la      $a0, str_hfs_unatt
+    jal     arc_puts
+    nop
+    b       mlh_done
+    nop
+mlh_err:
+    la      $a0, str_hfs_err
+    jal     arc_puts
+    nop
+mlh_done:
+    lw      $ra, 0($sp)
+    lw      $s0, 4($sp)
+    lw      $s1, 8($sp)
+    lw      $s2, 12($sp)
+    addiu   $sp, $sp, 24
+    jr      $ra
+    nop
+
+cmd_boot_host_fn:
+    addiu   $sp, $sp, -40
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    sw      $s1, 8($sp)
+    sw      $s2, 12($sp)
+    sw      $s3, 16($sp)
+    sw      $s4, 20($sp)
+    sw      $s5, 24($sp)
+    sw      $s6, 28($sp)
+    move    $s0, $a0
+    li      $t0, HOSTFS_BASE
+    lw      $t1, 0($t0)
+    li      $t2, HOSTFS_MAGIC
+    bne     $t1, $t2, mbh_nohost
+    nop
+    move    $a0, $s0
+    jal     mhfs_copy_relpath
+    nop
+    jal     mhfs_zero_req
+    nop
+    li      $t0, WS_HFS_REQ
+    li      $t1, 1                  # HOSTFS_OP_OPEN
+    sw      $t1, 0x00($t0)
+    li      $t1, 0x00002680         # PA(WS_HFS_PATH)
+    sw      $t1, 0x28($t0)
+    jal     mhfs_call
+    nop
+    bltz    $v0, mbh_err
+    nop
+    move    $s1, $v0                # fd
+    li      $t0, WS_HFS_REQ
+    lw      $s2, 0x30($t0)          # LE file_size.lo
+    blez    $s2, mbh_close_err
+    nop
+    # Peek first 4 bytes to detect ELF32 / COFF 0x0166 / PE MZ / raw binary
+    jal     mhfs_zero_req
+    nop
+    li      $t0, WS_HFS_REQ
+    li      $t1, 2
+    sw      $t1, 0x00($t0)
+    sw      $s1, 0x08($t0)
+    li      $t1, 0x00002580         # PA(WS_HFS_NAME)
+    sw      $t1, 0x18($t0)
+    li      $t1, 4
+    sw      $t1, 0x20($t0)
+    jal     mhfs_call
+    nop
+    bltz    $v0, mbh_close_err
+    nop
+    li      $t0, WS_HFS_NAME
+    lw      $t1, 0($t0)
+    li      $t2, 0x464C457F         # ELF32 LE
+    beq     $t1, $t2, mbh_kind_elf
+    nop
+    andi    $t3, $t1, 0xFFFF
+    li      $t2, 0x0166             # Raw COFF R4000 (NT SETUPLDR)
+    beq     $t3, $t2, mbh_kind_coff
+    nop
+    li      $t2, 0x5A4D             # PE/COFF MZ (NT OSLOADER.EXE)
+    beq     $t3, $t2, mbh_kind_pe
+    nop
+    li      $s3, WS_HFS_RAW         # Direct raw load VA (0x80100000)
+    li      $s6, 0                  # kind=0 (raw)
+    b       mbh_rd_init
+    nop
+mbh_kind_elf:
+    li      $s3, ARC_LDR_BUF
+    li      $s6, 1                  # kind=1 (ELF32)
+    b       mbh_rd_init
+    nop
+mbh_kind_coff:
+    li      $s3, ARC_LDR_BUF
+    li      $s6, 2                  # kind=2 (COFF 0x0166)
+    b       mbh_rd_init
+    nop
+mbh_kind_pe:
+    li      $s3, ARC_LDR_BUF
+    li      $s6, 3                  # kind=3 (PE MZ)
+mbh_rd_init:
+    li      $s4, 0
+    li      $t0, 0x1FFFFFFF
+    and     $s5, $s3, $t0
+mbh_rd_lp:
+    sltu    $t0, $s4, $s2
+    beqz    $t0, mbh_rd_done
+    nop
+    jal     mhfs_zero_req
+    nop
+    subu    $t1, $s2, $s4
+    li      $t2, 32768
+    sltu    $t3, $t2, $t1
+    beqz    $t3, mbh_rd_go
+    nop
+    move    $t1, $t2
+mbh_rd_go:
+    li      $t0, WS_HFS_REQ
+    li      $t2, 2
+    sw      $t2, 0x00($t0)
+    sw      $s1, 0x08($t0)
+    sw      $s4, 0x10($t0)
+    sw      $s5, 0x18($t0)
+    sw      $t1, 0x20($t0)
+    jal     mhfs_call
+    nop
+    blez    $v0, mbh_close_err
+    nop
+    addu    $s4, $s4, $v0
+    addu    $s5, $s5, $v0
+    b       mbh_rd_lp
+    nop
+mbh_rd_done:
+    jal     mhfs_zero_req
+    nop
+    li      $t0, WS_HFS_REQ
+    li      $t1, 4
+    sw      $t1, 0x00($t0)
+    sw      $s1, 0x08($t0)
+    jal     mhfs_call
+    nop
+    beqz    $s6, mbh_jump_raw
+    nop
+    li      $t0, 1
+    beq     $s6, $t0, mbh_load_elf
+    nop
+    li      $t0, 2
+    beq     $s6, $t0, mbh_load_coff
+    nop
+    # PE/COFF MZ loader (e.g. OSLOADER.EXE): e_lfanew at +0x3C
+    lw      $t0, 0x3C($s3)
+    addu    $t0, $s3, $t0           # PE sig ptr
+    lw      $t1, 0($t0)
+    li      $t2, 0x00004550         # "PE\0\0"
+    bne     $t1, $t2, mbh_err
+    nop
+    addiu   $t0, $t0, 4             # COFF FileHeader
+    lhu     $t2, 2($t0)             # NumberOfSections
+    lhu     $t3, 16($t0)            # SizeOfOptionalHeader
+    lw      $t4, 36($t0)            # AddressOfEntryPoint (opt + 16 = 20 + 16)
+    lw      $t5, 48($t0)            # ImageBase (opt + 28 = 20 + 28)
+    addu    $s1, $t5, $t4           # Entry VA
+    addiu   $t6, $t0, 20
+    addu    $t6, $t6, $t3           # First section header
+mbh_pe_lp:
+    beqz    $t2, mbh_jump_arc
+    nop
+    lw      $t7, 12($t6)            # VirtualAddress (RVA)
+    lw      $t8, 16($t6)            # SizeOfRawData
+    lw      $t9, 20($t6)            # PointerToRawData
+    beqz    $t8, mbh_pe_next
+    nop
+    beqz    $t9, mbh_pe_next
+    nop
+    addu    $a0, $s3, $t9           # src
+    addu    $a1, $t5, $t7           # dst = ImageBase + RVA
+mbh_pe_cp:
+    beqz    $t8, mbh_pe_next
+    nop
+    lbu     $a2, 0($a0)
+    sb      $a2, 0($a1)
+    addiu   $a0, $a0, 1
+    addiu   $a1, $a1, 1
+    addiu   $t8, $t8, -1
+    b       mbh_pe_cp
+    nop
+mbh_pe_next:
+    addiu   $t6, $t6, 40
+    addiu   $t2, $t2, -1
+    b       mbh_pe_lp
+    nop
+
+mbh_load_coff:
+    lhu     $t2, 2($s3)             # NumberOfSections
+    lhu     $t3, 16($s3)            # SizeOfOptionalHeader
+    lw      $s1, 36($s3)            # EntryPoint
+    addiu   $t6, $s3, 20
+    addu    $t6, $t6, $t3
+mbh_cf_lp:
+    beqz    $t2, mbh_jump_arc
+    nop
+    lw      $t7, 12($t6)            # VirtualAddress
+    lw      $t8, 16($t6)            # SizeOfRawData
+    lw      $t9, 20($t6)            # PointerToRawData
+    beqz    $t8, mbh_cf_next
+    nop
+    beqz    $t9, mbh_cf_next
+    nop
+    addu    $a0, $s3, $t9
+    move    $a1, $t7
+mbh_cf_cp:
+    beqz    $t8, mbh_cf_next
+    nop
+    lbu     $a2, 0($a0)
+    sb      $a2, 0($a1)
+    addiu   $a0, $a0, 1
+    addiu   $a1, $a1, 1
+    addiu   $t8, $t8, -1
+    b       mbh_cf_cp
+    nop
+mbh_cf_next:
+    addiu   $t6, $t6, 40
+    addiu   $t2, $t2, -1
+    b       mbh_cf_lp
+    nop
+
+mbh_load_elf:
+    lw      $s1, 0x18($s3)          # e_entry
+    lw      $t0, 0x1C($s3)          # e_phoff
+    lhu     $t1, 0x2A($s3)          # e_phentsize
+    lhu     $t2, 0x2C($s3)          # e_phnum
+    addu    $t0, $s3, $t0
+mbh_ph_lp:
+    beqz    $t2, mbh_jump_entry
+    nop
+    lw      $t3, 0x00($t0)
+    li      $t4, 1
+    bne     $t3, $t4, mbh_ph_next
+    nop
+    lw      $t4, 0x04($t0)
+    lw      $t5, 0x08($t0)
+    lw      $t6, 0x10($t0)
+    lw      $t7, 0x14($t0)
+    addu    $t4, $s3, $t4
+    move    $t8, $t5
+    move    $t9, $t6
+mbh_cp_lp:
+    beqz    $t9, mbh_bss_chk
+    nop
+    lbu     $a0, 0($t4)
+    sb      $a0, 0($t8)
+    addiu   $t4, $t4, 1
+    addiu   $t8, $t8, 1
+    addiu   $t9, $t9, -1
+    b       mbh_cp_lp
+    nop
+mbh_bss_chk:
+    subu    $t9, $t7, $t6
+mbh_bss_lp:
+    blez    $t9, mbh_ph_next
+    nop
+    sb      $zero, 0($t8)
+    addiu   $t8, $t8, 1
+    addiu   $t9, $t9, -1
+    b       mbh_bss_lp
+    nop
+mbh_ph_next:
+    addu    $t0, $t0, $t1
+    addiu   $t2, $t2, -1
+    b       mbh_ph_lp
+    nop
+
+mbh_jump_arc:
+    li      $t0, ARC_ARGV_BASE
+    la      $t1, str_arg0
+    sw      $t1, 0($t0)
+    la      $t1, str_arg1
+    sw      $t1, 4($t0)
+    sw      $zero, 8($t0)
+    li      $t0, ARC_ENVP_BASE
+    la      $t1, str_env0
+    sw      $t1, 0($t0)
+    la      $t1, str_env1
+    sw      $t1, 4($t0)
+    la      $t1, str_env2
+    sw      $t1, 8($t0)
+    sw      $zero, 12($t0)
+    li      $a0, 2
+    li      $a1, ARC_ARGV_BASE
+    li      $a2, ARC_ENVP_BASE
+    jalr    $s1
+    nop
+    b       mbh_done
+    nop
+
+mbh_jump_raw:
+    move    $s1, $s3
+mbh_jump_entry:
+    jalr    $s1
+    nop
+    b       mbh_done
+    nop
+mbh_close_err:
+    jal     mhfs_zero_req
+    nop
+    li      $t0, WS_HFS_REQ
+    li      $t1, 4
+    sw      $t1, 0x00($t0)
+    sw      $s1, 0x08($t0)
+    jal     mhfs_call
+    nop
+mbh_err:
+    la      $a0, str_hfs_err
+    jal     arc_puts
+    nop
+    b       mbh_done
+    nop
+mbh_nohost:
+    la      $a0, str_hfs_unatt
+    jal     arc_puts
+    nop
+mbh_done:
+    lw      $ra, 0($sp)
+    lw      $s0, 4($sp)
+    lw      $s1, 8($sp)
+    lw      $s2, 12($sp)
+    lw      $s3, 16($sp)
+    lw      $s4, 20($sp)
+    lw      $s5, 24($sp)
+    lw      $s6, 28($sp)
+    addiu   $sp, $sp, 40
     jr      $ra
     nop
 
@@ -1924,7 +2477,7 @@ str_halting:
 str_unknown:
     .asciiz "Unknown command. Type 'help'.\r\n"
 str_help:
-    .asciiz "Commands: help, info, spb, boot, halt, reset\r\n"
+    .asciiz "Commands: help, info, spb, boot [host:<file>], ls host:[path], halt, reset\r\n"
 str_info:
     .asciiz "MIPS Magnum R4000 (R4030/Jazz, LE) | COM1: 0xE0006000 | SCSI: 0xE0002000\r\n"
 str_spb_sig:
@@ -1971,6 +2524,18 @@ cmd_spb:
     .asciiz "spb"
 cmd_boot:
     .asciiz "boot"
+cmd_ls_host:
+    .asciiz "ls host:"
+cmd_boot_host:
+    .asciiz "boot host:"
+str_hfs_unatt:
+    .asciiz "?HOSTFS not attached\r\n"
+str_hfs_err:
+    .asciiz "?HOSTFS error\r\n"
+str_hfs_sp2:
+    .asciiz "  "
+str_hfs_dir:
+    .asciiz "/\r\n"
 cmd_halt:
     .asciiz "halt"
 cmd_reset:

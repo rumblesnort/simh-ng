@@ -63,6 +63,7 @@
 #define MAGNUM_LPT_OFF          0x8000u   /* Parallel port */
 #define MAGNUM_NVRAM_OFF        0x9000u   /* 4 KB battery-backed NVRAM */
 #define MAGNUM_NVRAM_SIZE       0x1000u
+#define MAGNUM_HOSTFS_OFF       0xE000u   /* Clean-room Firmware HOSTFS doorbell [SIMH-HOSTFS] */
 #define MAGNUM_LED_OFF          0xF000u   /* Diagnostic LED register */
 
 /* R4030 register offsets from MAGNUM_IO_PHYS_BASE [R4030] */

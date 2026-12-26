@@ -88,6 +88,7 @@ def main() -> int:
         ("test_isis_boot", "test_isis_boot.py", [], 180.0),
         ("test_news5000_boot", "test_news5000_boot.py", [], 180.0),
         ("test_ip22_boot", "test_ip22_boot.py", [], 480.0),
+        ("test_hostfs", "test_hostfs.py", [], 120.0),
     ]
 
     if args.only:

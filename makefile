@@ -2281,7 +2281,7 @@ MIPS_CPU_CORE = ${MIPSD}/mips_cpu.c ${MIPSD}/mips_mmu.c ${MIPSD}/mips_fpu.c ${MI
     ${MIPSD}/mips_sys.c ${MIPSD}/mips_rtc.c ${MIPSD}/mips_asc.c \
     ${MIPSD}/mips_lance.c ${MIPSD}/mips_tc.c ${MIPSD}/mips_tc_fb.c \
     ${MIPSD}/mips_tc_lance.c ${MIPSD}/mips_tc_asc.c ${MIPSD}/mips_lk201.c \
-    ${MIPSD}/mips_periph.c ${SCSI}
+    ${MIPSD}/mips_periph.c ${MIPSD}/mips_hostfs.c ${SCSI}
 MIPS_CORE = ${MIPS_CPU_CORE} ${MIPSD}/mips_scc.c
 MIPS_KN02_CORE = ${MIPS_CPU_CORE} ${MIPSD}/mips_dz.c
 MIPS_KN01_CORE = ${MIPSD}/mips_cpu.c ${MIPSD}/mips_mmu.c ${MIPSD}/mips_fpu.c ${MIPSD}/mips_jit.c ${MIPSD}/mips_async_io.c \
@@ -2306,15 +2306,15 @@ MIPS_KN5800_CORE = ${MIPSD}/mips_cpu.c ${MIPSD}/mips_mmu.c ${MIPSD}/mips_fpu.c $
 KN5800 = ${KN05D}/kn05_syslist.c ${KN5800D}/kn5800_io.c ${MIPS_KN5800_CORE}
 NEWSD = ${MIPSD}/news
 MIPS_NEWS5000_CORE = ${MIPSD}/mips_cpu.c ${MIPSD}/mips_mmu.c ${MIPSD}/mips_fpu.c ${MIPSD}/mips_jit.c ${MIPSD}/mips_async_io.c \
-	${MIPSD}/mips_sys.c ${MIPSD}/mips_scc.c ${MIPSD}/mips_periph.c
+	${MIPSD}/mips_sys.c ${MIPSD}/mips_scc.c ${MIPSD}/mips_periph.c ${MIPSD}/mips_hostfs.c
 NEWS5000 = ${KN05D}/kn05_syslist.c ${NEWSD}/news5000_io.c ${NEWSD}/news_spifi.c ${NEWSD}/news_sonic.c ${SIMHD}/sim_scsi.c ${MIPS_NEWS5000_CORE}
 IP22D = ${MIPSD}/ip22
 MIPS_IP22_CORE = ${MIPSD}/mips_cpu.c ${MIPSD}/mips_mmu.c ${MIPSD}/mips_fpu.c ${MIPSD}/mips_jit.c ${MIPSD}/mips_async_io.c \
-	${MIPSD}/mips_sys.c ${MIPSD}/mips_scc.c ${MIPSD}/mips_periph.c
+	${MIPSD}/mips_sys.c ${MIPSD}/mips_scc.c ${MIPSD}/mips_periph.c ${MIPSD}/mips_hostfs.c
 IP22 = ${KN05D}/kn05_syslist.c ${IP22D}/ip22_io.c ${IP22D}/ip22_wdsc.c ${IP22D}/ip22_sq.c ${IP22D}/ip22_newport.c ${SIMHD}/sim_scsi.c ${MIPS_IP22_CORE}
 MAGNUMD = ${MIPSD}/magnum
 MIPS_MAGNUM_CORE = ${MIPSD}/mips_cpu.c ${MIPSD}/mips_mmu.c ${MIPSD}/mips_fpu.c ${MIPSD}/mips_jit.c ${MIPSD}/mips_async_io.c \
-	${MIPSD}/mips_sys.c ${MIPSD}/mips_periph.c
+	${MIPSD}/mips_sys.c ${MIPSD}/mips_periph.c ${MIPSD}/mips_hostfs.c
 MAGNUM = ${KN05D}/kn05_syslist.c ${MAGNUMD}/magnum_io.c ${MAGNUMD}/magnum_scsi.c ${SIMHD}/sim_scsi.c ${MIPS_MAGNUM_CORE}
 DS5900_OPT = -I ${KN05D} -I ${MIPSD} -DUSE_ADDR64 -DUSE_INT64 ${NETWORK_OPT} ${VIDEO_CCDEFS} ${VIDEO_LDFLAGS} ${AIO_CCDEFS} $(if $(MIPS_JIT_ENABLE),-DMIPS_JIT_ENABLE=$(MIPS_JIT_ENABLE),)
 KN210_OPT = ${DS5900_OPT} -I ${KN210D} -I ${PDP11D} -DVM_VAX

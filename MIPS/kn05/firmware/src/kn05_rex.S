@@ -87,6 +87,14 @@
 .equ WS_LASTBOOT,    0xA0001800   # 128-byte last boot command line for rex('b')
 .equ WS_BOUNCE,      0xA0004000   # 4 KB aligned DMA bounce buffer
 .equ WS_BOOTBLK,     0x80005000   # 512B sector 0 buffer
+# Clean-Room Firmware HOSTFS MMIO & workspace (PA 0x1FBF0000) [SIMH-HOSTFS]
+.equ HOSTFS_BASE,    0xBFBF0000
+.equ HOSTFS_MAGIC,   0x48463031
+.equ WS_HFS_REQ,     0xA0005400   # 64-byte HOSTFS_REQ (PA 0x00005400)
+.equ WS_HFS_NAME,    0xA0005480   # 256-byte READDIR/magic buffer (PA 0x00005480)
+.equ WS_HFS_PATH,    0xA0005580   # 256-byte relative path buffer (PA 0x00005580)
+.equ WS_HFS_RAW,     0x80100000   # Flat raw binary load address (PA 0x00100000)
+.equ WS_HFS_STAGE,   0x80400000   # ELF32 staging buffer (PA 0x00400000)
 
 .org 0xBFC00000
 _reset:
@@ -1766,7 +1774,16 @@ db_tok_done:
     sw      $t2, 0($t3)     # save argc
 
     li      $t1, WS_ARGV
-    lw      $a0, 4($t1)         # argv[1] = "3/rz0/vmunix"
+    lw      $a0, 4($t1)         # argv[1] = "3/rz0/vmunix" or "host:<file>"
+    la      $a1, str_host_pfx
+    li      $a2, 5
+    jal     rex_strncmp
+    nop
+    beqz    $v0, do_boot_host
+    nop
+
+    li      $t1, WS_ARGV
+    lw      $a0, 4($t1)
     jal     rex_bootinit
     nop
     bltz    $v0, db_fail
@@ -1965,6 +1982,14 @@ rex_execute_cmd:
     nop
 
     move    $a0, $s0
+    la      $a1, cmd_ls_host
+    li      $a2, 8
+    jal     rex_strncmp
+    nop
+    beqz    $v0, do_ls_host
+    nop
+
+    move    $a0, $s0
     la      $a1, cmd_boot
     li      $a2, 4
     jal     rex_strncmp
@@ -2107,6 +2132,328 @@ cmd_done:
     nop
 
 # ============================================================================
+# Clean-Room Firmware HOSTFS: ls host:[path] & boot host:<file> [SIMH-HOSTFS]
+# Little-endian 64-bit descriptor word order: low word at +0, high word at +4.
+# ============================================================================
+hfs_copy_relpath:
+    # Copy string $a0 into WS_HFS_PATH, stripping trailing spaces
+    li      $t0, WS_HFS_PATH
+    li      $t1, 0
+hcr_lp:
+    lbu     $t2, 0($a0)
+    beqz    $t2, hcr_end
+    nop
+    li      $t3, 32
+    beq     $t2, $t3, hcr_end
+    nop
+    li      $t3, 250
+    slt     $t4, $t1, $t3
+    beqz    $t4, hcr_end
+    nop
+    sb      $t2, 0($t0)
+    addiu   $a0, $a0, 1
+    addiu   $t0, $t0, 1
+    addiu   $t1, $t1, 1
+    b       hcr_lp
+    nop
+hcr_end:
+    sb      $zero, 0($t0)
+    jr      $ra
+    nop
+
+hfs_call:
+    # Execute HOSTFS_REQ at WS_HFS_REQ (PA 0x00005400); returns status in $v0
+    li      $t0, HOSTFS_BASE
+    li      $t1, 0x00005400
+    sw      $t1, 4($t0)             # REQ_PA_LO
+    sw      $zero, 8($t0)           # REQ_PA_HI
+    li      $t1, 1
+    sw      $t1, 12($t0)            # DOORBELL
+    lw      $v0, 12($t0)            # STATUS
+    jr      $ra
+    nop
+
+hfs_zero_req:
+    li      $t0, WS_HFS_REQ
+    li      $t1, 16
+hzr_lp:
+    sw      $zero, 0($t0)
+    addiu   $t0, $t0, 4
+    addiu   $t1, $t1, -1
+    bnez    $t1, hzr_lp
+    nop
+    jr      $ra
+    nop
+
+do_ls_host:
+    addiu   $sp, $sp, -24
+    sw      $s1, 0($sp)
+    sw      $s2, 4($sp)
+    li      $t0, HOSTFS_BASE
+    lw      $t1, 0($t0)
+    li      $t2, HOSTFS_MAGIC
+    bne     $t1, $t2, dlh_nohost
+    nop
+    addiu   $a0, $s0, 8             # skip "ls host:"
+    jal     hfs_copy_relpath
+    nop
+    li      $s1, 0                  # dir index
+dlh_lp:
+    jal     hfs_zero_req
+    nop
+    li      $t0, WS_HFS_REQ
+    li      $t1, 6                  # HOSTFS_OP_READDIR
+    sw      $t1, 0x00($t0)
+    sw      $s1, 0x10($t0)          # offset.lo = idx
+    li      $t1, 0x00005480         # PA of WS_HFS_NAME
+    sw      $t1, 0x18($t0)          # buf_pa.lo
+    li      $t1, 255
+    sw      $t1, 0x20($t0)          # buf_len
+    li      $t1, 0x00005580         # PA of WS_HFS_PATH
+    sw      $t1, 0x28($t0)          # path_pa.lo
+    jal     hfs_call
+    nop
+    bltz    $v0, dlh_err
+    nop
+    beqz    $v0, dlh_done
+    nop
+    li      $t0, WS_HFS_REQ
+    lw      $t1, 0x38($t0)          # mode (1=file, 2=dir)
+    lw      $s2, 0x30($t0)          # file_size.lo
+    li      $t2, 2
+    beq     $t1, $t2, dlh_dir
+    nop
+    la      $a0, str_hfs_file
+    li      $a1, WS_HFS_NAME
+    move    $a2, $s2
+    jal     rex_printf
+    nop
+    b       dlh_next
+    nop
+dlh_dir:
+    la      $a0, str_hfs_dir
+    li      $a1, WS_HFS_NAME
+    jal     rex_printf
+    nop
+dlh_next:
+    addiu   $s1, $s1, 1
+    b       dlh_lp
+    nop
+dlh_nohost:
+    la      $a0, str_hfs_unatt
+    jal     rex_puts
+    nop
+    b       dlh_done
+    nop
+dlh_err:
+    la      $a0, str_hfs_err
+    move    $a1, $v0
+    jal     rex_printf
+    nop
+dlh_done:
+    lw      $s1, 0($sp)
+    lw      $s2, 4($sp)
+    addiu   $sp, $sp, 24
+    b       cmd_done
+    nop
+
+do_boot_host:
+    addiu   $sp, $sp, -40
+    sw      $s1, 0($sp)
+    sw      $s2, 4($sp)
+    sw      $s3, 8($sp)
+    sw      $s4, 12($sp)
+    sw      $s5, 16($sp)
+    sw      $s6, 20($sp)
+    li      $t0, HOSTFS_BASE
+    lw      $t1, 0($t0)
+    li      $t2, HOSTFS_MAGIC
+    bne     $t1, $t2, dbh_nohost
+    nop
+    li      $t1, WS_ARGV
+    lw      $a0, 4($t1)             # argv[1] = "host:<file>"
+    addiu   $a0, $a0, 5             # skip "host:"
+    jal     hfs_copy_relpath
+    nop
+    # OPEN(relpath, O_RDONLY)
+    jal     hfs_zero_req
+    nop
+    li      $t0, WS_HFS_REQ
+    li      $t1, 1                  # HOSTFS_OP_OPEN
+    sw      $t1, 0x00($t0)
+    li      $t1, 0x00005580         # path_pa.lo
+    sw      $t1, 0x28($t0)
+    jal     hfs_call
+    nop
+    bltz    $v0, dbh_err
+    nop
+    move    $s1, $v0                # hostfs fd
+    li      $t0, WS_HFS_REQ
+    lw      $s2, 0x30($t0)          # file_size.lo
+    blez    $s2, dbh_close_err
+    nop
+    # Peek first 4 bytes into WS_HFS_NAME to detect ELF32 vs raw binary
+    jal     hfs_zero_req
+    nop
+    li      $t0, WS_HFS_REQ
+    li      $t1, 2                  # HOSTFS_OP_READ
+    sw      $t1, 0x00($t0)
+    sw      $s1, 0x08($t0)          # fd
+    li      $t1, 0x00005480         # buf_pa = PA(WS_HFS_NAME)
+    sw      $t1, 0x18($t0)
+    li      $t1, 4
+    sw      $t1, 0x20($t0)
+    jal     hfs_call
+    nop
+    bltz    $v0, dbh_close_err
+    nop
+    li      $t0, WS_HFS_NAME
+    lw      $t1, 0($t0)
+    li      $t2, 0x464C457F         # "\x7fELF" little-endian
+    beq     $t1, $t2, dbh_use_stage
+    nop
+    li      $s3, WS_HFS_RAW         # Direct raw load VA (0x80100000)
+    li      $s6, 0                  # is_elf = 0
+    b       dbh_read_all
+    nop
+dbh_use_stage:
+    li      $s3, WS_HFS_STAGE       # ELF staging VA (0x80400000)
+    li      $s6, 1                  # is_elf = 1
+dbh_read_all:
+    li      $s4, 0                  # bytes read / file offset
+    li      $t0, 0x1FFFFFFF
+    and     $s5, $s3, $t0           # current dest PA
+dbh_rd_lp:
+    sltu    $t0, $s4, $s2
+    beqz    $t0, dbh_rd_done
+    nop
+    jal     hfs_zero_req
+    nop
+    subu    $t1, $s2, $s4
+    li      $t2, 32768
+    sltu    $t3, $t2, $t1
+    beqz    $t3, dbh_rd_go
+    nop
+    move    $t1, $t2
+dbh_rd_go:
+    li      $t0, WS_HFS_REQ
+    li      $t2, 2                  # HOSTFS_OP_READ
+    sw      $t2, 0x00($t0)
+    sw      $s1, 0x08($t0)
+    sw      $s4, 0x10($t0)          # offset.lo
+    sw      $s5, 0x18($t0)          # buf_pa.lo
+    sw      $t1, 0x20($t0)          # buf_len
+    jal     hfs_call
+    nop
+    blez    $v0, dbh_close_err
+    nop
+    addu    $s4, $s4, $v0
+    addu    $s5, $s5, $v0
+    b       dbh_rd_lp
+    nop
+dbh_rd_done:
+    # Close HOSTFS fd
+    jal     hfs_zero_req
+    nop
+    li      $t0, WS_HFS_REQ
+    li      $t1, 4                  # HOSTFS_OP_CLOSE
+    sw      $t1, 0x00($t0)
+    sw      $s1, 0x08($t0)
+    jal     hfs_call
+    nop
+    beqz    $s6, dbh_jump_raw
+    nop
+    # Parse ELF32 LE headers at WS_HFS_STAGE ($s3)
+    lw      $s1, 0x18($s3)          # e_entry
+    lw      $t0, 0x1C($s3)          # e_phoff
+    lhu     $t1, 0x2A($s3)          # e_phentsize
+    lhu     $t2, 0x2C($s3)          # e_phnum
+    addu    $t0, $s3, $t0           # cur phdr ptr
+dbh_ph_lp:
+    beqz    $t2, dbh_jump_entry
+    nop
+    lw      $t3, 0x00($t0)          # p_type
+    li      $t4, 1                  # PT_LOAD
+    bne     $t3, $t4, dbh_ph_next
+    nop
+    lw      $t4, 0x04($t0)          # p_offset
+    lw      $t5, 0x08($t0)          # p_vaddr
+    lw      $t6, 0x10($t0)          # p_filesz
+    lw      $t7, 0x14($t0)          # p_memsz
+    addu    $t4, $s3, $t4           # src ptr
+    move    $t8, $t5                # dst ptr
+    move    $t9, $t6                # copy count
+dbh_cp_lp:
+    beqz    $t9, dbh_bss_chk
+    nop
+    lbu     $a0, 0($t4)
+    sb      $a0, 0($t8)
+    addiu   $t4, $t4, 1
+    addiu   $t8, $t8, 1
+    addiu   $t9, $t9, -1
+    b       dbh_cp_lp
+    nop
+dbh_bss_chk:
+    subu    $t9, $t7, $t6
+dbh_bss_lp:
+    blez    $t9, dbh_ph_next
+    nop
+    sb      $zero, 0($t8)
+    addiu   $t8, $t8, 1
+    addiu   $t9, $t9, -1
+    b       dbh_bss_lp
+    nop
+dbh_ph_next:
+    addu    $t0, $t0, $t1
+    addiu   $t2, $t2, -1
+    b       dbh_ph_lp
+    nop
+dbh_jump_raw:
+    move    $s1, $s3                # entry = WS_HFS_RAW (0x80100000)
+dbh_jump_entry:
+    li      $t3, 0xA0001008
+    lw      $a0, 0($t3)             # argc
+    li      $a1, WS_ARGV            # argv
+    li      $a2, DEC_REX_MAGIC
+    la      $a3, rex_callvec
+    jalr    $s1
+    nop
+    b       dbh_done
+    nop
+dbh_close_err:
+    move    $s3, $v0
+    jal     hfs_zero_req
+    nop
+    li      $t0, WS_HFS_REQ
+    li      $t1, 4
+    sw      $t1, 0x00($t0)
+    sw      $s1, 0x08($t0)
+    jal     hfs_call
+    nop
+    move    $v0, $s3
+dbh_err:
+    la      $a0, str_hfs_err
+    move    $a1, $v0
+    jal     rex_printf
+    nop
+    b       dbh_done
+    nop
+dbh_nohost:
+    la      $a0, str_hfs_unatt
+    jal     rex_puts
+    nop
+dbh_done:
+    lw      $s1, 0($sp)
+    lw      $s2, 4($sp)
+    lw      $s3, 8($sp)
+    lw      $s4, 12($sp)
+    lw      $s5, 16($sp)
+    lw      $s6, 20($sp)
+    addiu   $sp, $sp, 40
+    b       cmd_done
+    nop
+
+# ============================================================================
 # Strings & Static Data
 # ============================================================================
 .align 4
@@ -2135,6 +2482,12 @@ cmd_setenv:   .asciiz "setenv "
 cmd_go:       .asciiz "go "
 cmd_boot:     .asciiz "boot"
 cmd_boot_sp:  .asciiz "boot "
+cmd_ls_host:  .asciiz "ls host:"
+str_host_pfx: .asciiz "host:"
+str_hfs_unatt: .asciiz "?HOSTFS not attached\n"
+str_hfs_err:  .asciiz "?HOSTFS error %d\n"
+str_hfs_file: .asciiz "%s  %d\n"
+str_hfs_dir:  .asciiz "%s/\n"
 cmd_halt:     .asciiz "halt"
 str_booterr:  .asciiz "?Boot failed\n"
 str_reboot:   .asciiz "\nRebooting...\n"

@@ -37,6 +37,7 @@
 */
 
 #include "magnum_defs.h"
+#include "../mips_hostfs.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -618,6 +619,9 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
             else
                 *val = 0;
             return TRUE;
+        case MAGNUM_HOSTFS_OFF:
+            *val = mips_hostfs_read(sub);
+            return TRUE;
         case MAGNUM_LED_OFF:
             *val = magnum_led;
             return TRUE;
@@ -639,6 +643,7 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
     /* Main RAM */
     if (pa < magnum_ram_size && (pa + width) <= magnum_ram_size) {
         le_store(magnum_ram, (uint32)pa, width, val);
+        mips_ifetch_invalidate_phys(pa, width);
         return TRUE;
     }
 
@@ -676,6 +681,9 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
         case MAGNUM_NVRAM_OFF:
             if (sub + width <= MAGNUM_NVRAM_SIZE)
                 le_store(magnum_nvram, sub, width, val);
+            return TRUE;
+        case MAGNUM_HOSTFS_OFF:
+            mips_hostfs_write(sub, (uint32)val);
             return TRUE;
         case MAGNUM_LED_OFF:
             magnum_led = (uint32)val;

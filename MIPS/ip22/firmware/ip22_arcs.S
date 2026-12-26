@@ -63,6 +63,13 @@
 .equ ARCS_VH_BUF_VA,     0xA8000000
 .equ ARCS_STAGE_VA,      0x89000000
 .equ ARCS_ARGV_VA,       0x88000800
+# Clean-Room Firmware HOSTFS MMIO & workspace (PA 0x1FBF0000) [SIMH-HOSTFS]
+.equ HOSTFS_BASE,        0xBFBF0000
+.equ HOSTFS_MAGIC,       0x48463031
+.equ HFS_REQ_VA,         0xA8000A00      # 64-byte HOSTFS_REQ (PA 0x08000A00)
+.equ HFS_NAME_VA,        0xA8000A80      # 256-byte READDIR/magic buffer (PA 0x08000A80)
+.equ HFS_PATH_VA,        0xA8000B80      # 256-byte relative path buffer (PA 0x08000B80)
+.equ HFS_RAW_VA,         0x88100000      # Flat raw binary load address (PA 0x08100000)
 
 .org 0xBFC00000
 _reset:
@@ -1473,6 +1480,15 @@ arcs_exec_cmd_asm:
     beqz    $v0, aec_halt
     nop
 
+    # ls host:[subpath] -> Clean-Room Firmware HOSTFS [SIMH-HOSTFS]
+    move    $a0, $s0
+    la      $a1, cmd_ls_host
+    li      $a2, 8
+    jal     arcs_strncmp
+    nop
+    beqz    $v0, aec_ls_host
+    nop
+
     # boot... -> delegate to host ARCS_DOORBELL_CMD (until Phase 2b SCSI/loader)
     move    $a0, $s0
     la      $a1, cmd_boot
@@ -1571,6 +1587,13 @@ aec_halt:
     b       aec_ret0
     nop
 
+aec_ls_host:
+    addiu   $a0, $s0, 8
+    jal     arcs_hostfs_ls
+    nop
+    b       aec_ret0
+    nop
+
 aec_boot:
     # Fast-path: for bare "boot", try loading ELF32 "ip2xboot" from SCSI0
     # target 4 (CD-ROM) or target 1 (disk) Volume Header directly in MIPS
@@ -1603,6 +1626,20 @@ abe_skip_sp:
     b       abe_skip_sp
     nop
 abe_chk:
+    # boot host:<file> -> Clean-Room Firmware HOSTFS [SIMH-HOSTFS]
+    move    $a0, $s1
+    la      $a1, str_host_pfx
+    li      $a2, 5
+    jal     arcs_strncmp
+    nop
+    bnez    $v0, abe_chk_vh
+    nop
+    addiu   $a0, $s1, 5
+    jal     arcs_hostfs_boot
+    nop
+    b       aec_ret0
+    nop
+abe_chk_vh:
     move    $a0, $s1
     la      $a1, vh_arg0_cd4
     jal     arcs_strcmp
@@ -1655,10 +1692,17 @@ cmd_printenv:   .asciiz "printenv"
 cmd_setenv:     .asciiz "setenv "
 cmd_halt:       .asciiz "halt"
 cmd_boot:       .asciiz "boot"
+cmd_ls_host:    .asciiz "ls host:"
+str_host_pfx:   .asciiz "host:"
+str_hfs_unatt:  .asciiz "?HOSTFS not attached\n"
+str_hfs_err:    .asciiz "?HOSTFS error\n"
+str_hfs_sp2:    .asciiz "  "
+str_hfs_nl:     .asciiz "\n"
+str_hfs_dir:    .asciiz "/\n"
 str_hinv_sys:   .asciiz "System: "
 str_hinv_mem:   .asciiz "\nMemory size: "
 str_hinv_mb:    .asciiz " Mbytes\n"
-str_help:       .asciiz "Commands: boot [path], hinv, printenv, setenv <k> <v>, halt\n"
+str_help:       .asciiz "Commands: boot [path|host:<file>], ls host:[path], hinv, printenv, setenv <k> <v>, halt\n"
 
 ek_syspart:     .asciiz "SystemPartition"
 ek_osloadpart:  .asciiz "OSLoadPartition"
@@ -3031,5 +3075,292 @@ fv_get_file_info:
 fgfi_ebadf:
     move    $ra, $t7
     li      $v0, 4                  # ARCS_EBADF
+    jr      $ra
+    nop
+
+# ======================================================================
+# Clean-Room Firmware HOSTFS: ls host:[path] & boot host:<file> [SIMH-HOSTFS]
+# Big-endian 64-bit descriptor word order: high word at +0, low word at +4.
+# ======================================================================
+arcs_hfs_copy_relpath:
+    li      $t0, HFS_PATH_VA
+    li      $t1, 0
+ahcr_lp:
+    lbu     $t2, 0($a0)
+    beqz    $t2, ahcr_end
+    nop
+    li      $t3, 32
+    beq     $t2, $t3, ahcr_end
+    nop
+    li      $t3, 250
+    slt     $t4, $t1, $t3
+    beqz    $t4, ahcr_end
+    nop
+    sb      $t2, 0($t0)
+    addiu   $a0, $a0, 1
+    addiu   $t0, $t0, 1
+    addiu   $t1, $t1, 1
+    b       ahcr_lp
+    nop
+ahcr_end:
+    sb      $zero, 0($t0)
+    jr      $ra
+    nop
+
+arcs_hfs_zero_req:
+    li      $t0, HFS_REQ_VA
+    li      $t1, 16
+ahzr_lp:
+    sw      $zero, 0($t0)
+    addiu   $t0, $t0, 4
+    addiu   $t1, $t1, -1
+    bnez    $t1, ahzr_lp
+    nop
+    jr      $ra
+    nop
+
+arcs_hfs_call:
+    li      $t0, HOSTFS_BASE
+    li      $t1, 0x08000A00         # PA(HFS_REQ_VA)
+    sw      $t1, 4($t0)
+    sw      $zero, 8($t0)
+    li      $t1, 1
+    sw      $t1, 12($t0)
+    lw      $v0, 12($t0)
+    jr      $ra
+    nop
+
+arcs_hostfs_ls:
+    addiu   $sp, $sp, -24
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    sw      $s1, 8($sp)
+    sw      $s2, 12($sp)
+    move    $s0, $a0
+    li      $t0, HOSTFS_BASE
+    lw      $t1, 0($t0)
+    li      $t2, HOSTFS_MAGIC
+    bne     $t1, $t2, ahl_nohost
+    nop
+    move    $a0, $s0
+    jal     arcs_hfs_copy_relpath
+    nop
+    li      $s1, 0
+ahl_lp:
+    jal     arcs_hfs_zero_req
+    nop
+    li      $t0, HFS_REQ_VA
+    li      $t1, 6                  # HOSTFS_OP_READDIR
+    sw      $t1, 0x00($t0)
+    sw      $s1, 0x14($t0)          # BE offset.lo
+    li      $t1, 0x08000A80         # PA(HFS_NAME_VA)
+    sw      $t1, 0x1C($t0)          # BE buf_pa.lo
+    li      $t1, 255
+    sw      $t1, 0x20($t0)
+    li      $t1, 0x08000B80         # PA(HFS_PATH_VA)
+    sw      $t1, 0x2C($t0)          # BE path_pa.lo
+    jal     arcs_hfs_call
+    nop
+    bltz    $v0, ahl_err
+    nop
+    beqz    $v0, ahl_done
+    nop
+    li      $a0, HFS_NAME_VA
+    jal     arcs_puts_crlf
+    nop
+    li      $t0, HFS_REQ_VA
+    lw      $t1, 0x38($t0)          # mode
+    lw      $s2, 0x34($t0)          # BE file_size.lo
+    li      $t2, 2
+    beq     $t1, $t2, ahl_dir
+    nop
+    la      $a0, str_hfs_sp2
+    jal     arcs_puts_crlf
+    nop
+    move    $a0, $s2
+    jal     arcs_put_uint
+    nop
+    la      $a0, str_hfs_nl
+    jal     arcs_puts_crlf
+    nop
+    b       ahl_next
+    nop
+ahl_dir:
+    la      $a0, str_hfs_dir
+    jal     arcs_puts_crlf
+    nop
+ahl_next:
+    addiu   $s1, $s1, 1
+    b       ahl_lp
+    nop
+ahl_nohost:
+    la      $a0, str_hfs_unatt
+    jal     arcs_puts_crlf
+    nop
+    b       ahl_done
+    nop
+ahl_err:
+    la      $a0, str_hfs_err
+    jal     arcs_puts_crlf
+    nop
+ahl_done:
+    lw      $ra, 0($sp)
+    lw      $s0, 4($sp)
+    lw      $s1, 8($sp)
+    lw      $s2, 12($sp)
+    addiu   $sp, $sp, 24
+    jr      $ra
+    nop
+
+arcs_hostfs_boot:
+    addiu   $sp, $sp, -40
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    sw      $s1, 8($sp)
+    sw      $s2, 12($sp)
+    sw      $s3, 16($sp)
+    sw      $s4, 20($sp)
+    sw      $s5, 24($sp)
+    sw      $s6, 28($sp)
+    move    $s0, $a0
+    li      $t0, HOSTFS_BASE
+    lw      $t1, 0($t0)
+    li      $t2, HOSTFS_MAGIC
+    bne     $t1, $t2, ahb_nohost
+    nop
+    move    $a0, $s0
+    jal     arcs_hfs_copy_relpath
+    nop
+    jal     arcs_hfs_zero_req
+    nop
+    li      $t0, HFS_REQ_VA
+    li      $t1, 1                  # HOSTFS_OP_OPEN
+    sw      $t1, 0x00($t0)
+    li      $t1, 0x08000B80         # PA(HFS_PATH_VA)
+    sw      $t1, 0x2C($t0)          # BE path_pa.lo
+    jal     arcs_hfs_call
+    nop
+    bltz    $v0, ahb_err
+    nop
+    move    $s1, $v0                # fd
+    li      $t0, HFS_REQ_VA
+    lw      $s2, 0x34($t0)          # BE file_size.lo
+    blez    $s2, ahb_close_err
+    nop
+    # Peek first 4 bytes to detect ELF32 BE (0x7F454C46) vs raw binary
+    jal     arcs_hfs_zero_req
+    nop
+    li      $t0, HFS_REQ_VA
+    li      $t1, 2                  # HOSTFS_OP_READ
+    sw      $t1, 0x00($t0)
+    sw      $s1, 0x08($t0)
+    li      $t1, 0x08000A80         # PA(HFS_NAME_VA)
+    sw      $t1, 0x1C($t0)          # BE buf_pa.lo
+    li      $t1, 4
+    sw      $t1, 0x20($t0)
+    jal     arcs_hfs_call
+    nop
+    bltz    $v0, ahb_close_err
+    nop
+    li      $t0, HFS_NAME_VA
+    lw      $t1, 0($t0)
+    li      $t2, 0x7F454C46
+    beq     $t1, $t2, ahb_use_stage
+    nop
+    li      $s3, HFS_RAW_VA         # Direct raw load VA (0x88100000)
+    li      $s6, 0
+    b       ahb_rd_init
+    nop
+ahb_use_stage:
+    li      $s3, ARCS_STAGE_VA      # ELF32 staging VA (0x89000000)
+    li      $s6, 1
+ahb_rd_init:
+    li      $s4, 0
+    li      $t0, 0x1FFFFFFF
+    and     $s5, $s3, $t0
+ahb_rd_lp:
+    sltu    $t0, $s4, $s2
+    beqz    $t0, ahb_rd_done
+    nop
+    jal     arcs_hfs_zero_req
+    nop
+    subu    $t1, $s2, $s4
+    li      $t2, 32768
+    sltu    $t3, $t2, $t1
+    beqz    $t3, ahb_rd_go
+    nop
+    move    $t1, $t2
+ahb_rd_go:
+    li      $t0, HFS_REQ_VA
+    li      $t2, 2
+    sw      $t2, 0x00($t0)
+    sw      $s1, 0x08($t0)
+    sw      $s4, 0x14($t0)          # BE offset.lo
+    sw      $s5, 0x1C($t0)          # BE buf_pa.lo
+    sw      $t1, 0x20($t0)
+    jal     arcs_hfs_call
+    nop
+    blez    $v0, ahb_close_err
+    nop
+    addu    $s4, $s4, $v0
+    addu    $s5, $s5, $v0
+    b       ahb_rd_lp
+    nop
+ahb_rd_done:
+    jal     arcs_hfs_zero_req
+    nop
+    li      $t0, HFS_REQ_VA
+    li      $t1, 4
+    sw      $t1, 0x00($t0)
+    sw      $s1, 0x08($t0)
+    jal     arcs_hfs_call
+    nop
+    beqz    $s6, ahb_jump_raw
+    nop
+    move    $a0, $s3
+    move    $a1, $s2
+    jal     arcs_elf32_load
+    nop
+    beqz    $v0, ahb_err
+    nop
+    move    $s1, $v0
+    b       ahb_jump_entry
+    nop
+ahb_jump_raw:
+    move    $s1, $s3
+ahb_jump_entry:
+    jalr    $s1
+    nop
+    b       ahb_done
+    nop
+ahb_close_err:
+    jal     arcs_hfs_zero_req
+    nop
+    li      $t0, HFS_REQ_VA
+    li      $t1, 4
+    sw      $t1, 0x00($t0)
+    sw      $s1, 0x08($t0)
+    jal     arcs_hfs_call
+    nop
+ahb_err:
+    la      $a0, str_hfs_err
+    jal     arcs_puts_crlf
+    nop
+    b       ahb_done
+    nop
+ahb_nohost:
+    la      $a0, str_hfs_unatt
+    jal     arcs_puts_crlf
+    nop
+ahb_done:
+    lw      $ra, 0($sp)
+    lw      $s0, 4($sp)
+    lw      $s1, 8($sp)
+    lw      $s2, 12($sp)
+    lw      $s3, 16($sp)
+    lw      $s4, 20($sp)
+    lw      $s5, 24($sp)
+    lw      $s6, 28($sp)
+    addiu   $sp, $sp, 40
     jr      $ra
     nop

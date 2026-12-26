@@ -44,6 +44,7 @@
 */
 
 #include "ip22_defs.h"
+#include "../mips_hostfs.h"
 #include "sim_disk.h"
 #include <stdlib.h>
 #include <string.h>
@@ -2798,6 +2799,16 @@ static t_bool ip22_phys_rw(t_uint64 pa, uint32 width, t_uint64 *val, t_bool is_w
             *val = v;
         }
         ip22_io_log_once(pa, is_write, "IMC", width, (uint32)*val);
+        return TRUE;
+    }
+
+    /* Clean-Room Firmware HOSTFS doorbell (PA 0x1FBF0000..0x1FBF000F) [SIMH-HOSTFS] */
+    if (pa >= MIPS_HOSTFS_PHYS_BASE && pa < MIPS_HOSTFS_PHYS_BASE + MIPS_HOSTFS_MMIO_SIZE) {
+        uint32 off = (uint32)(pa - MIPS_HOSTFS_PHYS_BASE);
+        if (is_write)
+            mips_hostfs_write(off, (uint32)*val);
+        else
+            *val = mips_hostfs_read(off);
         return TRUE;
     }
 

@@ -19,7 +19,7 @@ NEWS5000_BIN := $(BUILD_DIR)/news5000_rom.bin
 IP22_BIN := $(BUILD_DIR)/ip22_arcs.bin
 MAGNUM_BIN := $(BUILD_DIR)/magnum_arc.bin
 
-.PHONY: all clean test test-fb test-regress
+.PHONY: all clean test test-fb test-hostfs test-regress
 
 all: $(REX_BIN) $(KMIN_BIN) $(XINE_BIN) $(KN02_BIN) $(KN01_BIN) $(KN230_BIN) $(KN210_BIN) $(KN5800_BIN) $(NEWS5000_BIN) $(IP22_BIN) $(MAGNUM_BIN)
 
@@ -84,6 +84,9 @@ test: all
 
 test-fb: $(REX_BIN) $(KN02_BIN) $(KN01_BIN) $(XINE_BIN)
 	$(PYTHON) tests/test_mips_fb.py
+
+test-hostfs: $(REX_BIN) $(NEWS5000_BIN) $(IP22_BIN) $(MAGNUM_BIN)
+	$(PYTHON) tests/test_hostfs.py
 
 test-regress: all
 	$(PYTHON) tests/run_regress.py --simh $(SIMH) --rex-bin $(REX_BIN)
