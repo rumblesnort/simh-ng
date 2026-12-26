@@ -465,6 +465,184 @@ cwp_fn:
     assert parse_reg(out, "G3") > 0, f"Expected spill bailouts, got G3={parse_reg(out, 'G3')}"
     print("[PASS] jit_cwp_save_restore")
 
+    # 8. Cross-page utlb_ifetch trampoline chaining (caller on 0x100000, callee on 0x102000)
+    xpage_src = """
+    .org 0x1FFF0000020
+    wrpr    %g0, 0x14, %pstate
+    wrpr    %g0, 0, %tl
+    sethi   %hi(0x1FFF0000), %g5
+    sllx    %g5, 12, %g5
+    wrpr    %g5, 0, %tba
+    ! Map ITLB for ROM test page (0x1FFF0000000 -> 0x1FFF0000000, P=1, G=1, V=1)
+    mov     0x30, %o1
+    stxa    %g5, [%o1] 0x50
+    mov     1, %g7
+    sllx    %g7, 63, %g7
+    or      %g7, %g5, %o0
+    or      %o0, 0x05, %o0
+    stxa    %o0, [%g0] 0x54
+    ! Map VA 0x100000 -> PA 0x100000 and VA 0x102000 -> PA 0x102000 in ITLB + DTLB
+    set     0x100000, %g5           ! caller page
+    set     0x102000, %g6           ! callee page (different 8 KB page)
+    mov     0x30, %o1
+    stxa    %g5, [%o1] 0x50
+    or      %g7, %g5, %o0
+    or      %o0, 0x07, %o0
+    stxa    %o0, [%g0] 0x54
+    stxa    %g5, [%o1] 0x58
+    stxa    %o0, [%g0] 0x5C
+    mov     0x30, %o1
+    stxa    %g6, [%o1] 0x50
+    or      %g7, %g6, %o0
+    or      %o0, 0x07, %o0
+    stxa    %o0, [%g0] 0x54
+    stxa    %g6, [%o1] 0x58
+    stxa    %o0, [%g0] 0x5C
+    ! Copy caller stub (jmpl to callee + accumulate) to 0x100000
+    sethi   %hi(0x1FFF0000), %g4
+    sllx    %g4, 12, %g4
+    set     xp_caller, %o0
+    or      %o0, %g4, %o0
+    mov     0, %o2
+xp_c1:
+    lduw    [%o0 + %o2], %o3
+    stw     %o3, [%g5 + %o2]
+    add     %o2, 4, %o2
+    cmp     %o2, 24
+    bl      xp_c1
+    nop
+    ! Copy callee stub to 0x102000
+    set     xp_callee, %o0
+    or      %o0, %g4, %o0
+    mov     0, %o2
+xp_c2:
+    lduw    [%o0 + %o2], %o3
+    stw     %o3, [%g6 + %o2]
+    add     %o2, 4, %o2
+    cmp     %o2, 16
+    bl      xp_c2
+    nop
+    ! Enable IM|DM
+    mov     0x0C, %o2
+    stxa    %o2, [%g0] 0x45
+    ! Call across 8 KB page boundary 200 times: callee adds 7 to %g1
+    mov     0, %g1
+    mov     200, %g2
+xp_lp:
+    jmpl    [%g5], %o7
+    nop
+    subcc   %g2, 1, %g2
+    bne     xp_lp
+    nop
+    hcall   2
+
+xp_caller:
+    mov     %o7, %l0
+    jmpl    [%g6], %o7
+    nop
+    mov     %l0, %o7
+    retl
+    nop
+
+xp_callee:
+    add     %g1, 7, %g1
+    retl
+    nop
+    nop
+"""
+    out = run_asm(args.simh, xpage_src)
+    assert parse_reg(out, "G1") == 1400, f"G1={parse_reg(out, 'G1')}"
+    print("[PASS] jit_cross_page_utlb_chain")
+
+    # 9. CALL delay-slot memory op (both uTLB hit and cold-page TLB-miss bailout)
+    cdelay_src = """
+    .org 0x1FFF0000020
+    wrpr    %g0, 0x14, %pstate
+    wrpr    %g0, 0, %tl
+    sethi   %hi(0x1FFF0000), %g5
+    sllx    %g5, 12, %g5
+    wrpr    %g5, 0, %tba
+    ! Map ITLB for ROM test page (0x1FFF0000000 -> 0x1FFF0000000, P=1, G=1, V=1)
+    mov     1, %g7
+    sllx    %g7, 63, %g7
+    mov     0x30, %o1
+    stxa    %g5, [%o1] 0x50
+    or      %g7, %g5, %o0
+    or      %o0, 0x05, %o0
+    stxa    %o0, [%g0] 0x54
+    ! Map RAM code page 0x100000 and data pages 0x104000, 0x106000
+    set     0x100000, %g5
+    stxa    %g5, [%o1] 0x50
+    or      %g7, %g5, %o0
+    or      %o0, 0x07, %o0
+    stxa    %o0, [%g0] 0x54
+    stxa    %g5, [%o1] 0x58
+    stxa    %o0, [%g0] 0x5C
+    ! Data page 0x104000 (warmed)
+    set     0x104000, %g6
+    stxa    %g6, [%o1] 0x58
+    or      %g7, %g6, %o0
+    or      %o0, 0x07, %o0
+    stxa    %o0, [%g0] 0x5C
+    ! Data page 0x106000 (initially uncached in utlb_write for bailout test)
+    set     0x106000, %g4
+    stxa    %g4, [%o1] 0x58
+    or      %g7, %g4, %o0
+    or      %o0, 0x07, %o0
+    stxa    %o0, [%g0] 0x5C
+    ! Copy test routine to 0x100000
+    sethi   %hi(0x1FFF0000), %o4
+    sllx    %o4, 12, %o4
+    set     cd_fn, %o0
+    or      %o0, %o4, %o0
+    mov     0, %o2
+cd_cp:
+    lduw    [%o0 + %o2], %o3
+    stw     %o3, [%g5 + %o2]
+    add     %o2, 4, %o2
+    cmp     %o2, 40
+    bl      cd_cp
+    nop
+    mov     0x0C, %o2
+    stxa    %o2, [%g0] 0x45
+    ! Warm up cd_fn with data ptr = 0x104000 (30 iterations -> JIT compiled, utlb hit)
+    mov     0, %g1
+    mov     30, %g2
+    mov     %g6, %o1
+cd_lp1:
+    jmpl    [%g5], %o7
+    nop
+    subcc   %g2, 1, %g2
+    bne     cd_lp1
+    nop
+    ! Load saved %o7 from 0x104000 -> must equal 0x100004 (address of CALL inside cd_fn)
+    ldx     [%g6], %g3
+    ! Now invoke cd_fn with cold data ptr = 0x106000 (triggers utlb_write miss bailout in CALL delay slot!)
+    mov     %g4, %o1
+    jmpl    [%g5], %o7
+    nop
+    ldx     [%g4], %g4              ! saved %o7 from cold-bailout call
+    hcall   2
+
+cd_fn:
+    mov     %o7, %l1
+    call    cd_tgt                  ! offset +4 -> pc = 0x100004
+    stx     %o7, [%o1]              ! delay slot: must store 0x100004 and still reach cd_tgt!
+    mov     %l1, %o7
+    retl
+    nop
+cd_tgt:
+    add     %g1, 3, %g1
+    retl
+    nop
+    nop
+"""
+    out = run_asm(args.simh, cdelay_src)
+    assert parse_reg(out, "G1") == 93, f"G1={parse_reg(out, 'G1')}"
+    assert parse_reg(out, "G3") == 0x100004, f"G3={hex(parse_reg(out, 'G3'))}"
+    assert parse_reg(out, "G4") == 0x100004, f"G4={hex(parse_reg(out, 'G4'))}"
+    print("[PASS] jit_call_delay_mem_op")
+
     print("All SPARC JIT/TLB/CPU tests PASSED.")
 
 
