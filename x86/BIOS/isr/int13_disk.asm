@@ -381,10 +381,8 @@ int13_calc_lba:
 int13_edd_check:
 	cmp bx, 0x55AA
 	jne int13_no_command
-	; Only the El Torito CD (DL=E0h) implements AH=42h/48h.  Advertising EDD
-	; for the 504 MB CHS hard disk (DL=80h) while AH=48h fails made Win95
-	; IOS/ESDI_506.PDR reject the drive geometry ("ESDI head mismatch") and
-	; punt to real-mode INT 13h compatibility mode.  [EDD] AH=41h.
+	cmp dl, 0x80
+	je .hdd
 	cmp dl, 0xE0
 	jne int13_no_command
 .ok:
@@ -393,11 +391,19 @@ int13_edd_check:
 	mov cx, 0x0005			; fixed disk / EDD + removable/CD
 	clc
 	jmp iret_carry
+.hdd:
+	mov ah, 0x21			; EDD 1.1
+	mov bx, 0xAA55
+	mov cx, 0x0001			; fixed disk packet access (AH=42h/48h)
+	clc
+	jmp iret_carry
 
 ; int13_edd_read (AH=42h): Extended Read Sectors (DS:SI = DAP) [EDD]
 int13_edd_read:
+	cmp dl, 0x80
+	je .hdd
 	cmp dl, 0xE0
-	jne int13_no_command		; HDD uses CHS INT 13h unless needed
+	jne int13_no_command
 	push bx
 	push cx
 	push dx
@@ -438,8 +444,51 @@ int13_edd_read:
 	pop bx
 	jmp int13_not_ready
 
+.hdd:
+	push bx
+	push cx
+	push dx
+	push es
+	push ax
+
+	mov cx, [si + 2]		; sector count
+	or cx, cx
+	jz .hdd_ok
+	mov bx, [si + 4]		; buffer offset
+	mov ax, [si + 6]		; buffer segment
+	mov es, ax
+	mov ax, [si + 8]		; LBA[15:0]
+	mov dx, [si + 10]		; LBA[31:16]
+.hdd_loop:
+	call ide_read_lba28
+	jc .hdd_fail
+	add ax, 1
+	adc dx, 0
+	push ax
+	mov ax, es
+	add ax, 0x0020			; advance 512 bytes via ES
+	mov es, ax
+	pop ax
+	loop .hdd_loop
+.hdd_ok:
+	pop ax
+	pop es
+	pop dx
+	pop cx
+	pop bx
+	jmp int13_success
+.hdd_fail:
+	pop ax
+	pop es
+	pop dx
+	pop cx
+	pop bx
+	jmp int13_not_ready
+
 ; int13_edd_params (AH=48h): Get Drive Parameters (DS:SI = result buffer) [EDD]
 int13_edd_params:
+	cmp dl, 0x80
+	je .hdd
 	cmp dl, 0xE0
 	jne int13_no_drive
 	push cx
@@ -463,6 +512,32 @@ int13_edd_params:
 	mov word [bx + 28], cx
 	pop bx
 	pop cx
+	jmp int13_success
+.hdd:
+	push ax
+	push bx
+	push cx
+	push dx
+	call ide_identify_lba_sectors
+	mov bx, si
+	xor cx, cx
+	mov word [bx + 0], 0x001A	; EDD 1.x buffer size = 26
+	mov word [bx + 2], 0x0002	; flags: CHS geometry valid
+	mov word [bx + 4], HDD_CYLINDERS
+	mov word [bx + 6], cx
+	mov word [bx + 8], HDD_HEADS
+	mov word [bx + 10], cx
+	mov word [bx + 12], HDD_SECTORS
+	mov word [bx + 14], cx
+	mov word [bx + 16], ax		; total LBA28 sectors [15:0]
+	mov word [bx + 18], dx		; total LBA28 sectors [31:16]
+	mov word [bx + 20], cx		; [47:32]
+	mov word [bx + 22], cx		; [63:48]
+	mov word [bx + 24], 512		; bytes per sector
+	pop dx
+	pop cx
+	pop bx
+	pop ax
 	jmp int13_success
 
 ; int13_eltorito_status (AH=4Bh, AL=01h): Get Status (DS:SI = 19B packet) [ELTORITO]

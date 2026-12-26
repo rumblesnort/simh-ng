@@ -21,6 +21,7 @@
  */
 
 #include "x86_defs.h"
+#include "x86_macos_menu.h"
 #include "sim_video.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -1474,6 +1475,20 @@ void x86_kbd_inject_ascii (uint8 ch)
 }
 
 /* SET VGA TYPE=<text> : inject keystrokes (\n \r \s \t \e \b \d \u \l \i \aX \\) */
+static void x86_kbd_inject_ctrl_esc (void)
+{
+    kbd_pace_push (0x1Du); kbd_pace_push (0x01u);   /* Ctrl+Esc (Start Menu) */
+    kbd_pace_push (0x81u); kbd_pace_push (0x9Du);
+}
+
+static void x86_kbd_inject_cad (void)
+{
+    /* Ctrl+Alt+Del (keypad Del, set-1 0x53): Win95 Close Program
+     * task list / NT4 Secure Attention Sequence for headless probes. */
+    kbd_pace_push (0x1Du); kbd_pace_push (0x38u); kbd_pace_push (0x53u);
+    kbd_pace_push (0xD3u); kbd_pace_push (0xB8u); kbd_pace_push (0x9Du);
+}
+
 t_stat x86_vga_set_type (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 {
     (void)uptr;
@@ -1509,15 +1524,14 @@ t_stat x86_vga_set_type (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
         } else if (*p == '\\' && (p[1] == 'i' || p[1] == 'I')) {
             kbd_pace_push (0x4Du); kbd_pace_push (0xCDu);   /* Right arrow */
             p++;
+        } else if (*p == '\\' && (p[1] == 'p' || p[1] == 'P')) {
+            kbd_pace_push (0x51u); kbd_pace_push (0xD1u);   /* Page Down */
+            p++;
         } else if (*p == '\\' && (p[1] == 'c' || p[1] == 'C')) {
-            kbd_pace_push (0x1Du); kbd_pace_push (0x01u);   /* Ctrl+Esc (Start Menu) */
-            kbd_pace_push (0x81u); kbd_pace_push (0x9Du);
+            x86_kbd_inject_ctrl_esc ();
             p++;
         } else if (*p == '\\' && (p[1] == 'k' || p[1] == 'K')) {
-            /* Ctrl+Alt+Del (keypad Del, set-1 0x53): Win95 Close Program
-             * task list / NT4 Secure Attention Sequence for headless probes. */
-            kbd_pace_push (0x1Du); kbd_pace_push (0x38u); kbd_pace_push (0x53u);
-            kbd_pace_push (0xD3u); kbd_pace_push (0xB8u); kbd_pace_push (0x9Du);
+            x86_kbd_inject_cad ();
             p++;
         } else if (*p == '\\' && (p[1] == 'f' || p[1] == 'F') && p[2] >= '0' && p[2] <= '9') {
             /* Function keys F1-F10: \f1..\f9 -> 0x3B..0x43, \f0 -> 0x44 (F10). */
@@ -1646,7 +1660,38 @@ static void vga_detect_geometry (uint32 *out_w, uint32 *out_h, uint32 *out_bpp,
     *out_desc = "VGA Planar 16-color";
 }
 
-static uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
+static int vga_cp437_hi_row (uint8 ch, uint32 gy, uint8 *out)
+{
+    /* Standard IBM PC CP437 8x8 bitmaps for shade, block, and box-drawing
+     * glyphs absent from the 128-char BIOS CGA font at 0xFFA6E (e.g. NTLDR /
+     * Windows 2000 "Starting Windows..." progress bar 0xB0/0xDB). */
+    switch (ch) {
+    case 0xB0u: *out = (gy & 1u) ? 0x22u : 0x88u; return 1; /* light shade */
+    case 0xB1u: *out = (gy & 1u) ? 0x55u : 0xAAu; return 1; /* medium shade */
+    case 0xB2u: *out = (gy & 1u) ? 0x77u : 0xDDu; return 1; /* dark shade */
+    case 0xB3u: *out = 0x18u; return 1;                     /* │ */
+    case 0xBAu: *out = 0x66u; return 1;                     /* ║ */
+    case 0xBBu: *out = (gy < 2u) ? 0x00u : (gy == 2u) ? 0xFEu : (gy == 3u) ? 0x06u : (gy == 4u) ? 0xE6u : 0x66u; return 1; /* ╗ */
+    case 0xBCu: *out = (gy < 2u) ? 0x66u : (gy == 2u) ? 0xE6u : (gy == 3u) ? 0x06u : (gy == 4u) ? 0xFEu : 0x00u; return 1; /* ╝ */
+    case 0xBFu: *out = (gy < 3u) ? 0x00u : (gy == 3u) ? 0xF8u : 0x18u; return 1; /* ┐ */
+    case 0xC0u: *out = (gy < 3u) ? 0x18u : (gy == 3u) ? 0x1Fu : 0x00u; return 1; /* └ */
+    case 0xC4u: *out = (gy == 3u) ? 0xFFu : 0x00u; return 1; /* ─ */
+    case 0xC8u: *out = (gy < 2u) ? 0x66u : (gy == 2u) ? 0x67u : (gy == 3u) ? 0x60u : (gy == 4u) ? 0x7Fu : 0x00u; return 1; /* ╚ */
+    case 0xC9u: *out = (gy < 2u) ? 0x00u : (gy == 2u) ? 0x7Fu : (gy == 3u) ? 0x60u : (gy == 4u) ? 0x67u : 0x66u; return 1; /* ╔ */
+    case 0xCDu: *out = (gy == 2u || gy == 4u) ? 0xFFu : 0x00u; return 1; /* ═ */
+    case 0xD9u: *out = (gy < 3u) ? 0x18u : (gy == 3u) ? 0xF8u : 0x00u; return 1; /* ┘ */
+    case 0xDAu: *out = (gy < 3u) ? 0x00u : (gy == 3u) ? 0x1Fu : 0x18u; return 1; /* ┌ */
+    case 0xDBu: *out = 0xFFu; return 1;                     /* █ full block */
+    case 0xDCu: *out = (gy >= 4u) ? 0xFFu : 0x00u; return 1; /* ▄ lower half */
+    case 0xDDu: *out = 0xF0u; return 1;                     /* ▌ left half */
+    case 0xDEu: *out = 0x0Fu; return 1;                     /* ▐ right half */
+    case 0xDFu: *out = (gy < 4u) ? 0xFFu : 0x00u; return 1; /* ▀ upper half */
+    case 0xFEu: *out = (gy >= 2u && gy <= 5u) ? 0x3Cu : 0x00u; return 1; /* ■ */
+    default: return 0;
+    }
+}
+
+uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
 {
     uint32 w = 640u, h = 400u, bpp = 0u, stride = 160u;
     const char *desc = NULL;
@@ -1669,7 +1714,9 @@ static uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
                 uint32 bg = vga_pal16[(attr >> 4) & 0x0Fu];
                 uint32 font_pa = 0xFFA6Eu + (uint32)(ch & 0x7Fu) * 8u;
                 for (uint32 gy = 0; gy < 8u; gy++) {
-                    uint8 bits = x86_phys_rd8 (font_pa + gy);
+                    uint8 bits = 0u;
+                    if (ch < 0x80u || !vga_cp437_hi_row (ch, gy, &bits))
+                        bits = x86_phys_rd8 (font_pa + gy);
                     uint32 *p0 = &fb[(row * 16u + gy * 2u) * 640u + col * 8u];
                     uint32 *p1 = p0 + 640u;
                     for (uint32 gx = 0; gx < 8u; gx++) {
@@ -1920,6 +1967,13 @@ static uint8 vga_sim_key_to_xt (uint32 k, t_bool *is_ext)
     }
 }
 
+static void vga_quit_callback (void)
+{
+    /* Break cleanly to sim> on window close / Cmd+Q so guest disks are not
+     * torn down mid-write. */
+    stop_cpu = 1;
+}
+
 t_stat x86_vga_open_window (DEVICE *dptr)
 {
     uint32 w = 640u, h = 400u, bpp = 0u, stride = 0u;
@@ -1933,6 +1987,7 @@ t_stat x86_vga_open_window (DEVICE *dptr)
     }
     /* SIM_VID_INPUTCAPTURED is required by sim_video.c so vid_cursor_visible is set
      * and left-click captures relative mouse motion for PS/2 mouse reporting. */
+    vid_register_quit_callback (vga_quit_callback);
     t_stat r = vid_open (dptr, "SIMH-NG Dual Pentium Pro 200 SVGA", w, h,
                          SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED);
     if (r == SCPE_OK) {
@@ -1940,14 +1995,109 @@ t_stat x86_vga_open_window (DEVICE *dptr)
         vga_win_w = w;
         vga_win_h = h;
         vga.dirty = TRUE;
+        x86_macos_menu_install ();
     }
     return r;
+}
+
+static void vga_process_menu_actions (void)
+{
+    extern DEVICE ide_dev, fd_dev, hostfs_dev;
+    X86MenuAction act = X86_MENU_NONE;
+    char path[1024];
+
+    while (x86_macos_menu_pop (&act, path, sizeof (path))) {
+        switch (act) {
+        case X86_MENU_SEND_CAD:
+            x86_kbd_inject_cad ();
+            break;
+        case X86_MENU_SEND_CTRL_ESC:
+            x86_kbd_inject_ctrl_esc ();
+            break;
+        case X86_MENU_MOUNT_CD: {
+            UNIT *u = &ide_dev.units[1];
+            if (u->flags & UNIT_ATT)
+                (void)ide_dev.detach (u);
+            int32 saved_sw = sim_switches;
+            sim_switches |= SWMASK ('R');
+            t_stat st = ide_dev.attach (u, path);
+            sim_switches = saved_sw;
+            sim_printf ("%%X86-MENU: IDE1 %s (%s)\n",
+                        (st == SCPE_OK) ? "mounted" : "mount failed", path);
+            break;
+        }
+        case X86_MENU_EJECT_CD: {
+            UNIT *u = &ide_dev.units[1];
+            if (u->flags & UNIT_ATT) {
+                (void)ide_dev.detach (u);
+                sim_printf ("%%X86-MENU: IDE1 ejected\n");
+            }
+            break;
+        }
+        case X86_MENU_MOUNT_FD0: {
+            UNIT *u = &fd_dev.units[0];
+            if (u->flags & UNIT_ATT)
+                (void)fd_dev.detach (u);
+            t_stat st = fd_dev.attach (u, path);
+            sim_printf ("%%X86-MENU: FD0 %s (%s)\n",
+                        (st == SCPE_OK) ? "inserted" : "insert failed", path);
+            break;
+        }
+        case X86_MENU_EJECT_FD0: {
+            UNIT *u = &fd_dev.units[0];
+            if (u->flags & UNIT_ATT) {
+                (void)fd_dev.detach (u);
+                sim_printf ("%%X86-MENU: FD0 ejected\n");
+            }
+            break;
+        }
+        case X86_MENU_SET_HOSTFS: {
+            UNIT *u = &hostfs_dev.units[0];
+            if (u->flags & UNIT_ATT)
+                (void)hostfs_dev.detach (u);
+            t_stat st = hostfs_dev.attach (u, path);
+            sim_printf ("%%X86-MENU: HostFS %s (%s)\n",
+                        (st == SCPE_OK) ? "mounted" : "mount failed", path);
+            break;
+        }
+        case X86_MENU_DETACH_HOSTFS: {
+            UNIT *u = &hostfs_dev.units[0];
+            if (u->flags & UNIT_ATT) {
+                (void)hostfs_dev.detach (u);
+                sim_printf ("%%X86-MENU: HostFS detached\n");
+            }
+            break;
+        }
+        case X86_MENU_SCREENSHOT: {
+            size_t len = strlen (path);
+            if (len > 4 && (strcmp (path + len - 4, ".ppm") == 0 ||
+                            strcmp (path + len - 4, ".PPM") == 0)) {
+                t_stat st = x86_vga_set_screenshot (NULL, 0, path, NULL);
+                sim_printf ("%%X86-MENU: Screenshot %s (%s)\n",
+                            (st == SCPE_OK) ? "saved" : "failed", path);
+            } else {
+                uint32 w = 0, h = 0;
+                uint32 *fb = vga_render_frame (&w, &h);
+                int rc = fb ? x86_macos_save_png (path, fb, w, h) : -1;
+                sim_printf ("%%X86-MENU: Screenshot %s (%s)\n",
+                            (rc == 0) ? "saved" : "failed", path);
+            }
+            break;
+        }
+        case X86_MENU_BREAK:
+            stop_cpu = 1;
+            break;
+        default:
+            break;
+        }
+    }
 }
 
 static void vga_poll_sdl_input (void)
 {
     if (!vga_vid_open)
         return;
+    vga_process_menu_actions ();
     SIM_KEY_EVENT kev;
     while (vid_poll_kb (&kev) == SCPE_OK) {
         t_bool ext = FALSE;

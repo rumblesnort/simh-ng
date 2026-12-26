@@ -2250,6 +2250,10 @@ ALPHAD = ${SIMHD}/alpha
 X86D = ${SIMHD}/x86
 X86 = ${X86D}/x86_cpu.c ${X86D}/x86_jit.c ${X86D}/x86_chipset.c ${X86D}/x86_ne2000.c ${X86D}/x86_vga.c ${X86D}/x86_sb16.c ${X86D}/x86_hostfs.c ${X86D}/x86_sys.c
 X86_OPT = -I ${X86D} -DUSE_INT64 ${NETWORK_OPT} ${VIDEO_CCDEFS} ${VIDEO_LDFLAGS} ${AIO_CCDEFS}
+ifeq (Darwin,$(OSTYPE))
+X86 += ${X86D}/x86_macos_menu.m
+X86_OPT += -framework AppKit
+endif
 ALPHA_CORE = ${ALPHAD}/alpha_cpu.c ${ALPHAD}/alpha_fpi.c ${ALPHAD}/alpha_fpv.c \
     ${ALPHAD}/alpha_mmu.c ${ALPHAD}/alpha_sys.c ${ALPHAD}/alpha_jit.c
 ALPHA_EV5 = ${ALPHAD}/alpha_ev5_cons.c ${ALPHAD}/alpha_ev5_pal.c \

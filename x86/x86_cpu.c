@@ -2906,6 +2906,11 @@ static t_stat x86_exec_0f (X86_CPU_CTX *ctx)
     case 0xB4: /* LFS */
     case 0xB5: { /* LGS */
         modrm = fetch_u8 (ctx);
+        /* [INTEL-SDM] Vol. 2: LSS/LFS/LGS require a memory operand; mod==3 raises #UD. */
+        if ((modrm & 0xC0u) == 0xC0u) {
+            x86_exception (ctx, 6, 0u, FALSE);
+            return SCPE_OK;
+        }
         int sidx = (op2 == 0xB2) ? SEG_SS : (op2 == 0xB4) ? SEG_FS : SEG_GS;
         uint32 addr = ea_calc (ctx, modrm, NULL, NULL);
         if (ctx->op32) {
@@ -3727,6 +3732,13 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
     case 0xC4:
     case 0xC5: {
         modrm = fetch_u8 (ctx);
+        /* [INTEL-SDM] Vol. 2: LES/LDS require a memory operand; mod==3 raises #UD.
+         * Windows NT/2000/XP V86 BIOS trampoline executes C4 C4 (BOP) after INT 10h
+         * and relies on #UD to exit back to Ke386CallBios. */
+        if ((modrm & 0xC0u) == 0xC0u) {
+            x86_exception (ctx, 6, 0u, FALSE);
+            break;
+        }
         uint32 addr = ea_calc (ctx, modrm, NULL, NULL);
         int sidx = (op == 0xC4) ? SEG_ES : SEG_DS;
         if (ctx->op32) {
@@ -3818,9 +3830,30 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
     case 0xCC: x86_intr_ex (ctx, 3, 0u, FALSE, TRUE); break;
     case 0xCD: {
         uint8 vec = fetch_u8 (ctx);
-        if (is_v86 (ctx) && ((ctx->eflags >> 12) & 3u) < 3u) {
-            x86_exception (ctx, 13, 0u, TRUE);
-            break;
+        if (is_v86 (ctx)) {
+            uint8 iopl = (uint8)((ctx->eflags >> 12) & 3u);
+            if (iopl < 3u) {
+                x86_exception (ctx, 13, 0u, TRUE);
+                break;
+            }
+            /* [INTEL-SDM Vol. 3] §20.2.7 / §20.3.3: in V86 mode with IOPL == 3,
+             * software INT n vectors through the real-mode IVT (unless redirected
+             * by the TSS interrupt redirection bitmap when CR4.VME == 1).
+             * WORKAROUND: Win95C VMM32 runs with IOPL==3, CR4.VME==0 and currently
+             * relies on PM IDT dispatch for INT 15h/1Ch/2Ah/2Fh hooks; restrict
+             * direct IVT dispatch to INT 10h (required by Win2K Ke386CallBios,
+             * where IDT[0x10] is KiTrap10 rather than a V86 monitor) until full
+             * Win95C V86 ARPL/IVT reflection is audited. */
+            if (vec == 0x10u) {
+                push16 (ctx, (uint16)((ctx->eflags & 0x7FD5u) | 0x0002u));
+                push16 (ctx, ctx->seg[SEG_CS]);
+                push16 (ctx, (uint16)(ctx->eip & 0xFFFFu));
+                ctx->eflags &= ~(FL_IF | FL_TF);
+                uint32 ivt = (uint32)vec * 4u;
+                ctx->eip = x86_lin_rd16 (ctx, ivt);
+                seg_load_raw (ctx, SEG_CS, x86_lin_rd16 (ctx, ivt + 2u));
+                break;
+            }
         }
         x86_intr_ex (ctx, vec, 0u, FALSE, TRUE);
         break;

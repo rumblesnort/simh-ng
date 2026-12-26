@@ -571,7 +571,9 @@ static inline void em_ldaxr_w (EMIT *e, uint32 rt, uint32 rn)
 
 static inline void em_stlxr_w (EMIT *e, uint32 ws, uint32 wt, uint32 rn)
 {
-    em (e, 0x88007C00u | (ws << 16) | (rn << 5) | wt);
+    /* [ARMv8-ARM] C6.2.288: STLXR Ws, Wt, [Xn] requires o0=1 (bit 15 -> 0x8800FC00)
+     * for release semantics; 0x88007C00 encodes plain STXR without release ordering. */
+    em (e, 0x8800FC00u | (ws << 16) | (rn << 5) | wt);
 }
 
 static inline void em_cbnz_w (EMIT *e, uint32 rt, int32 rel_insns)
@@ -947,6 +949,17 @@ static uint32 jit_alu32_helper (X86_CPU_CTX *ctx, uint32 op, uint32 a, uint32 b)
     t_uint64 res = 0;
     t_uint64 cf_in = (ctx->eflags & FL_CF) ? 1u : 0u;
     switch (op) {
+    case 0: /* ADD */
+        res = (t_uint64)a + b;
+        ctx->eflags &= ~(FL_CF | FL_OF | FL_AF);
+        if (res > 0xFFFFFFFFull) ctx->eflags |= FL_CF;
+        if (((a ^ b ^ 0xFFFFFFFFu) & (a ^ (uint32)res)) & 0x80000000u) ctx->eflags |= FL_OF;
+        if ((a ^ b ^ (uint32)res) & 0x10u) ctx->eflags |= FL_AF;
+        break;
+    case 1: /* OR */
+        res = (t_uint64)(a | b);
+        ctx->eflags &= ~(FL_CF | FL_OF | FL_AF);
+        break;
     case 2: /* ADC */
         res = (t_uint64)a + b + cf_in;
         ctx->eflags &= ~(FL_CF | FL_OF | FL_AF);
@@ -960,6 +973,22 @@ static uint32 jit_alu32_helper (X86_CPU_CTX *ctx, uint32 op, uint32 a, uint32 b)
         if ((t_uint64)a < (t_uint64)b + cf_in) ctx->eflags |= FL_CF;
         if (((a ^ b) & (a ^ (uint32)res)) & 0x80000000u) ctx->eflags |= FL_OF;
         if ((a ^ b ^ (uint32)res) & 0x10u) ctx->eflags |= FL_AF;
+        break;
+    case 4: /* AND */
+        res = (t_uint64)(a & b);
+        ctx->eflags &= ~(FL_CF | FL_OF | FL_AF);
+        break;
+    case 5: /* SUB */
+    case 7: /* CMP */
+        res = (t_uint64)a - b;
+        ctx->eflags &= ~(FL_CF | FL_OF | FL_AF);
+        if (a < b) ctx->eflags |= FL_CF;
+        if (((a ^ b) & (a ^ (uint32)res)) & 0x80000000u) ctx->eflags |= FL_OF;
+        if ((a ^ b ^ (uint32)res) & 0x10u) ctx->eflags |= FL_AF;
+        break;
+    case 6: /* XOR */
+        res = (t_uint64)(a ^ b);
+        ctx->eflags &= ~(FL_CF | FL_OF | FL_AF);
         break;
     default:
         return a;

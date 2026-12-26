@@ -238,6 +238,129 @@ ide_write_done:
 ide_write_timeout:
 	ret
 
+; ide_read_lba28
+; Read one 512-byte sector from Primary Master IDE HDD using LBA28 [ATA2].
+; In:
+;   DX:AX - LBA[31:0] (only lower 28 bits used)
+;   ES:BX - destination buffer
+; Out:
+;   CF = 0 - ok, CF = 1 - timeout
+ide_read_lba28:
+	push ax
+	push bx
+	push cx
+	push dx
+	push si
+
+	mov si, dx		; save LBA[31:16]
+	mov cx, ax		; save LBA[15:0]
+
+	call ide_clear_irq_flag
+
+	mov al, 1
+	mov dx, IDE_PORT_COUNT
+	out dx, al
+
+	mov al, cl		; LBA[7:0]
+	mov dx, IDE_PORT_SECTOR
+	out dx, al
+
+	mov al, ch		; LBA[15:8]
+	mov dx, IDE_PORT_CYL_LOW
+	out dx, al
+
+	mov ax, si
+	mov dx, IDE_PORT_CYL_HIGH
+	out dx, al		; LBA[23:16]
+
+	mov al, ah
+	and al, 0x0F
+	or al, 0xE0		; Master, LBA mode, LBA[27:24]
+	mov dx, IDE_PORT_HEAD_DRV_LBA
+	out dx, al
+
+	mov al, IDE_HDD_READ
+	mov dx, IDE_PORT_CMD
+	out dx, al
+
+	call ide_wait_irq
+	call ide_wait
+	jc .fail
+
+	mov cx, 256
+	mov dx, IDE_PORT_DATA
+.data:
+	in ax, dx
+	mov [es:bx], ax
+	add bx, 2
+	loop .data
+	clc
+	jmp .done
+.fail:
+	stc
+.done:
+	pop si
+	pop dx
+	pop cx
+	pop bx
+	pop ax
+	ret
+
+; ide_identify_lba_sectors
+; Query Primary Master ATA IDENTIFY (0xEC) words 60-61 (LBA28 sector count).
+; Out:
+;   DX:AX - total addressable sectors
+;   CF = 0 - ok, CF = 1 - timeout
+ide_identify_lba_sectors:
+	push bx
+	push cx
+	push si
+	push di
+
+	call ide_clear_irq_flag
+	mov al, 0xA0		; Master
+	mov dx, IDE_PORT_HEAD_DRV_LBA
+	out dx, al
+
+	mov al, 0xEC		; IDENTIFY DEVICE
+	mov dx, IDE_PORT_CMD
+	out dx, al
+
+	call ide_wait
+	jc .fail
+
+	xor bx, bx		; word index
+	xor si, si		; word 60 (lo)
+	xor di, di		; word 61 (hi)
+	mov cx, 256
+	mov dx, IDE_PORT_DATA
+.loop:
+	in ax, dx
+	cmp bx, 60
+	jne .chk61
+	mov si, ax
+.chk61:
+	cmp bx, 61
+	jne .next
+	mov di, ax
+.next:
+	inc bx
+	loop .loop
+	mov ax, si
+	mov dx, di
+	clc
+	jmp .done
+.fail:
+	xor ax, ax
+	xor dx, dx
+	stc
+.done:
+	pop di
+	pop si
+	pop cx
+	pop bx
+	ret
+
 ; atapi_wait_drq
 ; Waits for Primary ATAPI device DRQ=1 or ERR=1.
 ; Out: CF=0 if DRQ, CF=1 on ERR/timeout.
