@@ -74,7 +74,11 @@ extern void news5000_ms_write(uint32 off, uint32 val);
 #define NEWS5000_ROM_SIZE   (256u * 1024u)
 #define NEWS5000_SCC0_IRQ   (1u << 6)
 #define NEWS5000_INT0_SPIFI 0x0001u
-#define NEWS5000_INT0_SONIC 0x0004u /* [NEWSOS421] Keep distinct from esccf bit 0x0002 so serial TX cannot clear SONIC IRQ */
+/* [NETBSD-NEWS] NetBSD 11.1 sn_ap_attach() (systype==2, NEWS5000) establishes
+ * onboard slot-0 SONIC at (level=0, mask=0x0002).
+ * [NEWSOS421] Keep bit 0x0004 set alongside 0x0002 so NEWS-OS 4.2.1R en0
+ * receives SONIC interrupts without conflicting with esccf bit 0x0002. */
+#define NEWS5000_INT0_SONIC (0x0004u | 0x0002u)
 #define NEWS5000_INT0_SCC   0x0002u
 #define NEWS5000_INT1_KBD   0x0001u /* [NETBSD-NEWS] kb_ap/ms_ap established at (level=1, mask=1) */
 #define NEWS5000_INT1_SCC   0x0002u
@@ -96,6 +100,7 @@ static uint32 news5000_escc_ctl[8]; /* [NEWSOS421] esccf0 control regs PA 0x1E97
 static uint32 news5000_escc_apfifo[4][16]; /* [NEWSOS421] esccf0 APbus FIFO ctl PA 0x1E900000..0x1E93FFFF (64B/ch) */
 static uint32 news5000_escc_istat = 0;    /* [NEWSOS421] esccf0 intr status PA 0x1E960000 */
 static uint32 news5000_escc_imask = 0;    /* [NEWSOS421] esccf0 intr mask PA 0x1E960004 */
+static t_bool news5000_sonic_irq_active = FALSE;
 
 t_bool news5000_escc_fifo_mode(void)
 {
@@ -271,6 +276,7 @@ static t_stat news5000_reset(DEVICE *dptr)
     memset(news5000_escc_apfifo, 0, sizeof(news5000_escc_apfifo));
     news5000_escc_istat = 0;
     news5000_escc_imask = 0;
+    news5000_sonic_irq_active = FALSE;
     news5000_led = 0;
     news5000_freerun_t0 = sim_os_msec();
     news5000_freerun_last = 0;
@@ -311,12 +317,14 @@ void news5000_spifi_irq_clr(void)
 
 void news5000_sonic_irq_set(void)
 {
+    news5000_sonic_irq_active = TRUE;
     news5000_intst[0] |= NEWS5000_INT0_SONIC;
     news5000_update_irqs();
 }
 
 void news5000_sonic_irq_clr(void)
 {
+    news5000_sonic_irq_active = FALSE;
     news5000_intst[0] &= ~NEWS5000_INT0_SONIC;
     news5000_update_irqs();
 }
@@ -347,7 +355,8 @@ void ioasic_irq_set(uint32 bit)
 void ioasic_irq_clr(uint32 bit)
 {
     if (bit & NEWS5000_SCC0_IRQ) {
-        news5000_intst[0] &= ~NEWS5000_INT0_SCC;
+        if (!news5000_sonic_irq_active)
+            news5000_intst[0] &= ~NEWS5000_INT0_SCC;
         news5000_intst[1] &= ~NEWS5000_INT1_SCC;
     }
     news5000_update_irqs();
@@ -781,7 +790,8 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
             } else if (ch == 2u && (off == 0x0Cu || off == 0x18u) && !(val & 1u)) {
                 news5000_escc_apfifo[2][7] &= ~1u;
                 if (mips_scc_rx_avail(0, 1u) == 0u) {
-                    news5000_intst[0] &= ~NEWS5000_INT0_SCC;
+                    if (!news5000_sonic_irq_active)
+                        news5000_intst[0] &= ~NEWS5000_INT0_SCC;
                     news5000_update_irqs();
                 }
             }
