@@ -70,7 +70,10 @@ typedef struct {
     uint32 w;
     uint32 h;
     uint32 bpp;
+    uint32 fill_addr;
+    uint32 fill_color;
     t_bool irq_en;
+    t_bool irq_pending;
     t_bool dirty;
 } MAGNUM_VXL_STATE;
 
@@ -111,6 +114,14 @@ void magnum_vxl_get_mode(uint32 *w, uint32 *h, uint32 *bpp)
 t_bool magnum_vxl_irq_en(void)
 {
     return vxl.irq_en;
+}
+
+void magnum_vxl_vblank(void)
+{
+    if (vxl.irq_en) {
+        vxl.irq_pending = TRUE;
+        magnum_irq_set(MAGNUM_IRQ_VIDEO);
+    }
 }
 
 uint32 magnum_vxl_pixel_rgb(uint32 x, uint32 y, const uint8 *vram, uint32 vram_size)
@@ -255,8 +266,13 @@ t_uint64 magnum_vxl_reg_read(uint32 off)
         return vxl_ramdac_read((off - VXL_RAMDAC_BASE) >> 3);
     if (off >= VXL_CLOCK_BASE && off < VXL_CLOCK_END)
         return vxl.clock_regs[((off - VXL_CLOCK_BASE) >> 2) & 63u];
-    if (off >= VXL_BOARD_BASE && off < VXL_BOARD_END)
-        return vxl.board_regs[((off - VXL_BOARD_BASE) >> 2) & 127u];
+    if (off >= VXL_BOARD_BASE && off < VXL_BOARD_END) {
+        uint32 rel = off - VXL_BOARD_BASE;
+        /* Jaguar VBlank IRQ status register (0x300060): bit 0 = pending. */
+        if (rel == 0x60u)
+            return vxl.irq_pending ? 1u : 0u;
+        return vxl.board_regs[(rel >> 2) & 127u];
+    }
     return 0u;
 }
 
@@ -271,14 +287,23 @@ void magnum_vxl_reg_write(uint32 off, uint32 val)
         uint32 rel = off - VXL_BOARD_BASE;
         uint32 idx = (rel >> 2) & 127u;
         vxl.board_regs[idx] = val;
-        if (idx == 0u)
+        if (idx == 0u) {
+            vxl.irq_pending = FALSE;
             magnum_irq_clr(MAGNUM_IRQ_VIDEO);
+        }
+        /* Jaguar VBlank IRQ status register (0x300060): write-1-to-clear. */
+        if (rel == 0x60u && (val & 1u) != 0u) {
+            vxl.irq_pending = FALSE;
+            magnum_irq_clr(MAGNUM_IRQ_VIDEO);
+        }
         /* Jaguar VBlank / palette-flush interrupt register (0x300068) observed in
          * Windows NT 4.0 MIPS JZVXL484.SYS. */
         if (rel == 0x68u) {
             vxl.irq_en = ((val & 1u) != 0u);
-            if (!vxl.irq_en)
+            if (!vxl.irq_en) {
+                vxl.irq_pending = FALSE;
                 magnum_irq_clr(MAGNUM_IRQ_VIDEO);
+            }
         }
         /* Jaguar horizontal active width (0x300058) and vertical total (0x3000C8)
          * observed from Windows NT 4.0 MIPS JZVXL484.SYS mode programming. */
@@ -291,5 +316,59 @@ void magnum_vxl_reg_write(uint32 off, uint32 val)
             else                  vxl.h = 1024u;
         }
         vxl.dirty = TRUE;
+    }
+}
+
+/* Jaguar hardware solid-rectangle fill & 1bpp glyph blit aperture at
+ * PA 0x40400000..0x4040001F observed from Windows NT 4.0 MIPS JZVXL484.DLL:
+ *   +0x00: destination VRAM byte offset
+ *   +0x08: 8-bit fill color (op 2) or VRAM source glyph offset (op 0/1)
+ *   +0x10: trigger command; width = bits [10:0], height = bits [20:11],
+ *          op = bits [23:21]: 2 = solid fill, 0/1 = 1bpp LSB-first glyph blit
+ *          using foreground color from Jaguar board register 0x300048. */
+void magnum_vxl_fill_write(uint32 off, uint32 val, uint8 *vram, uint32 vram_size)
+{
+    uint32 rel = off & 0x1Fu;
+    if (rel == 0x00u) {
+        vxl.fill_addr = val;
+    } else if (rel == 0x08u) {
+        vxl.fill_color = val;
+    } else if (rel == 0x10u && vram && vxl.w > 0u) {
+        uint32 fw = val & 0x7FFu;
+        uint32 fh = (val >> 11) & 0x3FFu;
+        uint32 op = (val >> 21) & 0x07u;
+        uint32 dy;
+        if (op == 2u) {
+            uint8 c = (uint8)(vxl.fill_color & 0xFFu);
+            for (dy = 0u; dy < fh; dy++) {
+                uint32 row = vxl.fill_addr + dy * vxl.w;
+                if (row >= vram_size)
+                    break;
+                if (row + fw > vram_size)
+                    fw = vram_size - row;
+                memset(vram + row, c, fw);
+            }
+            vxl.dirty = TRUE;
+        } else if (op == 0u || op == 1u) {
+            uint32 src_base = vxl.fill_color;
+            uint8 fg = (uint8)(vxl.board_regs[0x48u >> 2] & 0xFFu);
+            uint32 dx;
+            for (dy = 0u; dy < fh; dy++) {
+                uint32 srow = src_base + dy * 4u;
+                uint32 drow = vxl.fill_addr + dy * vxl.w;
+                uint32 bits;
+                if (srow + 4u > vram_size || drow >= vram_size)
+                    break;
+                bits = (uint32)vram[srow]
+                     | ((uint32)vram[srow + 1u] << 8)
+                     | ((uint32)vram[srow + 2u] << 16)
+                     | ((uint32)vram[srow + 3u] << 24);
+                for (dx = 0u; dx < fw && dx < 32u && drow + dx < vram_size; dx++) {
+                    if ((bits >> dx) & 1u)
+                        vram[drow + dx] = fg;
+                }
+            }
+            vxl.dirty = TRUE;
+        }
     }
 }

@@ -133,7 +133,14 @@ t_uint64 magnum_g364_vram_read(uint32 off, uint32 width)
 void magnum_g364_vram_write(uint32 off, uint32 width, t_uint64 val)
 {
     uint32 i;
-    if (!g364_vram || (off + width) > MAGNUM_FB_RAM_SIZE)
+    if (!g364_vram)
+        return;
+    if (g364_fb_mode == 1u && off >= 0x400000u && off < 0x400020u) {
+        magnum_vxl_fill_write(off - 0x400000u, (uint32)val, g364_vram, MAGNUM_FB_RAM_SIZE);
+        g364_dirty = TRUE;
+        return;
+    }
+    if ((off + width) > MAGNUM_FB_RAM_SIZE)
         return;
     for (i = 0; i < width; i++)
         g364_vram[off + i] = (uint8)((val >> (i * 8u)) & 0xFFu);
@@ -371,7 +378,9 @@ static t_stat fb_svc(UNIT *uptr)
 {
     /* Assert VBlank interrupt when video is enabled so jazzg364.sys / jzvxl484.sys
      * ISR updates RAMDAC palette & hardware cursor during vertical blank [G364] [BT484] */
-    if ((g364_fb_mode == 1u) ? magnum_vxl_irq_en() : ((g364_ctrl & 0x01u) != 0u))
+    if (g364_fb_mode == 1u)
+        magnum_vxl_vblank();
+    else if ((g364_ctrl & 0x01u) != 0u)
         magnum_irq_set(MAGNUM_IRQ_VIDEO);
 
 #ifdef USE_SIM_VIDEO
