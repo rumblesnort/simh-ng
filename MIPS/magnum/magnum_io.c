@@ -527,12 +527,11 @@ static void uart_write(uint32 idx, uint32 reg, uint32 val)
     }
 }
 
-/* MC146818 / DS1287 RTC read [MC146818] */
-static uint8 to_bcd(uint32 v)
-{
-    return (uint8)(((v / 10u) << 4) | (v % 10u));
-}
-
+/* MC146818 / DS1287 RTC read [MC146818] [R4030]
+ * Jazz / Magnum ARC firmware configures the DS1287 in binary 24-hour mode
+ * (Register B = 0x06: DM=1, 24h=1). NT 4.0 HALFXS.DLL reads regs 0x0D, 0x0A,
+ * 0x09..0x00 directly without reading Register B, so returning BCD causes
+ * month/day values like 0x12 (18) or 0x26 (38) to fail validation. */
 static uint32 rtc_data_read(void)
 {
     time_t now = time(NULL);
@@ -541,15 +540,15 @@ static uint32 rtc_data_read(void)
     if (!t)
         return rtc_ram[idx];
     switch (idx) {
-    case 0x00u: return to_bcd((uint32)t->tm_sec);
-    case 0x02u: return to_bcd((uint32)t->tm_min);
-    case 0x04u: return to_bcd((uint32)t->tm_hour);
-    case 0x06u: return to_bcd((uint32)(t->tm_wday + 1));
-    case 0x07u: return to_bcd((uint32)t->tm_mday);
-    case 0x08u: return to_bcd((uint32)(t->tm_mon + 1));
-    case 0x09u: return to_bcd((uint32)(t->tm_year % 100));
+    case 0x00u: return (uint32)t->tm_sec;
+    case 0x02u: return (uint32)t->tm_min;
+    case 0x04u: return (uint32)t->tm_hour;
+    case 0x06u: return (uint32)(t->tm_wday + 1);
+    case 0x07u: return (uint32)t->tm_mday;
+    case 0x08u: return (uint32)(t->tm_mon + 1);
+    case 0x09u: return (uint32)(t->tm_year - 80); /* Years since 1980 (Jazz ARC) */
     case 0x0Au: return 0x26u; /* Divider running, UIP=0 */
-    case 0x0Bu: return 0x02u; /* 24-hour mode, BCD */
+    case 0x0Bu: return 0x06u; /* 24-hour mode, Binary (DM=1) */
     case 0x0Du: return 0x80u; /* VRT=1 (valid RAM & time) */
     default:    return rtc_ram[idx];
     }
@@ -992,6 +991,26 @@ void magnum_kbc_type_string(const char *s)
     };
 
     while (s && *s) {
+        if (strncasecmp(s, "<cad>", 5) == 0) {
+            /* Ctrl + Alt + Delete (NT Secure Attention Sequence) */
+            kbc_emit_scancode(0x1Du, 0x14u, 0u, TRUE);
+            kbc_emit_scancode(0x38u, 0x11u, 0u, TRUE);
+            kbc_emit_scancode(0x53u, 0x71u, 1u, TRUE);
+            kbc_emit_scancode(0x53u, 0x71u, 1u, FALSE);
+            kbc_emit_scancode(0x38u, 0x11u, 0u, FALSE);
+            kbc_emit_scancode(0x1Du, 0x14u, 0u, FALSE);
+            s += 5;
+            continue;
+        }
+        if (strncasecmp(s, "<ctrl-esc>", 10) == 0) {
+            /* Ctrl + Esc (Open Start Menu) */
+            kbc_emit_scancode(0x1Du, 0x14u, 0u, TRUE);
+            kbc_emit_scancode(0x01u, 0x76u, 0u, TRUE);
+            kbc_emit_scancode(0x01u, 0x76u, 0u, FALSE);
+            kbc_emit_scancode(0x1Du, 0x14u, 0u, FALSE);
+            s += 10;
+            continue;
+        }
         if (*s == '<') {
             uint32 i;
             t_bool matched = FALSE;
@@ -1222,7 +1241,12 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
             *val = uart_read(1, sub);
             return TRUE;
         case MAGNUM_RTC_OFF:
-            *val = (sub == 0) ? rtc_index : rtc_data_read();
+            /* On MIPS Jazz / Magnum (R4030), EISA I/O port 0x70 selects the
+             * DS1287/MC146818 register index and PA 0x80004000 is the data
+             * register [R4030] [MC146818]. */
+            *val = rtc_data_read();
+            sim_debug(MAGNUM_DBG_RTC, &magnum_dev, "RTC RD sub=0x%X idx=0x%02X -> 0x%02X\n",
+                      sub, rtc_index, (uint32)*val);
             return TRUE;
         case MAGNUM_KBD_OFF:
             *val = (sub == 0u) ? magnum_kbc_read_data() : magnum_kbc_read_status();
@@ -1236,6 +1260,27 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
                 *val = 0;
             sim_debug(MAGNUM_DBG_IO, &magnum_dev, "NVRAM RD off=0x%04X w=%u -> 0x%X\n",
                       nvoff, width, (uint32)*val);
+            return TRUE;
+        }
+        case MAGNUM_MAC_OFF: {
+            /* Jazz / R4030 Ethernet station-address PROM at PA 0x8000B000:
+             * 6-byte MAC followed by 0x00 and 0xFF - ones_comp_sum(MAC[0..5]).
+             * NT SONIC.SYS validates this checksum and logs 0xC0001390 if bad. */
+            uint8 mac8[8];
+            uint32 sum = 0;
+            uint32 i;
+            magnum_sonic_get_mac(mac8);
+            for (i = 0; i < 6u; i++) {
+                sum = (sum + mac8[i]) & 0xFFFFu;
+                if (sum >= 256u)
+                    sum -= 255u;
+            }
+            mac8[6] = 0x00u;
+            mac8[7] = (uint8)(0xFFu - sum);
+            if (sub + width <= sizeof(mac8))
+                *val = le_load(mac8, sub, width);
+            else
+                *val = 0;
             return TRUE;
         }
         case MAGNUM_HOSTFS_OFF:
@@ -1285,7 +1330,11 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
         sim_debug(MAGNUM_DBG_IO, &magnum_dev, "EISA IO RD port=0x%04X w=%u\n", port, width);
         if (port == 0x0061u)
             *val = 0x20u; /* Refresh/timer2 status bit */
-        else
+        else if (port == 0x0070u || port == 0x0071u) {
+            *val = (port == 0x0070u) ? rtc_index : rtc_data_read();
+            sim_debug(MAGNUM_DBG_RTC, &magnum_dev, "EISA RTC RD port=0x%04X idx=0x%02X -> 0x%02X\n",
+                      port, rtc_index, (uint32)*val);
+        } else
             *val = (width == 1u) ? 0xFFu : ((width == 2u) ? 0xFFFFu : 0xFFFFFFFFu);
         return TRUE;
     }
@@ -1343,9 +1392,9 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
             uart_write(1, sub, (uint32)val);
             return TRUE;
         case MAGNUM_RTC_OFF:
-            if (sub == 0)
-                rtc_index = (uint8)(val & 0x7Fu);
-            else if ((rtc_index & 0x3Fu) >= 0x0Eu)
+            sim_debug(MAGNUM_DBG_RTC, &magnum_dev, "RTC WR sub=0x%X idx=0x%02X <- 0x%02X\n",
+                      sub, rtc_index, (uint32)val);
+            if ((rtc_index & 0x3Fu) >= 0x0Eu)
                 rtc_ram[rtc_index & 0x3Fu] = (uint8)(val & 0xFFu);
             return TRUE;
         case MAGNUM_KBD_OFF:
@@ -1363,6 +1412,9 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
                 le_store(magnum_nvram, nvoff, width, val);
             return TRUE;
         }
+        case MAGNUM_MAC_OFF:
+            /* Station-address PROM is read-only. */
+            return TRUE;
         case MAGNUM_HOSTFS_OFF:
             mips_hostfs_write(sub, (uint32)val);
             return TRUE;
@@ -1404,6 +1456,15 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
     /* EISA I/O space at PA 0x90000000 [R4030] [NETBSD-ARC] */
     if (pa >= MAGNUM_EISA_IO_BASE && pa < (MAGNUM_EISA_IO_BASE + MAGNUM_EISA_IO_SIZE)) {
         uint32 port = (uint32)(pa - MAGNUM_EISA_IO_BASE);
+        if (port == 0x0070u || port == 0x0071u) {
+            sim_debug(MAGNUM_DBG_RTC, &magnum_dev, "EISA RTC WR port=0x%04X idx=0x%02X <- 0x%02X\n",
+                      port, rtc_index, (uint32)val);
+            if (port == 0x0070u)
+                rtc_index = (uint8)(val & 0x7Fu);
+            else if ((rtc_index & 0x3Fu) >= 0x0Eu)
+                rtc_ram[rtc_index & 0x3Fu] = (uint8)(val & 0xFFu);
+            return TRUE;
+        }
         sim_debug(MAGNUM_DBG_IO, &magnum_dev, "EISA IO WR port=0x%04X w=%u val=0x%08X\n",
                   port, width, (uint32)val);
         return TRUE;

@@ -1682,7 +1682,7 @@ zcomp_lp:
     sw      $t1, 0x08($t2)
     li      $t1, 0xFFFFFFFF
     sw      $t1, 0x14($t2)
-    li      $t1, 40                 # sizeof(cfg_sonic)
+    li      $t1, 72                 # sizeof(cfg_sonic) incl. CM_SONIC_DEVICE_DATA
     sw      $t1, 0x18($t2)
     li      $t1, 5
     sw      $t1, 0x1C($t2)          # len("SONIC")
@@ -1705,8 +1705,8 @@ zcomp_lp:
     sw      $t1, 0x08($t2)
     li      $t1, 0xFFFFFFFF
     sw      $t1, 0x14($t2)
-    li      $t1, 12
-    sw      $t1, 0x1C($t2)          # len("08002B4D4147")
+    li      $t1, 13
+    sw      $t1, 0x1C($t2)          # len("08002B4D4147") + NUL
     la      $t1, str_mac_ident
     sw      $t1, 0x20($t2)
     addiu   $t1, $t0, 0x340
@@ -3676,12 +3676,15 @@ cfg_mouse:
     .word   0x00000018              # Vector=24 (0x18)
     .word   0xFFFFFFFF
 
-# CM_PARTIAL_RESOURCE_LIST for DP83932 SONIC NetworkController (40 bytes) [ARC] [R4030] [DP83932]
+# CM_PARTIAL_RESOURCE_LIST + CM_SONIC_DEVICE_DATA for DP83932 SONIC (72 bytes)
+# [ARC] [R4030] [DP83932]
 cfg_sonic:
     .word   0x00000001              # Version=1, Revision=0
-    .word   0x00000002              # Count=2
-    # [0] Memory: DP83932 SONIC PA 0x80001000, len 0x00001000
-    .word   0x00000103
+    .word   0x00000003              # Count=3
+    # [0] Port (Memory-mapped): DP83932 SONIC PA 0x80001000, len 0x00001000
+    # NT SONIC.SYS calls NdisMRegisterIoPortRange, expecting CmResourceTypePort (1)
+    # with Flags=CM_RESOURCE_PORT_MEMORY (0) on Jazz [ARC] [R4030] [DP83932].
+    .word   0x00000101
     .word   0x80001000
     .word   0x00000000
     .word   0x00001000
@@ -3690,13 +3693,24 @@ cfg_sonic:
     .word   0x00000004              # Level=DEVICE_LEVEL(4)
     .word   0x00000015              # Vector=21 (0x15)
     .word   0xFFFFFFFF
+    # [2] DeviceSpecific: CM_SONIC_DEVICE_DATA (14 bytes, padded to 16)
+    .word   0x00000105              # Type=DeviceSpecific(5)
+    .word   0x0000000E              # DataSize=14
+    .word   0x00000000
+    .word   0x00000000
+    .word   0x00000000              # Version=0, Revision=0
+    .word   0x00080020              # DCR=0x0020 (DW=32-bit), MAC[0..1]=08:00
+    .word   0x47414D2B              # MAC[2..5]=2B:4D:41:47
+    # Jazz EthernetAddress checksum: MAC[6]=0x00, MAC[7]=0xFF - ones_comp_sum(MAC[0..5])
+    # For 08:00:2B:4D:41:47, sum=0x108 -> 0x09, so MAC[7]=0xF6 (else NT SONIC logs 0xC0001390).
+    .word   0x0000F600              # MAC[6..7]=00:F6 (checksum)
 
 # CM_PARTIAL_RESOURCE_LIST + CM_SERIAL_DEVICE_DATA for COM1 (68 bytes) [ARC] [NS16550A]
 cfg_com1:
     .word   0x00000001              # Version=1, Revision=0
     .word   0x00000003              # Count=3
-    # [0] Memory: NS16550A COM1 PA 0x80006000, len 8
-    .word   0x00000103
+    # [0] Port (Memory-mapped): NS16550A COM1 PA 0x80006000, len 8
+    .word   0x00000101
     .word   0x80006000
     .word   0x00000000
     .word   0x00000008

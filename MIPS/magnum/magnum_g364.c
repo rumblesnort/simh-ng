@@ -197,7 +197,8 @@ static inline uint32 g364_pixel_rgb(uint32 x, uint32 y, uint8 idx)
             uint32 rx = (uint32)((int32)x - cx);
             uint32 ry = (uint32)((int32)y - cy);
             uint32 widx = ry * 8u + (rx >> 3);
-            uint32 shift = (7u - (rx & 7u)) * 2u;
+            /* G364 cursor word layout: pixel 0 in LSBs [1:0], pixel 7 in MSBs [15:14] [G364] */
+            uint32 shift = (rx & 7u) * 2u;
             uint32 cp = (g364_cur_bmp[widx] >> shift) & 3u;
             if (cp != 0u)
                 rgb = g364_cur_pal[cp - 1u];

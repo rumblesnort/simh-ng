@@ -91,6 +91,7 @@
 #define MAGNUM_LPT_OFF          0x8000u   /* Parallel port */
 #define MAGNUM_NVRAM_OFF        0x9000u   /* 8 KB battery-backed NVRAM (0x9000..0xAFFF) [R4030] */
 #define MAGNUM_NVRAM_SIZE       0x2000u
+#define MAGNUM_MAC_OFF          0xB000u   /* Jazz SONIC Ethernet MAC address PROM (8 bytes) [R4030] */
 #define MAGNUM_HOSTFS_OFF       0xE000u   /* Clean-room Firmware HOSTFS doorbell [SIMH-HOSTFS] */
 #define MAGNUM_LED_OFF          0xF000u   /* Diagnostic LED register */
 
