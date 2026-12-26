@@ -66,6 +66,18 @@ All source files, definitions, Open Firmware PROM, assembler tooling, and tests 
 17. **`[G711]` — _ITU-T Recommendation G.711: Pulse Code Modulation (PCM) of Voice Frequencies_**
     - ITU-T (1988) — standard μ-law and A-law 8-bit companding decode tables used to convert Solaris `audiocs` audio samples to 16-bit linear PCM for SDL2 playback.
 
+18. **`[RFC1057]` — _RPC: Remote Procedure Call Protocol Specification Version 2_**
+    - Sun Microsystems, Inc. (June 1988) — ONC RPC v2 call/reply framing, `AUTH_NULL`/`AUTH_UNIX` cred/verf skipping, and accepted reply status codes used in `sparc/ultra5/ultra5_nfsd.inc`.
+
+19. **`[RFC1014]` / `[RFC4506]` — _XDR: External Data Representation Standard_**
+    - Sun Microsystems, Inc. (June 1987) / M. Eisler (May 2006) — big-endian 4-byte-aligned XDR primitive, string, and opaque array encoding used in `sparc/ultra5/ultra5_nfsd.inc`.
+
+20. **`[RFC1094]` — _NFS: Network File System Protocol Specification (Version 2)_**
+    - Sun Microsystems, Inc. (March 1989) — NFSv2 procedures `0..17`, status codes, 32-byte opaque filehandles, `fattr`/`sattr`, and Appendix A `MOUNT` v1 protocol used in `sparc/ultra5/ultra5_nfsd.inc`.
+
+21. **`[RFC1833]` — _Binding Protocols for ONC RPC Version 2 (Portmap)_**
+    - R. Srinivasan (August 1995) — Portmap v2 (`prog=100000`, `vers=2`, UDP port `111`) `NULL`, `GETPORT`, and `DUMP` procedures used in `sparc/ultra5/ultra5_nfsd.inc`.
+
 ## Clean-Room SPARC v9 Assembler Firmware (`sparc/ultra5/firmware/`)
 
 - **`src/ultra5_prom.S`**, **`src/ofw_cif.S`**, **`src/ofw_tree.S`**, **`src/ofw_hostfs.S`**, assembled by **`tools/sparc_asm.py`** into **`build/ultra5_prom.bin`**:

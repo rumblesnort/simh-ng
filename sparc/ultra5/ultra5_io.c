@@ -1667,7 +1667,16 @@ static void ide_build_identify(int ch, int drv, t_bool atapi)
     ide_ch.status[ch] = 0x58; /* DRDY | DSC | DRQ */
 }
 
-static void ide_raise_irq(int ch)
+#if SPARC_HAS_PTHREAD
+static pthread_mutex_t ide_reg_lock = PTHREAD_MUTEX_INITIALIZER;
+#define IDE_REG_LOCK()   pthread_mutex_lock(&ide_reg_lock)
+#define IDE_REG_UNLOCK() pthread_mutex_unlock(&ide_reg_lock)
+#else
+#define IDE_REG_LOCK()   do { } while (0)
+#define IDE_REG_UNLOCK() do { } while (0)
+#endif
+
+static void ide_raise_irq_locked(int ch)
 {
     const char *it = getenv("SPARC_IDE_TRACE");
     uint8 *c = sabre.pci_cfg[32 + 3][0];
@@ -1697,16 +1706,25 @@ static void ide_raise_irq(int ch)
     }
 }
 
+static void ide_raise_irq(int ch)
+{
+    IDE_REG_LOCK();
+    ide_raise_irq_locked(ch);
+    IDE_REG_UNLOCK();
+}
+
 /* [CMD646] MRDMODE (PCI cfg 0x71 / BAR4 + 0x01): bits 2..3 W1C intr status, bits 4..5 intr block */
 static void ide_mrdmode_write(uint8 b)
 {
     uint8 *c = sabre.pci_cfg[32 + 3][0];
+    IDE_REG_LOCK();
     if (b & 0x04u) c[0x50] &= ~0x04u;
     if (b & 0x08u) c[0x57] &= ~0x10u;
     c[0x71] = (uint8)((c[0x71] & 0x0Cu & ~(b & 0x0Cu)) | (b & ~0x0Cu));
     if (((c[0x71] & 0x04u) == 0u || (c[0x71] & 0x10u) != 0u) &&
         ((c[0x71] & 0x08u) == 0u || (c[0x71] & 0x20u) != 0u))
         ultra5_set_irq(U5_INO_IDE, FALSE);
+    IDE_REG_UNLOCK();
 }
 
 static t_bool u5_io_trace(void)
@@ -1956,13 +1974,15 @@ static void ide_bmdma_run_job(int ch, int unit, t_uint64 lba, t_bool to_mem,
             fprintf(stderr, "[IO] BMDMA ch=%d atapi=1 prdt=0x%08x copied=%u/%u err=%u\n",
                     ch, prdt, copied, atapi_len, err ? 1u : 0u);
         }
+        IDE_REG_LOCK();
         ide_ch.atapi_dma[ch] = FALSE;
         ide_ch.bm_cmd[ch] &= ~0x01u;
         ide_ch.bm_stat[ch] &= ~0x01u;
         if (err) ide_ch.bm_stat[ch] |= 0x02u;
         ide_ch.nsect[ch] = 0x03;
         ide_ch.status[ch] = err ? 0x51 : 0x50;
-        ide_raise_irq(ch);
+        ide_raise_irq_locked(ch);
+        IDE_REG_UNLOCK();
         return;
     }
 
@@ -2030,12 +2050,14 @@ static void ide_bmdma_run_job(int ch, int unit, t_uint64 lba, t_bool to_mem,
             if (!ultra5_ide_write_sectors(unit, lba, wsec, ide_ch.buf[ch]))
                 err = TRUE;
         }
+        IDE_REG_LOCK();
         if (err)
             ide_ch.bm_stat[ch] |= 0x02u;
         ide_ch.bm_cmd[ch] &= ~0x01u;
         ide_ch.bm_stat[ch] &= ~0x01u;
         ide_ch.status[ch] = err ? 0x51 : 0x50;
-        ide_raise_irq(ch);
+        ide_raise_irq_locked(ch);
+        IDE_REG_UNLOCK();
     }
 }
 
@@ -2143,6 +2165,7 @@ static void ide_bmdma_exec(int ch)
     }
 #if SPARC_HAS_PTHREAD
     if (!sync_dma) {
+        bmdma_flush();
         pthread_mutex_lock(&bmdma_lock);
         if (!bmdma_started) {
             bmdma_stop = FALSE;
@@ -2163,7 +2186,9 @@ static void ide_bmdma_exec(int ch)
             j->prdt = prdt;
             j->is_atapi = is_atapi;
             j->atapi_len = atapi_len;
+            IDE_REG_LOCK();
             ide_ch.bm_stat[ch] |= 0x01u; /* active */
+            IDE_REG_UNLOCK();
             bmdma_q_head++;
             pthread_cond_signal(&bmdma_cond);
             pthread_mutex_unlock(&bmdma_lock);
@@ -2373,8 +2398,10 @@ static uint32 ide_io_read(int ch, uint32 reg, uint32 size)
                      */
                     res = ultra5_ide_is_attached(ch * 2) ? 0x00u : 0xFFu;
                 } else {
+                    IDE_REG_LOCK();
                     ultra5_set_irq(U5_INO_IDE, FALSE);
                     res = ide_ch.status[ch];
+                    IDE_REG_UNLOCK();
                 }
                 break;
             default: res = 0; break;
@@ -2537,6 +2564,7 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
             uint32 r = port & 7u;
             const uint8 *c = sabre.pci_cfg[32 + 3][0];
             /* [CMD646] BAR4+0x01 aliases PCI cfg 0x71 (MRDMODE); +0x03/+0x0B alias 0x73/0x7B (UDIDETCR0/1) */
+            IDE_REG_LOCK();
             if (r == 0u) res = ide_ch.bm_cmd[ch];
             else if (r == 1u) res = (ch == 0) ? c[0x71] : c[0x79];
             else if (r == 2u) res = ide_ch.bm_stat[ch];
@@ -2545,6 +2573,7 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
                 uint32 v = ide_ch.bm_prdt[ch];
                 res = ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | ((v >> 24) & 0xFFu);
             }
+            IDE_REG_UNLOCK();
         } else if (port >= 0x3F8 && port <= 0x3FF) {
             *val = su_read_port(0u, port - 0x3F8);
             return TRUE;
@@ -2816,12 +2845,16 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                     uint32 r = reg + i;
                     if (bus == 1 && dev == 3 && fn == 0) {
                         if (r == 0x50) {
+                            IDE_REG_LOCK();
                             if (b & 0x04u) c[0x71] &= ~0x04u;
                             c[0x50] = (uint8)((c[0x50] & 0x04u & ~(b & 0x04u)) | (b & ~0x04u));
+                            IDE_REG_UNLOCK();
                             continue;
                         } else if (r == 0x57) {
+                            IDE_REG_LOCK();
                             if (b & 0x10u) c[0x71] &= ~0x08u;
                             c[0x57] = (uint8)((c[0x57] & 0x10u & ~(b & 0x10u)) | (b & ~0x10u));
+                            IDE_REG_UNLOCK();
                             continue;
                         } else if (r == 0x71) {
                             ide_mrdmode_write(b);
@@ -2873,18 +2906,30 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             uint8 *c = sabre.pci_cfg[32 + 3][0];
             /* [CMD646] BAR4+0x01 aliases PCI cfg 0x71 (MRDMODE); +0x03/+0x0B alias 0x73/0x7B (UDIDETCR0/1) */
             if (r == 0u) {
+                IDE_REG_LOCK();
                 ide_ch.bm_cmd[ch] = (uint8)val;
+                IDE_REG_UNLOCK();
                 if (val & 0x01u) ide_bmdma_exec(ch);
             } else if (r == 1u) {
                 if (ch == 0) ide_mrdmode_write((uint8)val);
-                else c[0x79] = (uint8)val;
+                else {
+                    IDE_REG_LOCK();
+                    c[0x79] = (uint8)val;
+                    IDE_REG_UNLOCK();
+                }
             } else if (r == 2u) {
+                IDE_REG_LOCK();
                 ide_ch.bm_stat[ch] &= ~(uint8)(val & 0x06u);
+                IDE_REG_UNLOCK();
             } else if (r == 3u) {
+                IDE_REG_LOCK();
                 c[ch ? 0x7B : 0x73] = (uint8)val;
+                IDE_REG_UNLOCK();
             } else if (r == 4u && size == 4u) {
                 uint32 v = (uint32)val;
+                IDE_REG_LOCK();
                 ide_ch.bm_prdt[ch] = ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | ((v >> 24) & 0xFFu);
+                IDE_REG_UNLOCK();
             }
             return TRUE;
         }

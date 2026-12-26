@@ -110,6 +110,7 @@ t_uint64 sparc_hostfs_read(uint32 off, uint32 size);
 void sparc_hostfs_write(uint32 off, uint32 size, t_uint64 val);
 t_bool sparc_hostfs_is_attached(void);
 t_bool sparc_hostfs_is_ro(void);
+t_bool sparc_hostfs_get_root_copy(char *out_buf, size_t out_len, t_bool *out_ro);
 const char *sparc_hostfs_get_bootfile(void);
 
 /* Firmware / PROM helpers (host-side convenience sharing identical security rules) */

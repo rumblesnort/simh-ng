@@ -721,6 +721,26 @@ t_bool sparc_hostfs_is_ro(void)
     return ro;
 }
 
+t_bool sparc_hostfs_get_root_copy(char *out_buf, size_t out_len, t_bool *out_ro)
+{
+    t_bool att;
+    pthread_mutex_lock(&hostfs_lock);
+    att = hfs.attached;
+    if (att) {
+        if (out_buf != NULL && out_len > 0) {
+            size_t n = hfs.root_len;
+            if (n >= out_len)
+                n = out_len - 1;
+            memcpy(out_buf, hfs.root, n);
+            out_buf[n] = '\0';
+        }
+        if (out_ro != NULL)
+            *out_ro = hfs.ro;
+    }
+    pthread_mutex_unlock(&hostfs_lock);
+    return att;
+}
+
 const char *sparc_hostfs_get_bootfile(void)
 {
     return hfs.bootfile;

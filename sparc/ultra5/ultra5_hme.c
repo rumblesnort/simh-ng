@@ -43,6 +43,9 @@
 #include <time.h>
 #endif
 
+static void hme_deliver_rx(const uint8 *frame, uint32 flen);
+#include "ultra5_nfsd.inc"
+
 #define HME_POLL_INTERVAL   5000
 
 /* Global Status / Interrupt bits */
@@ -324,6 +327,8 @@ static void hme_process_tx(void)
             }
             if ((hme.bmac[0] & 0x02u) || (hme.phy_regs[0] & 0x4000u)) {
                 hme_deliver_rx(pkt_buf, pkt_len);
+            } else if (ultra5_nfsd_handle_tx(pkt_buf, pkt_len, hme_deliver_rx)) {
+                /* Handled locally by clean-room HOSTFS NFSv2 responder on 10.0.2.2 */
             } else if (hme.attached) {
                 ETH_PACK pkt;
                 memset(&pkt, 0, sizeof(pkt));
