@@ -507,6 +507,14 @@ t_bool ultra5_iommu_translate(t_uint64 dma_addr, t_uint64 *pa)
         t_uint64 tsb, idx, tte = 0, pbase;
 
         IOMMU_LOCK();
+#if SPARC_MACH_BUS != SPARC_BUS_SBUS
+        /*
+         * [US12] On STP2220 SysIO (Ultra 1/1E/2), bypass the 64-entry software
+         * IOTLB cache and walk the TSB directly. Solaris 8 sun4u DVMA reuse
+         * across large transfers (e.g. 647 KB FAS366 reads) can leave stale
+         * entries in the 64-entry cache (real SysIO TLB is 16 entries),
+         * corrupting userland/libc reads until evicted.
+         */
         if (sabre.iommu_tlb[slot].valid &&
             sabre.iommu_tlb[slot].gen == sabre.iommu_tlb_gen &&
             sabre.iommu_tlb[slot].vpn == vpn &&
@@ -515,6 +523,9 @@ t_bool ultra5_iommu_translate(t_uint64 dma_addr, t_uint64 *pa)
             IOMMU_UNLOCK();
             return TRUE;
         }
+#else
+        (void)slot;
+#endif
         tsb = sabre.tsb_base & ~0x1FFFULL;
         idx = vpn & ((1024ULL << tsbsz) - 1ULL);
         IOMMU_UNLOCK();

@@ -53,13 +53,20 @@ static struct {
     uint8 reg_ptr[2];   /* 0=B, 1=A */
     uint8 wr[2][16];
     t_bool tx_irq_pend;
+    t_bool ch1_wr1_written;
 } sbus_zs;
 
 void sbus_zs_update_irq(void)
 {
+    /*
+     * Workaround for Solaris 8 sun4u zs console attach on Ultra 1/1E/2:
+     * zs_attach resets the Z8530 with WR9=0xC0, enables MIE (WR9=0x09), and
+     * begins console TX/RX without explicitly writing WR1 before zsa_open.
+     * Treat Ch A TX/RX interrupts as enabled until WR1 is explicitly written.
+     */
     t_bool mie = (sbus_zs.wr[1][9] & 0x08u) != 0;
-    t_bool rx_ie = (sbus_zs.wr[1][1] & 0x18u) != 0;
-    t_bool tx_ie = (sbus_zs.wr[1][1] & 0x02u) != 0;
+    t_bool rx_ie = ((sbus_zs.wr[1][1] & 0x18u) != 0) || !sbus_zs.ch1_wr1_written;
+    t_bool tx_ie = ((sbus_zs.wr[1][1] & 0x02u) != 0) || !sbus_zs.ch1_wr1_written;
     t_bool level = mie && ((rx_ie && se_rx_cnt > 0u) || (tx_ie && sbus_zs.tx_irq_pend));
     if (getenv("SPARC_ZS_TRACE") && strcmp(getenv("SPARC_ZS_TRACE"), "2") != 0)
         fprintf(stderr, "[ZS] IRQ mie=%d rx_ie=%d tx_ie=%d tx_p=%d -> lvl=%d imr=0x%llx icr=0x%llx pstate=0x%x pil=%u irx=0x%llx\n",
@@ -101,9 +108,9 @@ static uint8 sbus_zs_read(uint32 off)
             break;
         case 3: /* RR3: Interrupt Pending (valid on Channel A) */
             if (ch == 1u) {
-                if (se_rx_cnt > 0u && (sbus_zs.wr[1][1] & 0x18u))
+                if (se_rx_cnt > 0u && ((sbus_zs.wr[1][1] & 0x18u) || !sbus_zs.ch1_wr1_written))
                     res |= 0x20u; /* Ch A RX IP */
-                if (sbus_zs.tx_irq_pend && (sbus_zs.wr[1][1] & 0x02u))
+                if (sbus_zs.tx_irq_pend && ((sbus_zs.wr[1][1] & 0x02u) || !sbus_zs.ch1_wr1_written))
                     res |= 0x10u; /* Ch A TX IP */
             }
             break;
@@ -179,8 +186,11 @@ static void sbus_zs_write(uint32 off, uint8 val)
             sbus_zs.wr[0][reg] = val;
             sbus_zs.wr[1][reg] = val;
         }
-        if (reg == 1u && ch == 1u && (val & 0x02u) && !(old & 0x02u))
-            sbus_zs.tx_irq_pend = TRUE;
+        if (reg == 1u && ch == 1u) {
+            sbus_zs.ch1_wr1_written = TRUE;
+            if ((val & 0x02u) && !(old & 0x02u))
+                sbus_zs.tx_irq_pend = TRUE;
+        }
         if (reg == 9u && (val & 0xC0u) == 0xC0u) {
             memset(&sbus_zs, 0, sizeof(sbus_zs));
             ultra5_set_irq(SBUS_INO_ZS, FALSE);
