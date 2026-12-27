@@ -112,6 +112,8 @@ static uint16 sii_dictrl = 0;
 static uint16 sii_clock = 0;
 static t_bool sii_rx_latched = FALSE;
 static uint32 sii_rx_phase = 0;
+static uint8 sii_pio_cmd[16];
+static uint32 sii_pio_cmd_len = 0;
 static uint8 *sii_buf = NULL;
 static SCSI_BUS sii_bus;
 
@@ -210,7 +212,22 @@ static void sii_update_status_irq(t_bool async_irq)
 {
     t_bool ci = (sii_cstat & SII_CSTAT_W1C_MASK) != 0;
     t_bool di = (sii_dstat & SII_DSTAT_W1C_MASK) != 0;
-    uint16 flags = (ci ? SII_CSTAT_CI : 0) | (di ? SII_CSTAT_DI : 0);
+    uint16 flags;
+
+    /*
+     * [DC7061] / ULTRIX V4.5: After SELECT completes with CON=1 and the host
+     * writes COMM with matching output phase (no XFER), TBE is asserted.
+     * ULTRIX's sii_sm clears the process-phase flag on the SELECT completion
+     * interrupt and relies on a follow-up interrupt while TBE is asserted to
+     * enter the MSGO phase handler. Only assert DI for TBE/IBF when connected
+     * and not already in an XFER/DNE completion.
+     */
+    if ((sii_cstat & SII_CSTAT_CON) &&
+        !(sii_dstat & SII_DSTAT_DNE) &&
+        (sii_dstat & (SII_DSTAT_TBE | SII_DSTAT_IBF)))
+        di = TRUE;
+
+    flags = (ci ? SII_CSTAT_CI : 0) | (di ? SII_DSTAT_DI : 0);
 
     sii_cstat = (uint16)((sii_cstat & ~(SII_CSTAT_CI | SII_CSTAT_DI)) | flags);
     sii_dstat = (uint16)((sii_dstat & ~(SII_DSTAT_CI | SII_DSTAT_DI)) | flags);
@@ -255,6 +272,7 @@ static void sii_chip_reset(t_bool bus_rst)
     sii_comm = 0;
     sii_rx_latched = FALSE;
     sii_rx_phase = 0;
+    sii_pio_cmd_len = 0;
     scsi_reset(&sii_bus);
     sii_update_status_irq(FALSE);
 }
@@ -328,7 +346,22 @@ uint32 mips_sii_read(uint32 offset)
     uint32 reg = (offset >> 2) & 0x3Fu;
     switch (reg) {
     case 0x00: return 0;
-    case 0x01: return 0;
+    case 0x01: { /* [DC7061] SC1: live SCSI control signals */
+        uint32 sc1 = 0;
+        if (sii_cstat & SII_CSTAT_CON) {
+            sc1 |= (uint32)(sii_bus.phase & 7u); /* IO=bit0, CD=bit1, MSG=bit2 */
+            /*
+             * [DC7061]: While a prefetched input byte is latched in DATA
+             * (sii_rx_latched), ACK has not yet been driven for it on the
+             * SCSI bus, so keep REQ asserted in SC1 (needed by ULTRIX V4.5
+             * IBF handler on the final MSGI COMMAND COMPLETE byte).
+             */
+            if (sii_bus.req || sii_rx_latched)
+                sc1 |= 0x0010u; /* REQ */
+            sc1 |= 0x0100u;     /* BSY */
+        }
+        return sc1;
+    }
     case 0x02: return 0;
     case 0x03: return sii_csr;
     case 0x04: return sii_id;
@@ -399,6 +432,22 @@ void mips_sii_write(uint32 offset, uint32 data)
         break;
     case 0x13: /* DSTAT W1C */
         sii_dstat &= (uint16)~(val & SII_DSTAT_W1C_MASK);
+        if ((val & SII_DSTAT_DNE) && (sii_cstat & SII_CSTAT_CON) &&
+            (sii_dstat & SII_DSTAT_TCZ) && sii_bus.req &&
+            !(sii_dstat & SII_DSTAT_MIS)) {
+            /*
+             * [DC7061] / ULTRIX V4.5: A multi-chunk DMA transfer (e.g. 16 KB
+             * Read(6) split into 4 KB DMLOTC chunks) finishes with DNE|TCZ and
+             * REQ still asserted in DATI/DATO. Once the host W1Cs DNE, assert
+             * IBF (DATI) or TBE (DATO) so the follow-up interrupt schedules the
+             * next DMA chunk at 801F0C7C.
+             */
+            uint32 ph = sii_bus.phase & 7u;
+            if (ph == SCSI_DATI)
+                sii_dstat |= SII_DSTAT_IBF;
+            else if (ph == SCSI_DATO)
+                sii_dstat |= SII_DSTAT_TBE;
+        }
         sii_update_status_irq(FALSE);
         break;
     case 0x15: sii_dictrl = val; break;
@@ -414,55 +463,92 @@ void mips_sii_write(uint32 offset, uint32 data)
              * before CAM structures are allocated. Raising SII_CSTAT_RST here
              * triggers an immediate SCSI bus-reset interrupt and NULL deref
              * in sii_intr(). Leave bus-reset status clear on COMM reset.
+             *
+             * Also, after a selection timeout (CSTAT_SIP), ULTRIX V4.5 writes
+             * COMM=0x0100 (abort/chip reset) and then immediately does
+             * CSR |= RSE without re-programming CSR/ID/DSTMO. Preserve host
+             * configuration registers on standalone 0x0100 so IE/PCE/HPM are
+             * not permanently wiped after probing an empty SCSI target ID.
              */
-            sii_chip_reset(FALSE);
+            if ((val & (SII_COMM_BUS_RST | SII_COMM_RST)) == 0 &&
+                (sii_cstat & SII_CSTAT_SIP) != 0) {
+                sii_cstat = 0;
+                sii_dstat = 0;
+                sii_comm = 0;
+                sii_rx_latched = FALSE;
+                sii_rx_phase = 0;
+                sii_pio_cmd_len = 0;
+                scsi_release(&sii_bus);
+                sii_update_status_irq(FALSE);
+            } else {
+                sii_chip_reset(FALSE);
+            }
             break;
         }
         if (val & SII_COMM_DISCON) {
             scsi_release(&sii_bus);
             sii_rx_latched = FALSE;
+            sii_pio_cmd_len = 0;
             sii_cstat = (uint16)((sii_cstat & ~(SII_CSTAT_CON | SII_CSTAT_SIP)) | SII_CSTAT_SCH);
             sii_dstat &= ~0x0007u;
             sii_update_status_irq(TRUE);
             break;
         }
         if (val & SII_COMM_SELECT) {
-            sii_rx_latched = FALSE;
-            if (!scsi_arbitrate(&sii_bus, ini)) {
-                sii_cstat = (uint16)((sii_cstat & ~(SII_CSTAT_CON | SII_CSTAT_SIP)) | SII_CSTAT_LST);
+            if (sii_cstat & SII_CSTAT_CON) {
+                /*
+                 * [DC7061] / ULTRIX V4.5: s_clear_atn reads COMM (which still
+                 * has SELECT latched from the preceding selection), clears ATN,
+                 * and writes it back. While already connected (CON=1), do NOT
+                 * re-arbitrate (which falsely fails with LST and drops CON).
+                 */
+                if (val & SII_COMM_ATN)
+                    scsi_set_atn(&sii_bus);
+                else
+                    scsi_release_atn(&sii_bus);
+                if (!(val & SII_COMM_XFER))
+                    break;
+            } else {
+                sii_rx_latched = FALSE;
+                sii_pio_cmd_len = 0;
+                if (!scsi_arbitrate(&sii_bus, ini)) {
+                    sii_cstat = (uint16)((sii_cstat & ~(SII_CSTAT_CON | SII_CSTAT_SIP)) | SII_CSTAT_LST);
+                    sii_update_status_irq(TRUE);
+                    break;
+                }
+                if (val & SII_COMM_ATN)
+                    scsi_set_atn(&sii_bus);
+                else
+                    scsi_release_atn(&sii_bus);
+                if (!scsi_select(&sii_bus, tgt)) {
+                    scsi_release(&sii_bus);
+                    /* No target responded: leave SIP set (no CI/DI) so host times out with ENXIO */
+                    sii_cstat = (uint16)((sii_cstat & ~SII_CSTAT_CON) | SII_CSTAT_SIP);
+                    sii_dstat &= ~0x0007u;
+                    sii_update_status_irq(FALSE);
+                    break;
+                }
+                sii_cstat = (uint16)((sii_cstat & ~SII_CSTAT_SIP) | SII_CSTAT_CON | SII_CSTAT_SCH);
+                if ((val & SII_COMM_XFER) && sii_bus.phase == SCSI_MSGO) {
+                    uint8 b = (uint8)(sii_data & 0xFFu);
+                    scsi_release_atn(&sii_bus);
+                    scsi_write(&sii_bus, &b, 1);
+                    sii_dstat |= SII_DSTAT_DNE;
+                }
+                sii_dstat = (uint16)((sii_dstat & ~0x0007u) | (sii_bus.phase & 7u));
+                if ((sii_cstat & SII_CSTAT_CON) && ((sii_bus.phase & 7u) != (val & 7u)))
+                    sii_dstat |= SII_DSTAT_MIS;
+                if (scsi_state(&sii_bus, tgt) == SCSI_DISC)
+                    sii_cstat = (uint16)((sii_cstat & ~SII_CSTAT_CON) | SII_CSTAT_SCH);
                 sii_update_status_irq(TRUE);
                 break;
             }
-            if (val & SII_COMM_ATN)
-                scsi_set_atn(&sii_bus);
-            else
-                scsi_release_atn(&sii_bus);
-            if (!scsi_select(&sii_bus, tgt)) {
-                scsi_release(&sii_bus);
-                /* No target responded: leave SIP set (no CI/DI) so host times out with ENXIO */
-                sii_cstat = (uint16)((sii_cstat & ~SII_CSTAT_CON) | SII_CSTAT_SIP);
-                sii_dstat &= ~0x0007u;
-                sii_update_status_irq(FALSE);
-                break;
-            }
-            sii_cstat = (uint16)((sii_cstat & ~SII_CSTAT_SIP) | SII_CSTAT_CON | SII_CSTAT_SCH);
-            if ((val & SII_COMM_XFER) && sii_bus.phase == SCSI_MSGO) {
-                uint8 b = (uint8)(sii_data & 0xFFu);
-                scsi_release_atn(&sii_bus);
-                scsi_write(&sii_bus, &b, 1);
-                sii_dstat |= SII_DSTAT_DNE;
-            }
-            sii_dstat = (uint16)((sii_dstat & ~0x0007u) | (sii_bus.phase & 7u));
-            if ((sii_cstat & SII_CSTAT_CON) && ((sii_bus.phase & 7u) != (val & 7u)))
-                sii_dstat |= SII_DSTAT_MIS;
-            if (scsi_state(&sii_bus, tgt) == SCSI_DISC)
-                sii_cstat = (uint16)((sii_cstat & ~SII_CSTAT_CON) | SII_CSTAT_SCH);
-            sii_update_status_irq(TRUE);
-            break;
         }
         if ((val & 0x0F80u) == 0u) {
             if (sii_cstat & SII_CSTAT_CON) {
                 uint32 exp = val & 7u;
+                if (sii_rx_latched && sii_rx_phase != (sii_bus.phase & 7u))
+                    sii_rx_latched = FALSE;
                 if (sii_rx_latched && exp == sii_rx_phase) {
                     sii_dstat = (uint16)((sii_dstat & ~(SII_DSTAT_MIS | 7u)) | SII_DSTAT_IBF | exp);
                     sii_update_status_irq(FALSE);
@@ -534,6 +620,19 @@ void mips_sii_write(uint32 offset, uint32 data)
                     rem = len - txc;
                 } else {
                     uint32 i, total = 0;
+                    if (sii_rx_latched) {
+                        /*
+                         * [DC7061] / ULTRIX V4.5: A non-XFER COMM write in an
+                         * input phase (e.g. DATI) prefetches byte 0 into DATA
+                         * to assert IBF. When the host then starts DMA for the
+                         * full transfer length, drain that latched byte first
+                         * so we do not lose byte 0 or leave a stale latch into
+                         * the subsequent phase (e.g. STS).
+                         */
+                        if (sii_rx_phase == cur && total < len)
+                            sii_buf[total++] = (uint8)(sii_data & 0xFFu);
+                        sii_rx_latched = FALSE;
+                    }
                     while (sii_bus.phase == cur && total < len) {
                         uint32 txc = scsi_read(&sii_bus, sii_buf + total, len - total);
                         if (txc == 0)
@@ -566,9 +665,23 @@ void mips_sii_write(uint32 offset, uint32 data)
             } else {
                 if (cur == SCSI_DATO || cur == SCSI_CMD || cur == SCSI_MSGO) {
                     uint8 b = (uint8)(sii_data & 0xFFu);
-                    if (cur == SCSI_MSGO && !(val & SII_COMM_ATN))
-                        scsi_release_atn(&sii_bus);
-                    scsi_write(&sii_bus, &b, 1);
+                    if (cur == SCSI_CMD) {
+                        /*
+                         * [DC7061] / sim_scsi: scsi_command() returns 0 until
+                         * all CDB bytes are supplied in one scsi_write() call.
+                         * Buffer 1-byte PIO CMD writes (used by ULTRIX V4.5)
+                         * and flush once sim_scsi accepts the complete CDB.
+                         */
+                        if (sii_pio_cmd_len < sizeof(sii_pio_cmd))
+                            sii_pio_cmd[sii_pio_cmd_len++] = b;
+                        if (scsi_write(&sii_bus, sii_pio_cmd, sii_pio_cmd_len) > 0 ||
+                            sii_pio_cmd_len >= sizeof(sii_pio_cmd))
+                            sii_pio_cmd_len = 0;
+                    } else {
+                        if (cur == SCSI_MSGO && !(val & SII_COMM_ATN))
+                            scsi_release_atn(&sii_bus);
+                        scsi_write(&sii_bus, &b, 1);
+                    }
                     sii_dstat |= (SII_DSTAT_DNE | SII_DSTAT_TBE);
                 } else {
                     uint8 b = 0;

@@ -396,10 +396,20 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
         return TRUE;
     }
     if (pa >= 0x1D000000ULL && pa < 0x1E000000ULL) {
-        if ((pa & 3ULL) == 1ULL)
-            *val = esar_read((uint32)(pa - 0x1D000000ULL));
-        else
-            *val = mips_rtc_read((uint32)(pa - 0x1D000000ULL));
+        uint32 off = (uint32)(pa - 0x1D000000ULL);
+        if ((pa & 3ULL) == 1ULL) {
+            *val = esar_read(off);
+        } else {
+            uint32 v = mips_rtc_read(off);
+            /*
+             * [KN01SYS]/[KN230SYS]: RTC and ESAR share each 32-bit word slot
+             * (RTC in byte lane 0, ESAR in byte lane 1). Populate lane 1 on
+             * halfword/word reads so ULTRIX V4.5 ln0 sees the station MAC.
+             */
+            if (width >= 2 && (pa & 3ULL) == 0ULL)
+                v |= (esar_read(off + 1u) & 0xFFu) << 8;
+            *val = v;
+        }
         return TRUE;
     }
     if (pa >= 0x1E000000ULL && pa < 0x1F000000ULL) {
