@@ -688,6 +688,26 @@ osf_rti_handler:
     HW_MTPR r9, EV5_EXC_ADDR
     HW_REI
 
+; OSF/1 URTI (0x92): User-mode fast return with 8-qword stack frame:
+;   0x00(sp)=r28, 0x08(sp)=new_sp, 0x10(sp)=ps, 0x18(sp)=pc,
+;   0x20(sp)=gp,  0x28(sp)=a0,     0x30(sp)=a1, 0x38(sp)=a2.
+; OS QUIRK (Tru64 UNIX 5.1B libpthread): matches pal_ev6_osf1.S pal_urti_cont.
+; Keep current privilege mode (user) and IPL unchanged.
+osf_urti_handler:
+    HW_LD/Q r10, 0x00(sp)               ; pre-touch frame (DTBM-safe)
+    HW_LD/Q r10, 0x38(sp)
+    HW_LD/Q r28, 0x00(sp)               ; r28
+    HW_LD/Q r8,  0x08(sp)               ; new_sp
+    HW_LD/Q r9,  0x18(sp)               ; pc
+    HW_LD/Q gp,  0x20(sp)               ; gp
+    HW_LD/Q a0,  0x28(sp)               ; a0
+    HW_LD/Q a1,  0x30(sp)               ; a1
+    HW_LD/Q a2,  0x38(sp)               ; a2
+    LDA     sp,  0(r8)                  ; sp = new_sp
+    BIC     r9,  3, r9                  ; ensure non-PAL return PC
+    HW_MTPR r9,  EV5_EXC_ADDR
+    HW_REI
+
 osf_retsys_handler:
     HW_LD/Q gp, OSF_FRM_GP(sp)
     HW_LD/Q r9, OSF_FRM_PC(sp)          ; Restore PC, GP, pop 48B frame (preserve v0!)
@@ -888,8 +908,8 @@ osf_syscall_handler:
     HW_REI
 
     .org PAL_OSF1_BASE + PALO_CALLUNPR + (0x12 << 6)
-    ; 0x92: urti (alias for user RTI / frame pop)
-    BR      r31, osf_rti_handler
+    ; 0x92: urti (Tru64 UNIX 5.1B 8-qword user-mode fast return)
+    BR      r31, osf_urti_handler
 
     .org PAL_OSF1_BASE + PALO_CALLUNPR + (0x1E << 6)
     ; 0x9E: rdunique (read live HWPCB UNIQUE when PCBB is set)

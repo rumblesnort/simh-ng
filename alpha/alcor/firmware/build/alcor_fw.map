@@ -409,13 +409,14 @@
 0000000000014400  osf_mchk
 00000000000146B0  osf_mm_unhandled
 0000000000014600  osf_push_frame
-0000000000014CB0  osf_retsys_handler
+0000000000014CE4  osf_retsys_handler
 0000000000014480  osf_rsvi
 0000000000014C08  osf_rti_handler
 00000000000149D0  osf_swpctx_handler
 0000000000014BC0  osf_swpipl_handler
-0000000000014CFC  osf_syscall_handler
+0000000000014D30  osf_syscall_handler
 0000000000014A84  osf_tbi_handler
+0000000000014CB0  osf_urti_handler
 0000000000014B38  osf_wrasn_handler
 0000000000014B5C  osf_wrent_handler
 0000000000014AD8  osf_wrfen_handler
