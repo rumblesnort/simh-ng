@@ -179,6 +179,8 @@ static struct {
     uint8  cmd_byte;
     uint8  out_port;
     uint8  pending_cmd;
+    t_bool ctrl_reply_valid;        /* Isolated i8042 command reply (never mixed in q[]) */
+    uint8  ctrl_reply_byte;
     uint8  q[KBD_QSIZE];
     uint8  q_aux[KBD_QSIZE];        /* 1 = AUX (PS/2 mouse, IRQ 12), 0 = KBD (IRQ 1) */
     uint32 q_head, q_tail;
@@ -192,6 +194,12 @@ static struct {
     uint8  mouse_buttons;
 } kbd;
 
+static uint32 kbd_pace_free (void)
+{
+    uint32 used = (kbd.pace_head - kbd.pace_tail) % KBD_PACE_QSIZE;
+    return (KBD_PACE_QSIZE - 1u) - used;
+}
+
 static void kbd_pace_push (uint8 sc)
 {
     uint32 next = (kbd.pace_head + 1u) % KBD_PACE_QSIZE;
@@ -201,10 +209,33 @@ static void kbd_pace_push (uint8 sc)
     }
 }
 
+static t_bool kbd_pace_push_atomic (const uint8 *bytes, uint32 n)
+{
+    if (kbd_pace_free () < n)
+        return FALSE;
+    for (uint32 i = 0; i < n; i++) {
+        kbd.pace_q[kbd.pace_head] = bytes[i];
+        kbd.pace_head = (kbd.pace_head + 1u) % KBD_PACE_QSIZE;
+    }
+    return TRUE;
+}
+
+static uint32 kbd_q_free (void)
+{
+    uint32 used = (kbd.q_head - kbd.q_tail) % KBD_QSIZE;
+    return (KBD_QSIZE - 1u) - used;
+}
+
 static void kbd_update_irqs (void)
 {
     if (!vga.cb || !vga.cb->irq_set)
         return;
+    if (kbd.ctrl_reply_valid) {
+        /* Controller command reply sits in port 0x60 without asserting IRQ1/12 */
+        vga.cb->irq_set (vga.cb->ctx, 1u, FALSE);
+        vga.cb->irq_set (vga.cb->ctx, 12u, FALSE);
+        return;
+    }
     if (kbd.q_head == kbd.q_tail) {
         vga.cb->irq_set (vga.cb->ctx, 1u, FALSE);
         vga.cb->irq_set (vga.cb->ctx, 12u, FALSE);
@@ -219,6 +250,13 @@ static void kbd_update_irqs (void)
     }
 }
 
+static void kbd_set_ctrl_reply (uint8 b)
+{
+    kbd.ctrl_reply_byte  = b;
+    kbd.ctrl_reply_valid = TRUE;
+    kbd_update_irqs ();
+}
+
 static void kbd_q_push (uint8 b, t_bool aux)
 {
     uint32 next = (kbd.q_head + 1u) % KBD_QSIZE;
@@ -230,8 +268,27 @@ static void kbd_q_push (uint8 b, t_bool aux)
     }
 }
 
+static t_bool kbd_q_push_atomic (const uint8 *bytes, uint32 n, t_bool aux)
+{
+    if (kbd_q_free () < n)
+        return FALSE;
+    for (uint32 i = 0; i < n; i++) {
+        kbd.q[kbd.q_head] = bytes[i];
+        kbd.q_aux[kbd.q_head] = aux ? 1u : 0u;
+        kbd.q_head = (kbd.q_head + 1u) % KBD_QSIZE;
+    }
+    kbd_update_irqs ();
+    return TRUE;
+}
+
 static uint8 kbd_q_pop (void)
 {
+    if (kbd.ctrl_reply_valid) {
+        uint8 b = kbd.ctrl_reply_byte;
+        kbd.ctrl_reply_valid = FALSE;
+        kbd_update_irqs ();
+        return b;
+    }
     if (kbd.q_head == kbd.q_tail)
         return 0;
     uint8 b = kbd.q[kbd.q_tail];
@@ -242,7 +299,7 @@ static uint8 kbd_q_pop (void)
 
 static t_bool kbd_q_has (void)
 {
-    return kbd.q_head != kbd.q_tail;
+    return kbd.ctrl_reply_valid || (kbd.q_head != kbd.q_tail);
 }
 
 static void mouse_handle_cmd (uint8 b)
@@ -255,18 +312,19 @@ static void mouse_handle_cmd (uint8 b)
         return;
     }
     switch (b) {
-    case 0xFFu: /* Reset */
+    case 0xFFu: { /* Reset */
+        static const uint8 rsp[3] = { 0xFAu, 0xAAu, 0x00u };
         kbd.mouse_enabled = FALSE;
         kbd.mouse_rate = 100;
         kbd.mouse_res = 2;
-        kbd_q_push (0xFAu, TRUE);
-        kbd_q_push (0xAAu, TRUE);
-        kbd_q_push (0x00u, TRUE);
+        kbd_q_push_atomic (rsp, 3u, TRUE);
         break;
-    case 0xF2u: /* Get Device ID */
-        kbd_q_push (0xFAu, TRUE);
-        kbd_q_push (0x00u, TRUE);   /* Standard 3-byte PS/2 mouse */
+    }
+    case 0xF2u: { /* Get Device ID */
+        static const uint8 rsp[2] = { 0xFAu, 0x00u }; /* Standard 3-byte PS/2 mouse */
+        kbd_q_push_atomic (rsp, 2u, TRUE);
         break;
+    }
     case 0xF4u: /* Enable Data Reporting */
         kbd.mouse_enabled = TRUE;
         kbd_q_push (0xFAu, TRUE);
@@ -281,12 +339,16 @@ static void mouse_handle_cmd (uint8 b)
         kbd.mouse_res = 2;
         kbd_q_push (0xFAu, TRUE);
         break;
-    case 0xE9u: /* Status Request */
-        kbd_q_push (0xFAu, TRUE);
-        kbd_q_push ((uint8)((kbd.mouse_enabled ? 0x20u : 0x00u) | (kbd.mouse_buttons & 0x07u)), TRUE);
-        kbd_q_push (kbd.mouse_res, TRUE);
-        kbd_q_push (kbd.mouse_rate, TRUE);
+    case 0xE9u: { /* Status Request */
+        uint8 rsp[4] = {
+            0xFAu,
+            (uint8)((kbd.mouse_enabled ? 0x20u : 0x00u) | (kbd.mouse_buttons & 0x07u)),
+            kbd.mouse_res,
+            kbd.mouse_rate
+        };
+        kbd_q_push_atomic (rsp, 4u, TRUE);
         break;
+    }
     case 0xE8u: /* Set Resolution (1 arg byte follows) */
     case 0xF3u: /* Set Sample Rate (1 arg byte follows) */
         kbd.mouse_expect_arg = b;
@@ -438,7 +500,9 @@ static t_bool vga_kbd_io_rd8 (uint16 port, uint8 *out)
     }
     if (port == 0x64u) {
         uint8 st = 0x14u;   /* self-test passed, keyboard unlocked */
-        if (kbd_q_has ()) {
+        if (kbd.ctrl_reply_valid) {
+            st |= 0x01u;    /* OBF (controller reply has priority, AUXB=0) */
+        } else if (kbd.q_head != kbd.q_tail) {
             st |= 0x01u;    /* OBF */
             if (kbd.q_aux[kbd.q_tail])
                 st |= 0x20u;/* AUXB */
@@ -495,16 +559,16 @@ static t_bool vga_kbd_io_wr8 (uint16 port, uint8 b)
     /* i8042 PS/2 keyboard/mouse */
     if (port == 0x64u) {
         switch (b) {
-        case 0x20: kbd_q_push (kbd.cmd_byte, FALSE); break;
+        case 0x20: kbd_set_ctrl_reply (kbd.cmd_byte); break;
         case 0x60: kbd.pending_cmd = b; break;
         case 0xA7: kbd.cmd_byte |= 0x20u; break;        /* disable aux */
         case 0xA8: kbd.cmd_byte &= (uint8)~0x20u; break;/* enable aux */
-        case 0xA9: kbd_q_push (0x00u, FALSE); break;    /* aux port OK */
-        case 0xAA: kbd_q_push (0x55u, FALSE); break;    /* self-test OK */
-        case 0xAB: kbd_q_push (0x00u, FALSE); break;    /* kbd port OK */
+        case 0xA9: kbd_set_ctrl_reply (0x00u); break;   /* aux port OK */
+        case 0xAA: kbd_set_ctrl_reply (0x55u); break;   /* self-test OK */
+        case 0xAB: kbd_set_ctrl_reply (0x00u); break;   /* kbd port OK */
         case 0xAD: kbd.cmd_byte |= 0x10u; break;        /* disable kbd */
         case 0xAE: kbd.cmd_byte &= (uint8)~0x10u; break;/* enable kbd */
-        case 0xD0: kbd_q_push (kbd.out_port, FALSE); break;
+        case 0xD0: kbd_set_ctrl_reply (kbd.out_port); break;
         case 0xD1: kbd.pending_cmd = b; break;
         case 0xD3: kbd.pending_cmd = b; break;          /* write aux output buf */
         case 0xD4: kbd.pending_cmd = b; break;          /* send byte to aux */
@@ -533,8 +597,8 @@ static t_bool vga_kbd_io_wr8 (uint16 port, uint8 b)
             kbd.pending_cmd = 0;
             mouse_handle_cmd (b);
         } else if (b == 0xFFu) {
-            kbd_q_push (0xFAu, FALSE); /* ACK */
-            kbd_q_push (0xAAu, FALSE); /* BAT OK */
+            static const uint8 rsp[2] = { 0xFAu, 0xAAu }; /* ACK + BAT OK */
+            kbd_q_push_atomic (rsp, 2u, FALSE);
         } else {
             kbd_q_push (0xFAu, FALSE); /* ACK */
         }
@@ -2183,10 +2247,14 @@ static void vga_poll_sdl_input (void)
             sim_debug (SIM_VID_DBG_KEY, &vga_dev, "SDL key=%u state=%d -> xt=%s%02X\n",
                        kev.key, (int)kev.state, ext ? "E0 " : "",
                        (kev.state == SIM_KEYPRESS_UP) ? (sc | 0x80u) : sc);
-            if (ext) kbd_pace_push (0xE0u);
             if (kev.state == SIM_KEYPRESS_UP)
                 sc |= 0x80u;
-            kbd_pace_push (sc);
+            if (ext) {
+                uint8 seq[2] = { 0xE0u, sc };
+                kbd_pace_push_atomic (seq, 2u);
+            } else {
+                kbd_pace_push (sc);
+            }
         }
     }
     SIM_MOUSE_EVENT mev;
@@ -2210,9 +2278,8 @@ static void vga_poll_sdl_input (void)
         uint8 hdr = (uint8)(0x08u | btns | ((dx < 0) ? 0x10u : 0u) | ((dy < 0) ? 0x20u : 0u));
         sim_debug (SIM_VID_DBG_MOUSE, &vga_dev, "SDL mouse pkt=%02X %02X %02X (dx=%d dy=%d btn=%u)\n",
                    hdr, dx & 0xFF, dy & 0xFF, dx, dy, btns);
-        kbd_q_push (hdr, TRUE);
-        kbd_q_push ((uint8)(dx & 0xFF), TRUE);
-        kbd_q_push ((uint8)(dy & 0xFF), TRUE);
+        uint8 pkt[3] = { hdr, (uint8)(dx & 0xFF), (uint8)(dy & 0xFF) };
+        kbd_q_push_atomic (pkt, 3u, TRUE);
     }
 }
 
@@ -2309,9 +2376,8 @@ t_stat x86_vga_set_mouse (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
     uint8 btns = (uint8)(btn & 7);
     kbd.mouse_buttons = btns;
     uint8 hdr = (uint8)(0x08u | btns | ((dx < 0) ? 0x10u : 0u) | ((dy < 0) ? 0x20u : 0u));
-    kbd_q_push (hdr, TRUE);
-    kbd_q_push ((uint8)(dx & 0xFF), TRUE);
-    kbd_q_push ((uint8)(dy & 0xFF), TRUE);
+    uint8 pkt[3] = { hdr, (uint8)(dx & 0xFF), (uint8)(dy & 0xFF) };
+    kbd_q_push_atomic (pkt, 3u, TRUE);
     return SCPE_OK;
 }
 

@@ -284,6 +284,8 @@ extern uint32 x86_io_rd32 (uint16 port);
 extern void   x86_io_wr8  (uint16 port, uint8 val);
 extern void   x86_io_wr16 (uint16 port, uint16 val);
 extern void   x86_io_wr32 (uint16 port, uint32 val);
+extern void   x86_io_lock_acquire (void);
+extern void   x86_io_lock_release (void);
 
 extern void   x86_pic_set_irq (uint32 irq, t_bool level);
 extern t_bool x86_ide_flush_irq (void);   /* deliver deferred IDE INTRQ now (HLT path) */

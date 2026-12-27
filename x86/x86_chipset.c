@@ -23,8 +23,9 @@
 #include <string.h>
 #include <time.h>
 
-/* Strict lock ordering: x86_mem_lock -> x86_apic_lock -> x86_io_lock (never reverse).
- * x86_io_lock is recursive so internal device->PIC/DMA callbacks never deadlock. */
+/* Strict lock ordering: x86_io_lock -> x86_apic_lock (never reverse).
+ * x86_io_lock is recursive so internal device->PIC/DMA callbacks never deadlock.
+ * HostFS slot lock (hostfs_slot_lock) is a leaf lock below x86_io_lock. */
 static pthread_mutex_t x86_apic_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t x86_io_lock;
 static pthread_once_t  x86_io_lock_once = PTHREAD_ONCE_INIT;
@@ -43,13 +44,13 @@ static void x86_io_lock_init_fn (void)
     pthread_mutexattr_destroy (&attr);
 }
 
-static inline void x86_io_lock_acquire (void)
+void x86_io_lock_acquire (void)
 {
     pthread_once (&x86_io_lock_once, x86_io_lock_init_fn);
     pthread_mutex_lock (&x86_io_lock);
 }
 
-static inline void x86_io_lock_release (void)
+void x86_io_lock_release (void)
 {
     pthread_mutex_unlock (&x86_io_lock);
 }
@@ -346,6 +347,8 @@ static void pit_wr (uint16 port, uint8 val)
 static uint8 cmos_idx = 0;
 static uint8 cmos_ram[128];
 static t_uint64 x86_next_rtc_ns = 0;
+static t_int64  cmos_guest_offset = 0;  /* guest RTC - host wall clock (seconds) */
+static time_t   cmos_last_sec = 0;
 
 static t_uint64 cmos_rtc_period_ns (void)
 {
@@ -362,28 +365,103 @@ static t_uint64 cmos_rtc_period_ns (void)
 
 static uint8 to_bcd (int v)
 {
+    if (v < 0) v = 0;
+    if (v > 99) v = 99;
     return (uint8)(((v / 10) << 4) | (v % 10));
+}
+
+static int from_bcd (uint8 b)
+{
+    return ((b >> 4) & 0x0Fu) * 10 + (b & 0x0Fu);
+}
+
+static uint8 rtc_enc (int v, t_bool dm_bin)
+{
+    return dm_bin ? (uint8)(v & 0xFF) : to_bcd (v);
+}
+
+static int rtc_dec (uint8 raw, t_bool dm_bin)
+{
+    return dm_bin ? (int)raw : from_bcd (raw);
 }
 
 static void cmos_refresh_time (void)
 {
-    time_t now = time (NULL);
-    struct tm *t = localtime (&now);
+    /* [MC146818] Reg B bit 7 (SET): freeze RTC updates while guest writes time */
+    if (cmos_ram[0x0Bu] & 0x80u)
+        return;
+    time_t eff = time (NULL) + (time_t)cmos_guest_offset;
+    if (eff == cmos_last_sec)
+        return;
+    struct tm tm_buf;
+    struct tm *t = localtime_r (&eff, &tm_buf);
     if (!t)
         return;
-    cmos_ram[0x00] = to_bcd (t->tm_sec);
-    cmos_ram[0x02] = to_bcd (t->tm_min);
-    cmos_ram[0x04] = to_bcd (t->tm_hour);
-    cmos_ram[0x06] = to_bcd (t->tm_wday + 1);
-    cmos_ram[0x07] = to_bcd (t->tm_mday);
-    cmos_ram[0x08] = to_bcd (t->tm_mon + 1);
-    cmos_ram[0x09] = to_bcd (t->tm_year % 100);
-    cmos_ram[0x32] = to_bcd ((t->tm_year + 1900) / 100);
+    cmos_last_sec = eff;
+    t_bool dm_bin = (cmos_ram[0x0Bu] & 0x04u) != 0;
+    t_bool hr_24  = (cmos_ram[0x0Bu] & 0x02u) != 0;
+    int hr = t->tm_hour;
+    uint8 hr_reg;
+    if (hr_24) {
+        hr_reg = rtc_enc (hr, dm_bin);
+    } else {
+        uint8 pm = (hr >= 12) ? 0x80u : 0x00u;
+        int h12 = hr % 12;
+        if (h12 == 0) h12 = 12;
+        hr_reg = (uint8)(rtc_enc (h12, dm_bin) | pm);
+    }
+    cmos_ram[0x00] = rtc_enc (t->tm_sec, dm_bin);
+    cmos_ram[0x02] = rtc_enc (t->tm_min, dm_bin);
+    cmos_ram[0x04] = hr_reg;
+    cmos_ram[0x06] = rtc_enc (t->tm_wday + 1, dm_bin);
+    cmos_ram[0x07] = rtc_enc (t->tm_mday, dm_bin);
+    cmos_ram[0x08] = rtc_enc (t->tm_mon + 1, dm_bin);
+    cmos_ram[0x09] = rtc_enc (t->tm_year % 100, dm_bin);
+    cmos_ram[0x32] = rtc_enc ((t->tm_year + 1900) / 100, dm_bin);
+}
+
+static void cmos_commit_guest_time (void)
+{
+    t_bool dm_bin = (cmos_ram[0x0Bu] & 0x04u) != 0;
+    t_bool hr_24  = (cmos_ram[0x0Bu] & 0x02u) != 0;
+    int sec = rtc_dec (cmos_ram[0x00], dm_bin);
+    int min = rtc_dec (cmos_ram[0x02], dm_bin);
+    uint8 hr_raw = cmos_ram[0x04];
+    int hour;
+    if (hr_24) {
+        hour = rtc_dec (hr_raw, dm_bin);
+    } else {
+        t_bool pm = (hr_raw & 0x80u) != 0;
+        hour = rtc_dec ((uint8)(hr_raw & 0x7Fu), dm_bin) % 12;
+        if (pm) hour += 12;
+    }
+    int mday = rtc_dec (cmos_ram[0x07], dm_bin);
+    int mon  = rtc_dec (cmos_ram[0x08], dm_bin);
+    int yr   = rtc_dec (cmos_ram[0x09], dm_bin);
+    int cent = rtc_dec (cmos_ram[0x32], dm_bin);
+    int full_yr = (cent >= 19 && cent <= 21) ? (cent * 100 + yr) : ((yr < 70) ? (2000 + yr) : (1900 + yr));
+
+    struct tm gt;
+    memset (&gt, 0, sizeof (gt));
+    gt.tm_sec   = sec;
+    gt.tm_min   = min;
+    gt.tm_hour  = hour;
+    gt.tm_mday  = (mday >= 1 && mday <= 31) ? mday : 1;
+    gt.tm_mon   = (mon >= 1 && mon <= 12) ? (mon - 1) : 0;
+    gt.tm_year  = full_yr - 1900;
+    gt.tm_isdst = -1;
+    time_t gtime = mktime (&gt);
+    if (gtime != (time_t)-1) {
+        cmos_guest_offset = (t_int64)gtime - (t_int64)time (NULL);
+        cmos_last_sec = 0;
+    }
 }
 
 static void cmos_reset (void)
 {
     memset (cmos_ram, 0, sizeof (cmos_ram));
+    cmos_guest_offset = 0;
+    cmos_last_sec = 0;
     cmos_ram[0x0A] = 0x26u;     /* 32.768 kHz timebase, 1024 Hz rate */
     cmos_ram[0x0B] = 0x02u;     /* 24-hour mode, BCD */
     cmos_ram[0x0D] = 0x80u;     /* CMOS battery valid */
@@ -774,7 +852,7 @@ static void ide_irq_advance (uint32 steps)
     }
     x86_io_lock_release ();
     for (int ch = 0; ch < 2; ch++)
-        if (fire[ch]) {
+        if (fire[ch] && (ide_ch[ch].ctrl & 0x02u) == 0u) { /* [ATA2] gate INTRQ on nIEN */
             x86_pic_set_irq (ide_irq_num (ch), TRUE);
             sim_debug (IDE_DBG_REG, &ide_dev,
                        "INTRQ ch%d asserted: PIC0 imr=%02X irr=%02X isr=%02X PIC1 imr=%02X irr=%02X isr=%02X\n",
@@ -908,9 +986,33 @@ DEVICE ide_dev;
 static void ide_read_atapi_sector (int ch, UNIT *u)
 {
     X86_IDE *ide = &ide_ch[ch];
+    t_uint64 total_512 = (t_uint64)(u->capac / 512u);
+    t_uint64 lba_512 = ide->cur_lba * 4u;
+    if (lba_512 + 4u > total_512) {
+        ide->sense_key = 0x05u; /* ILLEGAL REQUEST */
+        ide->sense_asc = 0x21u; /* LOGICAL BLOCK ADDRESS OUT OF RANGE */
+        ide->error = (uint8)(ide->sense_key << 4);
+        ide->sec_rem = 0;
+        ide->atapi_data_read = FALSE;
+        ide->sec_cnt = 0x03u;
+        ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_ERR;
+        ide_raise_irq (ch);
+        return;
+    }
     uint32 sect_read = 0;
     memset (ide->buf, 0, 2048);
-    sim_disk_rdsect (u, (t_lba)(ide->cur_lba * 4u), ide->buf, &sect_read, 4);
+    t_stat rc = sim_disk_rdsect (u, (t_lba)lba_512, ide->buf, &sect_read, 4);
+    if (rc != SCPE_OK || sect_read < 4) {
+        ide->sense_key = 0x03u; /* MEDIUM ERROR */
+        ide->sense_asc = 0x11u; /* UNRECOVERED READ ERROR */
+        ide->error = (uint8)(ide->sense_key << 4);
+        ide->sec_rem = 0;
+        ide->atapi_data_read = FALSE;
+        ide->sec_cnt = 0x03u;
+        ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_ERR;
+        ide_raise_irq (ch);
+        return;
+    }
     sim_debug (IDE_DBG_ATAPI, &ide_dev,
                "ch%d ATAPI RD lba=%llu sect_read=%u data=%02X%02X%02X%02X%02X%02X\n",
                ch, (unsigned long long)ide->cur_lba, sect_read,
@@ -1094,9 +1196,24 @@ static void atapi_exec_cdb (int ch, UNIT *u, const uint8 *cdb)
 static void ide_read_next_sector (int ch, UNIT *u)
 {
     X86_IDE *ide = &ide_ch[ch];
+    t_uint64 total_sec = (t_uint64)(u->capac / 512u);
+    if (ide->cur_lba >= total_sec) {
+        ide->error = 0x10u;     /* IDNF: sector ID not found */
+        ide->sec_rem = 0;
+        ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_ERR;
+        ide_raise_irq (ch);
+        return;
+    }
     uint32 sect_read = 0;
     memset (ide->buf, 0, sizeof (ide->buf));
-    sim_disk_rdsect (u, (t_lba)ide->cur_lba, ide->buf, &sect_read, 1);
+    t_stat rc = sim_disk_rdsect (u, (t_lba)ide->cur_lba, ide->buf, &sect_read, 1);
+    if (rc != SCPE_OK || sect_read < 1) {
+        ide->error = 0x40u;     /* UNC: uncorrectable data error */
+        ide->sec_rem = 0;
+        ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_ERR;
+        ide_raise_irq (ch);
+        return;
+    }
     ide->buf_pos = 0;
     ide->buf_len = 512;
     ide->buf_write = FALSE;
@@ -1171,14 +1288,29 @@ static void ide_cmd (int ch, uint8 cmd)
         ide_read_next_sector (ch, u);
         break;
     case 0x30u:
-    case 0x31u:                 /* WRITE SECTORS */
+    case 0x31u: {               /* WRITE SECTORS */
+        if (u->flags & UNIT_RO) {
+            ide->error = 0x04u; /* ABRT */
+            ide->sec_rem = 0;
+            ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_ERR;
+            ide_raise_irq (ch);
+            break;
+        }
         ide->cur_lba = ide_calc_lba (ch, u);
+        if (ide->cur_lba >= (t_uint64)(u->capac / 512u)) {
+            ide->error = 0x10u; /* IDNF */
+            ide->sec_rem = 0;
+            ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_ERR;
+            ide_raise_irq (ch);
+            break;
+        }
         ide->sec_rem = ide->sec_cnt ? ide->sec_cnt : 256u;
         ide->buf_pos = 0;
         ide->buf_len = 512;
         ide->buf_write = TRUE;
         ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
         break;
+    }
     case 0x08u:                 /* ATAPI DEVICE RESET */
         ide->error = 0x01u;
         ide_load_sig (ch);
@@ -1281,8 +1413,26 @@ static void ide_data_wr16 (int ch, uint16 v)
             atapi_exec_cdb (ch, u, ide->buf);
             return;
         }
+        if ((u->flags & UNIT_RO) || ide->cur_lba >= (t_uint64)(u->capac / 512u)) {
+            ide->error = (u->flags & UNIT_RO) ? 0x04u : 0x10u; /* ABRT / IDNF */
+            ide->sec_rem = 0;
+            ide->buf_pos = 0;
+            ide->buf_write = FALSE;
+            ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_ERR;
+            ide_raise_irq (ch);
+            return;
+        }
         uint32 sect_wr = 0;
-        sim_disk_wrsect (u, (t_lba)ide->cur_lba, ide->buf, &sect_wr, 1);
+        t_stat rc = sim_disk_wrsect (u, (t_lba)ide->cur_lba, ide->buf, &sect_wr, 1);
+        if (rc != SCPE_OK || sect_wr < 1) {
+            ide->error = 0x04u; /* ABRT */
+            ide->sec_rem = 0;
+            ide->buf_pos = 0;
+            ide->buf_write = FALSE;
+            ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_ERR;
+            ide_raise_irq (ch);
+            return;
+        }
         ide->buf_pos = 0;
         if (ide->sec_rem > 1) {
             ide->sec_rem--;
@@ -2808,6 +2958,9 @@ uint8 x86_io_rd8 (uint16 port)
     return v;
 }
 
+static uint32 pci_cfg_addr = 0;
+static uint32 pci_cfg_rd32 (uint32 addr);
+
 static uint8 x86_io_rd8_impl (uint16 port)
 {
     for (int i = 0; i < x86_periph_count; i++) {
@@ -2846,12 +2999,17 @@ static uint8 x86_io_rd8_impl (uint16 port)
         cmos_refresh_time ();
         uint8 val = cmos_ram[reg];
         if (reg == 0x0Au) {
-            /* [MC146818] §2.1: Pulse Status Register A UIP (bit 7) once per second
-             * so NT 4.0 HALMPS can calibrate TSC and Local APIC timer against RTC. */
-            if ((x86_monotonic_ns () % 1000000000ull) < 2000000ull)
-                val |= 0x80u;
-            else
+            /* [MC146818] §2.1: Align UIP (bit 7) to the 2 ms window before each
+             * real wall-clock second rollover (clear when Reg B SET is active). */
+            if (cmos_ram[0x0Bu] & 0x80u) {
                 val &= 0x7Fu;
+            } else {
+                struct timespec ts;
+                if (clock_gettime (CLOCK_REALTIME, &ts) == 0 && ts.tv_nsec >= 998000000L)
+                    val |= 0x80u;
+                else
+                    val &= 0x7Fu;
+            }
         }
         if (reg == 0x0Cu) {
             /* [MC146818] Reading Status Register C clears interrupt flags and IRQ 8 */
@@ -2862,6 +3020,8 @@ static uint8 x86_io_rd8_impl (uint16 port)
     }
     if (port == 0x92)
         return x86_sys.a20_enabled ? 0x02u : 0x00u;
+    if (port >= 0xCFCu && port <= 0xCFFu)
+        return (uint8)((pci_cfg_rd32 (pci_cfg_addr) >> ((port & 3u) * 8u)) & 0xFFu);
     if ((port >= 0x1F0 && port <= 0x1F7) || (port >= 0x170 && port <= 0x177)) {
         int ch = (port >= 0x1F0) ? 0 : 1;
         if (!ide_ch_has_drive (ch)) {
@@ -2921,6 +3081,10 @@ uint16 x86_io_rd16 (uint16 port)
             goto done;
         }
     }
+    if (port >= 0xCFCu && port <= 0xCFEu) {
+        res = (uint16)((pci_cfg_rd32 (pci_cfg_addr) >> ((port & 3u) * 8u)) & 0xFFFFu);
+        goto done;
+    }
     if (port == 0x1F0) {
         res = ide_ch_has_drive (0) ? ide_data_rd16 (0) : 0xFFFFu;
         goto done;
@@ -2942,10 +3106,11 @@ done:
  *   00:01.1  Intel PIIX3 IDE Controller       (8086:7010, class 010180)
  *   00:02.0  S3 Trio64V+ VGA Adapter          (5333:8811, class 030000)
  * ========================================================================= */
-static uint32 pci_cfg_addr = 0;
 static uint32 pci_vga_bar0 = X86_VGA_LFB_BASE | 0x08u; /* 16 MB prefetchable LFB */
 static t_bool pci_vga_bar0_probe = FALSE;
 static uint16 pci_vga_cmd  = 0x0003u;                  /* I/O + Memory space enabled */
+static uint32 pci_piix3_pirqrc = 0x80808080u;          /* PIIX3 00:01.0 regs 0x60..0x63 */
+static uint8  pci_int_line[3] = { 0, 0, 0 };           /* 01.0, 01.1, 02.0 reg 0x3C */
 
 static uint32 pci_cfg_rd32 (uint32 addr)
 {
@@ -2967,11 +3132,14 @@ static uint32 pci_cfg_rd32 (uint32 addr)
         if (reg == 0x00) return 0x70008086u;
         if (reg == 0x08) return 0x06010000u;
         if (reg == 0x0C) return 0x00800000u; /* multi-function header */
+        if (reg == 0x3C) return (uint32)pci_int_line[0];
+        if (reg == 0x60) return pci_piix3_pirqrc;
         return 0x00000000u;
     }
     if (dev == 1 && fn == 1) {          /* PIIX3 IDE Controller */
         if (reg == 0x00) return 0x70108086u;
         if (reg == 0x08) return 0x01018000u;
+        if (reg == 0x3C) return (uint32)pci_int_line[1];
         return 0x00000000u;
     }
     if (dev == 2 && fn == 0) {          /* S3 Trio64V+ VGA (64 MB BAR0: LFB + New MMIO @ +16 MB) */
@@ -2979,6 +3147,7 @@ static uint32 pci_cfg_rd32 (uint32 addr)
         if (reg == 0x04) return (uint32)pci_vga_cmd;
         if (reg == 0x08) return 0x03000040u;    /* Display VGA, Rev 0x40 = Trio64V+ (matches CR2F) */
         if (reg == 0x10) return pci_vga_bar0_probe ? 0xFC000008u : pci_vga_bar0;
+        if (reg == 0x3C) return (uint32)pci_int_line[2] | 0x00000100u; /* INTA# */
         return 0x00000000u;
     }
     return 0xFFFFFFFFu;
@@ -2992,7 +3161,21 @@ static void pci_cfg_wr32 (uint32 addr, uint32 val)
     uint32 dev = (addr >> 11) & 0x1Fu;
     uint32 fn  = (addr >> 8)  & 0x07u;
     uint32 reg = addr & 0xFCu;
-    if (bus == 0 && dev == 2 && fn == 0) {
+    if (bus != 0)
+        return;
+    if (dev == 1 && fn == 0) {
+        if (reg == 0x3C)
+            pci_int_line[0] = (uint8)(val & 0xFFu);
+        else if (reg == 0x60)
+            pci_piix3_pirqrc = val;
+        return;
+    }
+    if (dev == 1 && fn == 1) {
+        if (reg == 0x3C)
+            pci_int_line[1] = (uint8)(val & 0xFFu);
+        return;
+    }
+    if (dev == 2 && fn == 0) {
         if (reg == 0x04) {
             pci_vga_cmd = (uint16)(val & 0xFFFFu);
         } else if (reg == 0x10) {
@@ -3003,6 +3186,8 @@ static void pci_cfg_wr32 (uint32 addr, uint32 val)
                 pci_vga_bar0 = (val & 0xFC000000u) | 0x08u;
                 x86_vga_set_lfb_base (val & 0xFC000000u);
             }
+        } else if (reg == 0x3C) {
+            pci_int_line[2] = (uint8)(val & 0xFFu);
         }
     }
 }
@@ -3116,13 +3301,25 @@ static void x86_io_wr8_impl (uint16 port, uint8 val)
     }
     if (port == 0x71) {
         uint8 reg = cmos_idx & 0x7Fu;
+        uint8 prev_b = cmos_ram[0x0Bu];
         if (reg != 0x0Cu && reg != 0x0Du)
             cmos_ram[reg] = val;
-        if (reg == 0x0Bu && (val & 0x40u) == 0u) {
-            cmos_ram[0x0Cu] &= (uint8)~0x40u;
-            if ((cmos_ram[0x0Cu] & 0x70u) == 0u) {
-                cmos_ram[0x0Cu] = 0u;
-                x86_pic_set_irq (8, FALSE);
+        if (reg == 0x00u || reg == 0x02u || reg == 0x04u ||
+            reg == 0x06u || reg == 0x07u || reg == 0x08u ||
+            reg == 0x09u || reg == 0x32u) {
+            cmos_commit_guest_time ();
+        }
+        if (reg == 0x0Bu) {
+            if ((prev_b & 0x80u) && !(val & 0x80u))
+                cmos_commit_guest_time ();
+            if ((prev_b ^ val) & 0x06u)
+                cmos_last_sec = 0; /* DM or 24/12 mode changed */
+            if ((val & 0x40u) == 0u) {
+                cmos_ram[0x0Cu] &= (uint8)~0x40u;
+                if ((cmos_ram[0x0Cu] & 0x70u) == 0u) {
+                    cmos_ram[0x0Cu] = 0u;
+                    x86_pic_set_irq (8, FALSE);
+                }
             }
         }
         return;
@@ -3135,6 +3332,13 @@ static void x86_io_wr8_impl (uint16 port, uint8 val)
         }
         if (val & 0x01u)
             x86_request_reset ();   /* [IBM-PS2] Fast CPU reset (System Control Port A bit 0) */
+        return;
+    }
+    if (port >= 0xCFCu && port <= 0xCFFu) {
+        uint32 shift = (uint32)(port & 3u) * 8u;
+        uint32 cur = pci_cfg_rd32 (pci_cfg_addr);
+        cur = (cur & ~(0xFFu << shift)) | ((uint32)val << shift);
+        pci_cfg_wr32 (pci_cfg_addr, cur);
         return;
     }
     if ((port >= 0x1F0 && port <= 0x1F7) || (port >= 0x170 && port <= 0x177)) {
@@ -3160,6 +3364,8 @@ static void x86_io_wr8_impl (uint16 port, uint8 val)
         sim_debug (IDE_DBG_REG, &ide_dev, "wr %03X = %02X (devctl)\n", port, val);
         if ((val & 0x04u) && !(ide_ch[ch].ctrl & 0x04u))
             ide_reset_ch (ch);
+        if (val & 0x02u) /* [ATA2] nIEN=1 deasserts INTRQ */
+            x86_pic_set_irq (ide_irq_num (ch), FALSE);
         ide_ch[ch].ctrl = val;
         return;
     }
@@ -3198,6 +3404,14 @@ void x86_io_wr16 (uint16 port, uint16 val)
             x86_io_lock_release ();
             return;
         }
+    }
+    if (port >= 0xCFCu && port <= 0xCFEu) {
+        uint32 shift = (uint32)(port & 3u) * 8u;
+        uint32 cur = pci_cfg_rd32 (pci_cfg_addr);
+        cur = (cur & ~(0xFFFFu << shift)) | ((uint32)val << shift);
+        pci_cfg_wr32 (pci_cfg_addr, cur);
+        x86_io_lock_release ();
+        return;
     }
     if (port == 0x1F0) {
         ide_data_wr16 (0, val);
@@ -3322,6 +3536,8 @@ void x86_chipset_reset (void)
     pthread_mutex_lock (&x86_apic_lock);
     x86_next_poll_ns = 0;
     x86_next_pit_ns = 0;
+    pci_piix3_pirqrc = 0x80808080u;
+    memset (pci_int_line, 0, sizeof (pci_int_line));
     pic_reset ();
     pit_reset ();
     cmos_reset ();
