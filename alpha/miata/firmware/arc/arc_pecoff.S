@@ -231,7 +231,7 @@ reloc_high:
         BR      $31, reloc_ent_loop
 reloc_highadj:
         LDWU    $1, 0($28)
-        LDA     $2, 0x8000($31)
+        LDA     $2, (0x8000 - 0x10000)($31)
         ZAPNOT  $2, 0x03, $2
         ADDQ    $19, $2, $2
         SRL     $2, 16, $2
@@ -247,7 +247,7 @@ reloc_done:
         BIS     $15, $31, $16           ; COFF 0x0107: use entry VA for MemDesc
 1:      LDA     $1, 0x3FFF($31)
         SLL     $1, 16, $1
-        LDA     $2, 0xFFFF($31)
+        LDA     $2, (0xFFFF - 0x10000)($31)
         ZAPNOT  $2, 0x03, $2
         BIS     $1, $2, $1              ; 0x3FFFFFFF
         AND     $16, $1, $16

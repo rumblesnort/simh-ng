@@ -70,7 +70,7 @@ arc_isp_read_sectors:
         LDA     $9, 0x89($31)
         SLL     $9, 32, $9
         BIS     $8, $9, $8
-        LDA     $9, 0x8400($31)
+        LDA     $9, (0x8400 - 0x10000)($31)
         ZAPNOT  $9, 0x03, $9
         ADDQ    $8, $9, $8              ; ISP1020 I/O base
 
@@ -79,7 +79,7 @@ arc_isp_read_sectors:
         STW     $10, 0x70($8)
         LDA     $10, 0x4004($31)        ; MBOX2 = high 16 bits of 0x40048000
         STW     $10, 0x74($8)
-        LDA     $10, 0x8000($31)        ; MBOX3 = low 16 bits of 0x40048000
+        LDA     $10, (0x8000 - 0x10000)($31) ; MBOX3 = low 16 bits of 0x40048000
         STW     $10, 0x76($8)
         LDA     $11, 0x5000($31)        ; HCCR_CMD_SET_HOST_INT
         STW     $11, 0xC0($8)           ; HCCR

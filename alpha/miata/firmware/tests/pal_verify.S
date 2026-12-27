@@ -732,37 +732,6 @@ test_vms_tnv:
     LDA     sp, 16(sp)
     CALL_PAL REI
 
-test_vms_sisr3:
-    ; Verify RD_PS has IPL=3 (0x300) and PS<IP>=1 (0x004) -> 0x304
-    LDA     sp, -16(sp)
-    STQ     v0, 0(sp)
-    STQ     r1, 8(sp)
-    CALL_PAL RD_PS
-    LI      r1, 0x304
-    CMPEQ   v0, r1, r1
-    BEQ     r1, fail_vms
-    LI      r1, vms_sisr3_seen
-    LDQ     v0, 0(r1)
-    ADDQ    v0, 1, v0
-    STQ     v0, 0(r1)
-    LDQ     v0, 0(sp)
-    LDQ     r1, 8(sp)
-    LDA     sp, 16(sp)
-    CALL_PAL REI
-
-test_vms_kast:
-    LDA     sp, -16(sp)
-    STQ     v0, 0(sp)
-    STQ     r1, 8(sp)
-    LI      r1, vms_kast_seen
-    LDQ     v0, 0(r1)
-    ADDQ    v0, 1, v0
-    STQ     v0, 0(r1)
-    LDQ     v0, 0(sp)
-    LDQ     r1, 8(sp)
-    LDA     sp, 16(sp)
-    CALL_PAL REI
-
 test_vms_pci_intr:
     ; Verify EV5 IPL == 21 (RD_PS bits <12:8>) and clear ISP1020 IRQ
     LDA     sp, -16(sp)
@@ -780,37 +749,6 @@ test_vms_pci_intr:
     MOV     1, r1
     LI      r2, vms_pci_seen
     STQ     r1, 0(r2)
-    LDQ     v0, 0(sp)
-    LDQ     r1, 8(sp)
-    LDA     sp, 16(sp)
-    CALL_PAL REI
-
-test_vms_sisr3:
-    ; Verify RD_PS has IPL=3 (0x300) and PS<IP>=1 (0x004) -> 0x304
-    LDA     sp, -16(sp)
-    STQ     v0, 0(sp)
-    STQ     r1, 8(sp)
-    CALL_PAL RD_PS
-    LI      r1, 0x304
-    CMPEQ   v0, r1, r1
-    BEQ     r1, fail_vms
-    LI      r1, vms_sisr3_seen
-    LDQ     v0, 0(r1)
-    ADDQ    v0, 1, v0
-    STQ     v0, 0(r1)
-    LDQ     v0, 0(sp)
-    LDQ     r1, 8(sp)
-    LDA     sp, 16(sp)
-    CALL_PAL REI
-
-test_vms_kast:
-    LDA     sp, -16(sp)
-    STQ     v0, 0(sp)
-    STQ     r1, 8(sp)
-    LI      r1, vms_kast_seen
-    LDQ     v0, 0(r1)
-    ADDQ    v0, 1, v0
-    STQ     v0, 0(r1)
     LDQ     v0, 0(sp)
     LDQ     r1, 8(sp)
     LDA     sp, 16(sp)
@@ -834,37 +772,6 @@ test_vms_chmk:
     MOV     1, r1
     LI      r2, vms_chmk_seen
     STQ     r1, 0(r2)
-    CALL_PAL REI
-
-test_vms_sisr3:
-    ; Verify RD_PS has IPL=3 (0x300) and PS<IP>=1 (0x004) -> 0x304
-    LDA     sp, -16(sp)
-    STQ     v0, 0(sp)
-    STQ     r1, 8(sp)
-    CALL_PAL RD_PS
-    LI      r1, 0x304
-    CMPEQ   v0, r1, r1
-    BEQ     r1, fail_vms
-    LI      r1, vms_sisr3_seen
-    LDQ     v0, 0(r1)
-    ADDQ    v0, 1, v0
-    STQ     v0, 0(r1)
-    LDQ     v0, 0(sp)
-    LDQ     r1, 8(sp)
-    LDA     sp, 16(sp)
-    CALL_PAL REI
-
-test_vms_kast:
-    LDA     sp, -16(sp)
-    STQ     v0, 0(sp)
-    STQ     r1, 8(sp)
-    LI      r1, vms_kast_seen
-    LDQ     v0, 0(r1)
-    ADDQ    v0, 1, v0
-    STQ     v0, 0(r1)
-    LDQ     v0, 0(sp)
-    LDQ     r1, 8(sp)
-    LDA     sp, 16(sp)
     CALL_PAL REI
 
 ; Direct COM1 print helper (uses KSEG BWX IO so it works regardless of active PAL!)

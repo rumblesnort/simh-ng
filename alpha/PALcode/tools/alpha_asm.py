@@ -218,19 +218,7 @@ CALL_PAL_CODES: Dict[str, int] = {
     "RDUNIQUE": 0x9E, "WRUNIQUE": 0x9F,
 }
 
-# EV5 HW_LD / HW_ST option flags ([EV5HRM] Sec. 2.5)
-HW_LS_FLAGS: Dict[str, int] = {
-    "V": 0x8000,   # Physical if set (bit 15 = 1), Virtual if clear
-    "P": 0x8000,   # Alias for physical access (/P)
-    "A": 0x4000,   # Alt mode
-    "W": 0x2000,   # Write check
-    "Q": 0x1000,   # Quadword (else Longword)
-    "L": 0x0000,   # Longword (32-bit sign-extended)
-    "T": 0x0800,   # PTE bit (bit 11)
-    "C": 0x0400,   # Lock / Conditional (bit 10)
-}
-# Wait: alpha_ev5_pal.c parses single letters: V, A, W, Q, P(bit11 PTE), L(bit10 LCK)
-# In EV5 hardware (and alpha_ev5_pal.c line 917):
+# EV5 HW_LD / HW_ST option flags ([EV5HRM] Sec. 2.5; alpha_ev5_pal.c):
 #   bit 15 (0x8000) = Physical (HW_LD_V in simh naming = bit 15)
 #   bit 14 (0x4000) = ALT
 #   bit 13 (0x2000) = WCH
@@ -286,8 +274,8 @@ def strip_comment(line: str) -> str:
             if ch == ";" or (ch == "/" and i + 1 < n and line[i + 1] == "/"):
                 return line[:i]
             if ch == "#" and line[:i].strip() == "":
-                # '#' at column 0 unless #include/#define
-                if not re.match(r"^\s*#(include|define|ifdef|ifndef|endif)\b", line):
+                # '#' at column 0 unless #include
+                if not re.match(r"^\s*#include\b", line):
                     return ""
         i += 1
     return line
@@ -385,6 +373,7 @@ class ExprParser:
         local_bwd: Optional[Dict[int, int]] = None,
         allow_unresolved: bool = False,
         loc: str = "",
+        arch: str = "ev5",
     ):
         self.syms = syms
         self.dot = dot
@@ -392,6 +381,7 @@ class ExprParser:
         self.local_bwd = local_bwd or {}
         self.allow_unresolved = allow_unresolved
         self.loc = loc
+        self.arch = arch
         self.unresolved = False
         self.tokens: List[Tuple[str, str]] = []
         self.pos = 0
@@ -534,7 +524,7 @@ class ExprParser:
                 return self.dot
             if val in self.syms:
                 return self.syms[val]
-            if val.upper() in EV5_IPRS:
+            if self.arch == "ev5" and val.upper() in EV5_IPRS:
                 return EV5_IPRS[val.upper()]
             if self.allow_unresolved:
                 self.unresolved = True
@@ -571,8 +561,8 @@ def parse_mem_op(arg: str, parser: ExprParser, loc: str) -> Tuple[int, int]:
 
 
 def encode_mem(op: int, ra: int, rb: int, disp: int, loc: str) -> int:
-    if disp < -0x8000 or disp > 0xFFFF:
-        raise AsmError(f"Memory displacement out of signed 16-bit range: {disp:#x}", loc)
+    if disp < -0x8000 or disp > 0x7FFF:
+        raise AsmError(f"Memory displacement out of signed 16-bit range (-0x8000..0x7FFF): {disp:#x}", loc)
     return ((op & 0x3F) << 26) | ((ra & 0x1F) << 21) | ((rb & 0x1F) << 16) | (disp & 0xFFFF)
 
 
@@ -601,24 +591,24 @@ def encode_opr_lit(op: int, ra: int, lit: int, func: int, rc: int, loc: str) -> 
 
 
 def emit_li64(rd: int, val: int) -> List[int]:
-    """Emit minimal 1..4 instruction sequence loading any 64-bit constant into rd."""
+    """Emit minimal 1..5 instruction sequence loading any 64-bit constant into rd."""
     val_u = val & 0xFFFFFFFFFFFFFFFF
     # Sign-extend helper
     def s16(x: int) -> int:
+        x &= 0xFFFF
         return x - 0x10000 if (x & 0x8000) else x
 
     def fit32_pair(v32s: int) -> Optional[Tuple[int, int]]:
         lo = s16(v32s & 0xFFFF)
-        hi = ((v32s - lo) >> 16) & 0xFFFF
-        hi_s = s16(hi)
-        if ((hi_s << 16) + lo) == v32s:
-            return lo & 0xFFFF, hi & 0xFFFF
+        hi = s16(((v32s - lo) >> 16) & 0xFFFF)
+        if ((hi << 16) + lo) == v32s:
+            return lo, hi
         return None
 
     # Check signed 32-bit value
     v_s64 = val_u - 0x10000000000000000 if (val_u & (1 << 63)) else val_u
     if -0x8000 <= v_s64 <= 0x7FFF:
-        return [encode_mem(0x08, rd, 31, v_s64 & 0xFFFF, "LI")]
+        return [encode_mem(0x08, rd, 31, v_s64, "LI")]
     if -0x80000000 <= v_s64 <= 0x7FFFFFFF:
         pair = fit32_pair(v_s64)
         if pair is not None:
@@ -631,28 +621,28 @@ def emit_li64(rd: int, val: int) -> List[int]:
                 encode_mem(0x09, rd, 31, hi, "LI"),
                 encode_mem(0x08, rd, rd, lo, "LI"),
             ]
-    # Unsigned 0..255 literal via BIS zero, #lit, rd? Handled if above already fit 16-bit signed!
-    # General 64-bit load: load upper 32 bits (signed 32-bit with low-adjust) -> SLL 32 -> add/or lower 32 bits
+    # General 64-bit load: load upper 32 bits (signed 32-bit with low-adjust) -> SLL 32 -> add lower 32 bits
     lo32_s = s16(val_u & 0xFFFF)
     lo_rem = (val_u & 0xFFFFFFFF) - lo32_s
-    hi16_lo = ((lo_rem >> 16) & 0xFFFF)
-    hi16_lo_s = s16(hi16_lo)
-    carry_to_32 = ((lo_rem - (hi16_lo_s << 16)) >> 32)
+    hi16_lo = s16((lo_rem >> 16) & 0xFFFF)
+    carry_to_32 = ((lo_rem - (hi16_lo << 16)) >> 32)
     upper32 = ((val_u >> 32) + carry_to_32) & 0xFFFFFFFF
     upper32_s = upper32 - 0x100000000 if (upper32 & 0x80000000) else upper32
 
     insts: List[int] = []
     # Load upper32_s into rd
     if -0x8000 <= upper32_s <= 0x7FFF:
-        insts.append(encode_mem(0x08, rd, 31, upper32_s & 0xFFFF, "LI"))
+        insts.append(encode_mem(0x08, rd, 31, upper32_s, "LI"))
     else:
         u_pair = fit32_pair(upper32_s)
         if u_pair is None:
-            # Rare edge around 0x7FFF8000..0x7FFFFFFF: load via LDAH 0x7FFF + LDA 0x7FFF + ...
+            # upper32_s is in 0x7FFF8000..0x7FFFFFFF: LDAH -0x8000 + LDA u_lo yields
+            # 0xFFFFFFFF_7FFFxxxx, and the following SLL rd, 32, rd discards the upper
+            # 32 sign-extension bits, leaving exact (upper32 << 32).
             u_lo = s16(upper32_s & 0xFFFF)
             u_hi = s16(((upper32_s - u_lo) >> 16) & 0xFFFF)
-            insts.append(encode_mem(0x09, rd, 31, u_hi & 0xFFFF, "LI"))
-            insts.append(encode_mem(0x08, rd, rd, u_lo & 0xFFFF, "LI"))
+            insts.append(encode_mem(0x09, rd, 31, u_hi, "LI"))
+            insts.append(encode_mem(0x08, rd, rd, u_lo, "LI"))
         else:
             u_lo, u_hi = u_pair
             if u_hi != 0:
@@ -662,9 +652,9 @@ def emit_li64(rd: int, val: int) -> List[int]:
                 insts.append(encode_mem(0x08, rd, src, u_lo, "LI"))
     insts.append(encode_opr_lit(0x12, rd, 32, 0x39, rd, "LI"))  # SLL rd, 32, rd
     if hi16_lo != 0:
-        insts.append(encode_mem(0x09, rd, rd, hi16_lo & 0xFFFF, "LI"))
+        insts.append(encode_mem(0x09, rd, rd, hi16_lo, "LI"))
     if lo32_s != 0:
-        insts.append(encode_mem(0x08, rd, rd, lo32_s & 0xFFFF, "LI"))
+        insts.append(encode_mem(0x08, rd, rd, lo32_s, "LI"))
     return insts
 
 
@@ -714,9 +704,15 @@ def _extract_labels(stmt: str) -> Tuple[List[str], str]:
     return labels, rest
 
 
-def assemble(entry_path: str, default_base: int = 0, arch: str = "ev5") -> Tuple[bytes, Dict[str, int], int, List[str]]:
+def assemble(
+    entry_path: str,
+    default_base: int = 0,
+    arch: str = "ev5",
+    defines: Optional[Dict[str, int]] = None,
+) -> Tuple[bytes, Dict[str, int], int, List[str]]:
     lines = preprocess_file(entry_path)
-    syms: Dict[str, int] = {}
+    syms: Dict[str, int] = dict(defines or {})
+    defined_labels: set[str] = set()
     local_addrs: List[Tuple[int, int, int]] = []  # (stmt_idx, num, addr)
 
     def run_pass(pass_num: int) -> Tuple[bytearray, int, List[str]]:
@@ -769,9 +765,10 @@ def assemble(entry_path: str, default_base: int = 0, arch: str = "ev5") -> Tuple
                     if pass_num == 1:
                         pass_locals.append((s_idx, int(lbl), dot))
                 else:
-                    if pass_num == 1 and lbl in syms and syms[lbl] != dot:
-                        # Allow benign re-eval if unchanged, error on conflict
-                        pass
+                    if pass_num == 1:
+                        if lbl in defined_labels:
+                            raise AsmError(f"Duplicate label {lbl!r}", sl.loc)
+                        defined_labels.add(lbl)
                     syms[lbl] = dot
             if not rest:
                 continue
@@ -783,6 +780,7 @@ def assemble(entry_path: str, default_base: int = 0, arch: str = "ev5") -> Tuple
                 local_bwd=(bwd_map[s_idx] if pass_num == 2 else {}),
                 allow_unresolved=(pass_num == 1),
                 loc=sl.loc,
+                arch=arch,
             )
 
             # Assignment: sym = expr
@@ -877,9 +875,12 @@ def assemble(entry_path: str, default_base: int = 0, arch: str = "ev5") -> Tuple
                 dot += len(raw_b)
                 continue
 
-            # Ensure instruction alignment (4 bytes)
+            # Enforce 4-byte instruction alignment
             if dot & 3:
-                dot = (dot + 3) & ~3
+                raise AsmError(
+                    f"Misaligned instruction at {dot:#x} (must be 4-byte aligned; insert .balign 4 or .align 2)",
+                    sl.loc,
+                )
 
             args = split_args(arg_str) if arg_str else []
             words: List[int] = []
@@ -903,15 +904,20 @@ def assemble(entry_path: str, default_base: int = 0, arch: str = "ev5") -> Tuple
                     if src.startswith("#"):
                         src = src[1:]
                     val = parser.eval(src)
-                    if 0 <= val <= 255:
+                    if pass_num == 1 and parser.unresolved:
+                        words = [0] * 5
+                    elif 0 <= val <= 255:
                         words = [encode_opr_lit(0x11, 31, val, 0x20, rc, sl.loc)]
-                    elif pass_num == 1 and parser.unresolved:
-                        # Reserve 4 words conservatively? No: use LI for unresolved/large or require LI
-                        words = emit_li64(rc, val)
-                        if len(words) < 4:
-                            words += [encode_opr_reg(0x11, 31, 31, 0x20, 31)] * (4 - len(words))
                     else:
                         words = emit_li64(rc, val)
+                    if pass_num == 1:
+                        syms[f"__li_len_{s_idx}"] = len(words)
+                    else:
+                        need = syms.get(f"__li_len_{s_idx}", len(words))
+                        if len(words) > need:
+                            raise AsmError(f"MOV expansion grew from {need} to {len(words)} words", sl.loc)
+                        while len(words) < need:
+                            words.append(encode_opr_reg(0x11, 31, 31, 0x20, 31))
             elif op == "LI":
                 if len(args) != 2:
                     raise AsmError("LI requires 2 operands (rd, expr)", sl.loc)
@@ -924,11 +930,12 @@ def assemble(entry_path: str, default_base: int = 0, arch: str = "ev5") -> Tuple
                 if pass_num == 1 and parser.unresolved:
                     words = [0] * 4
                 else:
-                    # Also detect if pass 1 reserved 4 slots via side-channel? Better: use label-independent fixed 4 words whenever expression references a non-constant symbol!
                     val_no_num = re.sub(r"0[xX][0-9a-fA-F_]+|0[bB][01_]+", "0", val_s)
                     expr_tokens = re.findall(r"[A-Za-z_.$][A-Za-z0-9_.$]*", val_no_num)
                     has_label_ref = any(
-                        t not in ("0", ".") and t.upper() not in EV5_IPRS and t not in syms
+                        t not in ("0", ".")
+                        and not (arch == "ev5" and t.upper() in EV5_IPRS)
+                        and t not in syms
                         for t in expr_tokens
                     )
                     words = emit_li64(rd, val)
@@ -1047,13 +1054,24 @@ def assemble(entry_path: str, default_base: int = 0, arch: str = "ev5") -> Tuple
                 ipr = parser.eval(args[1])
                 scbd = parser.eval(args[2]) if len(args) == 3 else 0
                 opc = 0x19 if op == "HW_MFPR" else 0x1D
+                if pass_num == 1 and parser.unresolved:
+                    ipr = 0
+                    scbd = 0
                 if arch == "ev6":
+                    if ipr < 0 or ipr > 0xFF:
+                        raise AsmError(f"EV6 {op} IPR index out of range (0..0xFF): {ipr:#x}", sl.loc)
+                    if scbd < 0 or scbd > 0xFF:
+                        raise AsmError(f"EV6 {op} scoreboard mask out of range (0..0xFF): {scbd:#x}", sl.loc)
                     if op == "HW_MFPR":
-                        words = [(opc << 26) | (reg << 21) | (31 << 16) | ((ipr & 0xFF) << 8) | (scbd & 0xFF)]
+                        words = [(opc << 26) | (reg << 21) | (31 << 16) | (ipr << 8) | scbd]
                     else:
-                        words = [(opc << 26) | (31 << 21) | (reg << 16) | ((ipr & 0xFF) << 8) | (scbd & 0xFF)]
+                        words = [(opc << 26) | (31 << 21) | (reg << 16) | (ipr << 8) | scbd]
                 else:
-                    words = [(opc << 26) | (reg << 21) | (reg << 16) | (ipr & 0xFFFF)]
+                    if len(args) == 3:
+                        raise AsmError(f"EV5 {op} does not accept a scoreboard operand", sl.loc)
+                    if ipr < 0 or ipr > 0xFFFF:
+                        raise AsmError(f"EV5 {op} IPR index out of range (0..0xFFFF): {ipr:#x}", sl.loc)
+                    words = [(opc << 26) | (reg << 21) | (reg << 16) | ipr]
             elif op.startswith("HW_LD") or op.startswith("HW_ST"):
                 if len(args) != 2:
                     raise AsmError(f"{op} requires 2 operands (ra, disp(rb))", sl.loc)
@@ -1179,10 +1197,37 @@ def main() -> int:
     ap.add_argument("--arch", choices=("ev5", "ev6"), default="ev5", help="Target Alpha microarchitecture")
     ap.add_argument("--listing", help="Optional assembly listing output path")
     ap.add_argument("--symmap", help="Optional symbol map output path")
+    ap.add_argument(
+        "--def",
+        dest="defines",
+        action="append",
+        default=[],
+        metavar="NAME=VAL",
+        help="Predefine integer symbol (repeatable; defaults to 1 if =VAL omitted)",
+    )
     args = ap.parse_args()
 
+    defines: Dict[str, int] = {}
+    for item in args.defines:
+        if "=" in item:
+            name, val_s = item.split("=", 1)
+            name = name.strip()
+            if not re.match(r"^[A-Za-z_.$][A-Za-z0-9_.$]*$", name):
+                ap.error(f"Invalid --def symbol name: {name!r}")
+            try:
+                defines[name] = int(val_s.strip(), 0)
+            except ValueError as exc:
+                ap.error(f"Invalid --def value for {name!r}: {val_s!r} ({exc})")
+        else:
+            name = item.strip()
+            if not re.match(r"^[A-Za-z_.$][A-Za-z0-9_.$]*$", name):
+                ap.error(f"Invalid --def symbol name: {name!r}")
+            defines[name] = 1
+
     default_base = int(args.base, 0)
-    data, syms, actual_base, listing = assemble(args.input, default_base=default_base, arch=args.arch)
+    data, syms, actual_base, listing = assemble(
+        args.input, default_base=default_base, arch=args.arch, defines=defines
+    )
 
     out_dir = os.path.dirname(os.path.abspath(args.output))
     if out_dir:

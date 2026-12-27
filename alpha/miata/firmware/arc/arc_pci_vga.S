@@ -22,7 +22,7 @@ arc_pci_vga_init:
         BIS     $8, $9, $8              ; $8 = 0xFFFFFC8A_0000_0000 (PCI0 Cfg)
 
         ; PCI0 Slot 20 (DEC 21152 P2P Bridge): devfn = 20 << 11 = 0xA000
-        LDA     $9, 0xA000($31)
+        LDA     $9, (0xA000 - 0x10000)($31)
         ZAPNOT  $9, 0x03, $9
         ADDQ    $8, $9, $9
         LDA     $10, 0x07($31)          ; Command: IO | MEM | Master
@@ -32,7 +32,7 @@ arc_pci_vga_init:
         SLL     $10, 8, $10
         STL     $10, 0x18($9)
         ; IO Base/Limit: 0x80..0x9F -> 0x9080
-        LDA     $10, 0x9080($31)
+        LDA     $10, (0x9080 - 0x10000)($31)
         STW     $10, 0x1C($9)
         ; Mem Base/Limit: 0x0400..0x07FF -> 0x07F00400
         LDA     $10, 0x07F0($31)
@@ -47,7 +47,7 @@ arc_pci_vga_init:
         ; PCI0 Slot 3 (DEC 21143 Tulip Ethernet): dev = 3 << 11 = 0x1800
         LDA     $9, 0x1800($31)
         ADDQ    $8, $9, $9
-        LDA     $10, 0x8801($31)        ; BAR0 I/O = 0x8800
+        LDA     $10, (0x8801 - 0x10000)($31) ; BAR0 I/O = 0x8800
         ZAPNOT  $10, 0x03, $10
         STL     $10, 0x10($9)
         LDA     $10, 0x0420($31)        ; BAR1 Mem = 0x04200000
@@ -61,7 +61,7 @@ arc_pci_vga_init:
         ; PCI0 Slot 6 (QLogic ISP1020): dev = 6 << 11 = 0x3000
         LDA     $9, 0x3000($31)
         ADDQ    $8, $9, $9
-        LDA     $10, 0x8401($31)        ; BAR0 I/O = 0x8400
+        LDA     $10, (0x8401 - 0x10000)($31) ; BAR0 I/O = 0x8400
         ZAPNOT  $10, 0x03, $10
         STL     $10, 0x10($9)
         LDA     $10, 0x0410($31)        ; BAR1 Mem = 0x04100000
