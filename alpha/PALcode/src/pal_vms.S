@@ -1305,6 +1305,158 @@ vms_pal_fault_common:
     MOV     r13, r10                    ; r5_arg = 0 (read) / 1 (write)
     BR      r31, vms_post_scb_fault_same_ipl
 
+; Unaligned-safe Virtual Memory Helpers for Non-Interlocked Queues
+; ([AARM3] Part II-A Sec. 2.5: INSQUE{L,Q}{,/D} and REMQUE{L,Q}{,/D} permit
+; arbitrary byte alignment, including 8KB page crossings. HW_LD/V and HW_ST/V
+; mask PA<1:0> and HW_LD/VQ and HW_ST/VQ mask PA<2:0>, so unaligned accesses
+; must load/store via aligned quadwords + Alpha byte-manipulation ops.)
+; All helpers preserve r8, r9, r10 and use PT_ENT_MM / PT_ENT_INT / PT_ENT_ARITH.
+vms_pal_probe_w4:
+    HW_MTPR r14, PT_ENT_MM
+    HW_MTPR r12, PT_ENT_INT
+    MOV     1, r13
+    BSR     r14, vms_pal_va_to_pa       ; probe VA+0 for write
+    AND     r12, 3, r25
+    BEQ     r25, 1f
+    ADDQ    r12, 3, r12
+    BSR     r14, vms_pal_va_to_pa       ; probe VA+3 for write (page crossing)
+1:  HW_MFPR r12, PT_ENT_INT
+    HW_MFPR r14, PT_ENT_MM
+    RET     (r14)
+
+vms_pal_probe_w8:
+    HW_MTPR r14, PT_ENT_MM
+    HW_MTPR r12, PT_ENT_INT
+    MOV     1, r13
+    BSR     r14, vms_pal_va_to_pa       ; probe VA+0 for write
+    AND     r12, 7, r25
+    BEQ     r25, 1f
+    ADDQ    r12, 7, r12
+    BSR     r14, vms_pal_va_to_pa       ; probe VA+7 for write (page crossing)
+1:  HW_MFPR r12, PT_ENT_INT
+    HW_MFPR r14, PT_ENT_MM
+    RET     (r14)
+
+vms_pal_ld_lu:
+    HW_MTPR r14, PT_ENT_MM
+    HW_MTPR r12, PT_ENT_INT
+    MOV     0, r13
+    BSR     r14, vms_pal_va_to_pa       ; r11 = PA(VA+0)
+    AND     r12, 3, r25
+    BNE     r25, 1f
+    HW_LD/V r11, 0(r11)                 ; aligned fast path (sext32)
+    HW_MFPR r14, PT_ENT_MM
+    RET     (r14)
+1:  HW_LD/VQ r25, 0(r11)                ; aligned quadword q0
+    EXTLL   r25, r12, r11               ; low bytes of longword
+    AND     r12, 7, r25
+    CMPLT   r25, 5, r25                 ; offset 1..4 fits inside q0
+    BNE     r25, 2f
+    HW_MTPR r11, PT_ENT_ARITH
+    ADDQ    r12, 3, r12
+    BSR     r14, vms_pal_va_to_pa       ; r11 = PA(VA+3)
+    HW_LD/VQ r25, 0(r11)                ; aligned quadword q1
+    HW_MFPR r12, PT_ENT_INT
+    EXTLH   r25, r12, r25               ; high bytes of longword
+    HW_MFPR r11, PT_ENT_ARITH
+    BIS     r11, r25, r11
+2:  ADDL    r11, 0, r11                 ; sign-extend 32 -> 64
+    HW_MFPR r12, PT_ENT_INT
+    HW_MFPR r14, PT_ENT_MM
+    RET     (r14)
+
+vms_pal_st_lu:
+    HW_MTPR r14, PT_ENT_MM
+    HW_MTPR r12, PT_ENT_INT
+    HW_MTPR r25, PT_ENT_ARITH
+    MOV     1, r13
+    BSR     r14, vms_pal_va_to_pa       ; r11 = PA(VA+0)
+    AND     r12, 3, r25
+    BNE     r25, 1f
+    HW_MFPR r25, PT_ENT_ARITH
+    HW_ST/V r25, 0(r11)                 ; aligned fast path
+    HW_MFPR r14, PT_ENT_MM
+    RET     (r14)
+1:  HW_LD/VQ r12, 0(r11)                ; q0
+    HW_MFPR r13, PT_ENT_INT
+    MSKLL   r12, r13, r12
+    HW_MFPR r25, PT_ENT_ARITH
+    INSLL   r25, r13, r25
+    BIS     r12, r25, r12
+    HW_ST/VQ r12, 0(r11)
+    AND     r13, 7, r25
+    CMPLT   r25, 5, r25                 ; fits inside q0?
+    BNE     r25, 2f
+    ADDQ    r13, 3, r12
+    MOV     1, r13
+    BSR     r14, vms_pal_va_to_pa       ; r11 = PA(VA+3)
+    HW_LD/VQ r12, 0(r11)                ; q1
+    HW_MFPR r13, PT_ENT_INT
+    MSKLH   r12, r13, r12
+    HW_MFPR r25, PT_ENT_ARITH
+    INSLH   r25, r13, r25
+    BIS     r12, r25, r12
+    HW_ST/VQ r12, 0(r11)
+2:  HW_MFPR r12, PT_ENT_INT
+    HW_MFPR r14, PT_ENT_MM
+    RET     (r14)
+
+vms_pal_ld_qu:
+    HW_MTPR r14, PT_ENT_MM
+    HW_MTPR r12, PT_ENT_INT
+    MOV     0, r13
+    BSR     r14, vms_pal_va_to_pa       ; r11 = PA(VA+0)
+    AND     r12, 7, r25
+    BNE     r25, 1f
+    HW_LD/VQ r11, 0(r11)                ; aligned fast path
+    HW_MFPR r14, PT_ENT_MM
+    RET     (r14)
+1:  HW_LD/VQ r25, 0(r11)                ; q0
+    EXTQL   r25, r12, r11               ; low bytes
+    HW_MTPR r11, PT_ENT_ARITH
+    ADDQ    r12, 7, r12
+    BSR     r14, vms_pal_va_to_pa       ; r11 = PA(VA+7)
+    HW_LD/VQ r25, 0(r11)                ; q1
+    HW_MFPR r12, PT_ENT_INT
+    EXTQH   r25, r12, r25               ; high bytes
+    HW_MFPR r11, PT_ENT_ARITH
+    BIS     r11, r25, r11
+    HW_MFPR r14, PT_ENT_MM
+    RET     (r14)
+
+vms_pal_st_qu:
+    HW_MTPR r14, PT_ENT_MM
+    HW_MTPR r12, PT_ENT_INT
+    HW_MTPR r25, PT_ENT_ARITH
+    MOV     1, r13
+    BSR     r14, vms_pal_va_to_pa       ; r11 = PA(VA+0)
+    AND     r12, 7, r25
+    BNE     r25, 1f
+    HW_MFPR r25, PT_ENT_ARITH
+    HW_ST/VQ r25, 0(r11)                ; aligned fast path
+    HW_MFPR r14, PT_ENT_MM
+    RET     (r14)
+1:  HW_LD/VQ r12, 0(r11)                ; q0
+    HW_MFPR r13, PT_ENT_INT
+    MSKQL   r12, r13, r12
+    HW_MFPR r25, PT_ENT_ARITH
+    INSQL   r25, r13, r25
+    BIS     r12, r25, r12
+    HW_ST/VQ r12, 0(r11)
+    ADDQ    r13, 7, r12
+    MOV     1, r13
+    BSR     r14, vms_pal_va_to_pa       ; r11 = PA(VA+7)
+    HW_LD/VQ r12, 0(r11)                ; q1
+    HW_MFPR r13, PT_ENT_INT
+    MSKQH   r12, r13, r12
+    HW_MFPR r25, PT_ENT_ARITH
+    INSQH   r25, r13, r25
+    BIS     r12, r25, r12
+    HW_ST/VQ r12, 0(r11)
+    HW_MFPR r12, PT_ENT_INT
+    HW_MFPR r14, PT_ENT_MM
+    RET     (r14)
+
 ; Non-interlocked Doubly-Linked Queue Ops ([AARM3] Part II-A Sec. 2.5):
 ;   INSQUEL/D (a0=pred, a1=entry): v0 = 1 if queue was empty, else 0
 ;   INSQUEQ/D (a0=pred, a1=entry): v0 = 1 if queue was empty, else 0
@@ -1312,105 +1464,104 @@ vms_pal_fault_common:
 ;   REMQUEQ/D (a0=entry): r1 = entry, v0 = -1 if already empty, 0 if now empty, +1 else
 vms_insqueld_handler:
     ADDL    a0, 0, r12
-    MOV     0, r13
-    BSR     r14, vms_pal_va_to_pa
-    HW_LD/V r8, 0(r11)                  ; deref predecessor pointer
+    BSR     r14, vms_pal_ld_lu
+    MOV     r11, r8                     ; deref predecessor pointer
     BR      r31, vms_insquel_body
 vms_insquel_handler:
     ADDL    a0, 0, r8
 vms_insquel_body:
     ADDL    a1, 0, r9
     MOV     r8, r12
-    MOV     0, r13
-    BSR     r14, vms_pal_va_to_pa
-    HW_LD/V r10, 0(r11)                 ; next = pred->flink (32-bit)
-    ; Translate all 4 write targets before modifying memory
+    BSR     r14, vms_pal_ld_lu
+    MOV     r11, r10                    ; next = pred->flink (32-bit sext)
+    ; Validate all 4 write targets before modifying memory
     MOV     r8, r12
-    MOV     1, r13
-    BSR     r14, vms_pal_va_to_pa
-    HW_MTPR r11, PT_ENT_UNA             ; PA(pred+0)
+    BSR     r14, vms_pal_probe_w4       ; pred+0
     MOV     r9, r12
-    BSR     r14, vms_pal_va_to_pa
-    HW_MTPR r11, PT_ENT_IF              ; PA(entry+0)
+    BSR     r14, vms_pal_probe_w4       ; entry+0
     ADDQ    r9, 4, r12
-    BSR     r14, vms_pal_va_to_pa
-    HW_MTPR r11, PT_ENT_SYS             ; PA(entry+4)
+    BSR     r14, vms_pal_probe_w4       ; entry+4
     ADDQ    r10, 4, r12
-    BSR     r14, vms_pal_va_to_pa       ; r11 = PA(next+4)
-    HW_ST/V r9, 0(r11)                  ; next->blink = entry
-    HW_MFPR r11, PT_ENT_IF
-    HW_ST/V r10, 0(r11)                 ; entry->flink = next
-    HW_MFPR r11, PT_ENT_SYS
-    HW_ST/V r8, 0(r11)                  ; entry->blink = pred
-    HW_MFPR r11, PT_ENT_UNA
-    HW_ST/V r9, 0(r11)                  ; pred->flink = entry
+    BSR     r14, vms_pal_probe_w4       ; next+4
+    ; Commit queue pointer updates
+    ADDQ    r10, 4, r12
+    MOV     r9, r25
+    BSR     r14, vms_pal_st_lu          ; next->blink = entry
+    MOV     r9, r12
+    MOV     r10, r25
+    BSR     r14, vms_pal_st_lu          ; entry->flink = next
+    ADDQ    r9, 4, r12
+    MOV     r8, r25
+    BSR     r14, vms_pal_st_lu          ; entry->blink = pred
+    MOV     r8, r12
+    MOV     r9, r25
+    BSR     r14, vms_pal_st_lu          ; pred->flink = entry
     CMPEQ   r10, r8, v0                 ; v0 = 1 if queue was empty
     HW_REI
 
 vms_insqueqd_handler:
     MOV     a0, r12
-    MOV     0, r13
-    BSR     r14, vms_pal_va_to_pa
-    HW_LD/VQ r8, 0(r11)                 ; deref predecessor pointer
+    BSR     r14, vms_pal_ld_qu
+    MOV     r11, r8                     ; deref predecessor pointer
     BR      r31, vms_insqueq_body
 vms_insqueq_handler:
     MOV     a0, r8
 vms_insqueq_body:
     MOV     a1, r9
     MOV     r8, r12
-    MOV     0, r13
-    BSR     r14, vms_pal_va_to_pa
-    HW_LD/VQ r10, 0(r11)                ; next = pred->flink (64-bit)
-    ; Translate all 4 write targets before modifying memory
+    BSR     r14, vms_pal_ld_qu
+    MOV     r11, r10                    ; next = pred->flink (64-bit)
+    ; Validate all 4 write targets before modifying memory
     MOV     r8, r12
-    MOV     1, r13
-    BSR     r14, vms_pal_va_to_pa
-    HW_MTPR r11, PT_ENT_UNA             ; PA(pred+0)
+    BSR     r14, vms_pal_probe_w8       ; pred+0
     MOV     r9, r12
-    BSR     r14, vms_pal_va_to_pa
-    HW_MTPR r11, PT_ENT_IF              ; PA(entry+0)
+    BSR     r14, vms_pal_probe_w8       ; entry+0
     ADDQ    r9, 8, r12
-    BSR     r14, vms_pal_va_to_pa
-    HW_MTPR r11, PT_ENT_SYS             ; PA(entry+8)
+    BSR     r14, vms_pal_probe_w8       ; entry+8
     ADDQ    r10, 8, r12
-    BSR     r14, vms_pal_va_to_pa       ; r11 = PA(next+8)
-    HW_ST/VQ r9, 0(r11)                 ; next->blink = entry
-    HW_MFPR r11, PT_ENT_IF
-    HW_ST/VQ r10, 0(r11)                ; entry->flink = next
-    HW_MFPR r11, PT_ENT_SYS
-    HW_ST/VQ r8, 0(r11)                 ; entry->blink = pred
-    HW_MFPR r11, PT_ENT_UNA
-    HW_ST/VQ r9, 0(r11)                 ; pred->flink = entry
+    BSR     r14, vms_pal_probe_w8       ; next+8
+    ; Commit queue pointer updates
+    ADDQ    r10, 8, r12
+    MOV     r9, r25
+    BSR     r14, vms_pal_st_qu          ; next->blink = entry
+    MOV     r9, r12
+    MOV     r10, r25
+    BSR     r14, vms_pal_st_qu          ; entry->flink = next
+    ADDQ    r9, 8, r12
+    MOV     r8, r25
+    BSR     r14, vms_pal_st_qu          ; entry->blink = pred
+    MOV     r8, r12
+    MOV     r9, r25
+    BSR     r14, vms_pal_st_qu          ; pred->flink = entry
     CMPEQ   r10, r8, v0                 ; v0 = 1 if queue was empty
     HW_REI
 
 vms_remqueld_handler:
     ADDL    a0, 0, r12
-    MOV     0, r13
-    BSR     r14, vms_pal_va_to_pa
-    HW_LD/V r8, 0(r11)
+    BSR     r14, vms_pal_ld_lu
+    MOV     r11, r8
     BR      r31, vms_remquel_body
 vms_remquel_handler:
     ADDL    a0, 0, r8
 vms_remquel_body:
     MOV     r8, r12
-    MOV     0, r13
-    BSR     r14, vms_pal_va_to_pa
-    HW_LD/V r9, 0(r11)                  ; s = entry->flink
+    BSR     r14, vms_pal_ld_lu
+    MOV     r11, r9                     ; s = entry->flink
     ADDQ    r8, 4, r12
-    BSR     r14, vms_pal_va_to_pa
-    HW_LD/V r10, 0(r11)                 ; p = entry->blink
+    BSR     r14, vms_pal_ld_lu
+    MOV     r11, r10                    ; p = entry->blink
     CMPEQ   r8, r10, r11                ; already empty (e == p)?
     BNE     r11, 1f
     MOV     r10, r12
-    MOV     1, r13
-    BSR     r14, vms_pal_va_to_pa
-    HW_MTPR r11, PT_ENT_UNA             ; PA(p+0)
+    BSR     r14, vms_pal_probe_w4       ; p+0
     ADDQ    r9, 4, r12
-    BSR     r14, vms_pal_va_to_pa       ; r11 = PA(s+4)
-    HW_ST/V r10, 0(r11)                 ; s->blink = p
-    HW_MFPR r11, PT_ENT_UNA
-    HW_ST/V r9, 0(r11)                  ; p->flink = s
+    BSR     r14, vms_pal_probe_w4       ; s+4
+    ADDQ    r9, 4, r12
+    MOV     r10, r25
+    BSR     r14, vms_pal_st_lu          ; s->blink = p
+    MOV     r10, r12
+    MOV     r9, r25
+    BSR     r14, vms_pal_st_lu          ; p->flink = s
     CMPEQ   r9, r10, r11                ; now empty (s == p)?
     XOR     r11, 1, v0                  ; v0 = 0 if now empty, 1 if entries remain
     MOV     r8, r1
@@ -1421,31 +1572,30 @@ vms_remquel_body:
 
 vms_remqueqd_handler:
     MOV     a0, r12
-    MOV     0, r13
-    BSR     r14, vms_pal_va_to_pa
-    HW_LD/VQ r8, 0(r11)
+    BSR     r14, vms_pal_ld_qu
+    MOV     r11, r8
     BR      r31, vms_remqueq_body
 vms_remqueq_handler:
     MOV     a0, r8
 vms_remqueq_body:
     MOV     r8, r12
-    MOV     0, r13
-    BSR     r14, vms_pal_va_to_pa
-    HW_LD/VQ r9, 0(r11)                 ; s = entry->flink
+    BSR     r14, vms_pal_ld_qu
+    MOV     r11, r9                     ; s = entry->flink
     ADDQ    r8, 8, r12
-    BSR     r14, vms_pal_va_to_pa
-    HW_LD/VQ r10, 0(r11)                ; p = entry->blink
+    BSR     r14, vms_pal_ld_qu
+    MOV     r11, r10                    ; p = entry->blink
     CMPEQ   r8, r10, r11
     BNE     r11, 1f
     MOV     r10, r12
-    MOV     1, r13
-    BSR     r14, vms_pal_va_to_pa
-    HW_MTPR r11, PT_ENT_UNA             ; PA(p+0)
+    BSR     r14, vms_pal_probe_w8       ; p+0
     ADDQ    r9, 8, r12
-    BSR     r14, vms_pal_va_to_pa       ; r11 = PA(s+8)
-    HW_ST/VQ r10, 0(r11)                ; s->blink = p
-    HW_MFPR r11, PT_ENT_UNA
-    HW_ST/VQ r9, 0(r11)                 ; p->flink = s
+    BSR     r14, vms_pal_probe_w8       ; s+8
+    ADDQ    r9, 8, r12
+    MOV     r10, r25
+    BSR     r14, vms_pal_st_qu          ; s->blink = p
+    MOV     r10, r12
+    MOV     r9, r25
+    BSR     r14, vms_pal_st_qu          ; p->flink = s
     CMPEQ   r9, r10, r11
     XOR     r11, 1, v0                  ; v0 = 0 if now empty, 1 if entries remain
     MOV     r8, r1

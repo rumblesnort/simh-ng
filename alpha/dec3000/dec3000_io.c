@@ -186,9 +186,19 @@ typedef struct {
     uint8 wr[16], reg_ptr;
     uint32 sir_bit;
     t_bool tx_ip;
+    t_bool ccb_tx_ack;                                  /* Auto-clear tx_ip on RR2 for SRM CCB_PUTS */
 } SCC_CH;
 
 static SCC_CH scc_ch[4];                                /* 0=mouse,1=comm1,2=kybd,3=comm2 */
+static t_stat scc_tx_svc (UNIT *uptr);
+static t_stat tti_svc (UNIT *uptr);
+static UNIT tti_units[5] = {
+    { UDATA (&tti_svc, UNIT_IDLE, 0), 1000 },
+    { UDATA (&scc_tx_svc, 0, 0), 2000 },
+    { UDATA (&scc_tx_svc, 0, 0), 2000 },
+    { UDATA (&scc_tx_svc, 0, 0), 2000 },
+    { UDATA (&scc_tx_svc, 0, 0), 2000 }
+    };
 
 static void ioasic_drain_comm_tx (uint32 *ptr_reg, uint32 ssr_bit, uint32 sir_bit, t_bool is_cons)
 {
@@ -249,7 +259,21 @@ else {
             if (scc_ch[base].rbr_cnt > 0u)      return v | 0x0Cu;   /* Ch A Rx */
             if (scc_ch[base].tx_ip)             return v | 0x08u;   /* Ch A Tx */
             if (scc_ch[base + 1u].rbr_cnt > 0u) return v | 0x04u;   /* Ch B Rx */
-            if (scc_ch[base + 1u].tx_ip)        return v | 0x00u;   /* Ch B Tx */
+            if (scc_ch[base + 1u].tx_ip) {
+                if (scc_ch[base + 1u].ccb_tx_ack) {
+                    /*
+                     * OS QUIRK (OpenVMS Alpha V7.3 on DEC 3000): OPDRIVER uses
+                     * SRM CCB_PUTS/CCB_SET_TERM_INT rather than programming
+                     * Z85C30 WR0=0x28 directly. Clear CCB-raised Ch B TX pending
+                     * when SYS$CPU_ROUTINES_0402.EXE reads RR2 so the ISR does
+                     * not spin forever on a stale TX interrupt.
+                     */
+                    scc_ch[base + 1u].tx_ip = FALSE;
+                    scc_ch[base + 1u].ccb_tx_ack = FALSE;
+                    scc_eval_irq (base + 1u);
+                    }
+                return v | 0x00u;                       /* Ch B Tx */
+                }
             return v | 0x06u;                                       /* No pending int */
             }
         return c->wr[2];
@@ -266,6 +290,16 @@ else {
     }
 }
 
+static t_stat scc_tx_svc (UNIT *uptr)
+{
+uint32 ch = (uint32) (uptr - &tti_units[1]);
+if (ch < 4u && (scc_ch[ch].wr[1] & 0x02u)) {
+    scc_ch[ch].tx_ip = TRUE;
+    scc_eval_irq (ch);
+    }
+return SCPE_OK;
+}
+
 static void scc_wr (uint32 ch, uint32 is_data, uint8 v)
 {
 SCC_CH *c = &scc_ch[ch & 3u];
@@ -274,9 +308,18 @@ if (is_data) {
         alpha_smp_note_uart_activity ();
         sim_putchar (v);
         }
+    /*
+     * Defer Z85C30 TX-empty interrupts via tti_units[1..4] (matching the
+     * deferred 16550A THRE contract in alpha_isa.c / alcor_io.c). Raising
+     * tx_ip synchronously inside CCB_PUTS lets OpenVMS STARTUP complete
+     * OPA0: writes without sleeping, starving SYSINIT before it sets
+     * EXE$GL_STATE bit 0x10 (BOOSTATE$M_SYSINIT) and causing BUGCHECK 0x36C.
+     */
+    c->tx_ip = FALSE;
+    scc_eval_irq (ch & 3u);
     if (c->wr[1] & 0x02u) {                             /* TX interrupt enable (TIE) */
-        c->tx_ip = TRUE;
-        scc_eval_irq (ch & 3u);
+        sim_cancel (&tti_units[1u + (ch & 3u)]);
+        sim_activate (&tti_units[1u + (ch & 3u)], tti_units[1u + (ch & 3u)].wait);
         }
     return;
     }
@@ -306,6 +349,7 @@ else {
         scc_eval_irq (ch & 3u);
         }
     else if (r == 1u && !(v & 0x02u)) {
+        sim_cancel (&tti_units[1u + (ch & 3u)]);
         c->tx_ip = FALSE;
         scc_eval_irq (ch & 3u);
         }
@@ -335,7 +379,13 @@ if ((ioasic_ssr & 0x10000000u) && (comm2_xdma_ptr != 0u || comm1_xdma_ptr == 0u)
         return SCPE_OK;
         }
     }
-if (ioasic_ssr & 0x40000000u) {                         /* SSR_COMM1_REN */
+/*
+ * Route interactive console input to COMM1 RX DMA only when COMM1 is actually
+ * the active console (not when OpenVMS has enabled SSR_COMM1_REN for TTA0:
+ * during AUTOCONFIGURE while keeping OPA0: on SCC1 Ch B via CCB_SET_TERM_INT).
+ */
+if ((ioasic_ssr & 0x40000000u) &&                       /* SSR_COMM1_REN */
+    !((scc_ch[3].wr[1] & 0x10u) && (ioasic_simr & 0x00000080u))) {
     t_uint64 pa = ((t_uint64) (comm1_rdma_ptr >> 3)) & PA_MASK;
     if (ADDR_IS_MEM (pa)) {
         uint32 shift = (uint32) ((pa & 4u) * 8u);
@@ -362,7 +412,10 @@ return SCPE_OK;
 
 static t_stat tti_reset (DEVICE *dptr)
 {
+uint32 i;
 (void) dptr;
+for (i = 1u; i <= 4u; i++)
+    sim_cancel (&tti_units[i]);
 memset (scc_ch, 0, sizeof (scc_ch));
 scc_ch[0].sir_bit = 0x00000040u;                        /* SIR_SCC0 */
 scc_ch[1].sir_bit = 0x00000040u;
@@ -372,9 +425,8 @@ sim_activate (&dptr->units[0], 1000);
 return SCPE_OK;
 }
 
-static UNIT tti_unit = { UDATA (&tti_svc, UNIT_IDLE, 0) };
 DEVICE tti_dev = {
-    "TTI", &tti_unit, NULL, NULL, 1, 10, 31, 1, 8, 8,
+    "TTI", tti_units, NULL, NULL, 5, 10, 31, 1, 8, 8,
     NULL, NULL, &tti_reset, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
 
@@ -1744,15 +1796,36 @@ if (off >= 0x200000u && off < 0x200400u) {              /* TOY/RTC */
         }
     return;
     }
+sim_debug (DEC3000_DBG_IOASIC, &dec3000_dev, "IOASIC RD unhandled off=0x%06X\n", off);
 }
 
 static void ioasic_reg_wr (uint32 off, t_uint64 dat)
 {
-if (off == 0x40020u) { lance_dmaptr = (uint32) dat; return; }
-if (off == 0x40030u) { comm1_xdma_ptr = (uint32) dat; return; }
-if (off == 0x40040u) { comm1_rdma_ptr = (uint32) dat; return; }
-if (off == 0x40050u) { comm2_xdma_ptr = (uint32) dat; return; }
-if (off == 0x40060u) { comm2_rdma_ptr = (uint32) dat; return; }
+if (off == 0x40020u) {
+    sim_debug (DEC3000_DBG_IOASIC, &dec3000_dev, "IOASIC WR LANCE_DMAPTR <- 0x%08X\n", (uint32) dat);
+    lance_dmaptr = (uint32) dat;
+    return;
+    }
+if (off == 0x40030u) {
+    sim_debug (DEC3000_DBG_IOASIC, &dec3000_dev, "IOASIC WR COMM1_XDMA <- 0x%08X\n", (uint32) dat);
+    comm1_xdma_ptr = (uint32) dat;
+    return;
+    }
+if (off == 0x40040u) {
+    sim_debug (DEC3000_DBG_IOASIC, &dec3000_dev, "IOASIC WR COMM1_RDMA <- 0x%08X\n", (uint32) dat);
+    comm1_rdma_ptr = (uint32) dat;
+    return;
+    }
+if (off == 0x40050u) {
+    sim_debug (DEC3000_DBG_IOASIC, &dec3000_dev, "IOASIC WR COMM2_XDMA <- 0x%08X\n", (uint32) dat);
+    comm2_xdma_ptr = (uint32) dat;
+    return;
+    }
+if (off == 0x40060u) {
+    sim_debug (DEC3000_DBG_IOASIC, &dec3000_dev, "IOASIC WR COMM2_RDMA <- 0x%08X\n", (uint32) dat);
+    comm2_rdma_ptr = (uint32) dat;
+    return;
+    }
 if (off == 0x40100u) {
     sim_debug (DEC3000_DBG_IOASIC, &dec3000_dev, "IOASIC WR SSR <- 0x%08X (was 0x%08X)\n", (uint32) dat, ioasic_ssr);
     ioasic_ssr = (uint32) dat;
@@ -1772,8 +1845,15 @@ if (off == 0x40120u) {
     kn15aa_eval_irq ();
     return;
     }
-if (off == 0xC0000u) { lance_wr (0u, (uint16) dat); return; }
-if (off == 0xC0004u) { lance_wr (1u, (uint16) dat); return; }
+if (off == 0xC0000u) {
+    sim_debug (DEC3000_DBG_IOASIC, &dec3000_dev, "IOASIC WR LANCE RDP <- 0x%04X (rap=%u)\n", (uint16) dat, lance_rap);
+    lance_wr (0u, (uint16) dat);
+    return;
+    }
+if (off == 0xC0004u) {
+    lance_wr (1u, (uint16) dat);
+    return;
+    }
 if (off >= 0x100000u && off < 0x100020u) {
     uint32 ch = (off & 0x08u) ? 0u : 1u;
     scc_wr (ch, (off & 0x04u) != 0u, (uint8) ((dat >> 8) & 0xFFu));
@@ -1791,6 +1871,7 @@ if (off >= 0x200000u && off < 0x200400u) {
     if (idx != 0x0Cu && idx != 0x0Du) rtc_ram[idx] = (uint8) dat;
     return;
     }
+sim_debug (DEC3000_DBG_IOASIC, &dec3000_dev, "IOASIC WR unhandled off=0x%06X <- 0x%08X\n", off, (uint32) dat);
 }
 
 t_bool ReadIO (t_uint64 pa, t_uint64 *val, uint32 lnt)
@@ -2036,7 +2117,11 @@ if (R[25] != 0x43434200ULL) return FALSE;
 func = (uint32) (R[16] & 0xFFFFFFFFu);
 switch (func) {
     case 0x01u:                                         /* CCB_GETC */
-        if (scc_ch[1].rbr_cnt > 0u) {
+        if (scc_ch[3].rbr_cnt > 0u) {
+            ret = scc_rd (3u, 1u);
+            alpha_smp_note_uart_activity ();
+            }
+        else if (scc_ch[1].rbr_cnt > 0u) {
             ret = scc_rd (1u, 1u);
             alpha_smp_note_uart_activity ();
             }
@@ -2055,11 +2140,12 @@ switch (func) {
         break;
     case 0x02u: {                                       /* CCB_PUTS */
         /*
-         * Route CCB_PUTS through scc_wr() (COMM1 / SCC0 Ch B) rather than calling
-         * sim_putchar() directly so Z85C30 TX interrupts (SIR_SCC0 -> SCB 0x800)
-         * fire when enabled via CCB_SET_TERM_INT. Matches alcor_io.c / clipper_io.c
-         * where OpenVMS OPDRIVER otherwise prints the first banner and sleeps
-         * forever in SCH$IDLE waiting for a TX-complete interrupt.
+         * Route CCB_PUTS through scc_wr() (COMM2 / SCC1 Ch B) rather than calling
+         * sim_putchar() directly so Z85C30 TX interrupts (SIR_SCC1 -> SCB 0x800)
+         * fire when enabled via CCB_SET_TERM_INT. On DEC 3000 (KN15AA), both
+         * Digital UNIX 4.0E and OpenVMS V7.3 SYS$CPU_ROUTINES_0402.EXE bind
+         * the serial console TX/RX handlers to SCC1 (R4+0x2C / R4+0x30), leaving
+         * SCC0 (R4+0x28) empty.
          */
         t_uint64 va = R[18];
         uint32 len = (uint32) (R[19] & 0xFFFFu), i;
@@ -2069,14 +2155,16 @@ switch (func) {
                 ccb_puts_dbg++;
                 sim_debug (DEC3000_DBG_SCC, &dec3000_dev,
                            "CCB_PUTS len=%u (wr1=0x%02X wr9=0x%02X simr=0x%08X)\n",
-                           len, scc_ch[1].wr[1], scc_ch[1].wr[9], ioasic_simr);
+                           len, scc_ch[3].wr[1], scc_ch[3].wr[9], ioasic_simr);
                 }
         }
         for (i = 0; i < len; i++) {
             t_uint64 pa = ccb_va_to_pa (va + i);
             uint8 ch = ADDR_IS_MEM (pa) ? (uint8) ((M[pa >> 3] >> ((pa & 7u) * 8u)) & 0xFFu) : 0;
-            sim_putchar (ch);
+            scc_wr (3u, 1u, ch);
             }
+        if (len > 0u && (scc_ch[3].wr[1] & 0x02u))
+            scc_ch[3].ccb_tx_ack = TRUE;
         ret = (t_uint64) len;
         break;
         }
@@ -2093,15 +2181,19 @@ switch (func) {
         sim_debug (DEC3000_DBG_SCC, &dec3000_dev,
                    "CCB_SET_TERM_INT mask=0x%08X (tx=%u rx=%u)\n",
                    mask, tx_mode, rx_mode);
-        if (tx_mode == 0u)      scc_ch[1].wr[1] &= (uint8) ~0x02u;
-        else if (tx_mode != 3u) scc_ch[1].wr[1] |= 0x02u;
-        if (rx_mode == 0u)      scc_ch[1].wr[1] &= (uint8) ~0x10u;
-        else if (rx_mode != 3u) scc_ch[1].wr[1] |= 0x10u;
-        if (scc_ch[1].wr[1] & 0x12u) {
-            scc_ch[0].wr[9] |= 0x08u;
-            scc_ch[1].wr[9] |= 0x08u;
+        if (tx_mode == 0u)      scc_ch[3].wr[1] &= (uint8) ~0x02u;
+        else if (tx_mode != 3u) scc_ch[3].wr[1] |= 0x02u;
+        if (rx_mode == 0u)      scc_ch[3].wr[1] &= (uint8) ~0x10u;
+        else if (rx_mode != 3u) scc_ch[3].wr[1] |= 0x10u;
+        if (scc_ch[3].wr[1] & 0x12u) {
+            scc_ch[2].wr[9] |= 0x08u;
+            scc_ch[3].wr[9] |= 0x08u;
+            ioasic_simr |= 0x00000080u;                 /* Unmask SIR_SCC1 in IOASIC SIMR */
             }
-        scc_eval_irq (1u);
+        else {
+            ioasic_simr &= ~0x00000080u;
+            }
+        scc_eval_irq (3u);
         ret = 0ULL;
         break;
         }

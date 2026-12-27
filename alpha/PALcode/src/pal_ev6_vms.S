@@ -1856,7 +1856,204 @@ vms_probe_single_va:
 8:      lda     $0, 0($31)
         ret     $31, ($23), 1
 
-; /* Absolute & Deferred Queue instructions ([AARM3] Part II-A Sec. 2.2)
+; /* Unaligned-safe Virtual Memory Helpers for Non-Interlocked Queues
+;  * ([AARM3] Part II-A Sec. 2.5: INSQUE{L,Q}{,/D} and REMQUE{L,Q}{,/D} permit
+;  * arbitrary byte alignment, including 8KB page crossings.)
+;  * All helpers preserve $4..$7; $20=VA, $21=result(ld), $22=val(st), $23=ret.
+;  */
+vms_pal_probe_w4:
+        hw_mfpr $21, EV6_PAL_BASE
+        lda     $21, VMS_SCR_OFF($21)
+        hw_st/pq $23, VMS_SCR_TMP8($21)
+        hw_st/pq $20, VMS_SCR_TMP9($21)
+        bsr     $23, vms_pal_va_to_pa_w
+        and     $20, 3, $22
+        beq     $22, 1f
+        addq    $20, 3, $20
+        bsr     $23, vms_pal_va_to_pa_w
+1:      hw_mfpr $22, EV6_PAL_BASE
+        lda     $22, VMS_SCR_OFF($22)
+        hw_ld/pq $20, VMS_SCR_TMP9($22)
+        hw_ld/pq $23, VMS_SCR_TMP8($22)
+        ret     $31, ($23), 1
+
+vms_pal_probe_w8:
+        hw_mfpr $21, EV6_PAL_BASE
+        lda     $21, VMS_SCR_OFF($21)
+        hw_st/pq $23, VMS_SCR_TMP8($21)
+        hw_st/pq $20, VMS_SCR_TMP9($21)
+        bsr     $23, vms_pal_va_to_pa_w
+        and     $20, 7, $22
+        beq     $22, 1f
+        addq    $20, 7, $20
+        bsr     $23, vms_pal_va_to_pa_w
+1:      hw_mfpr $22, EV6_PAL_BASE
+        lda     $22, VMS_SCR_OFF($22)
+        hw_ld/pq $20, VMS_SCR_TMP9($22)
+        hw_ld/pq $23, VMS_SCR_TMP8($22)
+        ret     $31, ($23), 1
+
+vms_pal_ld_lu:
+        hw_mfpr $21, EV6_PAL_BASE
+        lda     $21, VMS_SCR_OFF($21)
+        hw_st/pq $23, VMS_SCR_TMP8($21)
+        hw_st/pq $20, VMS_SCR_TMP9($21)
+        bsr     $23, vms_pal_va_to_pa
+        and     $20, 3, $22
+        bne     $22, 1f
+        hw_ld/pl $21, 0($21)
+        hw_mfpr $22, EV6_PAL_BASE
+        lda     $22, VMS_SCR_OFF($22)
+        hw_ld/pq $23, VMS_SCR_TMP8($22)
+        ret     $31, ($23), 1
+1:      hw_ld/pq $22, 0($21)
+        extll   $22, $20, $21
+        and     $20, 7, $22
+        cmplt   $22, 5, $22
+        bne     $22, 2f
+        hw_mfpr $22, EV6_PAL_BASE
+        lda     $22, VMS_SCR_OFF($22)
+        hw_st/pq $21, VMS_SCR_TMP10($22)
+        addq    $20, 3, $20
+        bsr     $23, vms_pal_va_to_pa
+        hw_ld/pq $22, 0($21)
+        hw_mfpr $21, EV6_PAL_BASE
+        lda     $21, VMS_SCR_OFF($21)
+        hw_ld/pq $20, VMS_SCR_TMP9($21)
+        extlh   $22, $20, $22
+        hw_ld/pq $21, VMS_SCR_TMP10($21)
+        bis     $21, $22, $21
+2:      addl    $21, 0, $21
+        hw_mfpr $22, EV6_PAL_BASE
+        lda     $22, VMS_SCR_OFF($22)
+        hw_ld/pq $20, VMS_SCR_TMP9($22)
+        hw_ld/pq $23, VMS_SCR_TMP8($22)
+        ret     $31, ($23), 1
+
+vms_pal_st_lu:
+        hw_mfpr $21, EV6_PAL_BASE
+        lda     $21, VMS_SCR_OFF($21)
+        hw_st/pq $23, VMS_SCR_TMP8($21)
+        hw_st/pq $20, VMS_SCR_TMP9($21)
+        hw_st/pq $22, VMS_SCR_TMP10($21)
+        bsr     $23, vms_pal_va_to_pa_w
+        and     $20, 3, $22
+        bne     $22, 1f
+        hw_mfpr $22, EV6_PAL_BASE
+        lda     $22, VMS_SCR_OFF($22)
+        hw_ld/pq $23, VMS_SCR_TMP8($22)
+        hw_ld/pq $22, VMS_SCR_TMP10($22)
+        hw_st/pl $22, 0($21)
+        ret     $31, ($23), 1
+1:      hw_ld/pq $22, 0($21)
+        mskll   $22, $20, $22
+        hw_mfpr $23, EV6_PAL_BASE
+        lda     $23, VMS_SCR_OFF($23)
+        hw_st/pq $21, VMS_SCR_TMP11($23)
+        hw_ld/pq $21, VMS_SCR_TMP10($23)
+        insll   $21, $20, $21
+        bis     $22, $21, $22
+        hw_ld/pq $21, VMS_SCR_TMP11($23)
+        hw_st/pq $22, 0($21)
+        and     $20, 7, $22
+        cmplt   $22, 5, $22
+        bne     $22, 2f
+        addq    $20, 3, $20
+        bsr     $23, vms_pal_va_to_pa_w
+        hw_ld/pq $22, 0($21)
+        hw_mfpr $23, EV6_PAL_BASE
+        lda     $23, VMS_SCR_OFF($23)
+        hw_ld/pq $20, VMS_SCR_TMP9($23)
+        msklh   $22, $20, $22
+        hw_st/pq $21, VMS_SCR_TMP11($23)
+        hw_ld/pq $21, VMS_SCR_TMP10($23)
+        inslh   $21, $20, $21
+        bis     $22, $21, $22
+        hw_ld/pq $21, VMS_SCR_TMP11($23)
+        hw_st/pq $22, 0($21)
+2:      hw_mfpr $22, EV6_PAL_BASE
+        lda     $22, VMS_SCR_OFF($22)
+        hw_ld/pq $20, VMS_SCR_TMP9($22)
+        hw_ld/pq $23, VMS_SCR_TMP8($22)
+        ret     $31, ($23), 1
+
+vms_pal_ld_qu:
+        hw_mfpr $21, EV6_PAL_BASE
+        lda     $21, VMS_SCR_OFF($21)
+        hw_st/pq $23, VMS_SCR_TMP8($21)
+        hw_st/pq $20, VMS_SCR_TMP9($21)
+        bsr     $23, vms_pal_va_to_pa
+        and     $20, 7, $22
+        bne     $22, 1f
+        hw_ld/pq $21, 0($21)
+        hw_mfpr $22, EV6_PAL_BASE
+        lda     $22, VMS_SCR_OFF($22)
+        hw_ld/pq $23, VMS_SCR_TMP8($22)
+        ret     $31, ($23), 1
+1:      hw_ld/pq $22, 0($21)
+        extql   $22, $20, $21
+        hw_mfpr $22, EV6_PAL_BASE
+        lda     $22, VMS_SCR_OFF($22)
+        hw_st/pq $21, VMS_SCR_TMP10($22)
+        addq    $20, 7, $20
+        bsr     $23, vms_pal_va_to_pa
+        hw_ld/pq $22, 0($21)
+        hw_mfpr $21, EV6_PAL_BASE
+        lda     $21, VMS_SCR_OFF($21)
+        hw_ld/pq $20, VMS_SCR_TMP9($21)
+        extqh   $22, $20, $22
+        hw_ld/pq $21, VMS_SCR_TMP10($21)
+        bis     $21, $22, $21
+        hw_mfpr $22, EV6_PAL_BASE
+        lda     $22, VMS_SCR_OFF($22)
+        hw_ld/pq $23, VMS_SCR_TMP8($22)
+        ret     $31, ($23), 1
+
+vms_pal_st_qu:
+        hw_mfpr $21, EV6_PAL_BASE
+        lda     $21, VMS_SCR_OFF($21)
+        hw_st/pq $23, VMS_SCR_TMP8($21)
+        hw_st/pq $20, VMS_SCR_TMP9($21)
+        hw_st/pq $22, VMS_SCR_TMP10($21)
+        bsr     $23, vms_pal_va_to_pa_w
+        and     $20, 7, $22
+        bne     $22, 1f
+        hw_mfpr $22, EV6_PAL_BASE
+        lda     $22, VMS_SCR_OFF($22)
+        hw_ld/pq $23, VMS_SCR_TMP8($22)
+        hw_ld/pq $22, VMS_SCR_TMP10($22)
+        hw_st/pq $22, 0($21)
+        ret     $31, ($23), 1
+1:      hw_ld/pq $22, 0($21)
+        mskql   $22, $20, $22
+        hw_mfpr $23, EV6_PAL_BASE
+        lda     $23, VMS_SCR_OFF($23)
+        hw_st/pq $21, VMS_SCR_TMP11($23)
+        hw_ld/pq $21, VMS_SCR_TMP10($23)
+        insql   $21, $20, $21
+        bis     $22, $21, $22
+        hw_ld/pq $21, VMS_SCR_TMP11($23)
+        hw_st/pq $22, 0($21)
+        addq    $20, 7, $20
+        bsr     $23, vms_pal_va_to_pa_w
+        hw_ld/pq $22, 0($21)
+        hw_mfpr $23, EV6_PAL_BASE
+        lda     $23, VMS_SCR_OFF($23)
+        hw_ld/pq $20, VMS_SCR_TMP9($23)
+        mskqh   $22, $20, $22
+        hw_st/pq $21, VMS_SCR_TMP11($23)
+        hw_ld/pq $21, VMS_SCR_TMP10($23)
+        insqh   $21, $20, $21
+        bis     $22, $21, $22
+        hw_ld/pq $21, VMS_SCR_TMP11($23)
+        hw_st/pq $22, 0($21)
+        hw_mfpr $22, EV6_PAL_BASE
+        lda     $22, VMS_SCR_OFF($22)
+        hw_ld/pq $20, VMS_SCR_TMP9($22)
+        hw_ld/pq $23, VMS_SCR_TMP8($22)
+        ret     $31, ($23), 1
+
+; /* Absolute & Deferred Queue instructions ([AARM3] Part II-A Sec. 2.5)
 ;  *   INSQUEL/D (a0=pred/ptr, a1=entry): v0 = 1 if queue was empty, else 0
 ;  *   INSQUEQ/D (a0=pred/ptr, a1=entry): v0 = 1 if queue was empty, else 0
 ;  *   REMQUEL/D (a0=entry/ptr): r1 = entry, v0 = -1 already empty, 0 now empty, 1 else
@@ -1865,8 +2062,8 @@ vms_probe_single_va:
 vms_insqueld_handler:
         hw_mfpr $6, EV6_EXC_ADDR
         addl    $16, 0, $20
-        bsr     $23, vms_pal_va_to_pa
-        hw_ld/pl $7, 0($21)             ; /* pred = *(int32*)a0 */
+        bsr     $23, vms_pal_ld_lu
+        lda     $7, 0($21)              ; /* pred = *(int32*)a0 */
         br      $31, vms_insquel_body
 vms_insquel_handler:
         hw_mfpr $6, EV6_EXC_ADDR
@@ -1874,43 +2071,38 @@ vms_insquel_handler:
 vms_insquel_body:
         addl    $17, 0, $5              ; /* entry = sext32(a1) */
         lda     $20, 0($7)
-        bsr     $23, vms_pal_va_to_pa
-        hw_ld/pl $4, 0($21)             ; /* next = pred->flink */
-        ; /* Translate all 4 write targets before modifying memory */
+        bsr     $23, vms_pal_ld_lu
+        lda     $4, 0($21)              ; /* next = pred->flink */
+        ; /* Validate all 4 write targets before modifying memory */
         lda     $20, 0($7)
-        bsr     $23, vms_pal_va_to_pa_w
-        hw_mfpr $22, EV6_PAL_BASE
-        lda     $22, VMS_SCR_OFF($22)
-        hw_st/pq $21, VMS_SCR_TMP8($22) ; /* PA(pred+0) */
+        bsr     $23, vms_pal_probe_w4   ; /* pred+0 */
         lda     $20, 0($5)
-        bsr     $23, vms_pal_va_to_pa_w
-        hw_mfpr $22, EV6_PAL_BASE
-        lda     $22, VMS_SCR_OFF($22)
-        hw_st/pq $21, VMS_SCR_TMP9($22) ; /* PA(entry+0) */
+        bsr     $23, vms_pal_probe_w4   ; /* entry+0 */
         addq    $5, 4, $20
-        bsr     $23, vms_pal_va_to_pa_w
-        hw_mfpr $22, EV6_PAL_BASE
-        lda     $22, VMS_SCR_OFF($22)
-        hw_st/pq $21, VMS_SCR_TMP10($22); /* PA(entry+4) */
+        bsr     $23, vms_pal_probe_w4   ; /* entry+4 */
         addq    $4, 4, $20
-        bsr     $23, vms_pal_va_to_pa_w ; /* $21 = PA(next+4) */
-        hw_st/pl $5, 0($21)             ; /* next->blink = entry */
-        hw_mfpr $22, EV6_PAL_BASE
-        lda     $22, VMS_SCR_OFF($22)
-        hw_ld/pq $21, VMS_SCR_TMP9($22)
-        hw_st/pl $4, 0($21)             ; /* entry->flink = next */
-        hw_ld/pq $21, VMS_SCR_TMP10($22)
-        hw_st/pl $7, 0($21)             ; /* entry->blink = pred */
-        hw_ld/pq $21, VMS_SCR_TMP8($22)
-        hw_st/pl $5, 0($21)             ; /* pred->flink = entry */
+        bsr     $23, vms_pal_probe_w4   ; /* next+4 */
+        ; /* Commit queue pointer updates */
+        addq    $4, 4, $20
+        lda     $22, 0($5)
+        bsr     $23, vms_pal_st_lu      ; /* next->blink = entry */
+        lda     $20, 0($5)
+        lda     $22, 0($4)
+        bsr     $23, vms_pal_st_lu      ; /* entry->flink = next */
+        addq    $5, 4, $20
+        lda     $22, 0($7)
+        bsr     $23, vms_pal_st_lu      ; /* entry->blink = pred */
+        lda     $20, 0($7)
+        lda     $22, 0($5)
+        bsr     $23, vms_pal_st_lu      ; /* pred->flink = entry */
         cmpeq   $4, $7, $0              ; /* v0 = 1 if queue was empty */
         hw_ret  ($6)
 
 vms_insqueqd_handler:
         hw_mfpr $6, EV6_EXC_ADDR
         lda     $20, 0($16)
-        bsr     $23, vms_pal_va_to_pa
-        hw_ld/pq $7, 0($21)             ; /* pred = *(uint64*)a0 */
+        bsr     $23, vms_pal_ld_qu
+        lda     $7, 0($21)              ; /* pred = *(uint64*)a0 */
         br      $31, vms_insqueq_body
 vms_insqueq_handler:
         hw_mfpr $6, EV6_EXC_ADDR
@@ -1918,68 +2110,61 @@ vms_insqueq_handler:
 vms_insqueq_body:
         lda     $5, 0($17)              ; /* entry = a1 */
         lda     $20, 0($7)
-        bsr     $23, vms_pal_va_to_pa
-        hw_ld/pq $4, 0($21)             ; /* next = pred->flink */
-        ; /* Translate all 4 write targets before modifying memory */
+        bsr     $23, vms_pal_ld_qu
+        lda     $4, 0($21)              ; /* next = pred->flink */
+        ; /* Validate all 4 write targets before modifying memory */
         lda     $20, 0($7)
-        bsr     $23, vms_pal_va_to_pa_w
-        hw_mfpr $22, EV6_PAL_BASE
-        lda     $22, VMS_SCR_OFF($22)
-        hw_st/pq $21, VMS_SCR_TMP8($22) ; /* PA(pred+0) */
+        bsr     $23, vms_pal_probe_w8   ; /* pred+0 */
         lda     $20, 0($5)
-        bsr     $23, vms_pal_va_to_pa_w
-        hw_mfpr $22, EV6_PAL_BASE
-        lda     $22, VMS_SCR_OFF($22)
-        hw_st/pq $21, VMS_SCR_TMP9($22) ; /* PA(entry+0) */
+        bsr     $23, vms_pal_probe_w8   ; /* entry+0 */
         addq    $5, 8, $20
-        bsr     $23, vms_pal_va_to_pa_w
-        hw_mfpr $22, EV6_PAL_BASE
-        lda     $22, VMS_SCR_OFF($22)
-        hw_st/pq $21, VMS_SCR_TMP10($22); /* PA(entry+8) */
+        bsr     $23, vms_pal_probe_w8   ; /* entry+8 */
         addq    $4, 8, $20
-        bsr     $23, vms_pal_va_to_pa_w ; /* $21 = PA(next+8) */
-        hw_st/pq $5, 0($21)             ; /* next->blink = entry */
-        hw_mfpr $22, EV6_PAL_BASE
-        lda     $22, VMS_SCR_OFF($22)
-        hw_ld/pq $21, VMS_SCR_TMP9($22)
-        hw_st/pq $4, 0($21)             ; /* entry->flink = next */
-        hw_ld/pq $21, VMS_SCR_TMP10($22)
-        hw_st/pq $7, 0($21)             ; /* entry->blink = pred */
-        hw_ld/pq $21, VMS_SCR_TMP8($22)
-        hw_st/pq $5, 0($21)             ; /* pred->flink = entry */
+        bsr     $23, vms_pal_probe_w8   ; /* next+8 */
+        ; /* Commit queue pointer updates */
+        addq    $4, 8, $20
+        lda     $22, 0($5)
+        bsr     $23, vms_pal_st_qu      ; /* next->blink = entry */
+        lda     $20, 0($5)
+        lda     $22, 0($4)
+        bsr     $23, vms_pal_st_qu      ; /* entry->flink = next */
+        addq    $5, 8, $20
+        lda     $22, 0($7)
+        bsr     $23, vms_pal_st_qu      ; /* entry->blink = pred */
+        lda     $20, 0($7)
+        lda     $22, 0($5)
+        bsr     $23, vms_pal_st_qu      ; /* pred->flink = entry */
         cmpeq   $4, $7, $0              ; /* v0 = 1 if queue was empty */
         hw_ret  ($6)
 
 vms_remqueld_handler:
         hw_mfpr $6, EV6_EXC_ADDR
         addl    $16, 0, $20
-        bsr     $23, vms_pal_va_to_pa
-        hw_ld/pl $7, 0($21)             ; /* entry = *(int32*)a0 */
+        bsr     $23, vms_pal_ld_lu
+        lda     $7, 0($21)              ; /* entry = *(int32*)a0 */
         br      $31, vms_remquel_body
 vms_remquel_handler:
         hw_mfpr $6, EV6_EXC_ADDR
         addl    $16, 0, $7              ; /* entry = sext32(a0) */
 vms_remquel_body:
         lda     $20, 0($7)
-        bsr     $23, vms_pal_va_to_pa
-        hw_ld/pl $4, 0($21)             ; /* s = entry->flink */
+        bsr     $23, vms_pal_ld_lu
+        lda     $4, 0($21)              ; /* s = entry->flink */
         addq    $7, 4, $20
-        bsr     $23, vms_pal_va_to_pa
-        hw_ld/pl $5, 0($21)             ; /* p = entry->blink */
+        bsr     $23, vms_pal_ld_lu
+        lda     $5, 0($21)              ; /* p = entry->blink */
         cmpeq   $7, $5, $21
         bne     $21, 1f                 ; /* already empty */
         lda     $20, 0($5)
-        bsr     $23, vms_pal_va_to_pa_w
-        hw_mfpr $22, EV6_PAL_BASE
-        lda     $22, VMS_SCR_OFF($22)
-        hw_st/pq $21, VMS_SCR_TMP8($22) ; /* PA(p+0) */
+        bsr     $23, vms_pal_probe_w4   ; /* p+0 */
         addq    $4, 4, $20
-        bsr     $23, vms_pal_va_to_pa_w ; /* $21 = PA(s+4) */
-        hw_st/pl $5, 0($21)             ; /* s->blink = p */
-        hw_mfpr $22, EV6_PAL_BASE
-        lda     $22, VMS_SCR_OFF($22)
-        hw_ld/pq $21, VMS_SCR_TMP8($22)
-        hw_st/pl $4, 0($21)             ; /* p->flink = s */
+        bsr     $23, vms_pal_probe_w4   ; /* s+4 */
+        addq    $4, 4, $20
+        lda     $22, 0($5)
+        bsr     $23, vms_pal_st_lu      ; /* s->blink = p */
+        lda     $20, 0($5)
+        lda     $22, 0($4)
+        bsr     $23, vms_pal_st_lu      ; /* p->flink = s */
         lda     $1, 0($7)
         cmpeq   $4, $5, $0
         xor     $0, 1, $0               ; /* 0 if now empty, 1 if entries remain */
@@ -1991,33 +2176,31 @@ vms_remquel_body:
 vms_remqueqd_handler:
         hw_mfpr $6, EV6_EXC_ADDR
         lda     $20, 0($16)
-        bsr     $23, vms_pal_va_to_pa
-        hw_ld/pq $7, 0($21)             ; /* entry = *(uint64*)a0 */
+        bsr     $23, vms_pal_ld_qu
+        lda     $7, 0($21)              ; /* entry = *(uint64*)a0 */
         br      $31, vms_remqueq_body
 vms_remqueq_handler:
         hw_mfpr $6, EV6_EXC_ADDR
         lda     $7, 0($16)              ; /* entry = a0 */
 vms_remqueq_body:
         lda     $20, 0($7)
-        bsr     $23, vms_pal_va_to_pa
-        hw_ld/pq $4, 0($21)             ; /* s = entry->flink */
+        bsr     $23, vms_pal_ld_qu
+        lda     $4, 0($21)              ; /* s = entry->flink */
         addq    $7, 8, $20
-        bsr     $23, vms_pal_va_to_pa
-        hw_ld/pq $5, 0($21)             ; /* p = entry->blink */
+        bsr     $23, vms_pal_ld_qu
+        lda     $5, 0($21)              ; /* p = entry->blink */
         cmpeq   $7, $5, $21
         bne     $21, 1f                 ; /* already empty */
         lda     $20, 0($5)
-        bsr     $23, vms_pal_va_to_pa_w
-        hw_mfpr $22, EV6_PAL_BASE
-        lda     $22, VMS_SCR_OFF($22)
-        hw_st/pq $21, VMS_SCR_TMP8($22) ; /* PA(p+0) */
+        bsr     $23, vms_pal_probe_w8   ; /* p+0 */
         addq    $4, 8, $20
-        bsr     $23, vms_pal_va_to_pa_w ; /* $21 = PA(s+8) */
-        hw_st/pq $5, 0($21)             ; /* s->blink = p */
-        hw_mfpr $22, EV6_PAL_BASE
-        lda     $22, VMS_SCR_OFF($22)
-        hw_ld/pq $21, VMS_SCR_TMP8($22)
-        hw_st/pq $4, 0($21)             ; /* p->flink = s */
+        bsr     $23, vms_pal_probe_w8   ; /* s+8 */
+        addq    $4, 8, $20
+        lda     $22, 0($5)
+        bsr     $23, vms_pal_st_qu      ; /* s->blink = p */
+        lda     $20, 0($5)
+        lda     $22, 0($4)
+        bsr     $23, vms_pal_st_qu      ; /* p->flink = s */
         lda     $1, 0($7)
         cmpeq   $4, $5, $0
         xor     $0, 1, $0               ; /* 0 if now empty, 1 if entries remain */
