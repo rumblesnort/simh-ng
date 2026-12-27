@@ -37,6 +37,7 @@
 */
 
 #include "ip22_defs.h"
+#include "../mips_nfsd.h"
 #include "sim_ether.h"
 
 #define SQ_DMA_ACTIVE       0x0200u
@@ -238,6 +239,7 @@ static void sq_tx_flush(void)
         if ((bc & (0x40000000u | 0x80000000u)) && len >= 14u) {
             ETH_PACK txp;
             t_stat r;
+            t_bool nfsd_handled;
             memset(&txp, 0, sizeof(txp));
             if (len < 60u)
                 len = 60u;
@@ -245,17 +247,23 @@ static void sq_tx_flush(void)
                 len = (uint32)sizeof(txp.msg);
             memcpy(txp.msg, pkt, len);
             txp.len = len;
-            r = eth_write(&sq.eth, &txp, NULL);
+            nfsd_handled = mips_nfsd_handle_tx(txp.msg, txp.len, sq_deliver_rx);
+            if (!nfsd_handled)
+                r = eth_write(&sq.eth, &txp, NULL);
+            else
+                r = SCPE_OK;
             if (sq.dbg_cnt < 300u) {
                 sq.dbg_cnt++;
                 sim_debug(0x01, &sq_dev,
-                          "SQ TX eth_write len=%u r=%d dst=%02X:%02X:%02X:%02X:%02X:%02X src=%02X:%02X:%02X:%02X:%02X:%02X type=%02X%02X\n",
+                          "SQ TX %s len=%u r=%d dst=%02X:%02X:%02X:%02X:%02X:%02X src=%02X:%02X:%02X:%02X:%02X:%02X type=%02X%02X\n",
+                          nfsd_handled ? "nfsd" : "eth_write",
                           len, (int)r,
                           pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5],
                           pkt[6], pkt[7], pkt[8], pkt[9], pkt[10], pkt[11],
                           pkt[12], pkt[13]);
             }
-            if ((sq.rx_ctrl & SQ_DMA_ACTIVE) && sq.rx_nbdp != 0 &&
+            if (!nfsd_handled &&
+                (sq.rx_ctrl & SQ_DMA_ACTIVE) && sq.rx_nbdp != 0 &&
                 (memcmp(pkt, sq.mac, 6) == 0 ||
                  (pkt[12] == 0x90u && pkt[13] == 0x00u) ||
                  ((sq.rx_cmd & 0x80u) != 0u &&

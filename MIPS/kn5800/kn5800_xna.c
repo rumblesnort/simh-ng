@@ -42,6 +42,7 @@
 
 #include "kn05/kn05_defs.h"
 #include "kn210/kn210_qbus_defs.h"
+#include "mips_nfsd.h"
 #include "sim_ether.h"
 #include <string.h>
 
@@ -331,6 +332,62 @@ static void xna_handle_cmd(uint32 buf_pa, uint32 buf_len)
     }
 }
 
+static t_bool xna_deliver_rx(const uint8 *data, uint32 len)
+{
+    uint8 desc[XNA_RX_DESC_SIZE];
+    uint32 dpa, buf_pa, rx_len, wire_len, desc_max;
+
+    if (xna_xpst != XNA_XPST_INIT || xna_rx_ring_pa == 0u)
+        return FALSE;
+
+    dpa = xna_rx_ring_pa + xna_rx_idx * XNA_RX_DESC_SIZE;
+    Map_ReadB(dpa, XNA_RX_DESC_SIZE, desc);
+    if ((desc[3] & XNA_DESC_OWN) != 0u)
+        return FALSE; /* No adapter-owned RX descriptor available */
+
+    rx_len = len;
+    if (rx_len < ETH_MIN_PACKET)
+        rx_len = ETH_MIN_PACKET;
+    if (rx_len > ETH_MAX_PACKET)
+        rx_len = ETH_MAX_PACKET;
+
+    desc_max = (uint32)desc[0] | ((uint32)desc[1] << 8);
+    if (desc_max > 0u && rx_len > desc_max)
+        rx_len = desc_max;
+
+    buf_pa = le32_get(desc + 4) & 0x1FFFFFFFu;
+    Map_WriteB(buf_pa, (int32)rx_len, data);
+
+    /* [DEMNA]: RX descriptor length includes 4-byte Ethernet FCS (stripped by xnaread) */
+    wire_len = rx_len + 4u;
+    desc[0] = (uint8)(wire_len & 0xFFu);
+    desc[1] = (uint8)((wire_len >> 8) & 0xFFu);
+    desc[2] = 0;
+    desc[3] = (uint8)((desc[3] & ~XNA_DESC_ERR) | XNA_DESC_OWN);
+    Map_WriteB(dpa, 4, desc);
+
+    sim_debug(0x02, &xna_dev, "rx %u bytes (wire=%u) -> idx=%u buf=0x%08X\n",
+              rx_len, wire_len, xna_rx_idx, buf_pa);
+
+    xna_rx_idx = (xna_rx_idx + 1u) % XNA_RX_ENTRIES;
+    xna_comp_cnt++;
+    return TRUE;
+}
+
+static void xna_deliver_nfsd_rx(const uint8 *frame, uint32 flen)
+{
+    uint8 padded[ETH_MAX_PACKET];
+    const uint8 *src = frame;
+    if (flen < ETH_MIN_PACKET) {
+        memset(padded, 0, ETH_MIN_PACKET);
+        if (flen > 0u)
+            memcpy(padded, frame, flen);
+        src = padded;
+        flen = ETH_MIN_PACKET;
+    }
+    (void)xna_deliver_rx(src, flen);
+}
+
 static void xna_process_cmd_ring(void)
 {
     uint32 processed = 0;
@@ -389,8 +446,10 @@ static void xna_process_cmd_ring(void)
                           tx_pkt.msg[0], tx_pkt.msg[1], tx_pkt.msg[2],
                           tx_pkt.msg[3], tx_pkt.msg[4], tx_pkt.msg[5],
                           tx_pkt.msg[12], tx_pkt.msg[13]);
-                if (xna_eth != NULL)
-                    eth_write(xna_eth, &tx_pkt, NULL);
+                if (xna_eth != NULL) {
+                    if (!mips_nfsd_handle_tx(tx_pkt.msg, tx_pkt.len, xna_deliver_nfsd_rx))
+                        eth_write(xna_eth, &tx_pkt, NULL);
+                }
             }
         }
 
@@ -422,7 +481,6 @@ static t_bool xna_poll_rx(void)
         uint8 desc[XNA_RX_DESC_SIZE];
         uint32 dpa = xna_rx_ring_pa + xna_rx_idx * XNA_RX_DESC_SIZE;
         ETH_PACK pkt;
-        uint32 buf_pa, rx_len, wire_len;
 
         Map_ReadB(dpa, XNA_RX_DESC_SIZE, desc);
         if ((desc[3] & XNA_DESC_OWN) != 0u)
@@ -432,34 +490,8 @@ static t_bool xna_poll_rx(void)
         if (eth_read(xna_eth, &pkt, NULL) <= 0)
             break;
 
-        rx_len = pkt.len;
-        if (rx_len < ETH_MIN_PACKET)
-            rx_len = ETH_MIN_PACKET;
-        if (rx_len > ETH_MAX_PACKET)
-            rx_len = ETH_MAX_PACKET;
-
-        {
-            uint32 desc_max = (uint32)desc[0] | ((uint32)desc[1] << 8);
-            if (desc_max > 0u && rx_len > desc_max)
-                rx_len = desc_max;
-        }
-
-        buf_pa = le32_get(desc + 4) & 0x1FFFFFFFu;
-        Map_WriteB(buf_pa, (int32)rx_len, pkt.msg);
-
-        /* [DEMNA]: RX descriptor length includes 4-byte Ethernet FCS (stripped by xnaread) */
-        wire_len = rx_len + 4u;
-        desc[0] = (uint8)(wire_len & 0xFFu);
-        desc[1] = (uint8)((wire_len >> 8) & 0xFFu);
-        desc[2] = 0;
-        desc[3] = (uint8)((desc[3] & ~XNA_DESC_ERR) | XNA_DESC_OWN);
-        Map_WriteB(dpa, 4, desc);
-
-        sim_debug(0x02, &xna_dev, "rx %u bytes (wire=%u) -> idx=%u buf=0x%08X\n",
-                  rx_len, wire_len, xna_rx_idx, buf_pa);
-
-        xna_rx_idx = (xna_rx_idx + 1u) % XNA_RX_ENTRIES;
-        xna_comp_cnt++;
+        if (!xna_deliver_rx(pkt.msg, pkt.len))
+            break;
         got_any = TRUE;
     }
 

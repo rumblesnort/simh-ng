@@ -136,9 +136,15 @@ All source files, definitions, REX PROM firmware, assembler tooling, and tests u
 - **[MC146818]**: Motorola, *MC146818 / MC146818A Real-Time Clock Plus RAM Data Sheet*.
 - **[KN02-AA]**: Digital Equipment Corporation, *DECstation 5000/200 (KN02-AA) System Architecture Reference*.
 - **[ULTRIX45]**: Digital Equipment Corporation, *ULTRIX V4.5 (RISC)* — black-box boot, device probing, and networking regression target only.
+- **[RFC1057]**: Sun Microsystems, *RPC: Remote Procedure Call Protocol Specification Version 2* (`MIPS/mips_nfsd.{h,c}`).
+- **[RFC1014]**: Sun Microsystems, *XDR: External Data Representation Standard* (`MIPS/mips_nfsd.{h,c}`).
+- **[RFC4506]**: M. Eisler, *XDR: External Data Representation Standard (updated)* (`MIPS/mips_nfsd.{h,c}`).
+- **[RFC1094]**: Sun Microsystems, *NFS: Network File System Protocol Specification Version 2* (incl. Appendix A: *Mount Protocol Specification v1*, `MIPS/mips_nfsd.{h,c}`).
+- **[RFC1833]**: R. Srinivasan, *Binding Protocols for ONC RPC Version 2 (Portmap v2)* (`MIPS/mips_nfsd.{h,c}`).
 
 ## Additional Clean-Room Component Entries
 
+- **`MIPS/mips_nfsd.{h,c}`**: Clean-room Tier 2 in-simulator SLiRP UDP NFSv2 / MOUNT v1–v2 / Portmap v2 responder on `10.0.2.2` backed by `HOSTFS` (`[RFC1057]`, `[RFC1014]`, `[RFC4506]`, `[RFC1094]`, `[RFC1833]`).
 - **`MIPS/ip22/ip22_newport.c`**: SGI Indy/Indigo2 Newport (NG1 / XL) REX3/VC2/XMAP9/CMAP 24-bit/8-bit graphics controller (`[SGI-NEWPORT]`, `[SGI-IP22]`).
 - **`MIPS/ip22/ip22_hal2.h`**: SGI IP22 HAL2 48 kHz audio subsystem & WAV/SDL2 output (`[SGI-HAL2]`, `[SGI-HPC3]`).
 - **`MIPS/ip22/ip22_midi.h`**: SGI IP22 serial MIDI bridge supporting loopback, file, and macOS CoreMIDI (`[SGI-MIDI]`, `[MIDI-1.0]`, `[COREMIDI]`).

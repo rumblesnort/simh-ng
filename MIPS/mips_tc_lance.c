@@ -38,6 +38,7 @@
 */
 
 #include "mips_defs.h"
+#include "mips_nfsd.h"
 #include "kn05/kn05_defs.h"
 #include "sim_ether.h"
 
@@ -237,6 +238,47 @@ static void ln1_do_init(void)
     ln1_update_irq();
 }
 
+static void ln1_deliver_rx(const uint8 *data, uint32 len)
+{
+    uint32 daddr, baddr, max_len, frame_len, wire_len, copy_len, msg_len;
+    uint16 rmd0, rmd1, rmd2;
+    static const uint8 zero_fcs[4] = { 0, 0, 0, 0 };
+
+    if (!(ln1_csr[0] & LN1_CSR0_RXON) || ln1_rx_len == 0)
+        return;
+    daddr = ln1_rx_ring + (ln1_rx_idx * 8u);
+    rmd0 = ln1_sram_r16(daddr + 0);
+    rmd1 = ln1_sram_r16(daddr + 2);
+    rmd2 = ln1_sram_r16(daddr + 4);
+    if (!(rmd1 & LN1_MD1_OWN)) {
+        ln1_csr[0] |= LN1_CSR0_MISS;
+        return;
+    }
+    if (len > ETH_MAX_PACKET)
+        len = ETH_MAX_PACKET;
+    baddr = ((uint32)(rmd1 & 0xFFu) << 16) | rmd0;
+    max_len = (uint32)((-(int16)rmd2) & 0x0FFFu);
+    frame_len = (len < 60u) ? 60u : len;
+    wire_len = frame_len + 4u; /* [AM7990]: include 4-byte FCS */
+    copy_len = (len <= max_len) ? len : max_len;
+    msg_len = (wire_len <= max_len) ? wire_len : max_len;
+    ln1_sram_write(baddr, data, copy_len);
+    if (copy_len < msg_len) {
+        uint32 pad_len = msg_len - copy_len;
+        uint32 z = (pad_len <= 4u) ? pad_len : 4u;
+        uint32 p = copy_len;
+        while (p + z < msg_len) {
+            ln1_sram_write(baddr + p, zero_fcs, 1);
+            p++;
+        }
+        ln1_sram_write(baddr + p, zero_fcs, z);
+    }
+    ln1_sram_w16(daddr + 6, (uint16)(msg_len & 0x0FFFu));
+    ln1_sram_w16(daddr + 2, (rmd1 & ~LN1_MD1_OWN) | LN1_MD1_STP | LN1_MD1_ENP);
+    ln1_csr[0] |= LN1_CSR0_RINT;
+    ln1_rx_idx = (ln1_rx_idx + 1u) % ln1_rx_len;
+}
+
 static void ln1_tx_poll(void)
 {
     uint32 count;
@@ -274,7 +316,8 @@ static void ln1_tx_poll(void)
             if ((tmd1 & LN1_MD1_ENP) && in_chain) {
                 if (pkt_len > 0 && pkt_len <= sizeof(pkt.msg) && (ln1_unit.flags & UNIT_ATT)) {
                     pkt.len = (pkt_len < 60u) ? 60u : pkt_len;
-                    eth_write(&ln1_eth, &pkt, NULL);
+                    if (!mips_nfsd_handle_tx(pkt.msg, pkt.len, ln1_deliver_rx))
+                        eth_write(&ln1_eth, &pkt, NULL);
                 }
                 pkt_len = 0;
                 in_chain = FALSE;
@@ -296,37 +339,12 @@ static void ln1_rx_callback(int status)
         return;
     while (eth_read(&ln1_eth, &pkt, NULL) > 0) {
         uint32 daddr = ln1_rx_ring + (ln1_rx_idx * 8u);
-        uint16 rmd0 = ln1_sram_r16(daddr + 0);
         uint16 rmd1 = ln1_sram_r16(daddr + 2);
-        uint16 rmd2 = ln1_sram_r16(daddr + 4);
         if (!(rmd1 & LN1_MD1_OWN)) {
             ln1_csr[0] |= LN1_CSR0_MISS;
             break;
         }
-        {
-            uint32 baddr = ((uint32)(rmd1 & 0xFFu) << 16) | rmd0;
-            uint32 max_len = (uint32)((-(int16)rmd2) & 0x0FFFu);
-            uint32 frame_len = (pkt.len < 60u) ? 60u : pkt.len;
-            uint32 wire_len = frame_len + 4u; /* [AM7990]: include 4-byte FCS */
-            uint32 copy_len = (pkt.len <= max_len) ? pkt.len : max_len;
-            uint32 msg_len = (wire_len <= max_len) ? wire_len : max_len;
-            static const uint8 zero_fcs[4] = { 0, 0, 0, 0 };
-            ln1_sram_write(baddr, pkt.msg, copy_len);
-            if (copy_len < msg_len) {
-                uint32 pad_len = msg_len - copy_len;
-                uint32 z = (pad_len <= 4u) ? pad_len : 4u;
-                uint32 p = copy_len;
-                while (p + z < msg_len) {
-                    ln1_sram_write(baddr + p, zero_fcs, 1);
-                    p++;
-                }
-                ln1_sram_write(baddr + p, zero_fcs, z);
-            }
-            ln1_sram_w16(daddr + 6, (uint16)(msg_len & 0x0FFFu));
-            ln1_sram_w16(daddr + 2, (rmd1 & ~LN1_MD1_OWN) | LN1_MD1_STP | LN1_MD1_ENP);
-            ln1_csr[0] |= LN1_CSR0_RINT;
-        }
-        ln1_rx_idx = (ln1_rx_idx + 1u) % ln1_rx_len;
+        ln1_deliver_rx(pkt.msg, pkt.len);
     }
     ln1_update_irq();
 }

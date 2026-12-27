@@ -34,6 +34,7 @@
 */
 
 #include "mips_defs.h"
+#include "mips_nfsd.h"
 #include "kn05/kn05_defs.h"
 #include "sim_ether.h"
 
@@ -414,8 +415,10 @@ static void ln_do_tx(void)
                       pkt.len, pkt.msg[12], pkt.msg[13]);
             if (ln_mode & 0x0004u)
                 ln_deliver_rx(pkt.msg, pkt.len);
-            else if (ln_unit.flags & UNIT_ATT)
-                eth_write(&ln_eth, &pkt, NULL);
+            else if (ln_unit.flags & UNIT_ATT) {
+                if (!mips_nfsd_handle_tx(pkt.msg, pkt.len, ln_deliver_rx))
+                    eth_write(&ln_eth, &pkt, NULL);
+            }
             in_pkt = FALSE;
             pkt_len = 0;
             ln_csr[0] |= LN_CSR0_TINT;

@@ -37,6 +37,7 @@
 */
 
 #include "magnum_defs.h"
+#include "../mips_nfsd.h"
 #include "sim_ether.h"
 #include <stdlib.h>
 #include <string.h>
@@ -330,6 +331,19 @@ static t_bool sn_rx_deliver(const ETH_PACK *pkt)
     return TRUE;
 }
 
+static void sn_deliver_nfsd_rx(const uint8 *frame, uint32 flen)
+{
+    ETH_PACK rxp;
+    if (!(sn_regs[SN_CR] & SN_CR_RXEN) || flen == 0u)
+        return;
+    if (flen > sizeof(rxp.msg))
+        flen = (uint32)sizeof(rxp.msg);
+    memset(&rxp, 0, sizeof(rxp));
+    memcpy(rxp.msg, frame, flen);
+    rxp.len = flen;
+    (void)sn_rx_deliver(&rxp);
+}
+
 static void sn_do_tx(void)
 {
     uint32 count = 0;
@@ -374,7 +388,8 @@ static void sn_do_tx(void)
             if (sn_regs[SN_CR] & SN_CR_RXEN)
                 sn_rx_deliver(&pkt);
         } else if (sn_unit.flags & UNIT_ATT) {
-            eth_write(&sn_eth, &pkt, NULL);
+            if (!mips_nfsd_handle_tx(pkt.msg, pkt.len, sn_deliver_nfsd_rx))
+                eth_write(&sn_eth, &pkt, NULL);
         }
 
         sn_field_wr(tda, 0u, 0x0001u); /* PTX */

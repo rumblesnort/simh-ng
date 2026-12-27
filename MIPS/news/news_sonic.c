@@ -39,6 +39,7 @@
 */
 
 #include "mips_defs.h"
+#include "mips_nfsd.h"
 #include "sim_ether.h"
 
 extern void news5000_sonic_irq_set(void);
@@ -293,6 +294,91 @@ static void sn_update_filter(void)
     eth_filter(&sn_eth, (int32)count, filt, 1, promisc);
 }
 
+static t_bool sn_deliver_rx(const uint8 *data, uint32 len)
+{
+    uint32 rda;
+    uint32 status = 0x0001u; /* PRX */
+    uint32 frame_len;
+    uint32 tot_len;
+    uint32 eobc_bytes;
+    uint32 link;
+    uint32 i;
+
+    if ((sn_regs[SN_CR] & SN_CR_RXEN) == 0u || len == 0u)
+        return FALSE;
+    if (len > 1518u)
+        len = 1518u;
+
+    rda = (((uint32)sn_regs[SN_URDA] << 16) | sn_regs[SN_CRDA]) & SN_SRAM_MASK;
+    if (sram_rd32(rda + 24u) == 0u) {
+        sn_regs[SN_ISR] |= SN_ISR_RDE;
+        sn_update_irq();
+        return FALSE;
+    }
+
+    frame_len = (len < 60u) ? 60u : len;
+    tot_len = frame_len + 4u;
+    if (sn_cur_rba_rem < tot_len) {
+        if (sn_regs[SN_RRP] == sn_regs[SN_RWP]) {
+            sn_regs[SN_ISR] |= SN_ISR_RBE;
+            sn_update_irq();
+            return FALSE;
+        }
+        sn_load_rra();
+        if (sn_cur_rba_rem < tot_len)
+            return FALSE;
+    }
+
+    for (i = 0; i < len; i++)
+        sn_sram[(sn_cur_rba + i) & SN_SRAM_MASK] = data[i];
+    for (; i < tot_len; i++)
+        sn_sram[(sn_cur_rba + i) & SN_SRAM_MASK] = 0;
+
+    if (data[0] == 0xFFu && data[1] == 0xFFu && data[2] == 0xFFu &&
+        data[3] == 0xFFu && data[4] == 0xFFu && data[5] == 0xFFu)
+        status |= 0x0080u; /* BC */
+    else if (data[0] & 0x01u)
+        status |= 0x0100u; /* MC */
+
+    sram_wr32(rda + 4u, tot_len);
+    sram_wr32(rda + 8u, sn_cur_rba & 0xFFFFu);
+    sram_wr32(rda + 12u, (sn_cur_rba >> 16) & 0xFFFFu);
+    sram_wr32(rda + 16u, ((uint32)sn_rba_seq << 8) | sn_pkt_seq);
+
+    {
+        uint32 adv = (tot_len + 3u) & ~3u;
+        sn_cur_rba = (sn_cur_rba + adv) & SN_SRAM_MASK;
+        sn_cur_rba_rem = (sn_cur_rba_rem > adv) ? (sn_cur_rba_rem - adv) : 0u;
+    }
+    eobc_bytes = (sn_regs[SN_EOBC] != 0u) ? ((uint32)sn_regs[SN_EOBC] * 2u) : 1520u;
+    if (sn_cur_rba_rem < eobc_bytes) {
+        status |= 0x0040u; /* LPKT */
+        sn_cur_rba_rem = 0u;
+    }
+    sn_pkt_seq++;
+
+    sram_wr32(rda + 0u, status);
+    sram_wr32(rda + 24u, 0u); /* hand to driver */
+
+    link = sram_rd32(rda + 20u) & 0xFFFFu;
+    if ((link & 1u) == 0u)
+        sn_regs[SN_CRDA] = (uint16)link;
+    else
+        sn_regs[SN_ISR] |= SN_ISR_RDE;
+
+    sim_debug(0x0002, &sn_dev, "RX rda=0x%x len=%u tot=%u status=0x%04x\n",
+              rda, len, tot_len, status);
+
+    sn_regs[SN_ISR] |= SN_ISR_PKTRX;
+    sn_update_irq();
+    return TRUE;
+}
+
+static void sn_deliver_nfsd_rx(const uint8 *frame, uint32 flen)
+{
+    (void)sn_deliver_rx(frame, flen);
+}
+
 static void sn_do_tx(void)
 {
     uint32 count = 0;
@@ -324,8 +410,10 @@ static void sn_do_tx(void)
         if (pkt.len < 60u)
             pkt.len = 60u;
 
-        if (sn_unit.flags & UNIT_ATT)
-            eth_write(&sn_eth, &pkt, NULL);
+        if (sn_unit.flags & UNIT_ATT) {
+            if (!mips_nfsd_handle_tx(pkt.msg, pkt.len, sn_deliver_nfsd_rx))
+                eth_write(&sn_eth, &pkt, NULL);
+        }
 
         sim_debug(0x0002, &sn_dev, "TX tda=0x%x pkt_size=%u frag_cnt=%u len=%u dst=%02x:%02x:%02x:%02x:%02x:%02x\n",
                   tda, pkt_size, frag_cnt, pkt.len,
@@ -444,79 +532,10 @@ static t_stat sn_svc(UNIT *uptr)
 
     while (n++ < 8u) {
         ETH_PACK pkt;
-        uint32 rda;
-        uint32 status = 0x0001u; /* PRX */
-        uint32 frame_len;
-        uint32 tot_len;
-        uint32 eobc_bytes;
-        uint32 link;
-        uint32 i;
-
         if (eth_read(&sn_eth, &pkt, NULL) <= 0)
             break;
-
-        rda = (((uint32)sn_regs[SN_URDA] << 16) | sn_regs[SN_CRDA]) & SN_SRAM_MASK;
-        if (sram_rd32(rda + 24u) == 0u) {
-            sn_regs[SN_ISR] |= SN_ISR_RDE;
-            sn_update_irq();
+        if (!sn_deliver_rx(pkt.msg, pkt.len))
             break;
-        }
-
-        frame_len = (pkt.len < 60u) ? 60u : pkt.len;
-        tot_len = frame_len + 4u;
-        if (sn_cur_rba_rem < tot_len) {
-            if (sn_regs[SN_RRP] == sn_regs[SN_RWP]) {
-                sn_regs[SN_ISR] |= SN_ISR_RBE;
-                sn_update_irq();
-                break;
-            }
-            sn_load_rra();
-            if (sn_cur_rba_rem < tot_len)
-                break;
-        }
-
-        for (i = 0; i < pkt.len; i++)
-            sn_sram[(sn_cur_rba + i) & SN_SRAM_MASK] = pkt.msg[i];
-        for (; i < tot_len; i++)
-            sn_sram[(sn_cur_rba + i) & SN_SRAM_MASK] = 0;
-
-        if (pkt.msg[0] == 0xFFu && pkt.msg[1] == 0xFFu && pkt.msg[2] == 0xFFu &&
-            pkt.msg[3] == 0xFFu && pkt.msg[4] == 0xFFu && pkt.msg[5] == 0xFFu)
-            status |= 0x0080u; /* BC */
-        else if (pkt.msg[0] & 0x01u)
-            status |= 0x0100u; /* MC */
-
-        sram_wr32(rda + 4u, tot_len);
-        sram_wr32(rda + 8u, sn_cur_rba & 0xFFFFu);
-        sram_wr32(rda + 12u, (sn_cur_rba >> 16) & 0xFFFFu);
-        sram_wr32(rda + 16u, ((uint32)sn_rba_seq << 8) | sn_pkt_seq);
-
-        {
-            uint32 adv = (tot_len + 3u) & ~3u;
-            sn_cur_rba = (sn_cur_rba + adv) & SN_SRAM_MASK;
-            sn_cur_rba_rem = (sn_cur_rba_rem > adv) ? (sn_cur_rba_rem - adv) : 0u;
-        }
-        eobc_bytes = (sn_regs[SN_EOBC] != 0u) ? ((uint32)sn_regs[SN_EOBC] * 2u) : 1520u;
-        if (sn_cur_rba_rem < eobc_bytes) {
-            status |= 0x0040u; /* LPKT */
-            sn_cur_rba_rem = 0u;
-        }
-        sn_pkt_seq++;
-
-        sram_wr32(rda + 0u, status);
-        sram_wr32(rda + 24u, 0u); /* hand to driver */
-
-        link = sram_rd32(rda + 20u) & 0xFFFFu;
-        if ((link & 1u) == 0u)
-            sn_regs[SN_CRDA] = (uint16)link;
-        else
-            sn_regs[SN_ISR] |= SN_ISR_RDE;
-
-        sim_debug(0x0002, &sn_dev, "RX rda=0x%x len=%u tot=%u status=0x%04x\n",
-                  rda, pkt.len, tot_len, status);
-
-        sn_regs[SN_ISR] |= SN_ISR_PKTRX;
-        sn_update_irq();
     }
 
     sim_activate_after(uptr, 2000);

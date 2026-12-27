@@ -52,6 +52,7 @@ extern DEVICE fd_dev;
 #if defined(MIPS_MACH_3MAX)
 extern DEVICE kn02_dev;
 extern DEVICE dz_dev;
+extern DEVICE hostfs_dev;
 
 DEVICE *sim_devices[] = {
     &cpu_dev,
@@ -67,6 +68,7 @@ DEVICE *sim_devices[] = {
     &ln1_dev,
     &rzb_dev,
     &pmazc_dev,
+    &hostfs_dev,
     &cr_dev,
     &lp_dev,
     NULL
@@ -74,6 +76,7 @@ DEVICE *sim_devices[] = {
 #elif defined(MIPS_MACH_PMAX) || defined(MIPS_MACH_MIPSMATE)
 extern DEVICE kn01_dev;
 extern DEVICE dz_dev;
+extern DEVICE hostfs_dev;
 
 DEVICE *sim_devices[] = {
     &cpu_dev,
@@ -87,6 +90,7 @@ DEVICE *sim_devices[] = {
 #if defined(MIPS_MACH_PMAX)
     &fb_dev,
 #endif
+    &hostfs_dev,
     &cr_dev,
     &lp_dev,
     NULL
@@ -99,6 +103,7 @@ extern DEVICE tq_dev;
 extern DEVICE xq_dev;
 extern DEVICE xqb_dev;
 extern DEVICE vh_dev;
+extern DEVICE hostfs_dev;
 
 DEVICE *sim_devices[] = {
     &cpu_dev,
@@ -112,6 +117,7 @@ DEVICE *sim_devices[] = {
     &xq_dev,
     &xqb_dev,
     &vh_dev,
+    &hostfs_dev,
     &cr_dev,
     &lp_dev,
     NULL
@@ -122,6 +128,7 @@ extern DEVICE ssc_dev;
 extern DEVICE rq_dev;
 extern DEVICE tq_dev;
 extern DEVICE xna_dev;
+extern DEVICE hostfs_dev;
 
 DEVICE *sim_devices[] = {
     &cpu_dev,
@@ -132,6 +139,7 @@ DEVICE *sim_devices[] = {
     &rq_dev,
     &tq_dev,
     &xna_dev,
+    &hostfs_dev,
     &cr_dev,
     &lp_dev,
     NULL

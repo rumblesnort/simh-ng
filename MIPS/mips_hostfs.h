@@ -73,5 +73,6 @@ extern DEVICE hostfs_dev;
 
 uint32 mips_hostfs_read(uint32 off);
 void   mips_hostfs_write(uint32 off, uint32 val);
+t_bool mips_hostfs_get_root_copy(char *buf, size_t sz, t_bool *ro_out);
 
 #endif /* _MIPS_HOSTFS_H_ */
