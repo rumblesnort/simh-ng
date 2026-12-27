@@ -1492,7 +1492,8 @@ static void x86_exec_fpu (X86_CPU_CTX *ctx, uint8 op)
             switch (sub) {
             case 0: fpu_push (ctx, (double)fpu_rd_f32 (ctx, ea)); break;
             case 2: fpu_wr_f32 (ctx, ea, (float)ctx->fpu.st[fpu_idx (ctx, 0)]); break;
-            case 3: fpu_wr_f32 (ctx, ea, (float)fpu_pop (ctx)); break;
+            /* Write before fpu_pop so a #PF on ea restarts with TOP intact (Win98 SE MMUTILSE.DLL OTrig). */
+            case 3: fpu_wr_f32 (ctx, ea, (float)ctx->fpu.st[fpu_idx (ctx, 0)]); (void)fpu_pop (ctx); break;
             case 4: /* FLDENV */
                 ctx->fpu.fcw = x86_lin_rd16 (ctx, ea);
                 ctx->fpu.fsw = x86_lin_rd16 (ctx, ea + (ctx->op32 ? 4u : 2u));
@@ -1548,6 +1549,49 @@ static void x86_exec_fpu (X86_CPU_CTX *ctx, uint8 op)
                 }
                 break;
             }
+            case 0xFB: /* FSINCOS [INTEL-SDM Vol. 2A] */
+            case 0xFE: /* FSIN    [INTEL-SDM Vol. 2A] */
+            case 0xFF: { /* FCOS  [INTEL-SDM Vol. 2A] */
+                /* Portable range-reduced Taylor series (no -lm required). */
+                const double pi     = 3.1415926535897932384626433832795;
+                const double two_pi = 6.2831853071795864769252867665590;
+                const double half_pi = 1.5707963267948966192313216916398;
+                double x = ctx->fpu.st[fpu_idx (ctx, 0)];
+                if (x != x || x > 1e18 || x < -1e18) {
+                    ctx->fpu.fsw |= 0x0400u; /* C2 = 1 (out of range) */
+                    break;
+                }
+                ctx->fpu.fsw &= (uint16)~0x0400u; /* C2 = 0 (in range) */
+                /* Reduce modulo 2*pi into [-pi, pi] */
+                double q = (double)(t_int64)(x / two_pi);
+                double r = x - q * two_pi;
+                if (r > pi)  r -= two_pi;
+                if (r < -pi) r += two_pi;
+                /* Compute sin(r) and cos(r) via folding into [-pi/2, pi/2] */
+                double sr = r;
+                double cos_sign = 1.0;
+                if (sr > half_pi)       { sr = pi - sr;  cos_sign = -1.0; }
+                else if (sr < -half_pi) { sr = -pi - sr; cos_sign = -1.0; }
+                double s2 = sr * sr;
+                double s_term = sr, s_sum = sr;
+                double c_term = 1.0, c_sum = 1.0;
+                for (int k = 1; k <= 12; k++) {
+                    s_term *= -s2 / (double)((2 * k) * (2 * k + 1));
+                    s_sum  += s_term;
+                    c_term *= -s2 / (double)((2 * k - 1) * (2 * k));
+                    c_sum  += c_term;
+                }
+                c_sum *= cos_sign;
+                if (modrm == 0xFE) {
+                    ctx->fpu.st[fpu_idx (ctx, 0)] = s_sum;
+                } else if (modrm == 0xFF) {
+                    ctx->fpu.st[fpu_idx (ctx, 0)] = c_sum;
+                } else {
+                    ctx->fpu.st[fpu_idx (ctx, 0)] = s_sum;
+                    fpu_push (ctx, c_sum);
+                }
+                break;
+            }
             default: break;
             }
         }
@@ -1569,9 +1613,9 @@ static void x86_exec_fpu (X86_CPU_CTX *ctx, uint8 op)
             switch (sub) {
             case 0: fpu_push (ctx, (double)(int32)x86_lin_rd32 (ctx, ea)); break;
             case 2: x86_lin_wr32 (ctx, ea, (uint32)(int32)fpu_round_int (ctx, ctx->fpu.st[fpu_idx (ctx, 0)])); break;
-            case 3: x86_lin_wr32 (ctx, ea, (uint32)(int32)fpu_round_int (ctx, fpu_pop (ctx))); break;
+            case 3: x86_lin_wr32 (ctx, ea, (uint32)(int32)fpu_round_int (ctx, ctx->fpu.st[fpu_idx (ctx, 0)])); (void)fpu_pop (ctx); break;
             case 5: fpu_push (ctx, fpu_rd_f80 (ctx, ea)); break;
-            case 7: fpu_wr_f80 (ctx, ea, fpu_pop (ctx)); break;
+            case 7: fpu_wr_f80 (ctx, ea, ctx->fpu.st[fpu_idx (ctx, 0)]); (void)fpu_pop (ctx); break;
             default: break;
             }
         } else if (modrm == 0xE2) {
@@ -1605,7 +1649,7 @@ static void x86_exec_fpu (X86_CPU_CTX *ctx, uint8 op)
             switch (sub) {
             case 0: fpu_push (ctx, fpu_rd_f64 (ctx, ea)); break;
             case 2: fpu_wr_f64 (ctx, ea, ctx->fpu.st[fpu_idx (ctx, 0)]); break;
-            case 3: fpu_wr_f64 (ctx, ea, fpu_pop (ctx)); break;
+            case 3: fpu_wr_f64 (ctx, ea, ctx->fpu.st[fpu_idx (ctx, 0)]); (void)fpu_pop (ctx); break;
             case 4: { /* FRSTOR */
                 uint32 env_sz = ctx->op32 ? 28u : 14u;
                 ctx->fpu.fcw = x86_lin_rd16 (ctx, ea);
@@ -1672,16 +1716,17 @@ static void x86_exec_fpu (X86_CPU_CTX *ctx, uint8 op)
             switch (sub) {
             case 0: fpu_push (ctx, (double)(int16)x86_lin_rd16 (ctx, ea)); break;
             case 2: x86_lin_wr16 (ctx, ea, (uint16)(int16)fpu_round_int (ctx, ctx->fpu.st[fpu_idx (ctx, 0)])); break;
-            case 3: x86_lin_wr16 (ctx, ea, (uint16)(int16)fpu_round_int (ctx, fpu_pop (ctx))); break;
+            case 3: x86_lin_wr16 (ctx, ea, (uint16)(int16)fpu_round_int (ctx, ctx->fpu.st[fpu_idx (ctx, 0)])); (void)fpu_pop (ctx); break;
             case 5: { /* FILD m64int */
                 t_uint64 u = (t_uint64)x86_lin_rd32 (ctx, ea) | ((t_uint64)x86_lin_rd32 (ctx, ea + 4u) << 32);
                 fpu_push (ctx, (double)(t_int64)u);
                 break;
             }
             case 7: { /* FISTP m64int */
-                t_uint64 u = (t_uint64)fpu_round_int (ctx, fpu_pop (ctx));
+                t_uint64 u = (t_uint64)fpu_round_int (ctx, ctx->fpu.st[fpu_idx (ctx, 0)]);
                 x86_lin_wr32 (ctx, ea, (uint32)(u & 0xFFFFFFFFu));
                 x86_lin_wr32 (ctx, ea + 4u, (uint32)(u >> 32));
+                (void)fpu_pop (ctx);
                 break;
             }
             default: break;
