@@ -81,27 +81,34 @@ def run_case(name: str, bin_name: str, rex_name: str, cpu_cmd: str, expected_sub
         out = buf.decode("latin1", errors="replace")
         if expected_substr not in out:
             raise AssertionError(f"[{name}] Expected {expected_substr!r} in boot output:\n{out[-600:]}")
+        time.sleep(0.15)
         os.write(master, b"sd0c\r")
         if not read_until(b"dump device (default sd0b): ", 10.0):
-            raise AssertionError(f"[{name}] Timed out waiting for dump device")
+            raise AssertionError(f"[{name}] Timed out waiting for dump device:\n{buf.decode('latin1', 'replace')[-600:]}")
+        time.sleep(0.15)
         os.write(master, b"\r")
         if not read_until(b"file system (default generic): ", 10.0):
-            raise AssertionError(f"[{name}] Timed out waiting for file system")
+            raise AssertionError(f"[{name}] Timed out waiting for file system:\n{buf.decode('latin1', 'replace')[-600:]}")
+        time.sleep(0.15)
         os.write(master, b"\r")
         if not read_until(b"init path (default /sbin/init): ", 10.0):
-            raise AssertionError(f"[{name}] Timed out waiting for init path")
+            raise AssertionError(f"[{name}] Timed out waiting for init path:\n{buf.decode('latin1', 'replace')[-600:]}")
+        time.sleep(0.15)
         os.write(master, b"\r")
         if not read_until(b"Terminal type? ", 20.0):
-            raise AssertionError(f"[{name}] Timed out waiting for Terminal type?")
+            raise AssertionError(f"[{name}] Timed out waiting for Terminal type?:\n{buf.decode('latin1', 'replace')[-600:]}")
+        time.sleep(0.15)
         os.write(master, b"vt100\r")
         if not read_until(b"a: Installation messages in English", 15.0):
-            raise AssertionError(f"[{name}] Timed out waiting for sysinst")
+            raise AssertionError(f"[{name}] Timed out waiting for sysinst:\n{buf.decode('latin1', 'replace')[-600:]}")
+        time.sleep(0.15)
         os.write(master, b"a\r")
         if not read_until(b"x: Exit Install System", 15.0):
-            raise AssertionError(f"[{name}] Timed out waiting for sysinst exit")
+            raise AssertionError(f"[{name}] Timed out waiting for sysinst exit:\n{buf.decode('latin1', 'replace')[-600:]}")
+        time.sleep(0.15)
         os.write(master, b"x\r")
         if not read_until(b"# ", 15.0):
-            raise AssertionError(f"[{name}] Timed out waiting for # ")
+            raise AssertionError(f"[{name}] Timed out waiting for # :\n{buf.decode('latin1', 'replace')[-600:]}")
         print(f"[{name}] NetBSD 11.1/pmax booted to # ({expected_substr}) PASSED!")
     finally:
         close_proc(proc, master)
