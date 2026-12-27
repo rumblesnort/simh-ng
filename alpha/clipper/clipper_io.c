@@ -139,8 +139,10 @@ return SCPE_OK;
 }
 
 #define TSUNAMI_DBG_ISP 0x0001u
+#define TSUNAMI_DBG_CCB 0x0002u
 static DEBTAB tsunami_deb[] = {
     { "ISP", TSUNAMI_DBG_ISP, "ISP1020 & Pchip0 DMA" },
+    { "CCB", TSUNAMI_DBG_CCB, "SRM Console Callback interceptions" },
     { NULL, 0 }
     };
 static UNIT tsunami_unit = { UDATA (NULL, 0, 0) };
@@ -877,6 +879,12 @@ t_bool srm_console_trap (t_uint64 pc_val)
 uint32 ccb_op = (uint32) (R[16] & M32);
 if ((pc_val & PA_MASK) != 0x0000000000F00000ULL) return FALSE;
 
+if (ccb_op != 0x01u && ccb_op != 0x02u)
+    sim_debug (TSUNAMI_DBG_CCB, &tsunami_dev,
+               "ccb op=0x%X r17=0x%llX r18=0x%llX r19=0x%llX r20=0x%llX r23=0x%llX pc=0x%llX\n",
+               ccb_op, (unsigned long long) R[17], (unsigned long long) R[18],
+               (unsigned long long) R[19], (unsigned long long) R[20],
+               (unsigned long long) R[23], (unsigned long long) PC);
 if (ccb_op == 0x01u) {                                  /* CCB_GETC */
     int32 ch = sim_poll_kbd ();
     if (ch >= SCPE_KFLAG) {
@@ -961,8 +969,12 @@ static t_uint64 ccb_va_to_pa (t_uint64 va)
 t_uint64 pa, ptbr, pte1, pte2, pte3;
 uint32 l1, l2, l3;
 
+/* EV6 PA_MASK is 44 bits (0x00000FFFFFFFFFFFULL), so masking a KSEG VA
+ * (0xFFFFFC00_00000000..0xFFFFFDFF_FFFFFFFF) with PA_MASK leaves bits 42..43
+ * (0xC) set and drops CCB_READ/WRITE DMA buffers out of memory (breaking Tru64
+ * early kds /etc/gen_databases & disklabel reads). Mask to the 40-bit RAM PA. */
 if (((va >> 41) & 0x7FFFFFULL) == 0x7FFFFEULL)
-    return va & PA_MASK;
+    return va & 0x000000FFFFFFFFFFULL;
 pa = trans_c (va);
 if (pa != M64) return pa;
 
@@ -1005,6 +1017,12 @@ uint32 ccb_op;
 if (R[25] != 0x43434200ULL) return FALSE;
 ccb_op = (uint32) (R[16] & M32);
 
+if (ccb_op != 0x01u && ccb_op != 0x02u)
+    sim_debug (TSUNAMI_DBG_CCB, &tsunami_dev,
+               "ccb op=0x%X r17=0x%llX r18=0x%llX r19=0x%llX r20=0x%llX r23=0x%llX pc=0x%llX\n",
+               ccb_op, (unsigned long long) R[17], (unsigned long long) R[18],
+               (unsigned long long) R[19], (unsigned long long) R[20],
+               (unsigned long long) R[23], (unsigned long long) PC);
 if (ccb_op == 0x01u) {                                  /* CCB_GETC */
     if (uart[0].lsr & 1u) {
         R[0] = (t_uint64) uart_rd (0u, 0u);
@@ -1127,6 +1145,10 @@ else if (ccb_op == 0x13u) {                             /* CCB_READ */
     if (u->flags & UNIT_ATT) {
         uint8 *tmp = (uint8 *) malloc (bytes);
         uint32 rd = 0;
+        t_uint64 buf_pa = ccb_va_to_pa (buf_va);
+        sim_debug (TSUNAMI_DBG_CCB, &tsunami_dev,
+                   "  ccb_read tid=%u lbn=%u bytes=%u va=0x%llX -> pa=0x%llX\n",
+                   tid, lbn, bytes, (unsigned long long) buf_va, (unsigned long long) buf_pa);
         if (tmp && alpha_disk_read_bytes (u, (t_offset) lbn * 512u, tmp, bytes, &rd) == SCPE_OK) {
             uint32 k;
             for (k = 0; k < bytes; k++) WritePB (ccb_va_to_pa (buf_va + k), tmp[k]);
