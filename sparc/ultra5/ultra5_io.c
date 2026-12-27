@@ -1773,6 +1773,23 @@ static t_bool u5_io_trace(void)
     return cached ? TRUE : FALSE;
 }
 
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS
+/*
+ * [US12] STP2220 SysIO OBIO/error IMR/ICR index mapping (offsets 0x3000..0x30FF
+ * and 0x3800..0x38FF):
+ *  - Offset 0x28 (0x3028/0x3828) maps to onboard serial zs0 (INO 0x28, vec 0x7e8)
+ *    for Solaris 8 sun4u, not linear slot 0x25.
+ *  - Offset 0x38 (0x3038/0x3838) maps to thermal/overtemp (INO 0x2A, vec 0x7ea);
+ *    FreeBSD 12.4 sbus_attach checks INTVEC(reg[0x3038]) against sb_ints[3].
+ */
+static uint32 sbus_obio_idx(uint32 rel)
+{
+    if (rel == 0x28u) return 0x28u;
+    if (rel == 0x38u) return 0x2Au;
+    return 0x20u + (rel >> 3);
+}
+#endif
+
 static uint32 u5_io_trace_cnt = 0;
 static uint32 u5_last_rd_port = ~0u;
 static t_uint64 u5_last_rd_res = ~0ULL;
@@ -2570,14 +2587,12 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
          * vector 0x7e8) in Solaris 8 sun4u, not linear slot 0x25.
          */
         else if (off >= 0x3000 && off < 0x3100) {
-            uint32 rel = (uint32)(off - 0x3000ULL);
-            uint32 idx = (rel == 0x28u) ? 0x28u : (0x20u + (rel >> 3));
+            uint32 idx = sbus_obio_idx((uint32)(off - 0x3000ULL));
             *val = (idx < 64u) ? sabre.imr[idx] : 0ULL;
         }
         else if (off >= 0x3400 && off < 0x3480) *val = sabre.icr[(off - 0x3400) >> 3];
         else if (off >= 0x3800 && off < 0x3900) {
-            uint32 rel = (uint32)(off - 0x3800ULL);
-            uint32 idx = (rel == 0x28u) ? 0x28u : (0x20u + (rel >> 3));
+            uint32 idx = sbus_obio_idx((uint32)(off - 0x3800ULL));
             *val = (idx < 64u) ? sabre.icr[idx] : 0ULL;
         }
 #endif
@@ -2593,6 +2608,13 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
             u5_io_trace_cnt++;
             fprintf(stderr, "[IO] R pa=0x%llx sz=%u val=0x%llx\n",
                     (unsigned long long)pa, size, (unsigned long long)*val);
+        } else if (off >= 0x2C00 && off < 0x3900 && getenv("SPARC_SYSIO_TRACE")) {
+            static uint32 sysio_tr_cnt = 0;
+            if (sysio_tr_cnt < 600u) {
+                sysio_tr_cnt++;
+                fprintf(stderr, "[SYSIO] R off=0x%04llx val=0x%llx\n",
+                        (unsigned long long)off, (unsigned long long)*val);
+            }
         }
         return TRUE;
     }
@@ -2868,6 +2890,13 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             u5_io_trace_cnt++;
             fprintf(stderr, "[IO] W pa=0x%llx sz=%u val=0x%llx\n",
                     (unsigned long long)pa, size, (unsigned long long)val);
+        } else if (off >= 0x2C00 && off < 0x3900 && getenv("SPARC_SYSIO_TRACE")) {
+            static uint32 sysio_tr_cnt_w = 0;
+            if (sysio_tr_cnt_w < 600u) {
+                sysio_tr_cnt_w++;
+                fprintf(stderr, "[SYSIO] W off=0x%04llx val=0x%llx\n",
+                        (unsigned long long)off, (unsigned long long)val);
+            }
         }
         if (off == 0x0000) sabre.pbm_ctrl = val;
         else if (off == 0x0200) { sabre.iommu_ctrl = val; ultra5_iommu_tlb_flush(); }
@@ -2931,9 +2960,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             sabre.imr[(off - 0x2C00) >> 3] = val;
             sparc_irq_dirty = 1u;
         } else if (off >= 0x3000 && off < 0x3100) {
-            /* [US12] Solaris 8 sun4u maps zs0 IMR to 0x3028 (INO 0x28, vec 0x7e8). */
-            uint32 rel = (uint32)(off - 0x3000ULL);
-            uint32 idx = (rel == 0x28u) ? 0x28u : (0x20u + (rel >> 3));
+            uint32 idx = sbus_obio_idx((uint32)(off - 0x3000ULL));
             if (idx < 64u) sabre.imr[idx] = val;
             if (getenv("SPARC_ZS_TRACE"))
                 fprintf(stderr, "[SYSIO] IMR W off=0x%llx idx=0x%x val=0x%llx\n",
@@ -2944,9 +2971,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             sabre.icr[idx] = ((val & 3ULL) == 0ULL) ? 0ULL : val;
             sparc_irq_dirty = 1u;
         } else if (off >= 0x3800 && off < 0x3900) {
-            /* [US12] Solaris 8 sun4u maps zs0 ICR to 0x3828 (INO 0x28, vec 0x7e8). */
-            uint32 rel = (uint32)(off - 0x3800ULL);
-            uint32 idx = (rel == 0x28u) ? 0x28u : (0x20u + (rel >> 3));
+            uint32 idx = sbus_obio_idx((uint32)(off - 0x3800ULL));
             if (idx < 64u) sabre.icr[idx] = ((val & 3ULL) == 0ULL) ? 0ULL : val;
             if (getenv("SPARC_ZS_TRACE"))
                 fprintf(stderr, "[SYSIO] ICR W off=0x%llx idx=0x%x val=0x%llx\n",

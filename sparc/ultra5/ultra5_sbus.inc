@@ -289,6 +289,7 @@ static struct {
     uint8  pending_dma_op; /* 0=none, 1=SEL, 2=INFO_XFER */
     uint8  pending_cmd;
     uint8  pending_target;
+    uint8  pending_lun;
     uint32 pending_skip;
     uint32 pending_len;
 } sbus_esp;
@@ -379,6 +380,7 @@ static void sbus_esp_exec_cdb(uint8 target, const uint8 *cdb, uint32 cdb_len)
     t_bool attached = (unit >= 0) && ultra5_ide_is_attached(unit);
     t_bool is_cd = (unit >= 0) && ultra5_ide_is_cdrom(unit);
     uint8 op = cdb[0];
+    uint8 lun = (uint8)(sbus_esp.pending_lun | ((cdb_len >= 2u) ? ((cdb[1] >> 5) & 0x07u) : 0u));
 
     sbus_esp.data_len = 0u;
     sbus_esp.data_pos = 0u;
@@ -394,6 +396,38 @@ static void sbus_esp_exec_cdb(uint8 target, const uint8 *cdb, uint32 cdb_len)
         sbus_esp_set_sense(target, 0x05u, 0x25u, 0x00u);
         sbus_esp.step = 0x00u;
         sbus_esp_raise(ESP_INT_DISCON, ESP_PHASE_STAT);
+        return;
+    }
+
+    if (lun != 0u) {
+        if (op == 0x12u) { /* [SPC-3] §6.4.2: unsupported LUN returns PQ=011b, PDT=1Fh */
+            uint32 alloc = (cdb_len >= 5u) ? cdb[4] : 36u;
+            if (alloc > 96u) alloc = 96u;
+            memset(sbus_esp.data_buf, 0, alloc < 36u ? 36u : alloc);
+            sbus_esp.data_buf[0] = 0x7Fu;
+            sbus_esp.data_buf[2] = 0x02u;
+            sbus_esp.data_buf[3] = 0x02u;
+            sbus_esp.data_buf[4] = (uint8)((alloc > 5u ? alloc : 36u) - 5u);
+            sbus_esp.data_len = alloc;
+            sbus_esp.step = 0x04u;
+            sbus_esp_raise(ESP_INT_BSERV, ESP_PHASE_DATA_IN);
+            return;
+        }
+        if (op == 0x03u) { /* REQUEST SENSE for unsupported LUN */
+            uint32 alloc = (cdb_len >= 5u && cdb[4] > 0u) ? cdb[4] : 18u;
+            if (alloc > 18u) alloc = 18u;
+            memset(sbus_esp.data_buf, 0, 18u);
+            sbus_esp.data_buf[0] = 0x70u;
+            sbus_esp.data_buf[2] = 0x05u; /* ILLEGAL REQUEST */
+            sbus_esp.data_buf[7] = 10u;
+            sbus_esp.data_buf[12] = 0x25u; /* LOGICAL UNIT NOT SUPPORTED */
+            sbus_esp.data_len = alloc;
+            sbus_esp.step = 0x04u;
+            sbus_esp_raise(ESP_INT_BSERV, ESP_PHASE_DATA_IN);
+            return;
+        }
+        sbus_esp_set_sense(target, 0x05u, 0x25u, 0x00u);
+        sbus_esp_finish_cmd(0x02u);
         return;
     }
 
@@ -631,12 +665,20 @@ static void sbus_esp_do_info_xfer(t_bool use_dma)
             sbus_esp_raise(ESP_INT_BSERV, ESP_PHASE_DATA_OUT);
         }
     } else if (sbus_esp.phase == ESP_PHASE_MSG_OUT) {
-        /* [FAS366] Consume outbound message bytes (e.g. wide/sync negotiation) and enter CMD */
+        /* [FAS366] Consume outbound message bytes (IDENTIFY / wide / sync) and enter CMD */
         if (use_dma && xfer > 0u) {
+            uint8 msg0 = 0u;
+            if (ultra5_dma_copy_from_guest(sbus_esp.dma_addr, &msg0, 1u) && (msg0 & 0x80u))
+                sbus_esp.pending_lun = msg0 & 0x07u;
             sbus_esp.dma_addr += xfer;
             sbus_esp.tcount = 0u;
             sbus_esp.stat |= ESP_STAT_TC;
         } else {
+            if (sbus_esp.fifo_cnt > 0u) {
+                uint8 msg0 = sbus_esp.fifo[0];
+                if (msg0 & 0x80u)
+                    sbus_esp.pending_lun = msg0 & 0x07u;
+            }
             sbus_esp_fifo_clear();
         }
         sbus_esp_raise(ESP_INT_BSERV, ESP_PHASE_CMD);
@@ -689,6 +731,10 @@ static void sbus_esp_run_pending_dma(void)
             sbus_esp.tcount = 0u;
             sbus_esp.stat |= ESP_STAT_TC;
             if (n > skip) {
+                if (skip > 0u && (cdb[0] & 0x80u))
+                    sbus_esp.pending_lun = cdb[0] & 0x07u;
+                else
+                    sbus_esp.pending_lun = 0u;
                 memmove(cdb, cdb + skip, n - skip);
                 cdb_len = n - skip;
             }
@@ -715,6 +761,9 @@ static void sbus_esp_run_pending_dma(void)
             sbus_esp_raise(ESP_INT_DISCON, ESP_PHASE_DATA_OUT);
         } else {
             if (sbus_esp.pending_len > 0u) {
+                uint8 msg0 = 0u;
+                if (ultra5_dma_copy_from_guest(sbus_esp.dma_addr, &msg0, 1u) && (msg0 & 0x80u))
+                    sbus_esp.pending_lun = msg0 & 0x07u;
                 sbus_esp.dma_addr += sbus_esp.pending_len;
                 sbus_esp.tcount = 0u;
                 sbus_esp.stat |= ESP_STAT_TC;
@@ -776,6 +825,7 @@ static void sbus_esp_exec_cmd(uint8 cmd)
         int unit = sbus_esp_target_to_unit(target);
         t_bool attached = (unit >= 0) && ultra5_ide_is_attached(unit);
         sbus_esp.pending_target = target;
+        sbus_esp.pending_lun = 0u;
         if (use_dma) {
             sbus_esp.pending_dma_op = 3u;
             sbus_esp.pending_cmd = cmd;
@@ -784,6 +834,8 @@ static void sbus_esp_exec_cmd(uint8 cmd)
                 sbus_esp_run_pending_dma();
             break;
         }
+        if (sbus_esp.fifo_cnt > 0u && (sbus_esp.fifo[0] & 0x80u))
+            sbus_esp.pending_lun = sbus_esp.fifo[0] & 0x07u;
         sbus_esp_fifo_clear();
         if (!attached) {
             sbus_esp.step = 0x00u;
@@ -816,6 +868,9 @@ static void sbus_esp_exec_cmd(uint8 cmd)
                 sbus_esp_run_pending_dma();
             break;
         }
+        sbus_esp.pending_lun = 0u;
+        if (skip > 0u && sbus_esp.fifo_cnt > 0u && (sbus_esp.fifo[0] & 0x80u))
+            sbus_esp.pending_lun = sbus_esp.fifo[0] & 0x07u;
         while (sbus_esp.fifo_cnt > 0u && skip > 0u) {
             (void)sbus_esp_fifo_pop();
             skip--;

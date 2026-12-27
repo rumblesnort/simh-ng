@@ -842,11 +842,13 @@ static void of_build_tree(void)
                 /*
                  * [US12]/[NETBSD-SPARC64] SysIO error & environmental INOs
                  * (IGN 0x1F << 6 | INO): UE=0x34, CE=0x35, SBusErr=0x36,
-                 * OverTemp/Thermal=0x2A. Linux sparc64 rejects 0x2E as an
-                 * invalid SYSIO INO.
+                 * PowerFail=0x24, OverTemp/Thermal=0x2A. FreeBSD 12.4
+                 * sbus_attach allocates rid=4 as thermal and checks
+                 * INTVEC(reg[0x3038]) == rid4. Linux sparc64 rejects 0x2E
+                 * as an invalid SYSIO INO.
                  */
-                static const uint32 sb_ints[4] = { 0x7F4u, 0x7F5u, 0x7F6u, 0x7EAu };
-                of_set_u32_arr(sbus_n, "interrupts", sb_ints, 4);
+                static const uint32 sb_ints[5] = { 0x7F4u, 0x7F5u, 0x7F6u, 0x7E4u, 0x7EAu };
+                of_set_u32_arr(sbus_n, "interrupts", sb_ints, 5);
             }
             of_set_u32_arr(sbus_n, "interrupt-map-mask", sb_imap_mask, 3);
             of_set_u32_arr(sbus_n, "interrupt-map", sb_imap, 15);
