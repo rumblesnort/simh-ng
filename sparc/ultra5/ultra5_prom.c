@@ -814,6 +814,10 @@ static void of_build_tree(void)
         of_set_u32(sbus_n, "upa-portid", 0x1Fu);
         of_set_u32(sbus_n, "clock-frequency", 25000000u);
         of_set_u32(sbus_n, "slot-address-bits", 28u);
+        of_set_u32(sbus_n, "burst-sizes", 0x3Fu);
+        of_set_u32(sbus_n, "slave-burst-sizes", 0x3Fu);
+        of_set_u32(sbus_n, "up-burst-sizes", 0x3Fu);
+        of_set_u32(sbus_n, "address", (uint32)(U5_OFW_EEPROM_VA + 0x4000ULL));
         {
             static const uint32 sb_reg[4] = {
                 0x000001FEu, 0x00000000u, 0u, 0x00005000u
@@ -835,7 +839,13 @@ static void of_build_tree(void)
             of_set_u32_arr(sbus_n, "virtual-dma", sb_vdma, 2);
             of_set_u32_arr(sbus_n, "ranges", sb_ranges, 10);
             {
-                static const uint32 sb_ints[4] = { 0x7F0u, 0x7EEu, 0x7EFu, 0x7E5u };
+                /*
+                 * [US12]/[NETBSD-SPARC64] SysIO error & environmental INOs
+                 * (IGN 0x1F << 6 | INO): UE=0x34, CE=0x35, SBusErr=0x36,
+                 * OverTemp/Thermal=0x2A. Linux sparc64 rejects 0x2E as an
+                 * invalid SYSIO INO.
+                 */
+                static const uint32 sb_ints[4] = { 0x7F4u, 0x7F5u, 0x7F6u, 0x7EAu };
                 of_set_u32_arr(sbus_n, "interrupts", sb_ints, 4);
             }
             of_set_u32_arr(sbus_n, "interrupt-map-mask", sb_imap_mask, 3);
@@ -2468,6 +2478,8 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
         of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + 0xF1200000ULL, 0x2000ULL, FALSE, TRUE);
         of_map_add(U5_OFW_EEPROM_VA + 0x2000ULL, U5_PHYS_PCI_MEM + 0xF1900000ULL, 0x2000ULL, 0x0EULL);
         of_install_tte_range(U5_OFW_EEPROM_VA + 0x2000ULL, U5_PHYS_PCI_MEM + 0xF1900000ULL, 0x2000ULL, FALSE, TRUE);
+        of_map_add(U5_OFW_EEPROM_VA + 0x4000ULL, U5_PHYS_SABRE_PBM, 0x6000ULL, 0x0EULL);
+        of_install_tte_range(U5_OFW_EEPROM_VA + 0x4000ULL, U5_PHYS_SABRE_PBM, 0x6000ULL, FALSE, TRUE);
 #endif
         if (is_ramdisk_root)
             of_phys_record_used(rd_pa, rd_sz);
@@ -2551,6 +2563,12 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
         of_maps[3].mode = 0x0EULL; /* E|P|W (uncached I/O) */
         of_maps[3].valid = TRUE;
         of_install_tte_range(U5_OFW_EEPROM_VA + 0x2000ULL, U5_PHYS_PCI_MEM + 0xF1900000ULL, 0x2000ULL, FALSE, TRUE);
+        of_maps[4].va = U5_OFW_EEPROM_VA + 0x4000ULL;
+        of_maps[4].pa = U5_PHYS_SABRE_PBM;
+        of_maps[4].size = 0x6000ULL;
+        of_maps[4].mode = 0x0EULL; /* E|P|W (uncached I/O) */
+        of_maps[4].valid = TRUE;
+        of_install_tte_range(U5_OFW_EEPROM_VA + 0x4000ULL, U5_PHYS_SABRE_PBM, 0x6000ULL, FALSE, TRUE);
 #endif
     }
 
@@ -3101,7 +3119,12 @@ t_stat ultra5_prom_boot_device(int ide_unit)
                  * default to console=ttyS1,9600 for clean serial I/O and IRQs.
                  */
                 const char *ba = getenv("SPARC_BOOTARGS");
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS
+                /* On SBus (Ultra 1/1E/2), Z8530 Channel A (ttya) is ttyS0. */
+                of_set_str(of_chosen_id, "bootargs", ba ? ba : "console=ttyS0,9600 ---");
+#else
                 of_set_str(of_chosen_id, "bootargs", ba ? ba : "console=ttyS1,9600 ---");
+#endif
             }
             return SCPE_OK;
         }
@@ -3162,6 +3185,12 @@ t_stat ultra5_prom_boot_device(int ide_unit)
                 of_maps[3].mode = 0x0EULL;
                 of_maps[3].valid = TRUE;
                 of_install_tte_range(U5_OFW_EEPROM_VA + 0x2000ULL, U5_PHYS_PCI_MEM + 0xF1900000ULL, 0x2000ULL, FALSE, TRUE);
+                of_maps[4].va = U5_OFW_EEPROM_VA + 0x4000ULL;
+                of_maps[4].pa = U5_PHYS_SABRE_PBM;
+                of_maps[4].size = 0x6000ULL;
+                of_maps[4].mode = 0x0EULL;
+                of_maps[4].valid = TRUE;
+                of_install_tte_range(U5_OFW_EEPROM_VA + 0x4000ULL, U5_PHYS_SABRE_PBM, 0x6000ULL, FALSE, TRUE);
 #endif
                 of_sync_all_to_sram();
                 sparc_cpu.lsu_ctrl = LSU_IM | LSU_DM;
