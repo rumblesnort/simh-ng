@@ -958,7 +958,35 @@ else if (ccb_op == 0x20u || ccb_op == 0x22u) {          /* CCB_GET_ENV */
         snprintf (bootdev, sizeof (bootdev), "SCSI 0 9 0 %u %u 0 0", boot_tid, boot_tid * 100u);
         val = bootdev;
         }
-    else if (eid == 0x05u || eid == 0x06u || eid == 0x07u || eid == 0x08u) val = "";
+    else if (eid == 0x05u || eid == 0x06u) val = "";
+    else if (eid == 0x07u || eid == 0x08u) {
+        /* Parse optional "-fl <flags>" from the SRM command buffer at PA 0x70000
+         * (written by alcor_readline in alcor_srm.S); preserve case because
+         * Tru64 UNIX osboot requires lowercase 'a' for multi-user autoboot. */
+        static char osflags[32];
+        char cmd[128];
+        uint32 k, fi = 0;
+        osflags[0] = '\0';
+        for (k = 0; k < sizeof (cmd) - 1u; k++) {
+            uint8 ch = ReadPB (0x70000ULL + k);
+            cmd[k] = (char) ch;
+            if (ch == 0u) break;
+            }
+        cmd[k] = '\0';
+        for (k = 0; cmd[k] != '\0'; k++) {
+            if (cmd[k] == '-' && (cmd[k + 1] == 'f' || cmd[k + 1] == 'F') &&
+                (cmd[k + 2] == 'l' || cmd[k + 2] == 'L')) {
+                uint32 p = k + 3u;
+                while (cmd[p] == ' ' || cmd[p] == '\t') p++;
+                while (cmd[p] != '\0' && cmd[p] != ' ' && cmd[p] != '\t' &&
+                       fi < sizeof (osflags) - 1u)
+                    osflags[fi++] = cmd[p++];
+                osflags[fi] = '\0';
+                break;
+                }
+            }
+        val = osflags;
+        }
     else if (eid == 0x09u) val = "ON";
     else if (eid == 0x0Fu) val = "0";
     else if (eid == 0x12u) val = "serial";

@@ -548,7 +548,7 @@ emit_str64_off (j, src_reg, A64_X28, greg * 8u);
 
 static void emit_bail_bcond (JIT_CTX *j, uint32 cond, t_uint64 bail_pc, uint32 executed)
 {
-if (j->bail_count < 256u) {
+if (j->len < j->cap && j->bail_count < 256u) {
     j->bail_patches[j->bail_count] = j->len;
     j->bail_pcs[j->bail_count] = bail_pc;
     j->bail_insns[j->bail_count] = executed;
@@ -606,22 +606,25 @@ if (allow_chain && ((next_pc & ~ALPHA_PAGE_MASK) == (start_pc & ~ALPHA_PAGE_MASK
     emit32 (j, 0x14000001u); /* b exit_pos (patchable to target_chain_entry) */
     exit_pos = j->len;
     diff = (int32) (exit_pos - ble_pos);
-    j->buf[ble_pos] = (j->buf[ble_pos] & 0xFF00001Fu) | (((uint32) diff & 0x7FFFFu) << 5);
-    if (next_pc == start_pc) {
-        /* Self-loop: target chain entry is already known. */
-        ptrdiff_t self_diff = (ptrdiff_t) JIT_PROLOGUE_INSNS - (ptrdiff_t) b_pos;
-        j->buf[b_pos] = 0x14000000u | ((uint32) self_diff & 0x3FFFFFFu);
-        }
-    else {
-        uint32 *target_entry = jit_lookup_chain_entry (st, next_pc, ppage, mode_ctx);
-        if (target_entry != NULL) {
-            ptrdiff_t tdiff = target_entry - (j->buf + b_pos);
-            if (tdiff >= -33554432 && tdiff <= 33554431)
-                j->buf[b_pos] = 0x14000000u | ((uint32) tdiff & 0x3FFFFFFu);
+    if (ble_pos < j->cap)
+        j->buf[ble_pos] = (j->buf[ble_pos] & 0xFF00001Fu) | (((uint32) diff & 0x7FFFFu) << 5);
+    if (b_pos < j->cap) {
+        if (next_pc == start_pc) {
+            /* Self-loop: target chain entry is already known. */
+            ptrdiff_t self_diff = (ptrdiff_t) JIT_PROLOGUE_INSNS - (ptrdiff_t) b_pos;
+            j->buf[b_pos] = 0x14000000u | ((uint32) self_diff & 0x3FFFFFFu);
             }
-        else if (pending_idx != NULL && pending_target != NULL) {
-            *pending_idx = b_pos;
-            *pending_target = next_pc;
+        else {
+            uint32 *target_entry = jit_lookup_chain_entry (st, next_pc, ppage, mode_ctx);
+            if (target_entry != NULL) {
+                ptrdiff_t tdiff = target_entry - (j->buf + b_pos);
+                if (tdiff >= -33554432 && tdiff <= 33554431)
+                    j->buf[b_pos] = 0x14000000u | ((uint32) tdiff & 0x3FFFFFFu);
+                }
+            else if (pending_idx != NULL && pending_target != NULL) {
+                *pending_idx = b_pos;
+                *pending_target = next_pc;
+                }
             }
         }
     }
@@ -788,7 +791,8 @@ if (kseg_spage != 0u) {
         {
             uint32 dst = j->len;
             int32 d = (int32) (dst - sp_next[sp_next_cnt]);
-            j->buf[sp_next[sp_next_cnt]] |= (((uint32) d & 0x7FFFFu) << 5);
+            if (sp_next[sp_next_cnt] < j->cap)
+                j->buf[sp_next[sp_next_cnt]] |= (((uint32) d & 0x7FFFFu) << 5);
         }
         sp_next_cnt++;
         }
@@ -805,7 +809,8 @@ if (kseg_spage != 0u) {
         {
             uint32 dst = j->len;
             int32 d = (int32) (dst - sp_next[sp_next_cnt]);
-            j->buf[sp_next[sp_next_cnt]] |= (((uint32) d & 0x7FFFFu) << 5);
+            if (sp_next[sp_next_cnt] < j->cap)
+                j->buf[sp_next[sp_next_cnt]] |= (((uint32) d & 0x7FFFFu) << 5);
         }
         sp_next_cnt++;
         }
@@ -822,7 +827,8 @@ if (kseg_spage != 0u) {
         {
             uint32 dst = j->len;
             int32 d = (int32) (dst - sp_next[sp_next_cnt]);
-            j->buf[sp_next[sp_next_cnt]] |= (((uint32) d & 0x7FFFFu) << 5);
+            if (sp_next[sp_next_cnt] < j->cap)
+                j->buf[sp_next[sp_next_cnt]] |= (((uint32) d & 0x7FFFFu) << 5);
         }
         sp_next_cnt++;
         }
@@ -831,8 +837,10 @@ if (kseg_spage != 0u) {
         uint32 skip_to_utlb = j->len;
         emit32 (j, 0x14000000u);
         uint32 kseg_check = j->len;
-        for (uint32 ki = 0; ki < kseg_hit_count; ki++)
-            j->buf[kseg_hit_patches[ki]] |= ((kseg_check - kseg_hit_patches[ki]) & 0x3FFFFFFu);
+        for (uint32 ki = 0; ki < kseg_hit_count; ki++) {
+            if (kseg_hit_patches[ki] < j->cap)
+                j->buf[kseg_hit_patches[ki]] |= ((kseg_check - kseg_hit_patches[ki]) & 0x3FFFFFFu);
+            }
         /* Verify RAM-backed PA (also guarantees EV6 KSEG VA[40]==0) */
         emit_ldr64_off (j, A64_X14, A64_X19, (uint32) offsetof (ALPHA_JIT_CTX, ram_size_bytes));
         emit32 (j, 0xEB000000u | (A64_X14 << 16) | (x_pa << 5) | A64_XZR);
@@ -853,7 +861,8 @@ if (kseg_spage != 0u) {
             {
                 uint32 dst = j->len;
                 int32 d = (int32) (dst - bm_skip);
-                j->buf[bm_skip] |= (((uint32) d & 0x7FFFFu) << 5);
+                if (bm_skip < j->cap)
+                    j->buf[bm_skip] |= (((uint32) d & 0x7FFFFu) << 5);
             }
             }
         emit_ldr64_off (j, A64_X14, A64_X19, (uint32) offsetof (ALPHA_JIT_CTX, ram_base));
@@ -863,7 +872,8 @@ if (kseg_spage != 0u) {
         kseg_hit_count = 1;
         {
             uint32 dst = j->len;
-            j->buf[skip_to_utlb] |= ((dst - skip_to_utlb) & 0x3FFFFFFu);
+            if (skip_to_utlb < j->cap)
+                j->buf[skip_to_utlb] |= ((dst - skip_to_utlb) & 0x3FFFFFFu);
         }
         }
     }
@@ -898,7 +908,8 @@ emit32 (j, 0x721605BFu); /* tst w13, #0xC00 (ASM | KSEG?) */
     {
         uint32 dst = j->len;
         int32 d = (int32) (dst - global_ok);
-        j->buf[global_ok] |= (((uint32) d & 0x7FFFFu) << 5);
+        if (global_ok < j->cap)
+            j->buf[global_ok] |= (((uint32) d & 0x7FFFFu) << 5);
     }
 }
 
@@ -917,7 +928,8 @@ emit32 (j, 0x8B000000u | (A64_X14 << 16) | (A64_X13 << 5) | x_hp);
 
 if (kseg_hit_count > 0u) {
     uint32 dst = j->len;
-    j->buf[kseg_hit_patches[0]] |= ((dst - kseg_hit_patches[0]) & 0x3FFFFFFu);
+    if (kseg_hit_patches[0] < j->cap)
+        j->buf[kseg_hit_patches[0]] |= ((dst - kseg_hit_patches[0]) & 0x3FFFFFFu);
     }
 
 if (is_store) {
@@ -942,7 +954,8 @@ if (is_store) {
         {
             uint32 fail_dst = j->len;
             int32 d = (int32) (fail_dst - sc_fail_pos);
-            j->buf[sc_fail_pos] |= (((uint32) d & 0x7FFFFu) << 5);
+            if (sc_fail_pos < j->cap)
+                j->buf[sc_fail_pos] |= (((uint32) d & 0x7FFFFu) << 5);
         }
         emit_str32_off (j, A64_XZR, A64_X19, (uint32) offsetof (ALPHA_JIT_CTX, lock_flag));
         if (ra != 31u) {
@@ -952,7 +965,8 @@ if (is_store) {
             }
         {
             uint32 done_dst = j->len;
-            j->buf[sc_done_pos] |= ((done_dst - sc_done_pos) & 0x3FFFFFFu);
+            if (sc_done_pos < j->cap)
+                j->buf[sc_done_pos] |= ((done_dst - sc_done_pos) & 0x3FFFFFFu);
         }
         }
     }
@@ -1362,17 +1376,18 @@ else {
         /* Taken arm */
         taken_pos = j.len;
         bdiff = (int32) (taken_pos - bcond_pos);
-        j.buf[bcond_pos] = (j.buf[bcond_pos] & 0xFF00001Fu) | (((uint32) bdiff & 0x7FFFFu) << 5);
+        if (bcond_pos < j.cap)
+            j.buf[bcond_pos] = (j.buf[bcond_pos] & 0xFF00001Fu) | (((uint32) bdiff & 0x7FFFFu) << 5);
         emit_chain_edge (st, &j, start_pc, target_pc, ppage, mode_ctx, count,
                          TRUE, &pend_idx[1], &pend_tgt[1]);
         }
     }
 
-if (j.bail_count > 0u) {
+if (!j.overflow && j.bail_count > 0u) {
     uint32 stub_addrs[256];
     uint32 stub_count = 0;
     uint32 epilogue_patch[256];
-    for (uint32 b = 0; b < j.bail_count; b++) {
+    for (uint32 b = 0; b < j.bail_count && !j.overflow; b++) {
         uint32 s;
         for (s = 0; s < stub_count; s++) {
             if (j.bail_pcs[s] == j.bail_pcs[b] && j.bail_insns[s] == j.bail_insns[b])
@@ -1389,18 +1404,19 @@ if (j.bail_count > 0u) {
             emit32 (&j, 0x14000000u);
             stub_count++;
             }
-        {
+        if (j.bail_patches[b] < j.cap) {
             uint32 patch = j.bail_patches[b];
             uint32 op_word = j.buf[patch];
             int32 diff = (int32) (stub_addrs[s] - patch);
             j.buf[patch] = (op_word & 0xFF00001Fu) | (((uint32) diff & 0x7FFFFu) << 5);
         }
         }
-    {
+    if (!j.overflow) {
         uint32 shared_ep = j.len;
         for (uint32 s = 0; s < stub_count; s++) {
             uint32 p = epilogue_patch[s];
-            j.buf[p] |= ((shared_ep - p) & 0x3FFFFFFu);
+            if (p < j.cap)
+                j.buf[p] |= ((shared_ep - p) & 0x3FFFFFFu);
             }
         for (uint32 r = 0u; r < 31u; r++) {
             if (j.gpr_map[r] >= 0)
