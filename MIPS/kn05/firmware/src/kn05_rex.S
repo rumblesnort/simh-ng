@@ -245,6 +245,20 @@ probe_done:
     jal     rex_setenv
     nop
 
+    # ULTRIX V4.5 KN230 calls atoi(getenv("baud0")) without checking for NULL
+    li      $t0, CON_MODE_DZ
+    beqz    $t0, skip_baud_env
+    nop
+    la      $a0, env_baud0_k
+    la      $a1, env_baud_v
+    jal     rex_setenv
+    nop
+    la      $a0, env_baud1_k
+    la      $a1, env_baud_v
+    jal     rex_setenv
+    nop
+skip_baud_env:
+
     li      $t0, HAS_CCA
     beqz    $t0, skip_cca_env
     nop
@@ -2497,5 +2511,8 @@ env_cons_k:   .asciiz "console"
 env_cons_v:   .asciiz "s"
 env_oscons_k: .asciiz "osconsole"
 env_oscons_v: .asciiz "3"
+env_baud0_k:  .asciiz "baud0"
+env_baud1_k:  .asciiz "baud1"
+env_baud_v:   .asciiz "9600"
 env_cca_k:    .asciiz "cca"
 env_cca_v:    .asciiz "b0180000"

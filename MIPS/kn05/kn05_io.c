@@ -151,11 +151,18 @@ DEVICE rom_dev = {
     NULL, NULL, NULL, NULL, NULL, &rom_description
 };
 
+#define IOASIC_DBG_REG      0x0001u
+
+static DEBTAB ioasic_debug[] = {
+    { "REG", IOASIC_DBG_REG, "IOASIC/ESAR register activity" },
+    { 0 }
+};
+
 DEVICE ioasic_dev = {
     "IOASIC", &ioasic_unit, NULL, ioasic_mod,
     1, 16, 16, 4, 16, 32,
     NULL, NULL, &ioasic_reset,
-    NULL, NULL, NULL, NULL, 0, 0, NULL,
+    NULL, NULL, NULL, NULL, DEV_DEBUG, 0, ioasic_debug,
     NULL, NULL, NULL, NULL, NULL, &ioasic_description
 };
 
@@ -272,28 +279,38 @@ static t_stat ioasic_svc(UNIT *uptr)
 static uint32 ioasic_read(uint32 offset)
 {
     uint32 reg = offset & 0x3FFu;
+    uint32 val;
     switch (reg) {
-    case 0x000: return ioasic_scsi_dmaptr;
-    case 0x010: return ioasic_scsi_nextptr;
-    case 0x030: return ioasic_scc_t1_ptr;
-    case 0x040: return ioasic_scc_r1_ptr;
-    case 0x050: return ioasic_scc_t2_ptr;
-    case 0x020: return ioasic_lance_dmaptr;
-    case 0x060: return ioasic_scc_r2_ptr;
-    case 0x100: return ioasic_csr;
-    case 0x110: return ioasic_intr;
-    case 0x120: return ioasic_imsk;
-    case 0x1B0: return ioasic_scsi_scr;
-    case 0x1C0: return ioasic_scsi_sdr0;
-    case 0x1D0: return ioasic_scsi_sdr1;
-    case 0x1E0: return (uint32)(kn05_monotonic_ns() / 40ULL); /* 25 MHz TC bus cycle counter */
-    default:    return ioasic_regs[(reg >> 2) & 0x7Fu];
+    case 0x000: val = ioasic_scsi_dmaptr; break;
+    case 0x010: val = ioasic_scsi_nextptr; break;
+    case 0x030: val = ioasic_scc_t1_ptr; break;
+    case 0x040: val = ioasic_scc_r1_ptr; break;
+    case 0x050: val = ioasic_scc_t2_ptr; break;
+    case 0x020: val = ioasic_lance_dmaptr; break;
+    case 0x060: val = ioasic_scc_r2_ptr; break;
+    case 0x100: val = ioasic_csr; break;
+    case 0x110: val = ioasic_intr; break;
+    case 0x120: val = ioasic_imsk; break;
+    case 0x1B0: val = ioasic_scsi_scr; break;
+    case 0x1C0: val = ioasic_scsi_sdr0; break;
+    case 0x1D0: val = ioasic_scsi_sdr1; break;
+    case 0x1E0: val = (uint32)(kn05_monotonic_ns() / 40ULL); break; /* 25 MHz TC bus cycle counter */
+    default:    val = ioasic_regs[(reg >> 2) & 0x7Fu]; break;
     }
+    if (reg == 0x020 || reg == 0x100 || reg == 0x110 || reg == 0x120) {
+        sim_debug(IOASIC_DBG_REG, &ioasic_dev, "RD reg=0x%03X val=0x%08X pc=%08X\n",
+                  reg, val, (uint32)CPU->pc);
+    }
+    return val;
 }
 
 static void ioasic_write(uint32 offset, uint32 val)
 {
     uint32 reg = offset & 0x3FFu;
+    if (reg == 0x020 || reg == 0x100 || reg == 0x110 || reg == 0x120) {
+        sim_debug(IOASIC_DBG_REG, &ioasic_dev, "WR reg=0x%03X val=0x%08X pc=%08X\n",
+                  reg, val, (uint32)CPU->pc);
+    }
     switch (reg) {
     case 0x000: ioasic_scsi_dmaptr = val; break;
     case 0x010: ioasic_scsi_nextptr = val; break;
@@ -503,14 +520,17 @@ void kn05_ram_write_bytes(t_uint64 pa, const uint8 *buf, uint32 len)
 static uint32 esar_read(uint32 offset)
 {
     uint32 idx = (offset >> 2) & 0x3Fu;
-    if (idx < 6) return esar_mac[idx];
-    if (idx >= 8 && idx < 14) return esar_mac[13 - idx];
-    if (idx >= 16 && idx < 22) return esar_mac[idx - 16];
-    if (idx == 24) return 0xFF;
-    if (idx == 25) return 0x00;
-    if (idx == 26) return 0x55;
-    if (idx == 27) return 0xAA;
-    return 0;
+    uint32 val = 0;
+    if (idx < 6) val = esar_mac[idx];
+    else if (idx >= 8 && idx < 14) val = esar_mac[13 - idx];
+    else if (idx >= 16 && idx < 22) val = esar_mac[idx - 16];
+    else if (idx == 24) val = 0xFF;
+    else if (idx == 25) val = 0x00;
+    else if (idx == 26) val = 0x55;
+    else if (idx == 27) val = 0xAA;
+    sim_debug(IOASIC_DBG_REG, &ioasic_dev, "ESAR idx=%u val=0x%02X pc=%08X\n",
+              idx, val, (uint32)CPU->pc);
+    return val;
 }
 
 uint8 *mips_ram_ptr(t_addr *ram_size)
@@ -632,6 +652,27 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
         *val = mips_asc_read((uint32)(pa - KN05_PHYS_SCSI));
         return TRUE;
     }
+#if defined(MIPS_MACH_MAXINE)
+    /*
+     * Workaround for ULTRIX V4.5 (Rev. 47) lnprobe() on MAXINE (cpu == 29):
+     * at 0x8018C924..0x8018C950, the branch for MAXINE's 0x1C040000 table
+     * (0x802C9C48) is unreachable and falls through to the 3MAX+ table
+     * (0x802C9CA0: IOASIC 0x1F840000, ESAR 0x1F880000, LANCE 0x1F8C0000).
+     * Alias those three unused windows on MAXINE so ln0 initializes cleanly.
+     */
+    if (pa >= 0x1F840000ULL && pa < 0x1F880000ULL) {
+        *val = ioasic_read((uint32)(pa - 0x1F840000ULL));
+        return TRUE;
+    }
+    if (pa >= 0x1F880000ULL && pa < 0x1F8C0000ULL) {
+        *val = esar_read((uint32)(pa - 0x1F880000ULL));
+        return TRUE;
+    }
+    if (pa >= 0x1F8C0000ULL && pa < 0x1F900000ULL) {
+        *val = mips_lance_read((uint32)(pa - 0x1F8C0000ULL));
+        return TRUE;
+    }
+#endif
     /* Clean-Room Firmware HOSTFS doorbell (PA 0x1FBF0000..0x1FBF000F) [SIMH-HOSTFS] */
     if (pa >= MIPS_HOSTFS_PHYS_BASE && pa < MIPS_HOSTFS_PHYS_BASE + MIPS_HOSTFS_MMIO_SIZE) {
         *val = mips_hostfs_read((uint32)(pa - MIPS_HOSTFS_PHYS_BASE));
@@ -735,6 +776,17 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
         mips_asc_write((uint32)(pa - KN05_PHYS_SCSI), (uint32)val);
         return TRUE;
     }
+#if defined(MIPS_MACH_MAXINE)
+    /* ULTRIX V4.5 (Rev. 47) MAXINE lnprobe() alias (see mips_phys_read). */
+    if (pa >= 0x1F840000ULL && pa < 0x1F880000ULL) {
+        ioasic_write((uint32)(pa - 0x1F840000ULL), (uint32)val);
+        return TRUE;
+    }
+    if (pa >= 0x1F8C0000ULL && pa < 0x1F900000ULL) {
+        mips_lance_write((uint32)(pa - 0x1F8C0000ULL), (uint32)val);
+        return TRUE;
+    }
+#endif
     /* Clean-Room Firmware HOSTFS doorbell (PA 0x1FBF0000..0x1FBF000F) [SIMH-HOSTFS] */
     if (pa >= MIPS_HOSTFS_PHYS_BASE && pa < MIPS_HOSTFS_PHYS_BASE + MIPS_HOSTFS_MMIO_SIZE) {
         mips_hostfs_write((uint32)(pa - MIPS_HOSTFS_PHYS_BASE), (uint32)val);

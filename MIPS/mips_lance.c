@@ -446,17 +446,18 @@ static t_stat ln_svc(UNIT *uptr)
 uint32 mips_lance_read(uint32 offset)
 {
     uint32 reg = (offset >> 2) & 0x1u;
-    if (reg == 1)
-        return ln_rap;
-    if (ln_rap < 4)
-        return ln_csr[ln_rap];
-    return 0;
+    uint32 val = (reg == 1) ? ln_rap : ((ln_rap < 4) ? ln_csr[ln_rap] : 0);
+    sim_debug(0x0001, &ln_dev, "RD off=0x%X reg=%s val=0x%04X\n",
+              offset, (reg == 1) ? "RAP" : "RDP", val);
+    return val;
 }
 
 void mips_lance_write(uint32 offset, uint32 data)
 {
     uint32 reg = (offset >> 2) & 0x1u;
     uint16 val = (uint16)(data & 0xFFFFu);
+    sim_debug(0x0001, &ln_dev, "WR off=0x%X reg=%s(rap=%u) val=0x%04X csr0=0x%04X\n",
+              offset, (reg == 1) ? "RAP" : "RDP", ln_rap, val, ln_csr[0]);
     if (reg == 1) {
         ln_rap = val & 0x3u;
         return;

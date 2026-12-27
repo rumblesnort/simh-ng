@@ -348,6 +348,23 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
             }
         }
 #endif
+        /* [KN01SYS]/[KN230SYS]/[NETBSD]: SYS_ERRADR at PA 0x17000000 */
+        if (pa >= 0x17000000ULL && pa < 0x17001000ULL) {
+            *val = 0;
+            return TRUE;
+        }
+#if defined(MIPS_MACH_MIPSMATE)
+        /* [KN230SYS] / [NETBSD] kn230.h: KN230 system CSR / ICSR at PA 0x14000000 */
+        if (pa >= 0x14000000ULL && pa < 0x14001000ULL) {
+            *val = kn230_csr;
+            return TRUE;
+        }
+        /* [KN230SYS]: KN230 MDC (multi-device/optional serial) at PA 0x15000000 */
+        if (pa >= 0x15000000ULL && pa < 0x15001000ULL) {
+            *val = 0;
+            return TRUE;
+        }
+#endif
         return FALSE;
     }
 
@@ -393,6 +410,13 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
 #endif
         return TRUE;
     }
+#if defined(MIPS_MACH_MIPSMATE)
+    /* [KN230SYS]: KN230 baseboard option/system reg window at PA 0x1F000000 */
+    if (pa >= 0x1F000000ULL && pa < 0x1F010000ULL) {
+        *val = 0;
+        return TRUE;
+    }
+#endif
     if (pa >= 0x1FC00000ULL && pa < 0x1FC00000ULL + KN01_ROM_SIZE) {
         t_uint64 v = 0;
         memcpy(&v, kn01_rom + (pa - 0x1FC00000ULL), width);
@@ -436,6 +460,17 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
             }
         }
 #endif
+        /* [KN01SYS]/[KN230SYS]/[NETBSD]: SYS_ERRADR at PA 0x17000000 */
+        if (pa >= 0x17000000ULL && pa < 0x17001000ULL)
+            return TRUE;
+#if defined(MIPS_MACH_MIPSMATE)
+        /* [KN230SYS] / [NETBSD] kn230.h: KN230 system CSR / ICSR at PA 0x14000000 */
+        if (pa >= 0x14000000ULL && pa < 0x14001000ULL)
+            return TRUE;
+        /* [KN230SYS]: KN230 MDC (multi-device/optional serial) at PA 0x15000000 */
+        if (pa >= 0x15000000ULL && pa < 0x15001000ULL)
+            return TRUE;
+#endif
         return FALSE;
     }
 
@@ -470,6 +505,11 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
     if (pa >= 0x1E000000ULL && pa < 0x1F000000ULL) {
         return TRUE;
     }
+#if defined(MIPS_MACH_MIPSMATE)
+    /* [KN230SYS]: KN230 baseboard option/system reg window at PA 0x1F000000 */
+    if (pa >= 0x1F000000ULL && pa < 0x1F010000ULL)
+        return TRUE;
+#endif
     if (pa == 0x1FF800FCULL && (uint32)val == 0x48414C54u) {
         CPU->halted = TRUE;
         return TRUE;

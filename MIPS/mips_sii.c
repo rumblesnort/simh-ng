@@ -121,7 +121,10 @@ static t_stat rz_attach(UNIT *uptr, CONST char *cptr);
 static t_stat rz_set_type(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat rz_show_type(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 
+#define SII_DBG_REG         0x0001u
+
 static DEBTAB rz_debug[] = {
+    { "REG",  SII_DBG_REG,  "SII register activity" },
     { "SCMD", SCSI_DBG_CMD, "SCSI commands" },
     { "SMSG", SCSI_DBG_MSG, "SCSI messages" },
     { "SBUS", SCSI_DBG_BUS, "SCSI bus activity" },
@@ -213,6 +216,9 @@ static void sii_update_status_irq(t_bool async_irq)
     sii_dstat = (uint16)((sii_dstat & ~(SII_DSTAT_CI | SII_DSTAT_DI)) | flags);
 
     if ((sii_csr & SII_CSR_IE) && (ci || di)) {
+        sim_debug(SII_DBG_REG, &rz_dev,
+                  "IRQ set async=%d csr=%04X cstat=%04X dstat=%04X\n",
+                  async_irq ? 1 : 0, sii_csr, sii_cstat, sii_dstat);
         if (async_irq)
             sim_activate(&rz_unit[8], 30);
         else
@@ -341,9 +347,15 @@ uint32 mips_sii_read(uint32 offset)
     case 0x0F: return sii_ltlp;
     case 0x10: return sii_ilp;
     case 0x11: return sii_dsctrl;
-    case 0x12: return sii_cstat;
-    case 0x13: return sii_dstat;
-    case 0x14: return sii_comm;
+    case 0x12:
+        sim_debug(SII_DBG_REG, &rz_dev, "R CSTAT=%04X pc=%08X\n", sii_cstat, (uint32)CPU->pc);
+        return sii_cstat;
+    case 0x13:
+        sim_debug(SII_DBG_REG, &rz_dev, "R DSTAT=%04X pc=%08X\n", sii_dstat, (uint32)CPU->pc);
+        return sii_dstat;
+    case 0x14:
+        sim_debug(SII_DBG_REG, &rz_dev, "R COMM=%04X pc=%08X\n", sii_comm, (uint32)CPU->pc);
+        return sii_comm;
     case 0x15: return sii_dictrl;
     case 0x16: return sii_clock;
     default:   return 0;
@@ -354,6 +366,13 @@ void mips_sii_write(uint32 offset, uint32 data)
 {
     uint32 reg = (offset >> 2) & 0x3Fu;
     uint16 val = (uint16)(data & 0xFFFFu);
+
+    if (reg == 0x03 || reg == 0x04 || reg == 0x12 || reg == 0x13 || reg == 0x14 ||
+        reg == 0x05 || reg == 0x08 || reg == 0x09 || reg == 0x0A || reg == 0x0B || reg == 0x0C) {
+        sim_debug(SII_DBG_REG, &rz_dev,
+                  "W reg=0x%02X val=0x%04X pc=%08X (csr=%04X cstat=%04X dstat=%04X comm=%04X phase=%u)\n",
+                  reg, val, (uint32)CPU->pc, sii_csr, sii_cstat, sii_dstat, sii_comm, (uint32)(sii_bus.phase & 7u));
+    }
 
     switch (reg) {
     case 0x03:
@@ -390,7 +409,13 @@ void mips_sii_write(uint32 offset, uint32 data)
         sii_comm = val;
 
         if (val & (SII_COMM_CHIP_RST | SII_COMM_BUS_RST | SII_COMM_RST)) {
-            sii_chip_reset((val & (SII_COMM_BUS_RST | SII_COMM_RST)) != 0);
+            /*
+             * [DC7061] / ULTRIX V4.5: sii_init issues a reset write to COMM
+             * before CAM structures are allocated. Raising SII_CSTAT_RST here
+             * triggers an immediate SCSI bus-reset interrupt and NULL deref
+             * in sii_intr(). Leave bus-reset status clear on COMM reset.
+             */
+            sii_chip_reset(FALSE);
             break;
         }
         if (val & SII_COMM_DISCON) {
@@ -451,6 +476,14 @@ void mips_sii_write(uint32 offset, uint32 data)
                     } else {
                         sii_dstat = (uint16)((sii_dstat & ~7u) | (sii_bus.phase & 7u) | SII_DSTAT_MIS);
                     }
+                    sii_update_status_irq(FALSE);
+                } else if (!sii_rx_latched && !(exp & 1u) && ((sii_bus.phase & 7u) == exp)) {
+                    /*
+                     * [DC7061]: When the host writes COMM with CON + matching output
+                     * phase (MSGO/CMD/DATO) without XFER (e.g. ULTRIX V4.5 s_xfer_msgo),
+                     * clear MIS and assert TBE so the host proceeds to load DATA.
+                     */
+                    sii_dstat = (uint16)((sii_dstat & ~(SII_DSTAT_MIS | 7u)) | SII_DSTAT_TBE | exp);
                     sii_update_status_irq(FALSE);
                 } else if ((sii_bus.phase & 7u) != exp) {
                     sii_dstat = (uint16)((sii_dstat & ~7u) | (sii_bus.phase & 7u) | SII_DSTAT_MIS);
