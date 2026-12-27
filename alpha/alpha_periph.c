@@ -1351,18 +1351,29 @@ if (idx < 0 || idx >= 4)
 return &ide_units[idx];
 }
 
-static t_bool ide_is_cdrom (UNIT *u)
+static t_bool ide_unit_is_cd[4] = { FALSE, FALSE, FALSE, FALSE };
+
+static t_bool ide_probe_cdrom (UNIT *u)
 {
 uint8 hdr[6];
 uint32 rd = 0;
 if (u == NULL || !(u->flags & UNIT_ATT) || u->fileref == NULL)
     return FALSE;
-if (u->flags & UNIT_RO)
-    return TRUE;
 if (alpha_disk_read_bytes (u, (t_offset) 0x8000u, hdr, 6u, &rd) == SCPE_OK &&
     rd == 6u && hdr[0] == 0x01u && memcmp (hdr + 1, "CD001", 5) == 0)
     return TRUE;
 return FALSE;
+}
+
+static t_bool ide_is_cdrom (UNIT *u)
+{
+int idx;
+if (u == NULL || !(u->flags & UNIT_ATT) || u->fileref == NULL)
+    return FALSE;
+idx = (int) (u - ide_units);
+if (idx < 0 || idx >= 4)
+    return FALSE;
+return ide_unit_is_cd[idx];
 }
 
 static uint32 ide_bar (uint32 idx)
@@ -1527,6 +1538,7 @@ t_stat st = alpha_disk_attach (uptr, cptr, 512u);
 if (st == SCPE_OK) {
     int idx = (int) (uptr - ide_units);
     if (idx >= 0 && idx < 4) {
+        ide_unit_is_cd[idx] = ide_probe_cdrom (uptr);
         ide_load_signature (&ide_ch[idx / 2], &ide_units[(idx & ~1)]);
         ide_ch[idx / 2].unatt_sig_active[idx & 1] = FALSE;
         }
@@ -1537,8 +1549,12 @@ return st;
 static t_stat ide_detach (UNIT *uptr)
 {
 t_stat r = alpha_disk_detach (uptr);
-if (r == SCPE_OK)
+if (r == SCPE_OK) {
+    int idx = (int) (uptr - ide_units);
+    if (idx >= 0 && idx < 4)
+        ide_unit_is_cd[idx] = FALSE;
     uptr->capac = 0;
+    }
 return r;
 }
 
@@ -3993,7 +4009,7 @@ static t_bool vga_dirty[1024];
 static t_bool vga_cmap_dirty = TRUE;
 static t_bool vga_lfb_written = FALSE;
 static t_bool tga_active = FALSE;
-static uint32 vga_asserted_irq = 0u;
+static uint32 vga_asserted_irq = 64u;
 #ifdef USE_SIM_VIDEO
 static uint32 vga_scan_buf[1280u * 1024u];
 /* PERF [Portable C: macOS ARM64, Linux ARM64, Linux x86_64]: Precomputed host
@@ -4624,6 +4640,9 @@ vga_cfg[0x2E] = vga_cfg[0x02]; vga_cfg[0x2F] = vga_cfg[0x03];
 #ifdef ALPHA_CLIPPER
 vga_cfg[0x13] = 0x10u;                                  /* Clipper PCI0 Slot 4 BAR0 = 0x10000000 */
 vga_cfg[0x3C] = 12u;                                    /* Clipper DRIR bit 12 */
+#elif defined(ALPHA_ALCOR)
+vga_cfg[0x13] = 0x10u;                                  /* Alcor PCI0 Slot 7 BAR0 = 0x10000000 */
+vga_cfg[0x3C] = 16u;                                    /* Alcor GRU bit 16 */
 #endif
 vga_cfg[0x3D] = 0x01u;                                  /* INTA# */
 }
@@ -4828,6 +4847,8 @@ memset (vga_dirty, 1, sizeof (vga_dirty));
 vga_cmap_dirty = TRUE;
 #ifdef ALPHA_CLIPPER
 pyxis_set_pci_irq (vga_cfg[0x3C], 12u, &vga_asserted_irq, FALSE);
+#elif defined(ALPHA_ALCOR)
+pyxis_set_pci_irq (vga_cfg[0x3C], 16u, &vga_asserted_irq, FALSE);
 #else
 pyxis_set_pci_irq (vga_cfg[0x3C], 22u, &vga_asserted_irq, FALSE);
 #endif

@@ -604,11 +604,11 @@ if (hit) return;
 t_bool rom_wr (t_uint64 pa, t_uint64 val, uint32 lnt)
 {
 t_uint64 off;
-uint32 i;
+uint32 i, nbytes = 1u << (lnt & 3u);
 if (pa < ROMBASE || pa >= (ROMBASE + ROMSIZE))
     return FALSE;
 off = pa - ROMBASE;
-for (i = 0; i < lnt && (off + i) < ROMSIZE; i++)
+for (i = 0; i < nbytes && (off + i) < ROMSIZE; i++)
     alcor_rom[off + i] = (uint8) ((val >> (i * 8u)) & 0xFFu);
 return TRUE;
 }
@@ -619,8 +619,8 @@ if (alpha_hostfs_read (pa, val, lnt))
     return TRUE;
 if (pa >= ROMBASE && pa < (ROMBASE + ROMSIZE)) {
     t_uint64 off = pa - ROMBASE, v = 0;
-    uint32 i;
-    for (i = 0; i < lnt && (off + i) < ROMSIZE; i++)
+    uint32 i, nbytes = 1u << (lnt & 3u);
+    for (i = 0; i < nbytes && (off + i) < ROMSIZE; i++)
         v |= ((t_uint64) alcor_rom[off + i]) << (i * 8u);
     *val = v;
     return TRUE;
@@ -754,8 +754,8 @@ if (alpha_hostfs_write (pa, dat, lnt))
     return TRUE;
 if (pa >= ROMBASE && pa < (ROMBASE + ROMSIZE)) {
     t_uint64 off = pa - ROMBASE;
-    uint32 i;
-    for (i = 0; i < lnt && (off + i) < ROMSIZE; i++)
+    uint32 i, nbytes = 1u << (lnt & 3u);
+    for (i = 0; i < nbytes && (off + i) < ROMSIZE; i++)
         alcor_rom[off + i] = (uint8) ((dat >> (i * 8u)) & 0xFFu);
     return TRUE;
     }
@@ -995,13 +995,14 @@ else if (ccb_op == 0x13u) {                             /* CCB_READ */
     uint32 tid = (R[17] >= 1u && R[17] <= 8u) ? (uint32) (R[17] - 1u)
                : ((R[17] >= 0x100u && R[17] < 0x108u) ? (uint32) (R[17] - 0x100u) : boot_tid);
     UNIT *u = (tid < 8u) ? &dka_units[tid] : NULL;
-    if (u && (u->flags & UNIT_ATT) && bytes > 0u) {
-        uint8 *tmp = (uint8 *) malloc (bytes);
+    if (u && (u->flags & UNIT_ATT) && bytes > 0u && bytes <= (16u * 1024u * 1024u)) {
+        uint8 *tmp = (uint8 *) calloc (bytes, 1u);
         uint32 rd = 0;
         if (tmp && alpha_disk_read_bytes (u, (t_offset) ((t_uint64) lbn * 512ULL), tmp, bytes, &rd) == SCPE_OK) {
             uint32 k;
+            if (rd > bytes) rd = bytes;
             for (k = 0; k < bytes; k++) WritePB (ccb_va_to_pa (buf_va + k), tmp[k]);
-            R[0] = bytes;
+            R[0] = rd;
             }
         else R[0] = 0x8000000000000000ULL;
         free (tmp);

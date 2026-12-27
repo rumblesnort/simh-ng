@@ -1032,7 +1032,7 @@ switch (cdb[0]) {
             lba = (((uint32) cdb[2]) << 24) | (((uint32) cdb[3]) << 16) | (((uint32) cdb[4]) << 8) | cdb[5];
             cnt = (((uint32) cdb[6]) << 24) | (((uint32) cdb[7]) << 16) | (((uint32) cdb[8]) << 8) | cdb[9];
             }
-        if ((cnt * HSZ_SECTOR_SIZE) > sizeof (hbuf)) {
+        if (((t_uint64) cnt * (t_uint64) HSZ_SECTOR_SIZE) > sizeof (hbuf)) {
             status_cb (handle, 0x02u, 0, 0x0E00u, 0);
             break;
             }

@@ -71,8 +71,9 @@ SIMH-install
 !alpha/*/firmware/build/
 !alpha/*/firmware/build/*.bin
 !alpha/*/firmware/build/*.elf
-!alpha/*/firmware/build/*.map
-!alpha/*/firmware/build/*.lst
+alpha/miata/firmware/build/pal_nt_verify.bin
+alpha/*/firmware/build/*.map
+alpha/*/firmware/build/*.lst
 *.img
 *.iso
 *.dsk

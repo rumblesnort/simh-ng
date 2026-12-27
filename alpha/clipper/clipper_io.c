@@ -696,11 +696,22 @@ kz_pci_mem_wr (addr, val, lnt, &hit); if (hit) return;
 vga_pci_mem_wr (addr, val, lnt, &hit);
 }
 
+#define CLIPPER_ROM_BYTES (2u * 1024u * 1024u)
+static uint8 clipper_rom[CLIPPER_ROM_BYTES];
+
 t_stat ReadIO (t_uint64 pa, t_uint64 *val, uint32 lnt)
 {
 *val = 0;
 if (alpha_hostfs_read (pa, val, lnt))
     return TRUE;
+if (pa >= ROMBASE && pa < (ROMBASE + ROMSIZE)) {
+    uint32 nbytes = 1u << (lnt & 3u), i;
+    t_uint64 off = pa - ROMBASE, v = 0;
+    for (i = 0; i < nbytes && (off + i) < CLIPPER_ROM_BYTES; i++)
+        v |= ((t_uint64) clipper_rom[off + i]) << (i * 8u);
+    *val = v;
+    return TRUE;
+    }
 if (pa >= TSUNAMI_PCI0_MEM_BASE && pa < TSUNAMI_PCI0_MEM_END) {
     uint32 off = (uint32) (pa - TSUNAMI_PCI0_MEM_BASE);
     if (lnt == L_QUAD) {
@@ -925,16 +936,21 @@ else if (ccb_op == 0x12u) {                             /* CCB_READ */
     uint32 lbn = (uint32) (R[20] & M32);
     UNIT *u = &dka_units[0];
     if (u->flags & UNIT_ATT) {
-        uint8 *tmp = (uint8 *) malloc (bytes);
-        t_seccnt sects = (bytes + 511u) / 512u;
-        t_seccnt done = 0;
-        if (tmp && sim_disk_rdsect (u, lbn, tmp, &done, sects) == SCPE_OK) {
-            uint32 k;
-            for (k = 0; k < bytes; k++) WritePB (buf_pa + k, tmp[k]);
-            R[0] = bytes;
+        if (bytes == 0u || bytes > (16u * 1024u * 1024u)) {
+            R[0] = 0x8000000000000000ULL;
             }
-        else R[0] = 0x8000000000000000ULL;
-        free (tmp);
+        else {
+            t_seccnt sects = (bytes + 511u) / 512u;
+            uint8 *tmp = (uint8 *) calloc ((size_t) sects, 512u);
+            t_seccnt done = 0;
+            if (tmp && sim_disk_rdsect (u, lbn, tmp, &done, sects) == SCPE_OK) {
+                uint32 k;
+                for (k = 0; k < bytes; k++) WritePB (buf_pa + k, tmp[k]);
+                R[0] = bytes;
+                }
+            else R[0] = 0x8000000000000000ULL;
+            free (tmp);
+            }
         }
     else R[0] = 0x8000000000000000ULL;
     }
@@ -945,18 +961,15 @@ PC = R[26];
 return TRUE;
 }
 
-#define CLIPPER_ROM_BYTES (2u * 1024u * 1024u)
-static uint8 clipper_rom[CLIPPER_ROM_BYTES];
-
 t_bool rom_wr (t_uint64 pa, t_uint64 val, uint32 lnt)
 {
 t_uint64 off;
-uint32 i;
+uint32 i, nbytes = 1u << (lnt & 3u);
 if (pa < ROMBASE || pa >= (ROMBASE + ROMSIZE))
     return FALSE;
 off = pa - ROMBASE;
-if (off + lnt <= CLIPPER_ROM_BYTES) {
-    for (i = 0; i < lnt; i++)
+if (off + nbytes <= CLIPPER_ROM_BYTES) {
+    for (i = 0; i < nbytes; i++)
         clipper_rom[off + i] = (uint8) ((val >> (i * 8u)) & 0xFFu);
     }
 return TRUE;
@@ -1143,19 +1156,25 @@ else if (ccb_op == 0x13u) {                             /* CCB_READ */
     uint32 tid = (R[17] >= 1u && R[17] <= 8u) ? (uint32) (R[17] - 1u) : boot_tid;
     UNIT *u = &dka_units[tid];
     if (u->flags & UNIT_ATT) {
-        uint8 *tmp = (uint8 *) malloc (bytes);
-        uint32 rd = 0;
-        t_uint64 buf_pa = ccb_va_to_pa (buf_va);
-        sim_debug (TSUNAMI_DBG_CCB, &tsunami_dev,
-                   "  ccb_read tid=%u lbn=%u bytes=%u va=0x%llX -> pa=0x%llX\n",
-                   tid, lbn, bytes, (unsigned long long) buf_va, (unsigned long long) buf_pa);
-        if (tmp && alpha_disk_read_bytes (u, (t_offset) lbn * 512u, tmp, bytes, &rd) == SCPE_OK) {
-            uint32 k;
-            for (k = 0; k < bytes; k++) WritePB (ccb_va_to_pa (buf_va + k), tmp[k]);
-            R[0] = bytes;
+        if (bytes == 0u || bytes > (16u * 1024u * 1024u)) {
+            R[0] = 0x8000000000000000ULL;
             }
-        else R[0] = 0x8000000000000000ULL;
-        free (tmp);
+        else {
+            uint8 *tmp = (uint8 *) calloc (bytes, 1u);
+            uint32 rd = 0;
+            t_uint64 buf_pa = ccb_va_to_pa (buf_va);
+            sim_debug (TSUNAMI_DBG_CCB, &tsunami_dev,
+                       "  ccb_read tid=%u lbn=%u bytes=%u va=0x%llX -> pa=0x%llX\n",
+                       tid, lbn, bytes, (unsigned long long) buf_va, (unsigned long long) buf_pa);
+            if (tmp && alpha_disk_read_bytes (u, (t_offset) lbn * 512u, tmp, bytes, &rd) == SCPE_OK) {
+                uint32 k;
+                if (rd > bytes) rd = bytes;
+                for (k = 0; k < bytes; k++) WritePB (ccb_va_to_pa (buf_va + k), tmp[k]);
+                R[0] = rd;
+                }
+            else R[0] = 0x8000000000000000ULL;
+            free (tmp);
+            }
         }
     else R[0] = 0x8000000000000000ULL;
     }

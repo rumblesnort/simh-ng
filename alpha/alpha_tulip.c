@@ -328,14 +328,16 @@ static void tu_eval_irq (TU_NIC *nic)
 {
 uint32 status = nic->csr[5] & 0x0000FFFFu;
 uint32 enable = nic->csr[7] & 0x0000FFFFu;
-uint32 nis = (status & enable & 0x00004845u) ? CSR5_NIS : 0u;
-uint32 ais = (status & enable & 0x000037BAu) ? CSR5_AIS : 0u;
+/* [21143-HRM] §3.3.6: TI(0), TU(2), LNPANC(4), RI(6), ETI(10), ER(14) are Normal;
+   TPS(1), TJT(3), UNF(5), RU(7), RPS(8), RWT(9), GTE(11), LNF(12), FBE(13) are Abnormal. */
+uint32 nis = (status & enable & 0x00004855u) ? CSR5_NIS : 0u;
+uint32 ais = (status & enable & 0x000037AAu) ? CSR5_AIS : 0u;
 t_bool active;
 uint32 irq_bit;
 
 nic->csr[5] = (nic->csr[5] & ~(CSR5_NIS | CSR5_AIS)) | nis | ais;
-active = ((nic->csr[5] & (CSR5_NIS | CSR5_AIS)) != 0) &&
-         ((nic->csr[7] & (CSR5_NIS | CSR5_AIS)) != 0);
+active = (((nic->csr[5] & CSR5_NIS) != 0) && ((nic->csr[7] & CSR5_NIS) != 0)) ||
+         (((nic->csr[5] & CSR5_AIS) != 0) && ((nic->csr[7] & CSR5_AIS) != 0));
 irq_bit = pyxis_resolve_pci_irq (nic->cfg[0x3C], nic->default_irq);
 sim_debug (1u, &tu_dev, "IRQ bit=%u (cfg3c=0x%02X) active=%d csr5=0x%08X csr7=0x%08X\n",
            irq_bit, nic->cfg[0x3C], active, nic->csr[5], nic->csr[7]);
@@ -409,10 +411,11 @@ sim_debug (1u, &tu_dev, "SETUP cnt=%d mac0=%02X:%02X:%02X:%02X:%02X:%02X\n",
 tu_apply_filter (nic);
 }
 
-static void tu_deliver_rx (TU_NIC *nic, const uint8 *data, uint32 len)
+static void tu_deliver_rx_ex (TU_NIC *nic, const uint8 *data, uint32 len, t_bool defer_irq)
 {
 uint8 des_raw[16];
-uint32 rdes0, rdes1, buf1, buf2, rbs1, cp;
+uint8 fbuf[ETH_MAX_PACKET + 4u];
+uint32 rdes0, rdes1, buf1, buf2, rbs1, rbs2, flen, total, crc, n1, n2;
 
 if (!(nic->csr[6] & CSR6_SR) || nic->rx_cur == 0) {
     sim_debug (1u, &tu_dev, "RX drop SR/rx_cur csr6=0x%08X rx_cur=0x%08X len=%u\n",
@@ -427,24 +430,47 @@ rdes0 = tu_rd_le32 (des_raw + 0);
 if (!(rdes0 & DES0_OWN)) {
     sim_debug (1u, &tu_dev, "RX not owned rdes0=0x%08X rx_cur=0x%08X\n", rdes0, nic->rx_cur);
     nic->csr[5] |= CSR5_RU;
-    tu_eval_irq (nic);
+    if (!defer_irq) tu_eval_irq (nic);
     return;
     }
+if (len > ETH_MAX_PACKET)
+    len = ETH_MAX_PACKET;
+flen = (len < ETH_MIN_PACKET) ? ETH_MIN_PACKET : len;
+memcpy (fbuf, data, len);
+if (flen > len)
+    memset (fbuf + len, 0, flen - len);
+crc = eth_crc32 (0u, fbuf, flen);
+fbuf[flen + 0u] = (uint8) (crc & 0xFFu);
+fbuf[flen + 1u] = (uint8) ((crc >> 8) & 0xFFu);
+fbuf[flen + 2u] = (uint8) ((crc >> 16) & 0xFFu);
+fbuf[flen + 3u] = (uint8) ((crc >> 24) & 0xFFu);
+total = flen + 4u;
+
 rdes1 = tu_rd_le32 (des_raw + 4);
 buf1  = tu_rd_le32 (des_raw + 8);
 buf2  = tu_rd_le32 (des_raw + 12);
 rbs1  = rdes1 & RDES1_RBS1_MASK;
-cp = (len + 4u < rbs1) ? (len + 4u) : rbs1;
-sim_debug (1u, &tu_dev, "RX deliver len=%u cp=%u buf1=0x%08X rdes1=0x%08X rx_cur=0x%08X\n",
-           len, cp, buf1, rdes1, nic->rx_cur);
-if (cp > 0 && buf1 != 0)
-    cia_dma_wr (buf1, data, (len < cp) ? len : cp);
-rdes0 = RDES0_FS | RDES0_LS | ((len + 4u) << RDES0_FL_SHIFT);
+rbs2  = (rdes1 >> RDES1_RBS2_SHIFT) & RDES1_RBS1_MASK;
+n1 = (total < rbs1) ? total : rbs1;
+sim_debug (1u, &tu_dev, "RX deliver len=%u total=%u n1=%u buf1=0x%08X rdes1=0x%08X rx_cur=0x%08X\n",
+           len, total, n1, buf1, rdes1, nic->rx_cur);
+if (n1 > 0 && buf1 != 0)
+    cia_dma_wr (buf1, fbuf, n1);
+if (!(rdes1 & RDES1_RCH) && n1 < total && rbs2 > 0 && buf2 != 0) {
+    n2 = ((total - n1) < rbs2) ? (total - n1) : rbs2;
+    cia_dma_wr (buf2, fbuf + n1, n2);
+    }
+rdes0 = RDES0_FS | RDES0_LS | (total << RDES0_FL_SHIFT);
 tu_wr_le32 (des_raw + 0, rdes0);
 cia_dma_wr (nic->rx_cur, des_raw, 4u);
 nic->rx_cur = tu_next_desc (nic, nic->rx_cur, rdes1, buf2, nic->csr[3], RDES1_RCH, RDES1_RER);
 nic->csr[5] |= CSR5_RI;
-tu_eval_irq (nic);
+if (!defer_irq) tu_eval_irq (nic);
+}
+
+static void tu_deliver_rx (TU_NIC *nic, const uint8 *data, uint32 len)
+{
+tu_deliver_rx_ex (nic, data, len, FALSE);
 }
 
 static void tu_process_tx (TU_NIC *nic)
@@ -481,7 +507,7 @@ while (guard++ < 64) {
         uint8 setup[192];
         if (tbs1 >= 192u && buf1 != 0 && cia_dma_rd (buf1, setup, 192u))
             tu_handle_setup (nic, setup);
-        tdes0 = 0x7FFFFFFFu;
+        tdes0 = 0u;
         tu_wr_le32 (des_raw + 0, tdes0);
         cia_dma_wr (nic->tx_cur, des_raw, 4u);
         nic->tx_cur = tu_next_desc (nic, nic->tx_cur, tdes1, buf2, nic->csr[4], TDES1_TCH, TDES1_TER);
@@ -624,12 +650,16 @@ switch (idx) {
         break;
     case 1u:                                            /* CSR1: TX Poll Demand */
         tu_process_tx (nic);
+        if (nic->csr[6] & CSR6_SR)
+            sim_activate (&tu_units[unit_idx], TU_POLL_INTERVAL);
         break;
     case 2u:                                            /* CSR2: RX Poll Demand */
         if (nic->lb_pending) {
             nic->lb_pending = FALSE;
             tu_deliver_rx (nic, nic->lb_pkt.msg, nic->lb_pkt.len);
             }
+        if (nic->csr[6] & CSR6_SR)
+            sim_activate (&tu_units[unit_idx], TU_POLL_INTERVAL);
         break;
     case 3u:                                            /* CSR3: RX List Base */
         nic->csr[3] = val & ~3u;
@@ -849,21 +879,24 @@ int cnt = 0;
 if (nic->csr[6] & CSR6_SR) {
     if (nic->lb_pending) {
         nic->lb_pending = FALSE;
-        tu_deliver_rx (nic, nic->lb_pkt.msg, nic->lb_pkt.len);
+        tu_deliver_rx_ex (nic, nic->lb_pkt.msg, nic->lb_pkt.len, TRUE);
+        cnt++;
         }
     else if (nic->attached) {
         while (cnt < 8 && eth_read (&nic->eth, &pkt, NULL) > 0) {
             sim_debug (1u, &tu_dev, "SVC eth_read len=%u dst=%02X:%02X:%02X:%02X:%02X:%02X\n",
                        pkt.len, pkt.msg[0], pkt.msg[1], pkt.msg[2], pkt.msg[3], pkt.msg[4], pkt.msg[5]);
-            tu_deliver_rx (nic, pkt.msg, pkt.len);
+            tu_deliver_rx_ex (nic, pkt.msg, pkt.len, TRUE);
             cnt++;
             }
         }
+    if (cnt > 0)
+        tu_eval_irq (nic);
     }
-if (cnt >= 8 || nic->lb_pending || tx_sent)
+if (cnt > 0 || nic->lb_pending || tx_sent)
     sim_activate (uptr, TU_POLL_INTERVAL);
-else
-    sim_clock_coschedule_tmr (uptr, TMR_CLK, 50);
+else if (sim_clock_coschedule_tmr (uptr, TMR_CLK, 50) != SCPE_OK)
+    sim_activate (uptr, TU_POLL_INTERVAL);
 return SCPE_OK;
 }
 

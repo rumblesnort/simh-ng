@@ -366,6 +366,9 @@ int alpha_macos_save_png (const char *path, const uint32_t *argb, uint32_t w, ui
             NSString *nsPath = [NSString stringWithUTF8String:path];
             if (png && nsPath && [png writeToFile:nsPath atomically:YES])
                 rc = 0;
+#if !__has_feature(objc_arc)
+            [rep release];
+#endif
         }
     }
     free (rgb);

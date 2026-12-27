@@ -334,9 +334,26 @@ switch (cdb[0]) {
             ? ((((uint32) (cdb[1] & 0x1Fu)) << 16) | (((uint32) cdb[2]) << 8) | cdb[3])
             : ((((uint32) cdb[2]) << 24) | (((uint32) cdb[3]) << 16) | (((uint32) cdb[4]) << 8) | cdb[5]);
         uint32 cnt = (cdb[0] == 0x08u) ? (cdb[4] ? cdb[4] : 256u) : ((((uint32) cdb[7]) << 8) | cdb[8]);
-        uint32 bytes = cnt * sec_sz;
-        uint8 *heap_buf = (bytes > sizeof (isp_xfer_buf)) ? (uint8 *) malloc (bytes) : NULL;
-        uint8 *buf = (bytes == 0u) ? NULL : ((heap_buf != NULL) ? heap_buf : isp_xfer_buf);
+        t_uint64 bytes64 = (t_uint64) cnt * (t_uint64) sec_sz;
+        uint32 bytes = (uint32) bytes64;
+        uint8 *heap_buf = NULL, *buf = NULL;
+        if (bytes64 > 0x04000000ULL) {
+            isp_set_sense (ctx, 0x05u, 0x24u);
+            isp_push_rsp (ctx, handle, 0x02u, 0, 0x0E00u, 0);
+            break;
+            }
+        if (bytes > sizeof (isp_xfer_buf)) {
+            heap_buf = (uint8 *) malloc (bytes);
+            if (heap_buf == NULL) {
+                isp_set_sense (ctx, 0x04u, 0x44u);
+                isp_push_rsp (ctx, handle, 0x02u, 0, 0x0E00u, 0);
+                break;
+                }
+            buf = heap_buf;
+            }
+        else if (bytes > 0u) {
+            buf = isp_xfer_buf;
+            }
         if (buf) {
             uint32 rd = 0;
             alpha_disk_read_bytes (u, (t_offset) (((t_uint64) lba) * sec_sz), buf, bytes, &rd);
@@ -360,9 +377,29 @@ switch (cdb[0]) {
             ? ((((uint32) (cdb[1] & 0x1Fu)) << 16) | (((uint32) cdb[2]) << 8) | cdb[3])
             : ((((uint32) cdb[2]) << 24) | (((uint32) cdb[3]) << 16) | (((uint32) cdb[4]) << 8) | cdb[5]);
         cnt = (cdb[0] == 0x0Au) ? (cdb[4] ? cdb[4] : 256u) : ((((uint32) cdb[7]) << 8) | cdb[8]);
-        bytes = cnt * sec_sz;
-        heap_buf = (bytes > sizeof (isp_wr_buf)) ? (uint8 *) malloc (bytes) : NULL;
-        buf = (bytes == 0u) ? NULL : ((heap_buf != NULL) ? heap_buf : isp_wr_buf);
+        {
+            t_uint64 bytes64 = (t_uint64) cnt * (t_uint64) sec_sz;
+            if (bytes64 > 0x04000000ULL) {
+                isp_set_sense (ctx, 0x05u, 0x24u);
+                isp_push_rsp (ctx, handle, 0x02u, 0, 0x0E00u, 0);
+                break;
+                }
+            bytes = (uint32) bytes64;
+        }
+        heap_buf = NULL;
+        buf = NULL;
+        if (bytes > sizeof (isp_wr_buf)) {
+            heap_buf = (uint8 *) malloc (bytes);
+            if (heap_buf == NULL) {
+                isp_set_sense (ctx, 0x04u, 0x44u);
+                isp_push_rsp (ctx, handle, 0x02u, 0, 0x0E00u, 0);
+                break;
+                }
+            buf = heap_buf;
+            }
+        else if (bytes > 0u) {
+            buf = isp_wr_buf;
+            }
         if (buf) {
             uint32 wr = 0;
             isp_dma_xfer_ctx (ctx, iocb, buf, bytes, FALSE);

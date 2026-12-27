@@ -377,6 +377,7 @@ if ((ioasic_ssr & 0x10000000u) && (comm2_xdma_ptr != 0u || comm1_xdma_ptr == 0u)
         uint32 shift = (uint32) ((pa & 4u) * 8u);
         t_uint64 word = ((t_uint64) ((uint32) ch << 8)) << shift;
         M[pa >> 3] = (M[pa >> 3] & ~(0xFFFFFFFFULL << shift)) | word;
+        alpha_ifetch_invalidate_phys (pa, 4u);
         comm2_rdma_ptr += 4u << 3;
         ioasic_sir |= 0x02000000u;                      /* SIR_COMM2_RINT */
         kn15aa_eval_irq ();
@@ -395,6 +396,7 @@ if ((ioasic_ssr & 0x40000000u) &&                       /* SSR_COMM1_REN */
         uint32 shift = (uint32) ((pa & 4u) * 8u);
         t_uint64 word = ((t_uint64) ((uint32) ch << 8)) << shift;
         M[pa >> 3] = (M[pa >> 3] & ~(0xFFFFFFFFULL << shift)) | word;
+        alpha_ifetch_invalidate_phys (pa, 4u);
         comm1_rdma_ptr += 4u << 3;
         ioasic_sir |= 0x20000000u;                      /* SIR_COMM1_RINT */
         kn15aa_eval_irq ();
@@ -519,6 +521,7 @@ uint32 shift;
 if (!ADDR_IS_MEM (pa)) return;
 shift = (uint32) ((pa & 4u) * 8u);
 M[pa >> 3] = (M[pa >> 3] & ~(0xFFFFFFFFULL << shift)) | ((t_uint64) val << shift);
+alpha_ifetch_invalidate_phys (pa, 4u);
 }
 
 static t_uint64 lance_data_dma_addr (uint32 baddr, uint32 i)
@@ -589,8 +592,11 @@ lance_tx_idx = 0;
 if (ln_attached) {
     ETH_MAC mac_filter[2];
     uint32 n = 0;
+    t_bool all_mc = FALSE;
+    for (i = 0; i < 8u; i++)
+        if (lance_ladrf[i] != 0u) all_mc = TRUE;
     memcpy (mac_filter[n++], ln_mac, sizeof (ETH_MAC));
-    eth_filter (&ln_eth, n, mac_filter, (lance_mode & 0x8000u) != 0u, TRUE);
+    eth_filter (&ln_eth, n, mac_filter, all_mc, (lance_mode & 0x8000u) != 0u);
     }
 lance_csr[0] &= ~LANCE_CSR0_INIT;
 lance_csr[0] |= LANCE_CSR0_IDON;
@@ -617,6 +623,8 @@ lance_eval_irq ();
 
 static void lance_process_tx (void)
 {
+static ETH_PACK tx_pkt;
+static uint32 tx_flen = 0u;
 uint32 guard;
 if (!(lance_csr[0] & LANCE_CSR0_TXON) || lance_tlen == 0u) return;
 for (guard = 0; guard < lance_tlen; guard++) {
@@ -624,21 +632,25 @@ for (guard = 0; guard < lance_tlen; guard++) {
     uint16 tmd0 = lance_rd16 (da);
     uint16 tmd1 = lance_rd16 (da + 2u);
     uint16 tmd2 = lance_rd16 (da + 4u);
-    uint32 baddr, blen, i;
-    ETH_PACK pkt;
+    uint32 baddr, blen, i, low12;
     if (!(tmd1 & 0x8000u)) break;                       /* not owned by LANCE */
+    if (tmd1 & 0x0200u) {                               /* STP: start new frame */
+        memset (&tx_pkt, 0, sizeof (tx_pkt));
+        tx_flen = 0u;
+        }
     baddr = (uint32) tmd0 | (((uint32) (tmd1 & 0xFFu)) << 16);
-    blen = (uint32) ((-(int32) (tmd2 | 0xF000u)) & 0x0FFFu);
-    if (blen > ETH_MAX_PACKET) blen = ETH_MAX_PACKET;
-    memset (&pkt, 0, sizeof (pkt));
-    for (i = 0; i < blen; i++) pkt.msg[i] = lance_data_rdb (baddr, i);
-    pkt.len = (blen < ETH_MIN_PACKET) ? ETH_MIN_PACKET : blen;
+    low12 = (uint32) (tmd2 & 0x0FFFu);
+    blen = (low12 == 0u) ? 4096u : (4096u - low12);
+    for (i = 0; i < blen && tx_flen < sizeof (tx_pkt.msg); i++)
+        tx_pkt.msg[tx_flen++] = lance_data_rdb (baddr, i);
     if (ln_attached && (tmd1 & 0x0100u)) {              /* ENP */
+        tx_pkt.len = (tx_flen < ETH_MIN_PACKET) ? ETH_MIN_PACKET : tx_flen;
         sim_debug (DEC3000_DBG_IOASIC, &dec3000_dev,
                    "LANCE TX idx=%u baddr=0x%06X tmd1=0x%04X len=%u et=0x%02X%02X dst=%02X:%02X:%02X:%02X:%02X:%02X\n",
-                   lance_tx_idx, baddr, tmd1, pkt.len, pkt.msg[12], pkt.msg[13],
-                   pkt.msg[0], pkt.msg[1], pkt.msg[2], pkt.msg[3], pkt.msg[4], pkt.msg[5]);
-        eth_write (&ln_eth, &pkt, NULL);
+                   lance_tx_idx, baddr, tmd1, tx_pkt.len, tx_pkt.msg[12], tx_pkt.msg[13],
+                   tx_pkt.msg[0], tx_pkt.msg[1], tx_pkt.msg[2], tx_pkt.msg[3], tx_pkt.msg[4], tx_pkt.msg[5]);
+        eth_write (&ln_eth, &tx_pkt, NULL);
+        tx_flen = 0u;
         }
     lance_wr16 (da + 6u, 0u);
     lance_wr16 (da + 2u, (uint16) (tmd1 & ~0x8000u));
@@ -650,7 +662,7 @@ lance_eval_irq ();
 
 static void lance_deliver_rx (const ETH_PACK *pkt)
 {
-uint32 da, rmd0, rmd1, rmd2, baddr, bsize, i;
+uint32 da, rmd0, rmd1, rmd2, baddr, bsize, low12, rlen, i;
 if (!(lance_csr[0] & LANCE_CSR0_RXON) || lance_rlen == 0u) return;
 da = lance_rdra + (lance_rx_idx * 8u);
 rmd0 = lance_rd16 (da);
@@ -662,19 +674,21 @@ if (!(rmd1 & 0x8000u)) {
     return;
     }
 baddr = rmd0 | ((rmd1 & 0xFFu) << 16);
-bsize = (uint32) ((-(int32) (rmd2 | 0xF000u)) & 0x0FFFu);
-if (bsize < pkt->len) {
+low12 = (uint32) (rmd2 & 0x0FFFu);
+bsize = (low12 == 0u) ? 4096u : (4096u - low12);
+rlen = (pkt->len > sizeof (pkt->msg)) ? (uint32) sizeof (pkt->msg) : pkt->len;
+if (bsize < rlen) {
     lance_wr16 (da + 2u, (uint16) ((rmd1 & ~0x8000u) | 0x4000u));
     lance_rx_idx = (lance_rx_idx + 1u) % lance_rlen;
     lance_csr[0] |= LANCE_CSR0_RINT;
     lance_eval_irq ();
     return;
     }
-for (i = 0; i < pkt->len; i++) lance_data_wrb (baddr, i, pkt->msg[i]);
+for (i = 0; i < rlen; i++) lance_data_wrb (baddr, i, pkt->msg[i]);
 sim_debug (DEC3000_DBG_IOASIC, &dec3000_dev,
            "LANCE RX idx=%u baddr=0x%06X rmd1=0x%04X len=%u et=0x%02X%02X\n",
-           lance_rx_idx, baddr, rmd1, pkt->len, pkt->msg[12], pkt->msg[13]);
-lance_wr16 (da + 6u, (uint16) (pkt->len + 4u));         /* mcnt includes CRC */
+           lance_rx_idx, baddr, rmd1, rlen, pkt->msg[12], pkt->msg[13]);
+lance_wr16 (da + 6u, (uint16) (rlen + 4u));             /* mcnt includes CRC */
 lance_wr16 (da + 2u, (uint16) ((rmd1 & ~0x8000u) | 0x0300u)); /* STP | ENP */
 lance_rx_idx = (lance_rx_idx + 1u) % lance_rlen;
 lance_csr[0] |= LANCE_CSR0_RINT;
@@ -721,8 +735,9 @@ else {
 
 static t_stat ln_svc (UNIT *uptr)
 {
+if (!ln_attached) return SCPE_OK;
 sim_activate (uptr, LN_POLL_INTERVAL);
-if (!ln_attached || !(lance_csr[0] & LANCE_CSR0_RXON)) return SCPE_OK;
+if (!(lance_csr[0] & LANCE_CSR0_RXON)) return SCPE_OK;
 while (eth_read (&ln_eth, &ln_rx_pkt, NULL) > 0)
     lance_deliver_rx (&ln_rx_pkt);
 return SCPE_OK;
@@ -731,20 +746,30 @@ return SCPE_OK;
 static t_stat ln_attach (UNIT *uptr, CONST char *cptr)
 {
 t_stat r;
-(void) uptr;
 r = eth_open (&ln_eth, cptr, find_dev_from_unit (uptr), 0);
 if (r != SCPE_OK) return r;
+uptr->filename = (char *) calloc (CBUFSIZE, sizeof (char));
+if (uptr->filename == NULL) {
+    eth_close (&ln_eth);
+    return SCPE_MEM;
+    }
+strncpy (uptr->filename, cptr, CBUFSIZE - 1);
+uptr->flags |= UNIT_ATT;
 ln_attached = TRUE;
+sim_activate (uptr, LN_POLL_INTERVAL);
 return SCPE_OK;
 }
 
 static t_stat ln_detach (UNIT *uptr)
 {
-(void) uptr;
 if (ln_attached) {
     eth_close (&ln_eth);
     ln_attached = FALSE;
     }
+uptr->flags &= ~UNIT_ATT;
+free (uptr->filename);
+uptr->filename = NULL;
+sim_cancel (uptr);
 return SCPE_OK;
 }
 
@@ -757,7 +782,10 @@ lance_mode = 0;
 lance_rdra = lance_rlen = lance_rx_idx = 0;
 lance_tdra = lance_tlen = lance_tx_idx = 0;
 ioasic_sir &= ~IOASIC_SIR_LANCE;
-sim_activate (&dptr->units[0], LN_POLL_INTERVAL);
+if (ln_attached)
+    sim_activate (&dptr->units[0], LN_POLL_INTERVAL);
+else
+    sim_cancel (&dptr->units[0]);
 return SCPE_OK;
 }
 
@@ -799,7 +827,7 @@ static int32  sfb_bres_err = 0;
 static uint32 sfb_bres_rem = 0u;
 static uint8  bt459_addr_lo = 0, bt459_addr_hi = 0, bt459_rgb_idx = 0;
 static uint8  bt459_cmap[256][3];
-static uint8  bt459_regs[512];
+static uint8  bt459_regs[2048];
 static t_bool cfb_enabled = TRUE;
 static t_bool cfb_window_en = FALSE;
 static t_bool cfb_vid_open = FALSE;
@@ -976,10 +1004,8 @@ else if (ridx == 0x15u) {                               /* +0x54 START */
     cfb_sfb_vram_wr32 (sfb_regs[0x0Fu], val, 4u);
     }
 else if (ridx == 0x1Du) {                               /* +0x74 SFB_ASIC_ENABLE_INTR */
-    if ((val & 1u) == 0u) {
-        cfb_irq = FALSE;
-        kn15aa_eval_irq ();
-        }
+    cfb_irq = FALSE;
+    kn15aa_eval_irq ();
     }
 }
 
@@ -1249,9 +1275,15 @@ cfb_service_close ();
 if (stop_cpu)
     return SCPE_OK;
 #endif
-sim_activate (uptr, CFB_REFRESH_TICKS);
+sim_activate_after (uptr, 16667);
 if (!cfb_enabled) return SCPE_OK;
-if ((sfb_regs[0x1Du] & 1u) != 0u && (kn15aa_imr & 0x001u) != 0u) {
+/*
+ * NOTE: kn15aa_imr is active-low (bit 0 == 0 enables TC slot 0). Keep VBLANK
+ * IRQ gated off here until OpenVMS 7.3 SYS$GYCDRIVER's exact VBLANK ack offset
+ * is confirmed: asserting cfb_irq on (kn15aa_imr & 1) == 0 triggers an
+ * uncleared IPL=0x15 interrupt storm at 0xFFFFFFFF8046D6B8 during site startup.
+ */
+if (0 && !cfb_irq && (sfb_regs[0x1Du] & 1u) != 0u && (kn15aa_imr & 0x001u) == 0u) {
     cfb_irq = TRUE;
     kn15aa_eval_irq ();
     }
@@ -1940,8 +1972,14 @@ switch (reg & 15u) {
                         memset (a->data_buf + a->data_pos, 0, n);
                         a->data_pos += n;
                         }
-                    if (a->data_pos >= a->data_len)
+                    if (a->data_pos >= a->data_len) {
+                        if (a->wr_sec_sz > 0u && ch == 0u) {
+                            uint32 put = 0;
+                            alpha_disk_write_bytes (&dka_units[a->target & 7u],
+                                (t_offset) a->wr_lba * a->wr_sec_sz, a->data_buf, a->data_len, &put);
+                            }
                         phase = 0x03u;
+                        }
                     }
                 else {
                     phase = 0x03u;
@@ -1989,10 +2027,10 @@ return 0u;
 t_bool rom_wr (t_uint64 pa, t_uint64 val, uint32 lnt)
 {
 t_uint64 off;
-uint32 i;
+uint32 i, nbytes = 1u << (lnt & 3u);
 if (pa < ROMBASE || pa >= (ROMBASE + ROMSIZE)) return FALSE;
 off = pa - ROMBASE;
-for (i = 0; i < lnt && (off + i) < ROMSIZE; i++)
+for (i = 0; i < nbytes && (off + i) < ROMSIZE; i++)
     dec3000_rom[off + i] = (uint8) ((val >> (i * 8u)) & 0xFFu);
 return TRUE;
 }
@@ -2210,8 +2248,8 @@ if (alpha_hostfs_read (pa, val, lnt))
     return TRUE;
 if (pa >= ROMBASE && pa < (ROMBASE + ROMSIZE)) {
     t_uint64 off = pa - ROMBASE, v = 0;
-    uint32 i;
-    for (i = 0; i < lnt && (off + i) < ROMSIZE; i++)
+    uint32 i, nbytes = 1u << (lnt & 3u);
+    for (i = 0; i < nbytes && (off + i) < ROMSIZE; i++)
         v |= ((t_uint64) dec3000_rom[off + i]) << (i * 8u);
     *val = v;
     return TRUE;
