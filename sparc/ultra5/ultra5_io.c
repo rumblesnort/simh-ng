@@ -2970,7 +2970,9 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
 #endif
         else if (off == 0x2808 || off == 0x4808) { /* STC page flush */ }
         else if (off == 0x2810 || off == 0x4810) {
-            t_uint64 sync_pa = val & ~0x3FULL;
+            /* NetBSD 11.1 sparc64 passes 32-byte aligned flush sync PAs (e.g.
+             * 0xfe88420) on SysIO; mask to 8 bytes so the sync word is written. */
+            t_uint64 sync_pa = val & ~0x7ULL;
             if (sync_pa + 8ULL <= sparc_mem_size && sparc_mem != NULL)
                 sparc_phys_write(sync_pa, 8, 1ULL);
         }
