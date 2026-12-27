@@ -82,6 +82,11 @@ typedef struct {
     t_uint64 stat_reads;
     t_uint64 stat_writes;
     t_uint64 stat_errors;
+    /* Sorted READDIR cache (eliminates O(N^2) scans across sequential offsets) */
+    t_bool  rd_cache_valid;
+    char    rd_cache_rel[HOSTFS_MAX_PATH];
+    char  **rd_cache_names;
+    size_t  rd_cache_count;
 } HFS_STATE;
 
 static pthread_mutex_t hostfs_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -159,10 +164,33 @@ static t_bool hfs_guest_write(t_uint64 pa, const uint8 *src, uint32 len)
     return TRUE;
 }
 
+/* Release sorted READDIR cache (caller holds hostfs_lock) */
+static void hfs_rd_cache_clear_locked(void)
+{
+    size_t i;
+    if (hfs.rd_cache_names != NULL) {
+        for (i = 0; i < hfs.rd_cache_count; i++)
+            free(hfs.rd_cache_names[i]);
+        free(hfs.rd_cache_names);
+        hfs.rd_cache_names = NULL;
+    }
+    hfs.rd_cache_count = 0;
+    hfs.rd_cache_rel[0] = '\0';
+    hfs.rd_cache_valid = FALSE;
+}
+
+static int hfs_name_cmp(const void *a, const void *b)
+{
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
 /* Close all open guest FDs (caller holds hostfs_lock) */
 static void hfs_close_all_locked(void)
 {
     uint32 i;
+    hfs_rd_cache_clear_locked();
     for (i = 0; i < HOSTFS_MAX_FDS; i++) {
         if (hfs.fds[i].in_use) {
             if (hfs.fds[i].host_fd >= 0)
@@ -438,6 +466,7 @@ static int32 hfs_exec_req(t_uint64 req_pa)
             oflags = O_RDONLY;
         if (flags & HOSTFS_O_CREAT) oflags |= O_CREAT;
         if (flags & HOSTFS_O_TRUNC) oflags |= O_TRUNC;
+        oflags |= O_NONBLOCK;
 #ifdef O_NOFOLLOW
         oflags |= O_NOFOLLOW;
 #endif
@@ -446,10 +475,21 @@ static int32 hfs_exec_req(t_uint64 req_pa)
             status = hfs_errno_map(errno);
             break;
         }
-        if (fstat(host_fd, &st) == 0) {
-            file_size = (t_uint64)st.st_size;
-            mode = S_ISDIR(st.st_mode) ? HOSTFS_MODE_DIR : HOSTFS_MODE_FILE;
+        if (fstat(host_fd, &st) != 0) {
+            int e = errno;
+            close(host_fd);
+            host_fd = -1;
+            status = hfs_errno_map(e);
+            break;
         }
+        if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) {
+            close(host_fd);
+            host_fd = -1;
+            status = HOSTFS_EACCES;
+            break;
+        }
+        file_size = (t_uint64)st.st_size;
+        mode = S_ISDIR(st.st_mode) ? HOSTFS_MODE_DIR : HOSTFS_MODE_FILE;
         hfs.fds[slot].in_use = TRUE;
         hfs.fds[slot].writable = wants_write;
         hfs.fds[slot].host_fd = host_fd;
@@ -545,59 +585,98 @@ static int32 hfs_exec_req(t_uint64 req_pa)
     }
 
     case HOSTFS_OP_READDIR: {
-        DIR *dir;
-        struct dirent *de;
-        t_uint64 idx = 0;
-        t_bool found = FALSE;
-
         status = hfs_sanitize_rel(raw_path, path_len, rel_path, sizeof(rel_path));
         if (status != HOSTFS_OK)
             break;
         status = hfs_resolve_locked(rel_path, FALSE, abs_path, sizeof(abs_path));
         if (status != HOSTFS_OK)
             break;
-        dir = opendir(abs_path);
-        if (dir == NULL) {
-            status = hfs_errno_map(errno);
-            break;
-        }
-        while ((de = readdir(dir)) != NULL) {
-            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-                continue;
-            if (idx == offset) {
-                char entry_path[PATH_MAX];
-                struct stat st;
-                size_t nlen = strlen(de->d_name);
-                if (buf_len == 0 || nlen + 1 > buf_len) {
-                    status = HOSTFS_ENAMETOOLONG;
-                } else {
-                    xfer_buf = (uint8 *)malloc(nlen + 1);
-                    if (xfer_buf == NULL) {
-                        status = HOSTFS_EIO;
-                    } else {
-                        memcpy(xfer_buf, de->d_name, nlen + 1);
-                        write_pa = buf_pa;
-                        write_len = (uint32)(nlen + 1);
-                        status = (int32)nlen;
-                    }
-                    if (snprintf(entry_path, sizeof(entry_path), "%s/%s", abs_path, de->d_name) < (int)sizeof(entry_path)) {
-                        char eres[PATH_MAX];
-                        if (realpath(entry_path, eres) != NULL &&
-                            hfs_path_within_root(hfs.root, hfs.root_len, eres) &&
-                            stat(eres, &st) == 0) {
-                            file_size = (t_uint64)st.st_size;
-                            mode = S_ISDIR(st.st_mode) ? HOSTFS_MODE_DIR : HOSTFS_MODE_FILE;
-                        }
-                    }
-                }
-                found = TRUE;
+        if (!hfs.rd_cache_valid || offset == 0u || strcmp(hfs.rd_cache_rel, rel_path) != 0) {
+            DIR *dir;
+            struct dirent *de;
+            char **names = NULL;
+            size_t count = 0, cap = 0;
+
+            hfs_rd_cache_clear_locked();
+            dir = opendir(abs_path);
+            if (dir == NULL) {
+                status = hfs_errno_map(errno);
                 break;
             }
-            idx++;
+            while ((de = readdir(dir)) != NULL) {
+                char *copy;
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                    continue;
+                if (count == cap) {
+                    size_t ncap = cap ? (cap * 2u) : 32u;
+                    char **tmp = (char **)realloc(names, ncap * sizeof(char *));
+                    if (tmp == NULL) {
+                        size_t i;
+                        for (i = 0; i < count; i++)
+                            free(names[i]);
+                        free(names);
+                        closedir(dir);
+                        status = HOSTFS_EIO;
+                        goto readdir_done;
+                    }
+                    names = tmp;
+                    cap = ncap;
+                }
+                copy = (char *)malloc(strlen(de->d_name) + 1u);
+                if (copy == NULL) {
+                    size_t i;
+                    for (i = 0; i < count; i++)
+                        free(names[i]);
+                    free(names);
+                    closedir(dir);
+                    status = HOSTFS_EIO;
+                    goto readdir_done;
+                }
+                strcpy(copy, de->d_name);
+                names[count++] = copy;
+            }
+            closedir(dir);
+            if (count > 1u)
+                qsort(names, count, sizeof(char *), hfs_name_cmp);
+            hfs.rd_cache_names = names;
+            hfs.rd_cache_count = count;
+            strncpy(hfs.rd_cache_rel, rel_path, sizeof(hfs.rd_cache_rel) - 1u);
+            hfs.rd_cache_rel[sizeof(hfs.rd_cache_rel) - 1u] = '\0';
+            hfs.rd_cache_valid = TRUE;
         }
-        closedir(dir);
-        if (!found)
+        if (offset >= (t_uint64)hfs.rd_cache_count) {
             status = HOSTFS_ENOENT;
+            break;
+        }
+        {
+            const char *name = hfs.rd_cache_names[(size_t)offset];
+            char entry_path[PATH_MAX];
+            struct stat st;
+            size_t nlen = strlen(name);
+            if (buf_len == 0 || nlen + 1 > buf_len) {
+                status = HOSTFS_ENAMETOOLONG;
+            } else {
+                xfer_buf = (uint8 *)malloc(nlen + 1);
+                if (xfer_buf == NULL) {
+                    status = HOSTFS_EIO;
+                } else {
+                    memcpy(xfer_buf, name, nlen + 1);
+                    write_pa = buf_pa;
+                    write_len = (uint32)(nlen + 1);
+                    status = (int32)nlen;
+                }
+                if (snprintf(entry_path, sizeof(entry_path), "%s/%s", abs_path, name) < (int)sizeof(entry_path)) {
+                    char eres[PATH_MAX];
+                    if (realpath(entry_path, eres) != NULL &&
+                        hfs_path_within_root(hfs.root, hfs.root_len, eres) &&
+                        stat(eres, &st) == 0) {
+                        file_size = (t_uint64)st.st_size;
+                        mode = S_ISDIR(st.st_mode) ? HOSTFS_MODE_DIR : HOSTFS_MODE_FILE;
+                    }
+                }
+            }
+        }
+    readdir_done:
         break;
     }
 
@@ -743,7 +822,12 @@ t_bool sparc_hostfs_get_root_copy(char *out_buf, size_t out_len, t_bool *out_ro)
 
 const char *sparc_hostfs_get_bootfile(void)
 {
-    return hfs.bootfile;
+    static char bootfile_copy[HOSTFS_MAX_PATH];
+    pthread_mutex_lock(&hostfs_lock);
+    strncpy(bootfile_copy, hfs.bootfile, sizeof(bootfile_copy) - 1u);
+    bootfile_copy[sizeof(bootfile_copy) - 1u] = '\0';
+    pthread_mutex_unlock(&hostfs_lock);
+    return bootfile_copy;
 }
 
 t_stat sparc_hostfs_list_dir(const char *rel_path, void (*emit)(const char *line))

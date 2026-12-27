@@ -172,6 +172,20 @@ static void hme_wr_desc32(uint8 *p, uint32 v)
 #endif
 }
 
+#if SPARC_HAS_PTHREAD
+static pthread_mutex_t hme_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  hme_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t       hme_rx_thread;
+static t_bool          hme_rx_started = FALSE;
+static t_bool          hme_rx_stop = FALSE;
+static t_bool          hme_atexit_reg = FALSE;
+static void hme_lock_acquire(void) { pthread_mutex_lock(&hme_lock); }
+static void hme_lock_release(void) { pthread_mutex_unlock(&hme_lock); }
+#else
+static void hme_lock_acquire(void) {}
+static void hme_lock_release(void) {}
+#endif
+
 static void hme_update_irq(void)
 {
     t_bool lvl = (hme.glob_status & ~hme.glob_mask) != 0u;
@@ -237,7 +251,7 @@ static uint16 hme_ones_comp_sum(const uint8 *buf, uint32 len)
     return (uint16)sum;
 }
 
-static void hme_deliver_rx(const uint8 *data, uint32 len)
+static void hme_deliver_rx_locked(const uint8 *data, uint32 len)
 {
     uint32 erx_cfg = hme.erx[0];
     uint32 erx_ring = hme.erx[1];
@@ -278,6 +292,13 @@ static void hme_deliver_rx(const uint8 *data, uint32 len)
     hme.rx_idx = (hme.rx_idx + 1u) % ring_size;
     hme.glob_status |= HME_STAT_RXTOHOST | HME_STAT_GOTFRAME;
     hme_update_irq();
+}
+
+static void hme_deliver_rx(const uint8 *data, uint32 len)
+{
+    hme_lock_acquire();
+    hme_deliver_rx_locked(data, len);
+    hme_lock_release();
 }
 
 static void hme_process_tx(void)
@@ -354,8 +375,10 @@ static void hme_process_tx(void)
                             pkt_len, (unsigned)sizeof(pkt.msg));
                 }
             }
+            hme_lock_acquire();
             hme.glob_status |= HME_STAT_TXALL | HME_STAT_HOSTTOTX | HME_STAT_SENTFRAME;
             hme_update_irq();
+            hme_lock_release();
         }
     }
 }
@@ -416,19 +439,33 @@ static uint32 hme_reg_read(uint32 off)
         case 0x0000: return 0u;
         case 0x0004: return hme.glob_cfg;
         case 0x0100: {
-            uint32 s = hme.glob_status;
+            uint32 s;
+            hme_lock_acquire();
+            s = hme.glob_status;
             hme.glob_status = 0u;
             hme_update_irq();
+            hme_lock_release();
             return s;
         }
-        case 0x0104: return hme.glob_mask;
+        case 0x0104: {
+            uint32 m;
+            hme_lock_acquire();
+            m = hme.glob_mask;
+            hme_lock_release();
+            return m;
+        }
         default:     return 0u;
         }
     }
     if (off >= 0x2000u && off < 0x2040u)
         return hme.etx[(off - 0x2000u) >> 2];
-    if (off >= 0x4000u && off < 0x4040u)
-        return hme.erx[(off - 0x4000u) >> 2];
+    if (off >= 0x4000u && off < 0x4040u) {
+        uint32 v;
+        hme_lock_acquire();
+        v = hme.erx[(off - 0x4000u) >> 2];
+        hme_lock_release();
+        return v;
+    }
     if (off >= 0x6000u && off < 0x6400u)
         return hme.bmac[(off - 0x6000u) >> 2];
     if (off >= 0x7000u && off < 0x7020u) {
@@ -461,15 +498,19 @@ static void hme_reg_write(uint32 off, uint32 val)
     if (off < 0x2000u) {
         switch (off) {
         case 0x0000:
+            hme_lock_acquire();
             if (val & 1u) hme.tx_idx = 0u;
             if (val & 2u) hme.rx_idx = 0u;
+            hme_lock_release();
             break;
         case 0x0004:
             hme.glob_cfg = val;
             break;
         case 0x0104:
+            hme_lock_acquire();
             hme.glob_mask = val;
             hme_update_irq();
+            hme_lock_release();
             break;
         default:
             break;
@@ -485,12 +526,17 @@ static void hme_reg_write(uint32 off, uint32 val)
     }
     if (off >= 0x4000u && off < 0x4040u) {
         uint32 idx = (off - 0x4000u) >> 2;
-        uint32 prev = hme.erx[idx];
+        uint32 prev;
+        t_bool att;
+        hme_lock_acquire();
+        prev = hme.erx[idx];
         hme.erx[idx] = val;
+        att = hme.attached;
+        hme_lock_release();
         if (off == 0x4000u && !(prev & 1u) && (val & 1u)) {
             if (hme_use_sync())
                 sim_activate(&hme_unit, HME_POLL_INTERVAL);
-            else if (hme.attached)
+            else if (att)
                 hme_rx_start();
         }
         return;
@@ -570,13 +616,6 @@ void ultra5_hme_write(uint32 off, uint32 size, t_uint64 val)
 }
 
 #if SPARC_HAS_PTHREAD
-static pthread_mutex_t hme_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  hme_cond = PTHREAD_COND_INITIALIZER;
-static pthread_t       hme_rx_thread;
-static t_bool          hme_rx_started = FALSE;
-static t_bool          hme_rx_stop = FALSE;
-static t_bool          hme_atexit_reg = FALSE;
-
 static void *hme_rx_worker(void *arg)
 {
     (void)arg;
@@ -600,7 +639,7 @@ static void *hme_rx_worker(void *arg)
                     fprintf(stderr, "[HME] RX len=%u dst=%02x:%02x:%02x:%02x:%02x:%02x\n",
                             pkt.len, pkt.msg[0], pkt.msg[1], pkt.msg[2], pkt.msg[3], pkt.msg[4], pkt.msg[5]);
                 }
-                hme_deliver_rx(pkt.msg, pkt.len);
+                hme_deliver_rx_locked(pkt.msg, pkt.len);
             }
             pthread_mutex_unlock(&hme_lock);
             continue;
@@ -700,6 +739,7 @@ static t_stat hme_reset(DEVICE *dptr)
 {
     (void)dptr;
     ultra5_hme_quiesce();
+    hme_lock_acquire();
     ultra5_set_irq(U5_INO_HME, FALSE);
     if (!hme.mac_set) {
         hme.mac[0] = 0x08u; hme.mac[1] = 0x00u; hme.mac[2] = 0x20u;
@@ -720,6 +760,7 @@ static t_stat hme_reset(DEVICE *dptr)
     hme.bb_bit = 0u;
     hme.bb_active = FALSE;
     hme_init_phy();
+    hme_lock_release();
     sim_cancel(&hme_unit);
     return SCPE_OK;
 }

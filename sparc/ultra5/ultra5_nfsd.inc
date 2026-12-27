@@ -161,6 +161,15 @@ typedef struct {
     uint8   buf[NFSD_MAX_UDP_PAYLOAD];
 } NFSD_FRAG_SLOT;
 
+#if SPARC_HAS_PTHREAD
+static pthread_mutex_t nfsd_lock = PTHREAD_MUTEX_INITIALIZER;
+static void nfsd_lock_acquire(void) { pthread_mutex_lock(&nfsd_lock); }
+static void nfsd_lock_release(void) { pthread_mutex_unlock(&nfsd_lock); }
+#else
+static void nfsd_lock_acquire(void) {}
+static void nfsd_lock_release(void) {}
+#endif
+
 static struct {
     char            root[PATH_MAX];
     size_t          root_len;
@@ -325,12 +334,15 @@ static t_bool nfsd_trace_enabled(void)
     return enabled != 0;
 }
 
-/* Filehandle table & root sandboxing */
+/* Filehandle table & root sandboxing (leaf mutex nfsd_lock) */
 static void nfsd_sync_root(const char *root)
 {
     size_t len = strlen(root);
-    if (nfsd_state.root_len == len && strcmp(nfsd_state.root, root) == 0)
+    nfsd_lock_acquire();
+    if (nfsd_state.root_len == len && strcmp(nfsd_state.root, root) == 0) {
+        nfsd_lock_release();
         return;
+    }
     memset(nfsd_state.fhs, 0, sizeof(nfsd_state.fhs));
     strncpy(nfsd_state.root, root, sizeof(nfsd_state.root) - 1u);
     nfsd_state.root[sizeof(nfsd_state.root) - 1u] = '\0';
@@ -342,9 +354,10 @@ static void nfsd_sync_root(const char *root)
     nfsd_state.fhs[0].id = 1u;
     nfsd_state.fhs[0].rel[0] = '\0';
     nfsd_state.next_fh = 2u;
+    nfsd_lock_release();
 }
 
-static void nfsd_encode_fh(uint32 id, uint8 fh[NFSD_FH_SIZE])
+static void nfsd_encode_fh_locked(uint32 id, uint8 fh[NFSD_FH_SIZE])
 {
     memset(fh, 0, NFSD_FH_SIZE);
     fh[0] = 'H'; fh[1] = 'F'; fh[2] = 'S'; fh[3] = '2';
@@ -352,37 +365,53 @@ static void nfsd_encode_fh(uint32 id, uint8 fh[NFSD_FH_SIZE])
     nfsd_wr32(fh + 8, nfsd_state.gen);
 }
 
+static void nfsd_encode_fh(uint32 id, uint8 fh[NFSD_FH_SIZE])
+{
+    nfsd_lock_acquire();
+    nfsd_encode_fh_locked(id, fh);
+    nfsd_lock_release();
+}
+
 static t_bool nfsd_fh_lookup(const uint8 fh[NFSD_FH_SIZE], char *out_rel, size_t cap)
 {
     uint32 id, gen, i;
+    t_bool found = FALSE;
     if (fh[0] != 'H' || fh[1] != 'F' || fh[2] != 'S' || fh[3] != '2')
         return FALSE;
     id = nfsd_rd32(fh + 4);
     gen = nfsd_rd32(fh + 8);
-    if (gen != nfsd_state.gen || id == 0u)
+    if (id == 0u)
         return FALSE;
-    for (i = 0; i < NFSD_MAX_FH; i++) {
-        if (nfsd_state.fhs[i].in_use && nfsd_state.fhs[i].id == id) {
-            if (strlen(nfsd_state.fhs[i].rel) >= cap)
-                return FALSE;
-            strcpy(out_rel, nfsd_state.fhs[i].rel);
-            return TRUE;
+    nfsd_lock_acquire();
+    if (gen == nfsd_state.gen) {
+        for (i = 0; i < NFSD_MAX_FH; i++) {
+            if (nfsd_state.fhs[i].in_use && nfsd_state.fhs[i].id == id) {
+                if (strlen(nfsd_state.fhs[i].rel) < cap) {
+                    strcpy(out_rel, nfsd_state.fhs[i].rel);
+                    found = TRUE;
+                }
+                break;
+            }
         }
     }
-    return FALSE;
+    nfsd_lock_release();
+    return found;
 }
 
 static void nfsd_fh_alloc(const char *rel, uint8 fh[NFSD_FH_SIZE])
 {
     uint32 i;
     uint32 slot = 0u;
+    nfsd_lock_acquire();
     if (rel[0] == '\0') {
-        nfsd_encode_fh(1u, fh);
+        nfsd_encode_fh_locked(1u, fh);
+        nfsd_lock_release();
         return;
     }
     for (i = 1u; i < NFSD_MAX_FH; i++) {
         if (nfsd_state.fhs[i].in_use && strcmp(nfsd_state.fhs[i].rel, rel) == 0) {
-            nfsd_encode_fh(nfsd_state.fhs[i].id, fh);
+            nfsd_encode_fh_locked(nfsd_state.fhs[i].id, fh);
+            nfsd_lock_release();
             return;
         }
         if (slot == 0u && !nfsd_state.fhs[i].in_use)
@@ -398,7 +427,8 @@ static void nfsd_fh_alloc(const char *rel, uint8 fh[NFSD_FH_SIZE])
         nfsd_state.next_fh = 2u;
     strncpy(nfsd_state.fhs[slot].rel, rel, sizeof(nfsd_state.fhs[slot].rel) - 1u);
     nfsd_state.fhs[slot].rel[sizeof(nfsd_state.fhs[slot].rel) - 1u] = '\0';
-    nfsd_encode_fh(nfsd_state.fhs[slot].id, fh);
+    nfsd_encode_fh_locked(nfsd_state.fhs[slot].id, fh);
+    nfsd_lock_release();
 }
 
 static void nfsd_fh_invalidate_rel(const char *rel)
@@ -406,6 +436,7 @@ static void nfsd_fh_invalidate_rel(const char *rel)
     uint32 i;
     if (rel[0] == '\0')
         return;
+    nfsd_lock_acquire();
     for (i = 1u; i < NFSD_MAX_FH; i++) {
         if (nfsd_state.fhs[i].in_use && strcmp(nfsd_state.fhs[i].rel, rel) == 0) {
             nfsd_state.fhs[i].in_use = FALSE;
@@ -413,18 +444,19 @@ static void nfsd_fh_invalidate_rel(const char *rel)
             nfsd_state.fhs[i].rel[0] = '\0';
         }
     }
+    nfsd_lock_release();
 }
 
-static t_bool nfsd_within_root(const char *resolved)
+static t_bool nfsd_within_root(const char *root, size_t root_len, const char *resolved)
 {
-    if (nfsd_state.root_len == 0u)
+    if (root_len == 0u)
         return FALSE;
-    if (strcmp(resolved, nfsd_state.root) == 0)
+    if (strcmp(resolved, root) == 0)
         return TRUE;
-    if (nfsd_state.root_len == 1u && nfsd_state.root[0] == '/')
+    if (root_len == 1u && root[0] == '/')
         return resolved[0] == '/';
-    return (strncmp(resolved, nfsd_state.root, nfsd_state.root_len) == 0 &&
-            resolved[nfsd_state.root_len] == '/');
+    return (strncmp(resolved, root, root_len) == 0 &&
+            resolved[root_len] == '/');
 }
 
 static uint32 nfsd_errno_to_nfs(int err)
@@ -454,22 +486,24 @@ static t_bool nfsd_valid_name(const char *name)
 }
 
 /* Build full host path for a relative path, strictly verifying realpath() containment */
-static uint32 nfsd_resolve_existing(const char *rel, char *abs_out, size_t abs_cap, t_bool follow_symlink)
+static uint32 nfsd_resolve_existing(const char *root, size_t root_len,
+                                    const char *rel, char *abs_out, size_t abs_cap,
+                                    t_bool follow_symlink)
 {
     char cand[PATH_MAX];
     char resolved[PATH_MAX];
     if (rel[0] == '\0') {
-        if (nfsd_state.root_len >= abs_cap)
+        if (root_len >= abs_cap)
             return NFSERR_NAMETOOLONG;
-        strcpy(abs_out, nfsd_state.root);
+        strcpy(abs_out, root);
         return NFS_OK;
     }
-    if (snprintf(cand, sizeof(cand), "%s/%s", nfsd_state.root, rel) >= (int)sizeof(cand))
+    if (snprintf(cand, sizeof(cand), "%s/%s", root, rel) >= (int)sizeof(cand))
         return NFSERR_NAMETOOLONG;
     if (follow_symlink) {
         if (realpath(cand, resolved) == NULL)
             return nfsd_errno_to_nfs(errno);
-        if (!nfsd_within_root(resolved))
+        if (!nfsd_within_root(root, root_len, resolved))
             return NFSERR_ACCES;
         if (strlen(resolved) >= abs_cap)
             return NFSERR_NAMETOOLONG;
@@ -494,7 +528,7 @@ static uint32 nfsd_resolve_existing(const char *rel, char *abs_out, size_t abs_c
         }
         if (realpath(parent, resolved) == NULL)
             return nfsd_errno_to_nfs(errno);
-        if (!nfsd_within_root(resolved))
+        if (!nfsd_within_root(root, root_len, resolved))
             return NFSERR_ACCES;
         if (snprintf(abs_out, abs_cap, "%s/%s",
                      (strcmp(resolved, "/") == 0) ? "" : resolved, slash + 1) >= (int)abs_cap)
@@ -652,7 +686,9 @@ static uint32 nfsd_dispatch_mount(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFS
         }
         nfsd_out_u32(out, NFSD_RPC_SUCCESS);
         if (strcmp(path, "/") == 0 || strcmp(path, "/hostfs") == 0 ||
-            strcmp(path, "/hostfs/") == 0 || strcmp(path, "hostfs") == 0) {
+            strcmp(path, "/hostfs/") == 0 || strcmp(path, "hostfs") == 0 ||
+            strcmp(path, "/host") == 0 || strcmp(path, "/host/") == 0 ||
+            strcmp(path, "host") == 0) {
             nfsd_encode_fh(1u, fh);
             nfsd_out_u32(out, NFS_OK);
             nfsd_out_raw(out, fh, NFSD_FH_SIZE);
@@ -683,7 +719,9 @@ static uint32 nfsd_dispatch_mount(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFS
 }
 
 /* Dispatch NFS v2 [RFC1094] */
-static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_XDR_OUT *out, t_bool ro)
+static uint32 nfsd_dispatch_nfs(const char *root, size_t root_len,
+                                uint32 vers, uint32 proc,
+                                NFSD_XDR_IN *in, NFSD_XDR_OUT *out, t_bool ro)
 {
     uint8 fh[NFSD_FH_SIZE], fh2[NFSD_FH_SIZE];
     char rel[HOSTFS_MAX_PATH], rel2[HOSTFS_MAX_PATH];
@@ -712,7 +750,7 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
             nfsd_out_u32(out, NFSERR_STALE);
             return 1u;
         }
-        status = nfsd_resolve_existing(rel, abs_p, sizeof(abs_p), FALSE);
+        status = nfsd_resolve_existing(root, root_len, rel, abs_p, sizeof(abs_p), FALSE);
         if (status == NFS_OK && lstat(abs_p, &st) != 0)
             status = nfsd_errno_to_nfs(errno);
         nfsd_out_u32(out, status);
@@ -733,7 +771,7 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
         nfsd_out_u32(out, NFSD_RPC_SUCCESS);
         if (ro) { nfsd_out_u32(out, NFSERR_ROFS); return 1u; }
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
-        status = nfsd_resolve_existing(rel, abs_p, sizeof(abs_p), FALSE);
+        status = nfsd_resolve_existing(root, root_len, rel, abs_p, sizeof(abs_p), FALSE);
         if (status != NFS_OK) { nfsd_out_u32(out, status); return 1u; }
         if (mode != 0xFFFFFFFFu)
             (void)chmod(abs_p, (mode_t)(mode & 07777u));
@@ -771,7 +809,7 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
         status = nfsd_child_rel(rel, name, rel2, sizeof(rel2));
         if (status == NFS_OK)
-            status = nfsd_resolve_existing(rel2, abs_p, sizeof(abs_p), FALSE);
+            status = nfsd_resolve_existing(root, root_len, rel2, abs_p, sizeof(abs_p), FALSE);
         if (status == NFS_OK && lstat(abs_p, &st) != 0)
             status = nfsd_errno_to_nfs(errno);
         nfsd_out_u32(out, status);
@@ -788,7 +826,7 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
         if (!nfsd_in_fh(in, fh)) { nfsd_out_u32(out, NFSD_RPC_GARBAGE_ARGS); return 0u; }
         nfsd_out_u32(out, NFSD_RPC_SUCCESS);
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
-        status = nfsd_resolve_existing(rel, abs_p, sizeof(abs_p), FALSE);
+        status = nfsd_resolve_existing(root, root_len, rel, abs_p, sizeof(abs_p), FALSE);
         if (status != NFS_OK) { nfsd_out_u32(out, status); return 1u; }
         n = readlink(abs_p, linkbuf, sizeof(linkbuf) - 1u);
         if (n < 0) {
@@ -803,6 +841,7 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
     case NFSPROC_READ: {
         uint32 offset, count, totalcount;
         int fd;
+        int oflags = O_RDONLY | O_NONBLOCK;
         ssize_t n;
         uint8 dbuf[NFSD_MAX_DATA];
         if (!nfsd_in_fh(in, fh) || !nfsd_in_u32(in, &offset) ||
@@ -815,9 +854,12 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
             count = NFSD_MAX_DATA;
         nfsd_out_u32(out, NFSD_RPC_SUCCESS);
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
-        status = nfsd_resolve_existing(rel, abs_p, sizeof(abs_p), FALSE);
+        status = nfsd_resolve_existing(root, root_len, rel, abs_p, sizeof(abs_p), FALSE);
         if (status != NFS_OK) { nfsd_out_u32(out, status); return 1u; }
-        fd = open(abs_p, O_RDONLY);
+#ifdef O_NOFOLLOW
+        oflags |= O_NOFOLLOW;
+#endif
+        fd = open(abs_p, oflags);
         if (fd < 0) { nfsd_out_u32(out, nfsd_errno_to_nfs(errno)); return 1u; }
         if (fstat(fd, &st) != 0) {
             int e = errno;
@@ -828,6 +870,11 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
         if (S_ISDIR(st.st_mode)) {
             close(fd);
             nfsd_out_u32(out, NFSERR_ISDIR);
+            return 1u;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            close(fd);
+            nfsd_out_u32(out, NFSERR_ACCES);
             return 1u;
         }
         n = pread(fd, dbuf, count, (off_t)offset);
@@ -848,6 +895,7 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
         uint32 beginoff, offset, totalcount, dlen = 0;
         const uint8 *data = NULL;
         int fd;
+        int oflags = O_WRONLY | O_NONBLOCK;
         ssize_t n;
         if (!nfsd_in_fh(in, fh) || !nfsd_in_u32(in, &beginoff) ||
             !nfsd_in_u32(in, &offset) || !nfsd_in_u32(in, &totalcount) ||
@@ -859,10 +907,29 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
         nfsd_out_u32(out, NFSD_RPC_SUCCESS);
         if (ro) { nfsd_out_u32(out, NFSERR_ROFS); return 1u; }
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
-        status = nfsd_resolve_existing(rel, abs_p, sizeof(abs_p), FALSE);
+        status = nfsd_resolve_existing(root, root_len, rel, abs_p, sizeof(abs_p), FALSE);
         if (status != NFS_OK) { nfsd_out_u32(out, status); return 1u; }
-        fd = open(abs_p, O_WRONLY);
+#ifdef O_NOFOLLOW
+        oflags |= O_NOFOLLOW;
+#endif
+        fd = open(abs_p, oflags);
         if (fd < 0) { nfsd_out_u32(out, nfsd_errno_to_nfs(errno)); return 1u; }
+        if (fstat(fd, &st) != 0) {
+            int e = errno;
+            close(fd);
+            nfsd_out_u32(out, nfsd_errno_to_nfs(e));
+            return 1u;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            close(fd);
+            nfsd_out_u32(out, NFSERR_ISDIR);
+            return 1u;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            close(fd);
+            nfsd_out_u32(out, NFSERR_ACCES);
+            return 1u;
+        }
         n = pwrite(fd, data, dlen, (off_t)offset);
         if (n < 0 || fstat(fd, &st) != 0) {
             int e = errno;
@@ -879,6 +946,7 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
     case NFSPROC_CREATE: {
         uint32 mode, uid, gid, size, at_sec, at_usec, mt_sec, mt_usec;
         int fd;
+        int oflags = O_CREAT | O_RDWR | O_NONBLOCK;
         if (!nfsd_in_fh(in, fh) || !nfsd_in_str(in, name, sizeof(name)) ||
             !nfsd_in_u32(in, &mode) || !nfsd_in_u32(in, &uid) || !nfsd_in_u32(in, &gid) ||
             !nfsd_in_u32(in, &size) || !nfsd_in_u32(in, &at_sec) || !nfsd_in_u32(in, &at_usec) ||
@@ -892,10 +960,29 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
         status = nfsd_child_rel(rel, name, rel2, sizeof(rel2));
         if (status == NFS_OK)
-            status = nfsd_resolve_existing(rel2, abs_p, sizeof(abs_p), FALSE);
+            status = nfsd_resolve_existing(root, root_len, rel2, abs_p, sizeof(abs_p), FALSE);
         if (status != NFS_OK) { nfsd_out_u32(out, status); return 1u; }
-        fd = open(abs_p, O_CREAT | O_RDWR, (mode == 0xFFFFFFFFu) ? 0644 : (mode_t)(mode & 0777u));
+#ifdef O_NOFOLLOW
+        oflags |= O_NOFOLLOW;
+#endif
+        fd = open(abs_p, oflags, (mode == 0xFFFFFFFFu) ? 0644 : (mode_t)(mode & 0777u));
         if (fd < 0) { nfsd_out_u32(out, nfsd_errno_to_nfs(errno)); return 1u; }
+        if (fstat(fd, &st) != 0) {
+            int e = errno;
+            close(fd);
+            nfsd_out_u32(out, nfsd_errno_to_nfs(e));
+            return 1u;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            close(fd);
+            nfsd_out_u32(out, NFSERR_ISDIR);
+            return 1u;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            close(fd);
+            nfsd_out_u32(out, NFSERR_ACCES);
+            return 1u;
+        }
         if (size == 0u && ftruncate(fd, 0) != 0) {
             int e = errno;
             close(fd);
@@ -926,7 +1013,7 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
         status = nfsd_child_rel(rel, name, rel2, sizeof(rel2));
         if (status == NFS_OK)
-            status = nfsd_resolve_existing(rel2, abs_p, sizeof(abs_p), FALSE);
+            status = nfsd_resolve_existing(root, root_len, rel2, abs_p, sizeof(abs_p), FALSE);
         if (status == NFS_OK && unlink(abs_p) != 0)
             status = nfsd_errno_to_nfs(errno);
         if (status == NFS_OK)
@@ -950,8 +1037,8 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
             char src_rel[HOSTFS_MAX_PATH], dst_rel[HOSTFS_MAX_PATH];
             status = nfsd_child_rel(rel, name, src_rel, sizeof(src_rel));
             if (status == NFS_OK) status = nfsd_child_rel(rel2, name2, dst_rel, sizeof(dst_rel));
-            if (status == NFS_OK) status = nfsd_resolve_existing(src_rel, abs_p, sizeof(abs_p), FALSE);
-            if (status == NFS_OK) status = nfsd_resolve_existing(dst_rel, abs_p2, sizeof(abs_p2), FALSE);
+            if (status == NFS_OK) status = nfsd_resolve_existing(root, root_len, src_rel, abs_p, sizeof(abs_p), FALSE);
+            if (status == NFS_OK) status = nfsd_resolve_existing(root, root_len, dst_rel, abs_p2, sizeof(abs_p2), FALSE);
             if (status == NFS_OK && rename(abs_p, abs_p2) != 0)
                 status = nfsd_errno_to_nfs(errno);
             if (status == NFS_OK) {
@@ -976,8 +1063,8 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
         {
             char dst_rel[HOSTFS_MAX_PATH];
             status = nfsd_child_rel(rel2, name2, dst_rel, sizeof(dst_rel));
-            if (status == NFS_OK) status = nfsd_resolve_existing(rel, abs_p, sizeof(abs_p), FALSE);
-            if (status == NFS_OK) status = nfsd_resolve_existing(dst_rel, abs_p2, sizeof(abs_p2), FALSE);
+            if (status == NFS_OK) status = nfsd_resolve_existing(root, root_len, rel, abs_p, sizeof(abs_p), FALSE);
+            if (status == NFS_OK) status = nfsd_resolve_existing(root, root_len, dst_rel, abs_p2, sizeof(abs_p2), FALSE);
             if (status == NFS_OK && link(abs_p, abs_p2) != 0)
                 status = nfsd_errno_to_nfs(errno);
         }
@@ -1001,7 +1088,7 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
         status = nfsd_child_rel(rel, name, rel2, sizeof(rel2));
         if (status == NFS_OK)
-            status = nfsd_resolve_existing(rel2, abs_p, sizeof(abs_p), FALSE);
+            status = nfsd_resolve_existing(root, root_len, rel2, abs_p, sizeof(abs_p), FALSE);
         if (status == NFS_OK && symlink(target, abs_p) != 0)
             status = nfsd_errno_to_nfs(errno);
         nfsd_out_u32(out, status);
@@ -1023,7 +1110,7 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
         status = nfsd_child_rel(rel, name, rel2, sizeof(rel2));
         if (status == NFS_OK)
-            status = nfsd_resolve_existing(rel2, abs_p, sizeof(abs_p), FALSE);
+            status = nfsd_resolve_existing(root, root_len, rel2, abs_p, sizeof(abs_p), FALSE);
         if (status == NFS_OK && mkdir(abs_p, (mode == 0xFFFFFFFFu) ? 0755 : (mode_t)(mode & 0777u)) != 0)
             status = nfsd_errno_to_nfs(errno);
         if (status == NFS_OK && lstat(abs_p, &st) != 0)
@@ -1047,7 +1134,7 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
         status = nfsd_child_rel(rel, name, rel2, sizeof(rel2));
         if (status == NFS_OK)
-            status = nfsd_resolve_existing(rel2, abs_p, sizeof(abs_p), FALSE);
+            status = nfsd_resolve_existing(root, root_len, rel2, abs_p, sizeof(abs_p), FALSE);
         if (status == NFS_OK && rmdir(abs_p) != 0)
             status = nfsd_errno_to_nfs(errno);
         if (status == NFS_OK)
@@ -1069,7 +1156,7 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
             count = NFSD_MAX_DATA;
         nfsd_out_u32(out, NFSD_RPC_SUCCESS);
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
-        status = nfsd_resolve_existing(rel, abs_p, sizeof(abs_p), TRUE);
+        status = nfsd_resolve_existing(root, root_len, rel, abs_p, sizeof(abs_p), TRUE);
         if (status != NFS_OK) { nfsd_out_u32(out, status); return 1u; }
         dir = opendir(abs_p);
         if (dir == NULL) { nfsd_out_u32(out, nfsd_errno_to_nfs(errno)); return 1u; }
@@ -1104,7 +1191,7 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
         if (!nfsd_in_fh(in, fh)) { nfsd_out_u32(out, NFSD_RPC_GARBAGE_ARGS); return 0u; }
         nfsd_out_u32(out, NFSD_RPC_SUCCESS);
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
-        status = nfsd_resolve_existing(rel, abs_p, sizeof(abs_p), TRUE);
+        status = nfsd_resolve_existing(root, root_len, rel, abs_p, sizeof(abs_p), TRUE);
         if (status != NFS_OK) { nfsd_out_u32(out, status); return 1u; }
         if (statvfs(abs_p, &sv) == 0 && sv.f_frsize > 0u) {
             uint64_t scale = (uint64_t)sv.f_frsize;
@@ -1150,7 +1237,9 @@ static void nfsd_send_udp_reply(const uint8 guest_mac[6], const uint8 gw_mac[6],
     nfsd_wr16(ip_payload + 6, 0u); /* UDP checksum optional for IPv4 [RFC768] */
     memcpy(ip_payload + 8, rpc_reply, rpc_len);
 
+    nfsd_lock_acquire();
     ip_id = ++nfsd_state.tx_ip_id;
+    nfsd_lock_release();
     while (off < udp_len) {
         uint8 frame[NFSD_FRAG_MTU + 14u];
         uint32 chunk = udp_len - off;
@@ -1198,7 +1287,8 @@ static void nfsd_send_udp_reply(const uint8 guest_mac[6], const uint8 gw_mac[6],
 }
 
 /* Handle one complete reassembled UDP datagram destined for 10.0.2.2 */
-static void nfsd_handle_udp(const uint8 guest_mac[6], const uint8 gw_mac[6],
+static void nfsd_handle_udp(const char *root, size_t root_len,
+                            const uint8 guest_mac[6], const uint8 gw_mac[6],
                             uint32 guest_ip, const uint8 *udp, uint32 udp_len,
                             t_bool ro,
                             void (*deliver_rx)(const uint8 *frame, uint32 flen))
@@ -1260,7 +1350,7 @@ static void nfsd_handle_udp(const uint8 guest_mac[6], const uint8 gw_mac[6],
     else if (prog == NFSD_PROG_MOUNT && gw_port == NFSD_PORT_MOUNT)
         (void)nfsd_dispatch_mount(vers, proc, &in, &out);
     else if (prog == NFSD_PROG_NFS && gw_port == NFSD_PORT_NFS)
-        (void)nfsd_dispatch_nfs(vers, proc, &in, &out, ro);
+        (void)nfsd_dispatch_nfs(root, root_len, vers, proc, &in, &out, ro);
     else
         nfsd_out_u32(&out, NFSD_RPC_PROG_UNAVAIL);
 
@@ -1279,6 +1369,7 @@ static t_bool ultra5_nfsd_handle_tx(const uint8 *pkt, uint32 pkt_len,
                                     void (*deliver_rx)(const uint8 *frame, uint32 flen))
 {
     char root[PATH_MAX];
+    size_t root_len;
     t_bool ro = TRUE;
     const uint8 *ip;
     uint32 ihl, ip_total, ip_avail, src_ip, dst_ip;
@@ -1314,6 +1405,7 @@ static t_bool ultra5_nfsd_handle_tx(const uint8 *pkt, uint32 pkt_len,
     mf = (flags_frag & 0x2000u) != 0u;
     frag_off = (uint16)((flags_frag & 0x1FFFu) << 3);
 
+    root_len = strlen(root);
     nfsd_sync_root(root);
 
     /* Unfragmented fast path */
@@ -1322,7 +1414,7 @@ static t_bool ultra5_nfsd_handle_tx(const uint8 *pkt, uint32 pkt_len,
         uint32 udp_len = ip_total - ihl;
         if (udp_len < 8u || !nfsd_is_our_port(nfsd_rd16(udp + 2)))
             return FALSE;
-        nfsd_handle_udp(pkt + 6, pkt + 0, src_ip, udp, udp_len, ro, deliver_rx);
+        nfsd_handle_udp(root, root_len, pkt + 6, pkt + 0, src_ip, udp, udp_len, ro, deliver_rx);
         return TRUE;
     }
 
@@ -1330,6 +1422,12 @@ static t_bool ultra5_nfsd_handle_tx(const uint8 *pkt, uint32 pkt_len,
     {
         uint32 seg_len = ip_total - ihl;
         NFSD_FRAG_SLOT *slot = NULL;
+        t_bool ready = FALSE;
+        uint8 udp_copy[NFSD_MAX_UDP_PAYLOAD];
+        uint32 total = 0u;
+        uint8 smac[6], dmac[6];
+
+        nfsd_lock_acquire();
         for (i = 0; i < NFSD_FRAG_SLOTS; i++) {
             if (nfsd_state.frags[i].active &&
                 nfsd_state.frags[i].src_ip == src_ip &&
@@ -1340,8 +1438,10 @@ static t_bool ultra5_nfsd_handle_tx(const uint8 *pkt, uint32 pkt_len,
         }
         if (frag_off == 0u) {
             const uint8 *udp = ip + ihl;
-            if (seg_len < 8u || !nfsd_is_our_port(nfsd_rd16(udp + 2)))
+            if (seg_len < 8u || !nfsd_is_our_port(nfsd_rd16(udp + 2))) {
+                nfsd_lock_release();
                 return FALSE;
+            }
             if (slot == NULL) {
                 slot = &nfsd_state.frags[nfsd_state.frag_rr++ % NFSD_FRAG_SLOTS];
             }
@@ -1352,11 +1452,13 @@ static t_bool ultra5_nfsd_handle_tx(const uint8 *pkt, uint32 pkt_len,
             memcpy(slot->src_mac, pkt + 6, 6u);
             memcpy(slot->dst_mac, pkt + 0, 6u);
         } else if (slot == NULL) {
+            nfsd_lock_release();
             return FALSE;
         }
 
         if ((uint32)frag_off + seg_len > sizeof(slot->buf)) {
             slot->active = FALSE;
+            nfsd_lock_release();
             return TRUE;
         }
         memcpy(slot->buf + frag_off, ip + ihl, seg_len);
@@ -1366,15 +1468,17 @@ static t_bool ultra5_nfsd_handle_tx(const uint8 *pkt, uint32 pkt_len,
             slot->have_total = TRUE;
         }
         if (slot->have_total && slot->got_len >= slot->total_len) {
-            uint8 udp_copy[NFSD_MAX_UDP_PAYLOAD];
-            uint32 total = slot->total_len;
-            uint8 smac[6], dmac[6];
+            total = slot->total_len;
             memcpy(smac, slot->src_mac, 6u);
             memcpy(dmac, slot->dst_mac, 6u);
             memcpy(udp_copy, slot->buf, total);
             slot->active = FALSE;
-            nfsd_handle_udp(smac, dmac, src_ip, udp_copy, total, ro, deliver_rx);
+            ready = TRUE;
         }
+        nfsd_lock_release();
+
+        if (ready)
+            nfsd_handle_udp(root, root_len, smac, dmac, src_ip, udp_copy, total, ro, deliver_rx);
         return TRUE;
     }
 }
