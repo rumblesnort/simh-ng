@@ -850,7 +850,12 @@ static uint8 se_gis(void)
 
 static void se_update_irq(void)
 {
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS
+    extern void sbus_zs_update_irq(void);
+    sbus_zs_update_irq();
+#else
     ultra5_set_irq(U5_INO_SE, (se_gis() != 0u) ? TRUE : FALSE);
+#endif
 }
 
 static void se_push_rx(uint8 c)
@@ -888,6 +893,8 @@ static uint8 se_pop_rx(void)
     }
     return c;
 }
+
+#include "ultra5_sbus.inc"
 
 void ultra5_se_inject_rx(uint8 c)
 {
@@ -2539,6 +2546,15 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
         else if (off == 0x2028) *val = sabre.pbm_tas;
         else if (off == 0x2800) *val = sabre.stc_ctrl[0];
         else if (off == 0x4800) *val = sabre.stc_ctrl[1];
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS
+        /* [US12] SysIO STP2220 IOMMU (0x2400/08) and SBus/onboard IMR/ICR */
+        else if (off == 0x2400) *val = sabre.iommu_ctrl;
+        else if (off == 0x2408) *val = sabre.tsb_base;
+        else if (off >= 0x2C00 && off < 0x2C80) *val = sabre.imr[(off - 0x2C00) >> 3];
+        else if (off >= 0x3000 && off < 0x3080) *val = sabre.imr[0x20u + ((off - 0x3000) >> 3)];
+        else if (off >= 0x3400 && off < 0x3480) *val = sabre.icr[(off - 0x3400) >> 3];
+        else if (off >= 0x3800 && off < 0x3880) *val = sabre.icr[0x20u + ((off - 0x3800) >> 3)];
+#endif
 #if SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
         /* [US2E]/[SB100SM] Hummingbird STICK MMIO: 0xF060/F068 = CMP lo/hi, 0xF070/F078 = STICK lo/hi */
         else if (off == 0xF060) *val = sparc_cpu.stick_cmpr & 0xFFFFFFFFULL;
@@ -2641,17 +2657,66 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
     if (pa >= U5_PHYS_PCI_MEM && pa <= U5_PHYS_PCI_MEM_END) {
         uint32 addr = (uint32)(pa - U5_PHYS_PCI_MEM);
 #if SPARC_MACH_BUS == SPARC_BUS_SBUS
+        /* [US12]/[Z8530]/[FAS366] SBus slot 0xE (0xE0000000) and slot 0xF (0xF0000000) */
         if (addr >= 0xF1100000u && addr < 0xF1100020u) {
-            uint32 zreg = addr & 0x0Fu;
-            if (zreg == 0 || zreg == 4) { *val = 0x04u | (se_rx_cnt > 0u ? 1u : 0u); return TRUE; }
-            if (zreg == 2 || zreg == 6) { *val = se_pop_rx(); return TRUE; }
-            *val = 0;
+            *val = sbus_zs_read(addr - 0xF1100000u);
             return TRUE;
         }
         if (addr >= 0xF1200000u && addr < 0xF1202000u) {
-            *val = rtc_read(addr - 0xF1200000u);
+            t_uint64 v = 0;
+            uint32 i;
+            for (i = 0; i < size; i++)
+                v = (v << 8) | rtc_read((addr - 0xF1200000u) + i);
+            *val = v;
             return TRUE;
         }
+        if (addr >= 0xF1900000u && addr < 0xF1900010u) {
+            *val = sbus_auxio_reg;
+            return TRUE;
+        }
+        if (addr >= 0xE8800000u && addr < 0xE8800010u) {
+            *val = sbus_dma_read(addr - 0xE8800000u);
+            return TRUE;
+        }
+        if (addr >= 0xE8400000u && addr < 0xE8400010u) {
+            *val = sbus_dma_read(addr - 0xE8400000u);
+            return TRUE;
+        }
+        if (addr >= 0xE8810000u && addr < 0xE8810040u) {
+            *val = sbus_esp_read(addr - 0xE8810000u);
+            return TRUE;
+        }
+#if SPARC_MACH_HAS_HME
+        if (addr >= 0xE8C00000u && addr < 0xE8C00100u) {
+            *val = ultra5_hme_read(addr - 0xE8C00000u, size);
+            return TRUE;
+        }
+        if (addr >= 0xE8C02000u && addr < 0xE8C02100u) {
+            *val = ultra5_hme_read(0x2000u + (addr - 0xE8C02000u), size);
+            return TRUE;
+        }
+        if (addr >= 0xE8C04000u && addr < 0xE8C04100u) {
+            *val = ultra5_hme_read(0x4000u + (addr - 0xE8C04000u), size);
+            return TRUE;
+        }
+        if (addr >= 0xE8C06000u && addr < 0xE8C06400u) {
+            *val = ultra5_hme_read(0x6000u + (addr - 0xE8C06000u), size);
+            return TRUE;
+        }
+        if (addr >= 0xE8C07000u && addr < 0xE8C07100u) {
+            *val = ultra5_hme_read(0x7000u + (addr - 0xE8C07000u), size);
+            return TRUE;
+        }
+#else
+        if (addr >= 0xE0C00000u && addr < 0xE0C00010u) {
+            *val = sbus_le_read(addr - 0xE0C00000u);
+            return TRUE;
+        }
+        if (addr >= 0xE8400010u && addr < 0xE8400020u) {
+            *val = (addr & 4u) ? sbus_le.ledma_tba : sbus_le.ledma_csr;
+            return TRUE;
+        }
+#endif
         if (addr >= SPARC_HOSTFS_PCI_MEM && addr < SPARC_HOSTFS_PCI_MEM + SPARC_HOSTFS_SIZE) {
             *val = sparc_hostfs_read(addr - SPARC_HOSTFS_PCI_MEM, size);
             return TRUE;
@@ -2824,6 +2889,28 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
         else if (off == 0x2028) sabre.pbm_tas = val;
         else if (off == 0x2800) sabre.stc_ctrl[0] = val;
         else if (off == 0x4800) sabre.stc_ctrl[1] = val;
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS
+        /* [US12] SysIO STP2220 IOMMU (0x2400/08/10) and SBus/onboard IMR/ICR */
+        else if (off == 0x2400) { sabre.iommu_ctrl = val; ultra5_iommu_tlb_flush(); }
+        else if (off == 0x2408) { sabre.tsb_base = val; ultra5_iommu_tlb_flush(); }
+        else if (off == 0x2410) { ultra5_iommu_tlb_flush(); }
+        else if (off >= 0x2C00 && off < 0x2C80) {
+            sabre.imr[(off - 0x2C00) >> 3] = val;
+            sparc_irq_dirty = 1u;
+        } else if (off >= 0x3000 && off < 0x3080) {
+            uint32 idx = 0x20u + (uint32)((off - 0x3000ULL) >> 3);
+            if (idx < 64u) sabre.imr[idx] = val;
+            sparc_irq_dirty = 1u;
+        } else if (off >= 0x3400 && off < 0x3480) {
+            uint32 idx = (uint32)((off - 0x3400) >> 3);
+            sabre.icr[idx] = ((val & 3ULL) == 0ULL) ? 0ULL : val;
+            sparc_irq_dirty = 1u;
+        } else if (off >= 0x3800 && off < 0x3880) {
+            uint32 idx = 0x20u + (uint32)((off - 0x3800ULL) >> 3);
+            if (idx < 64u) sabre.icr[idx] = ((val & 3ULL) == 0ULL) ? 0ULL : val;
+            sparc_irq_dirty = 1u;
+        }
+#endif
 #if SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
         /* [US2E]/[SB100SM] Hummingbird STICK MMIO: 0xF060/F068 = CMP lo/hi, 0xF070/F078 = STICK lo/hi */
         else if (off == 0xF060) {
@@ -2994,14 +3081,63 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
         uint32 addr = (uint32)(pa - U5_PHYS_PCI_MEM);
 #if SPARC_MACH_BUS == SPARC_BUS_SBUS
         if (addr >= 0xF1100000u && addr < 0xF1100020u) {
-            uint32 zreg = addr & 0x0Fu;
-            if (zreg == 2 || zreg == 6) sim_putchar((uint8)val);
+            sbus_zs_write(addr - 0xF1100000u, (uint8)val);
             return TRUE;
         }
         if (addr >= 0xF1200000u && addr < 0xF1202000u) {
-            rtc_write(addr - 0xF1200000u, (uint8)val);
+            uint32 i;
+            for (i = 0; i < size; i++)
+                rtc_write((addr - 0xF1200000u) + i, (uint8)(val >> ((size - 1u - i) * 8u)));
             return TRUE;
         }
+        if (addr >= 0xF1900000u && addr < 0xF1900010u) {
+            sbus_auxio_reg = (uint8)val;
+            return TRUE;
+        }
+        if (addr >= 0xE8800000u && addr < 0xE8800010u) {
+            sbus_dma_write(addr - 0xE8800000u, (uint32)val);
+            return TRUE;
+        }
+        if (addr >= 0xE8400000u && addr < 0xE8400010u) {
+            sbus_dma_write(addr - 0xE8400000u, (uint32)val);
+            return TRUE;
+        }
+        if (addr >= 0xE8810000u && addr < 0xE8810040u) {
+            sbus_esp_write(addr - 0xE8810000u, (uint8)val);
+            return TRUE;
+        }
+#if SPARC_MACH_HAS_HME
+        if (addr >= 0xE8C00000u && addr < 0xE8C00100u) {
+            ultra5_hme_write(addr - 0xE8C00000u, size, val);
+            return TRUE;
+        }
+        if (addr >= 0xE8C02000u && addr < 0xE8C02100u) {
+            ultra5_hme_write(0x2000u + (addr - 0xE8C02000u), size, val);
+            return TRUE;
+        }
+        if (addr >= 0xE8C04000u && addr < 0xE8C04100u) {
+            ultra5_hme_write(0x4000u + (addr - 0xE8C04000u), size, val);
+            return TRUE;
+        }
+        if (addr >= 0xE8C06000u && addr < 0xE8C06400u) {
+            ultra5_hme_write(0x6000u + (addr - 0xE8C06000u), size, val);
+            return TRUE;
+        }
+        if (addr >= 0xE8C07000u && addr < 0xE8C07100u) {
+            ultra5_hme_write(0x7000u + (addr - 0xE8C07000u), size, val);
+            return TRUE;
+        }
+#else
+        if (addr >= 0xE0C00000u && addr < 0xE0C00010u) {
+            sbus_le_write(addr - 0xE0C00000u, (uint16)val);
+            return TRUE;
+        }
+        if (addr >= 0xE8400010u && addr < 0xE8400020u) {
+            if (addr & 4u) sbus_le.ledma_tba = (uint32)val;
+            else sbus_le.ledma_csr = (uint32)val;
+            return TRUE;
+        }
+#endif
         if (addr >= SPARC_HOSTFS_PCI_MEM && addr < SPARC_HOSTFS_PCI_MEM + SPARC_HOSTFS_SIZE) {
             sparc_hostfs_write(addr - SPARC_HOSTFS_PCI_MEM, size, val);
             return TRUE;

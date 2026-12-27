@@ -794,22 +794,99 @@ static void of_build_tree(void)
 
 #if SPARC_MACH_BUS == SPARC_BUS_SBUS
     {
-        uint32 sbus_n, zs_n, eeprom_n, scsi_n, sd_n, net_n;
+        /*
+         * [US12]/[Z8530]/[FAS366]/[STP2002QFP] Sun Ultra 1 / 1E / 2 SysIO SBus
+         * bridge at UPA portid 0x1F (PA 0x1FE00000000 regs, slots 0..15 at
+         * 0x1FF00000000 + (slot << 28)).
+         */
+        uint32 sbus_n, zs_n, eeprom_n, auxio_n, scsi_n, sd_n, net_n;
+        uint32 sbus_ph;
+        uint8 mac[6] = { 0x08, 0x00, 0x20, 0xAA, 0x55, SPARC_MACH_IDPROM_MAC5 };
+
         sbus_n = of_add_node(root, "sbus", "/sbus@1f,0");
+        sbus_ph = of_nodes[sbus_n].phandle;
         of_set_str(sbus_n, "name", "sbus");
         of_set_str(sbus_n, "device_type", "sbus");
+        of_set_str(sbus_n, "compatible", "SUNW,sbus");
+        of_set_u32(sbus_n, "#address-cells", 2);
+        of_set_u32(sbus_n, "#size-cells", 1);
+        of_set_u32(sbus_n, "#interrupt-cells", 1);
+        of_set_u32(sbus_n, "upa-portid", 0x1Fu);
+        of_set_u32(sbus_n, "clock-frequency", 25000000u);
+        of_set_u32(sbus_n, "slot-address-bits", 28u);
+        {
+            static const uint32 sb_reg[4] = {
+                0x000001FEu, 0x00000000u, 0u, 0x00005000u
+            };
+            static const uint32 sb_vdma[2] = { 0xC0000000u, 0x20000000u };
+            static const uint32 sb_ranges[10] = {
+                0x0Eu, 0x00000000u,  0x000001FFu, 0xE0000000u,  0x10000000u,
+                0x0Fu, 0x00000000u,  0x000001FFu, 0xF0000000u,  0x10000000u
+            };
+            static const uint32 sb_imap_mask[3] = { 0x0Fu, 0x0FF00000u, 0x00000007u };
+            uint32 sb_imap[15];
+            sb_imap[0]  = 0x0Eu; sb_imap[1]  = 0x08800000u; sb_imap[2]  = 1u;
+            sb_imap[3]  = sbus_ph; sb_imap[4]  = 0x20u; /* SBUS_INO_SCSI */
+            sb_imap[5]  = 0x0Eu; sb_imap[6]  = 0x08C00000u; sb_imap[7]  = 1u;
+            sb_imap[8]  = sbus_ph; sb_imap[9]  = 0x21u; /* SBUS_INO_ETH */
+            sb_imap[10] = 0x0Fu; sb_imap[11] = 0x01100000u; sb_imap[12] = 1u;
+            sb_imap[13] = sbus_ph; sb_imap[14] = 0x28u; /* SBUS_INO_ZS */
+            of_set_u32_arr(sbus_n, "reg", sb_reg, 4);
+            of_set_u32_arr(sbus_n, "virtual-dma", sb_vdma, 2);
+            of_set_u32_arr(sbus_n, "ranges", sb_ranges, 10);
+            {
+                static const uint32 sb_ints[4] = { 0x7F0u, 0x7EEu, 0x7EFu, 0x7E5u };
+                of_set_u32_arr(sbus_n, "interrupts", sb_ints, 4);
+            }
+            of_set_u32_arr(sbus_n, "interrupt-map-mask", sb_imap_mask, 3);
+            of_set_u32_arr(sbus_n, "interrupt-map", sb_imap, 15);
+        }
 
         zs_n = of_add_node(sbus_n, "zs", "/sbus@1f,0/zs@f,1100000");
         of_stdout_ph = of_nodes[zs_n].phandle;
         of_set_str(zs_n, "name", "zs");
         of_set_str(zs_n, "device_type", "serial");
+        of_set_u32(zs_n, "interrupts", 0x28u);
+        of_set_prop(zs_n, "port-a-ignore-cd", NULL, 0);
+        of_set_prop(zs_n, "port-b-ignore-cd", NULL, 0);
+        {
+            static const uint32 zs_reg[3] = { 0x0Fu, 0x01100000u, 0x00000008u };
+            of_set_u32_arr(zs_n, "reg", zs_reg, 3);
+        }
 
         eeprom_n = of_add_node(sbus_n, "eeprom", "/sbus@1f,0/eeprom@f,1200000");
         of_set_str(eeprom_n, "name", "eeprom");
+        of_set_str(eeprom_n, "model", "mk48t59");
+        of_set_u32(eeprom_n, "address", (uint32)U5_OFW_EEPROM_VA);
+        {
+            static const uint32 eep_reg[3] = { 0x0Fu, 0x01200000u, 0x00002000u };
+            of_set_u32_arr(eeprom_n, "reg", eep_reg, 3);
+        }
+
+        auxio_n = of_add_node(sbus_n, "auxio", "/sbus@1f,0/auxio@f,1900000");
+        of_set_str(auxio_n, "name", "auxio");
+        of_set_u32(auxio_n, "address", (uint32)(U5_OFW_EEPROM_VA + 0x2000ULL));
+        {
+            static const uint32 aux_reg[3] = { 0x0Fu, 0x01900000u, 0x00000001u };
+            of_set_u32_arr(auxio_n, "reg", aux_reg, 3);
+        }
 
 #if SPARC_MACH_HAS_FAS
         scsi_n = of_add_node(sbus_n, "SUNW,fas", "/sbus@1f,0/SUNW,fas@e,8800000");
         of_set_str(scsi_n, "name", "SUNW,fas");
+        of_set_str(scsi_n, "compatible", "SUNW,fas");
+        of_set_u32(scsi_n, "#address-cells", 2);
+        of_set_u32(scsi_n, "#size-cells", 0);
+        of_set_u32(scsi_n, "clock-frequency", 40000000u);
+        of_set_u32(scsi_n, "hm-rev", 0x22u);
+        of_set_u32(scsi_n, "interrupts", 0x20u);
+        {
+            static const uint32 fas_reg[6] = {
+                0x0Eu, 0x08800000u, 0x00000010u,
+                0x0Eu, 0x08810000u, 0x00000040u
+            };
+            of_set_u32_arr(scsi_n, "reg", fas_reg, 6);
+        }
         sd_n = of_add_node(scsi_n, "sd", "/sbus@1f,0/SUNW,fas@e,8800000/sd");
         of_set_str(chosen_n, "bootpath", "/sbus@1f,0/SUNW,fas@e,8800000/sd@6,0:f");
         of_set_str(aliases_n, "disk", "/sbus@1f,0/SUNW,fas@e,8800000/sd@0,0");
@@ -817,6 +894,18 @@ static void of_build_tree(void)
 #else
         scsi_n = of_add_node(sbus_n, "SUNW,esp", "/sbus@1f,0/SUNW,esp@e,8800000");
         of_set_str(scsi_n, "name", "SUNW,esp");
+        of_set_str(scsi_n, "compatible", "SUNW,esp");
+        of_set_u32(scsi_n, "#address-cells", 2);
+        of_set_u32(scsi_n, "#size-cells", 0);
+        of_set_u32(scsi_n, "clock-frequency", 40000000u);
+        of_set_u32(scsi_n, "interrupts", 0x20u);
+        {
+            static const uint32 esp_reg[6] = {
+                0x0Eu, 0x08800000u, 0x00000010u,
+                0x0Eu, 0x08810000u, 0x00000040u
+            };
+            of_set_u32_arr(scsi_n, "reg", esp_reg, 6);
+        }
         sd_n = of_add_node(scsi_n, "sd", "/sbus@1f,0/SUNW,esp@e,8800000/sd");
         of_set_str(chosen_n, "bootpath", "/sbus@1f,0/SUNW,esp@e,8800000/sd@6,0:f");
         of_set_str(aliases_n, "disk", "/sbus@1f,0/SUNW,esp@e,8800000/sd@0,0");
@@ -827,18 +916,42 @@ static void of_build_tree(void)
         of_set_str(scsi_n, "device_type", "scsi");
         of_set_str(sd_n, "name", "sd");
         of_set_str(sd_n, "device_type", "block");
+        of_set_str(sd_n, "compatible", "sd");
 
 #if SPARC_MACH_HAS_HME
         net_n = of_add_node(sbus_n, "SUNW,hme", "/sbus@1f,0/SUNW,hme@e,8c00000");
         of_set_str(net_n, "name", "SUNW,hme");
+        of_set_str(net_n, "compatible", "SUNW,hme");
+        of_set_u32(net_n, "hm-rev", 0x22u);
+        of_set_u32(net_n, "interrupts", 0x21u);
+        of_set_u32(net_n, "address-bits", 48u);
+        of_set_prop(net_n, "local-mac-address", mac, 6);
+        {
+            static const uint32 hme_reg[15] = {
+                0x0Eu, 0x08C00000u, 0x00000108u,
+                0x0Eu, 0x08C02000u, 0x00002000u,
+                0x0Eu, 0x08C04000u, 0x00002000u,
+                0x0Eu, 0x08C06000u, 0x00002000u,
+                0x0Eu, 0x08C07000u, 0x00000020u
+            };
+            of_set_u32_arr(net_n, "reg", hme_reg, 15);
+        }
         of_set_str(aliases_n, "net", "/sbus@1f,0/SUNW,hme@e,8c00000");
 #else
         net_n = of_add_node(sbus_n, "le", "/sbus@1f,0/le@e,c00000");
         of_set_str(net_n, "name", "le");
+        of_set_u32(net_n, "interrupts", 0x21u);
+        of_set_u32(net_n, "address-bits", 48u);
+        of_set_prop(net_n, "local-mac-address", mac, 6);
+        {
+            static const uint32 le_reg[3] = { 0x0Eu, 0x00C00000u, 0x00000004u };
+            of_set_u32_arr(net_n, "reg", le_reg, 3);
+        }
         of_set_str(aliases_n, "net", "/sbus@1f,0/le@e,c00000");
 #endif
         of_set_str(net_n, "device_type", "network");
         of_set_str(aliases_n, "ttya", "/sbus@1f,0/zs@f,1100000:a");
+        of_set_str(aliases_n, "ttyb", "/sbus@1f,0/zs@f,1100000:b");
     }
 #elif SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
     {
@@ -2345,6 +2458,11 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
 #if SPARC_MACH_BUS == SPARC_BUS_SABRE || SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
         of_map_add(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE, 0x2000ULL, 0x0EULL);
         of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE, 0x2000ULL, FALSE, TRUE);
+#elif SPARC_MACH_BUS == SPARC_BUS_SBUS
+        of_map_add(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + 0xF1200000ULL, 0x2000ULL, 0x0EULL);
+        of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + 0xF1200000ULL, 0x2000ULL, FALSE, TRUE);
+        of_map_add(U5_OFW_EEPROM_VA + 0x2000ULL, U5_PHYS_PCI_MEM + 0xF1900000ULL, 0x2000ULL, 0x0EULL);
+        of_install_tte_range(U5_OFW_EEPROM_VA + 0x2000ULL, U5_PHYS_PCI_MEM + 0xF1900000ULL, 0x2000ULL, FALSE, TRUE);
 #endif
         if (is_ramdisk_root)
             of_phys_record_used(rd_pa, rd_sz);
@@ -2415,6 +2533,19 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
         of_maps[2].mode = 0x0EULL; /* E|P|W (uncached I/O) */
         of_maps[2].valid = TRUE;
         of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE, 0x2000ULL, FALSE, TRUE);
+#elif SPARC_MACH_BUS == SPARC_BUS_SBUS
+        of_maps[2].va = U5_OFW_EEPROM_VA;
+        of_maps[2].pa = U5_PHYS_PCI_MEM + 0xF1200000ULL;
+        of_maps[2].size = 0x2000ULL;
+        of_maps[2].mode = 0x0EULL; /* E|P|W (uncached I/O) */
+        of_maps[2].valid = TRUE;
+        of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + 0xF1200000ULL, 0x2000ULL, FALSE, TRUE);
+        of_maps[3].va = U5_OFW_EEPROM_VA + 0x2000ULL;
+        of_maps[3].pa = U5_PHYS_PCI_MEM + 0xF1900000ULL;
+        of_maps[3].size = 0x2000ULL;
+        of_maps[3].mode = 0x0EULL; /* E|P|W (uncached I/O) */
+        of_maps[3].valid = TRUE;
+        of_install_tte_range(U5_OFW_EEPROM_VA + 0x2000ULL, U5_PHYS_PCI_MEM + 0xF1900000ULL, 0x2000ULL, FALSE, TRUE);
 #endif
     }
 
@@ -2739,13 +2870,16 @@ t_stat ultra5_prom_boot_device(int ide_unit)
     {
         char bp[128];
         if (ultra5_ide_is_cdrom(ide_unit)) {
-            snprintf(bp, sizeof(bp), "%s@2,0:f",
-                     (SPARC_MACH_BUS == SPARC_BUS_SBUS) ? "/sbus@1f,0/SUNW,fas@e,8800000/sd" :
+            snprintf(bp, sizeof(bp), "%s@%d,0:f",
+                     (SPARC_MACH_BUS == SPARC_BUS_SBUS) ?
+                         (SPARC_MACH_HAS_FAS ? "/sbus@1f,0/SUNW,fas@e,8800000/sd" : "/sbus@1f,0/SUNW,esp@e,8800000/sd") :
                      (SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD) ? "/pci@1f,0/ide@d/cdrom" :
-                     "/pci@1f,0/pci@1,1/ide@3/cdrom");
+                     "/pci@1f,0/pci@1,1/ide@3/cdrom",
+                     (SPARC_MACH_BUS == SPARC_BUS_SBUS) ? 6 : 2);
         } else {
             snprintf(bp, sizeof(bp), "%s@0,0:a",
-                     (SPARC_MACH_BUS == SPARC_BUS_SBUS) ? "/sbus@1f,0/SUNW,fas@e,8800000/sd" :
+                     (SPARC_MACH_BUS == SPARC_BUS_SBUS) ?
+                         (SPARC_MACH_HAS_FAS ? "/sbus@1f,0/SUNW,fas@e,8800000/sd" : "/sbus@1f,0/SUNW,esp@e,8800000/sd") :
                      (SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD) ? "/pci@1f,0/ide@d/disk" :
                      "/pci@1f,0/pci@1,1/ide@3/disk");
         }
@@ -2764,10 +2898,13 @@ t_stat ultra5_prom_boot_device(int ide_unit)
                     t_uint64 new_off = 0;
                     if (vtoc_slice_offset(ide_unit, new_slice, &new_off) && ufs_mount(ide_unit, new_off, &fs)) {
                         char bp[128];
-                        snprintf(bp, sizeof(bp), "%s@2,0:%c",
-                                 (SPARC_MACH_BUS == SPARC_BUS_SBUS) ? "/sbus@1f,0/SUNW,fas@e,8800000/sd" :
+                        snprintf(bp, sizeof(bp), "%s@%d,0:%c",
+                                 (SPARC_MACH_BUS == SPARC_BUS_SBUS) ?
+                                     (SPARC_MACH_HAS_FAS ? "/sbus@1f,0/SUNW,fas@e,8800000/sd" : "/sbus@1f,0/SUNW,esp@e,8800000/sd") :
                                  (SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD) ? "/pci@1f,0/ide@d/cdrom" :
-                                 "/pci@1f,0/pci@1,1/ide@3/cdrom", 'a' + new_slice);
+                                 "/pci@1f,0/pci@1,1/ide@3/cdrom",
+                                 (SPARC_MACH_BUS == SPARC_BUS_SBUS) ? 6 : 2,
+                                 'a' + new_slice);
                         of_set_str(of_chosen_id, "bootpath", bp);
                     }
                 }
@@ -3007,6 +3144,19 @@ t_stat ultra5_prom_boot_device(int ide_unit)
                 of_maps[2].mode = 0x0EULL;
                 of_maps[2].valid = TRUE;
                 of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE, 0x2000ULL, FALSE, TRUE);
+#elif SPARC_MACH_BUS == SPARC_BUS_SBUS
+                of_maps[2].va = U5_OFW_EEPROM_VA;
+                of_maps[2].pa = U5_PHYS_PCI_MEM + 0xF1200000ULL;
+                of_maps[2].size = 0x2000ULL;
+                of_maps[2].mode = 0x0EULL;
+                of_maps[2].valid = TRUE;
+                of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + 0xF1200000ULL, 0x2000ULL, FALSE, TRUE);
+                of_maps[3].va = U5_OFW_EEPROM_VA + 0x2000ULL;
+                of_maps[3].pa = U5_PHYS_PCI_MEM + 0xF1900000ULL;
+                of_maps[3].size = 0x2000ULL;
+                of_maps[3].mode = 0x0EULL;
+                of_maps[3].valid = TRUE;
+                of_install_tte_range(U5_OFW_EEPROM_VA + 0x2000ULL, U5_PHYS_PCI_MEM + 0xF1900000ULL, 0x2000ULL, FALSE, TRUE);
 #endif
                 of_sync_all_to_sram();
                 sparc_cpu.lsu_ctrl = LSU_IM | LSU_DM;
@@ -3489,7 +3639,7 @@ static void handle_cif(SPARC_CPU *cpu)
                         of_ihandles[i].is_ramdisk = (of_rd_ph != 0u && n->phandle == of_rd_ph);
                         of_ihandles[i].phandle = n->phandle;
                         of_ihandles[i].ide_unit = of_ihandles[i].is_ramdisk ? -1 :
-                                                  (n->phandle == of_cd_ph && strstr(path, "cdrom")) ? 2 :
+                                                  (n->phandle == of_cd_ph && (strstr(path, "cdrom") || strstr(path, "@6,0"))) ? 2 :
                                                   (n->phandle == of_disk_ph) ? 0 : -1;
                         of_ihandles[i].seek_pos = 0;
                         of_ihandles[i].part_offset = 0;
