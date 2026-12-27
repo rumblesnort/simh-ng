@@ -944,6 +944,206 @@ static uint16 jit_alu16_helper (X86_CPU_CTX *ctx, uint32 op, uint32 a32, uint32 
     return (op == 7) ? a : r16;
 }
 
+/* Exact 8-bit shift/rotate helper matching [INTEL-SDM] flag semantics. */
+static uint8 jit_shift8_helper (X86_CPU_CTX *ctx, uint32 sub, uint32 v32, uint32 cnt)
+{
+    uint8 v = (uint8)v32;
+    cnt &= 31u;
+    if (cnt == 0u)
+        return v;
+    uint32 r = v;
+    uint32 cf = (ctx->eflags & FL_CF) ? 1u : 0u;
+    uint32 of = 0u;
+    uint32 c;
+    switch (sub & 7u) {
+    case 0: /* ROL */
+        c = cnt & 7u;
+        r = (c == 0u) ? v : (((uint32)v << c) | ((uint32)v >> (8u - c))) & 0xFFu;
+        cf = r & 1u;
+        of = ((r >> 7) ^ cf) & 1u;
+        ctx->eflags = (ctx->eflags & ~(FL_CF | (cnt == 1u ? FL_OF : 0u))) |
+                      (cf ? FL_CF : 0u) | ((cnt == 1u && of) ? FL_OF : 0u);
+        return (uint8)r;
+    case 1: /* ROR */
+        c = cnt & 7u;
+        r = (c == 0u) ? v : (((uint32)v >> c) | ((uint32)v << (8u - c))) & 0xFFu;
+        cf = (r >> 7) & 1u;
+        of = ((r >> 7) ^ (r >> 6)) & 1u;
+        ctx->eflags = (ctx->eflags & ~(FL_CF | (cnt == 1u ? FL_OF : 0u))) |
+                      (cf ? FL_CF : 0u) | ((cnt == 1u && of) ? FL_OF : 0u);
+        return (uint8)r;
+    case 2: /* RCL */
+        c = cnt % 9u;
+        r = v;
+        for (uint32 i = 0; i < c; i++) {
+            uint32 ncf = (r >> 7) & 1u;
+            r = ((r << 1) | cf) & 0xFFu;
+            cf = ncf;
+        }
+        of = ((r >> 7) ^ cf) & 1u;
+        ctx->eflags = (ctx->eflags & ~(FL_CF | (cnt == 1u ? FL_OF : 0u))) |
+                      (cf ? FL_CF : 0u) | ((cnt == 1u && of) ? FL_OF : 0u);
+        return (uint8)r;
+    case 3: /* RCR */
+        c = cnt % 9u;
+        of = ((v >> 7) ^ cf) & 1u;
+        r = v;
+        for (uint32 i = 0; i < c; i++) {
+            uint32 ncf = r & 1u;
+            r = ((r >> 1) | (cf << 7)) & 0xFFu;
+            cf = ncf;
+        }
+        ctx->eflags = (ctx->eflags & ~(FL_CF | (cnt == 1u ? FL_OF : 0u))) |
+                      (cf ? FL_CF : 0u) | ((cnt == 1u && of) ? FL_OF : 0u);
+        return (uint8)r;
+    case 4:
+    case 6: /* SHL/SAL */
+        if (cnt > 8u) {
+            cf = 0u;
+            r = 0u;
+            of = 0u;
+        } else {
+            cf = ((uint32)v >> (8u - cnt)) & 1u;
+            r = ((uint32)v << cnt) & 0xFFu;
+            of = ((r >> 7) ^ cf) & 1u;
+        }
+        break;
+    case 5: /* SHR */
+        if (cnt > 8u) {
+            cf = 0u;
+            r = 0u;
+        } else {
+            cf = ((uint32)v >> (cnt - 1u)) & 1u;
+            r = (uint32)v >> cnt;
+        }
+        of = (v >> 7) & 1u;
+        break;
+    case 7: /* SAR */
+        if (cnt >= 8u) {
+            cf = (v >> 7) & 1u;
+            r = cf ? 0xFFu : 0u;
+        } else {
+            cf = ((uint32)v >> (cnt - 1u)) & 1u;
+            r = (uint32)((int32)(int8)v >> cnt) & 0xFFu;
+        }
+        of = 0u;
+        break;
+    default:
+        return v;
+    }
+    ctx->eflags &= ~(FL_CF | FL_OF | FL_SF | FL_ZF | FL_PF);
+    if (cf)              ctx->eflags |= FL_CF;
+    if (cnt == 1u && of) ctx->eflags |= FL_OF;
+    if (r == 0u)         ctx->eflags |= FL_ZF;
+    if (r & 0x80u)       ctx->eflags |= FL_SF;
+    ctx->eflags |= jit_par8 ((uint8)r);
+    return (uint8)r;
+}
+
+/* Exact 16-bit shift/rotate helper matching [INTEL-SDM] flag semantics. */
+static uint16 jit_shift16_helper (X86_CPU_CTX *ctx, uint32 sub, uint32 v32, uint32 cnt)
+{
+    uint16 v = (uint16)v32;
+    cnt &= 31u;
+    if (cnt == 0u)
+        return v;
+    uint32 r = v;
+    uint32 cf = (ctx->eflags & FL_CF) ? 1u : 0u;
+    uint32 of = 0u;
+    uint32 c;
+    switch (sub & 7u) {
+    case 0: /* ROL */
+        c = cnt & 15u;
+        r = (c == 0u) ? v : (((uint32)v << c) | ((uint32)v >> (16u - c))) & 0xFFFFu;
+        cf = r & 1u;
+        of = ((r >> 15) ^ cf) & 1u;
+        ctx->eflags = (ctx->eflags & ~(FL_CF | (cnt == 1u ? FL_OF : 0u))) |
+                      (cf ? FL_CF : 0u) | ((cnt == 1u && of) ? FL_OF : 0u);
+        return (uint16)r;
+    case 1: /* ROR */
+        c = cnt & 15u;
+        r = (c == 0u) ? v : (((uint32)v >> c) | ((uint32)v << (16u - c))) & 0xFFFFu;
+        cf = (r >> 15) & 1u;
+        of = ((r >> 15) ^ (r >> 14)) & 1u;
+        ctx->eflags = (ctx->eflags & ~(FL_CF | (cnt == 1u ? FL_OF : 0u))) |
+                      (cf ? FL_CF : 0u) | ((cnt == 1u && of) ? FL_OF : 0u);
+        return (uint16)r;
+    case 2: /* RCL */
+        c = cnt % 17u;
+        r = v;
+        for (uint32 i = 0; i < c; i++) {
+            uint32 ncf = (r >> 15) & 1u;
+            r = ((r << 1) | cf) & 0xFFFFu;
+            cf = ncf;
+        }
+        of = ((r >> 15) ^ cf) & 1u;
+        ctx->eflags = (ctx->eflags & ~(FL_CF | (cnt == 1u ? FL_OF : 0u))) |
+                      (cf ? FL_CF : 0u) | ((cnt == 1u && of) ? FL_OF : 0u);
+        return (uint16)r;
+    case 3: /* RCR */
+        c = cnt % 17u;
+        of = ((v >> 15) ^ cf) & 1u;
+        r = v;
+        for (uint32 i = 0; i < c; i++) {
+            uint32 ncf = r & 1u;
+            r = ((r >> 1) | (cf << 15)) & 0xFFFFu;
+            cf = ncf;
+        }
+        ctx->eflags = (ctx->eflags & ~(FL_CF | (cnt == 1u ? FL_OF : 0u))) |
+                      (cf ? FL_CF : 0u) | ((cnt == 1u && of) ? FL_OF : 0u);
+        return (uint16)r;
+    case 4:
+    case 6: /* SHL/SAL */
+        if (cnt > 16u) {
+            cf = 0u;
+            r = 0u;
+            of = 0u;
+        } else {
+            cf = ((uint32)v >> (16u - cnt)) & 1u;
+            r = ((uint32)v << cnt) & 0xFFFFu;
+            of = ((r >> 15) ^ cf) & 1u;
+        }
+        break;
+    case 5: /* SHR */
+        if (cnt > 16u) {
+            cf = 0u;
+            r = 0u;
+        } else {
+            cf = ((uint32)v >> (cnt - 1u)) & 1u;
+            r = (uint32)v >> cnt;
+        }
+        of = (v >> 15) & 1u;
+        break;
+    case 7: /* SAR */
+        if (cnt >= 16u) {
+            cf = (v >> 15) & 1u;
+            r = cf ? 0xFFFFu : 0u;
+        } else {
+            cf = ((uint32)v >> (cnt - 1u)) & 1u;
+            r = (uint32)((int32)(int16)v >> cnt) & 0xFFFFu;
+        }
+        of = 0u;
+        break;
+    default:
+        return v;
+    }
+    ctx->eflags &= ~(FL_CF | FL_OF | FL_SF | FL_ZF | FL_PF);
+    if (cf)              ctx->eflags |= FL_CF;
+    if (cnt == 1u && of) ctx->eflags |= FL_OF;
+    if (r == 0u)         ctx->eflags |= FL_ZF;
+    if (r & 0x8000u)     ctx->eflags |= FL_SF;
+    ctx->eflags |= jit_par8 ((uint8)r);
+    return (uint16)r;
+}
+
+static uint8 jit_alu8_incdec_helper (X86_CPU_CTX *ctx, uint32 is_dec, uint32 a32)
+{
+    uint32 saved_cf = ctx->eflags & FL_CF;
+    uint8 res = jit_alu8_helper (ctx, is_dec ? 5u : 0u, a32, 1u);
+    ctx->eflags = (ctx->eflags & ~FL_CF) | saved_cf;
+    return res;
+}
+
 static uint32 jit_alu32_helper (X86_CPU_CTX *ctx, uint32 op, uint32 a, uint32 b)
 {
     t_uint64 res = 0;
@@ -3373,8 +3573,10 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
  * ========================================================================= */
 static void emit_call_alu16 (EMIT *e, int aop, uint32 b_is_reg, uint32 b_val, int dst_reg, int src_reg)
 {
+    int no_wb = (aop & 0x10) != 0;
+    int real_op = aop & 0x0F;
     em_mov_x (e, A64_X0, A64_X19);
-    em_mov_imm32 (e, A64_W1, (uint32)aop);
+    em_mov_imm32 (e, A64_W1, (uint32)real_op);
     em_ldrh_w (e, A64_W2, A64_X19, reg_off16 (src_reg));
     if (b_is_reg)
         em_ldrh_w (e, A64_W3, A64_X19, reg_off16 ((int)b_val));
@@ -3382,14 +3584,16 @@ static void emit_call_alu16 (EMIT *e, int aop, uint32 b_is_reg, uint32 b_val, in
         em_mov_imm32 (e, A64_W3, b_val & 0xFFFFu);
     em_mov_x_imm64 (e, A64_X11, (t_uint64)(uintptr_t)jit_alu16_helper);
     em_blr (e, A64_X11);
-    if (aop != 7)
+    if (!no_wb && real_op != 7)
         em_strh_w (e, A64_W0, A64_X19, reg_off16 (dst_reg));
 }
 
 static void emit_call_alu8 (EMIT *e, int aop, uint32 b_is_reg, uint32 b_val, int dst_reg, int src_reg)
 {
+    int no_wb = (aop & 0x10) != 0;
+    int real_op = aop & 0x0F;
     em_mov_x (e, A64_X0, A64_X19);
-    em_mov_imm32 (e, A64_W1, (uint32)aop);
+    em_mov_imm32 (e, A64_W1, (uint32)real_op);
     em_ldrb_w (e, A64_W2, A64_X19, reg_off8 (src_reg));
     if (b_is_reg)
         em_ldrb_w (e, A64_W3, A64_X19, reg_off8 ((int)b_val));
@@ -3397,7 +3601,7 @@ static void emit_call_alu8 (EMIT *e, int aop, uint32 b_is_reg, uint32 b_val, int
         em_mov_imm32 (e, A64_W3, b_val & 0xFFu);
     em_mov_x_imm64 (e, A64_X11, (t_uint64)(uintptr_t)jit_alu8_helper);
     em_blr (e, A64_X11);
-    if (aop != 7)
+    if (!no_wb && real_op != 7)
         em_strb_w (e, A64_W0, A64_X19, reg_off8 (dst_reg));
 }
 
@@ -3599,6 +3803,101 @@ static uint32 jit_rm16_cond_eval (X86_CPU_CTX *ctx, uint32 cc)
     return 0u;
 }
 
+typedef struct {
+    uint8  mod, reg, rm;
+    t_bool is_mem;
+    uint16 disp;
+    int    default_seg;
+} MODRM16;
+
+static void emit_ea16 (EMIT *e, const MODRM16 *m);
+
+typedef struct {
+    uint32 code_idx;
+    uint32 target_pa;
+    uint32 target_eip;
+    uint32 target_flags;
+    uint32 target_pg;
+    uint32 target_pgen;
+} RM16_CHAIN_SITE;
+
+static inline void *jit_slot_lookup_body (X86_JIT_VCPU *jv, uint32 set_idx,
+                                          uint32 target_pa, uint32 target_eip,
+                                          uint32 flags_key, uint32 target_pgen)
+{
+    X86_JIT_SLOT *ways = jv->cache[set_idx];
+    for (uint32 w = 0; w < JIT_CACHE_WAYS; w++) {
+        X86_JIT_SLOT *s = &ways[w];
+        if (s->gen == jv->gen && s->body != NULL &&
+            s->start_pa == target_pa && s->start_eip == target_eip &&
+            s->flags_key == flags_key && s->page_gen == target_pgen)
+            return s->body;
+    }
+    return NULL;
+}
+
+static void jit_apply_chain_links (X86_JIT_VCPU *jv, uint8 *dst, void *dst_body,
+                                   uint32 start_pa, uint32 start_eip, uint32 flags_key,
+                                   uint32 pg, uint32 page_gen)
+{
+    (void)dst;
+    for (uint32 i = 0; i < jv->chain_count; ) {
+        JIT_CHAIN_LINK *lk = &jv->chain_links[i];
+        if (lk->gen == jv->gen && lk->start_pa == start_pa &&
+            lk->start_eip == start_eip && lk->flags_key == flags_key &&
+            lk->page_idx == pg && lk->page_gen == page_gen) {
+            ptrdiff_t rel = ((const uint8 *)dst_body - (const uint8 *)lk->insn_ptr) >> 2;
+            if (rel >= -0x02000000 && rel <= 0x01FFFFFF) {
+                jit_write_begin (lk->insn_ptr, 4u);
+                *lk->insn_ptr = 0x14000000u | ((uint32)rel & 0x03FFFFFFu);
+                jit_write_end (lk->insn_ptr, 4u);
+            }
+            jv->chain_links[i] = jv->chain_links[--jv->chain_count];
+            continue;
+        }
+        i++;
+    }
+}
+
+static void emit_16_chain_exit (EMIT *e, uint32 target_pa, uint32 target_eip,
+                                uint32 target_flags, uint32 target_pg, uint32 target_pgen,
+                                uint32 eip_off, uint32 store_eip_val,
+                                RM16_CHAIN_SITE *chains, uint32 *n_chains,
+                                uint32 *exit_patches, uint32 *n_exit_patches)
+{
+    if (*n_chains < 4u && *n_exit_patches < 4u && e->n + 20u < e->max) {
+        em_subs_w_imm (e, A64_WZR, A64_W20, JIT_CHAIN_BUDGET - 1u);
+        uint32 b_budget = em_bcond_placeholder (e, A64_HI);
+        em_mov_x_imm64 (e, A64_X11, (t_uint64)(uintptr_t)&jit_page_gen[target_pg]);
+        em_ldr_w (e, A64_W12, A64_X11, 0u);
+        em_mov_imm32 (e, A64_W13, target_pgen);
+        em_subs_w (e, A64_WZR, A64_W12, A64_W13);
+        uint32 b_pgen = em_bcond_placeholder (e, A64_NE);
+        uint32 chain_idx = em_b_placeholder (e);
+
+        RM16_CHAIN_SITE *cs = &chains[(*n_chains)++];
+        cs->code_idx     = chain_idx;
+        cs->target_pa    = target_pa;
+        cs->target_eip   = target_eip;
+        cs->target_flags = target_flags;
+        cs->target_pg    = target_pg;
+        cs->target_pgen  = target_pgen;
+
+        uint32 miss_lbl = e->n;
+        em_patch_b (e, chain_idx, miss_lbl);
+        em_patch_bcond (e, b_budget, miss_lbl);
+        em_patch_bcond (e, b_pgen, miss_lbl);
+        em_movz_w (e, A64_W9, store_eip_val & 0xFFFFu, 0u);
+        em_str_w (e, A64_W9, A64_X19, eip_off);
+        exit_patches[(*n_exit_patches)++] = em_b_placeholder (e);
+        return;
+    }
+    em_movz_w (e, A64_W9, store_eip_val & 0xFFFFu, 0u);
+    em_str_w (e, A64_W9, A64_X19, eip_off);
+    if (*n_exit_patches < 4u)
+        exit_patches[(*n_exit_patches)++] = em_b_placeholder (e);
+}
+
 static uint32 jit_compile_rm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
                                 uint32 cs_base, uint32 start_eip, uint32 flags_key)
 {
@@ -3613,20 +3912,27 @@ static uint32 jit_compile_rm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
     uint32 a20 = x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
     uint32 start_pa = (cs_base + start_eip) & a20;
     uint32 pg1 = start_pa >> 12;
+    uint32 cur_pgen = 0;
     uint32 eip = start_eip;
     uint32 n_insns = 0;
     uint32 eflags_off = (uint32)offsetof (X86_CPU_CTX, eflags);
     uint32 eip_off    = (uint32)offsetof (X86_CPU_CTX, eip);
     uint32 cx_off     = reg_off16 (REG_CX);
     t_bool have_loop  = FALSE;
+    t_bool term_wrote_eip = FALSE;
+    RM16_CHAIN_SITE chains[4];
+    uint32 n_chains = 0;
+    uint32 exit_patches[4];
+    uint32 n_exit_patches = 0;
 
     if (pg1 >= JIT_BITMAP_PAGES)
         return 0;
+    cur_pgen = atomic_load_explicit (&jit_page_gen[pg1], memory_order_acquire);
 
     em_enter (&em_s, 1u);
     uint32 loop_top_idx = em_s.n;
 
-    while (n_insns < JIT_MAX_INSNS && em_s.n < (JIT_MAX_EMIT - 64u)) {
+    while (n_insns < JIT_MAX_INSNS && em_s.n < (JIT_MAX_EMIT - 160u)) {
         uint32 paddr = (cs_base + eip) & a20;
         /* Keep every 16-bit block strictly inside one 4 KB physical page */
         if ((paddr >> 12) != pg1 || (paddr & 0xFFFu) > 0xFF8u)
@@ -3845,22 +4151,125 @@ static uint32 jit_compile_rm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             n_insns++;
             continue;
         }
-        /* ALU r8, r8 / r16, r16 (mod == 3) */
-        if ((op & 0xC0u) == 0 && (op & 7u) <= 3u && seg_ovr < 0) {
+        /* LEA r16, m (0x8D) */
+        if (op == 0x8Du) {
             uint8 modrm = x86_phys_rd8 (paddr + 1u);
-            if ((modrm >> 6) != 3) break;
+            uint32 mod = (modrm >> 6) & 3u;
+            int reg = (modrm >> 3) & 7;
+            int rm  = modrm & 7;
+            if (mod == 3u) break;
+            int32 disp = 0; uint32 dlen = 0;
+            if (!jit_rm16_read_disp (paddr, pg1, modrm, &disp, &dlen))
+                break;
+            if (mod == 0u && rm == 6u) {
+                em_movz_w (&em_s, A64_W9, (uint32)disp & 0xFFFFu, 0u);
+            } else {
+                MODRM16 m16;
+                m16.mod = (uint8)mod; m16.reg = (uint8)reg; m16.rm = (uint8)rm;
+                m16.is_mem = TRUE; m16.disp = (uint16)disp; m16.default_seg = SEG_DS;
+                emit_ea16 (&em_s, &m16);
+            }
+            em_strh_w (&em_s, A64_W9, A64_X19, reg_off16 (reg));
+            eip = (eip + pfx_len + 2u + dlen) & 0xFFFFu;
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            n_insns++;
+            continue;
+        }
+        /* MOV r/m8, imm8 (0xC6 /0) / MOV r/m16, imm16 (0xC7 /0) */
+        if (op == 0xC6u || op == 0xC7u) {
+            uint8 modrm = x86_phys_rd8 (paddr + 1u);
+            uint32 mod = (modrm >> 6) & 3u;
+            int reg = (modrm >> 3) & 7;
+            int rm  = modrm & 7;
+            if (reg != 0) break;
+            t_bool is_word = (op == 0xC7u);
+            uint32 isz = is_word ? 2u : 1u;
+            int32 disp = 0; uint32 dlen = 0;
+            if (mod != 3u && !jit_rm16_read_disp (paddr, pg1, modrm, &disp, &dlen))
+                break;
+            if (((paddr + 2u + dlen + isz - 1u) >> 12) != pg1)
+                break;
+            uint32 imm = is_word
+                ? ((uint32)x86_phys_rd8 (paddr + 2u + dlen) | ((uint32)x86_phys_rd8 (paddr + 3u + dlen) << 8))
+                : (uint32)x86_phys_rd8 (paddr + 2u + dlen);
+            if (mod == 3u) {
+                em_movz_w (&em_s, A64_W9, imm, 0u);
+                if (is_word) em_strh_w (&em_s, A64_W9, A64_X19, reg_off16 (rm));
+                else         em_strb_w (&em_s, A64_W9, A64_X19, reg_off8 (rm));
+            } else {
+                uint32 sseg = jit_rm16_default_seg (mod, (uint32)rm, seg_ovr);
+                uint32 desc = (sseg << 8) | (mod << 4) | (uint32)rm | (is_word ? (1u << 16) : 0u);
+                em_mov_x (&em_s, A64_X0, A64_X19);
+                em_mov_imm32 (&em_s, A64_W1, desc);
+                em_mov_imm32 (&em_s, A64_W2, (uint32)disp);
+                em_mov_imm32 (&em_s, A64_W3, imm);
+                em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_rm16_mem_wr_helper);
+                em_blr (&em_s, A64_X11);
+            }
+            eip = (eip + pfx_len + 2u + dlen + isz) & 0xFFFFu;
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            n_insns++;
+            continue;
+        }
+        /* ALU r/m8/16, r8/16 or r8/16, r/m8/16 */
+        if ((op & 0xC0u) == 0 && (op & 7u) <= 3u) {
+            uint8 modrm = x86_phys_rd8 (paddr + 1u);
+            uint32 mod = (modrm >> 6) & 3u;
             int aop = (op >> 3) & 7;
             int reg = (modrm >> 3) & 7;
             int rm  = modrm & 7;
             t_bool is_word = ((op & 1u) != 0u);
             t_bool to_reg  = ((op & 2u) != 0u);
-            int dst = to_reg ? reg : rm;
-            int src = to_reg ? rm  : reg;
-            if (is_word)
-                emit_call_alu16 (&em_s, aop, 1u, (uint32)src, dst, dst);
-            else
-                emit_call_alu8 (&em_s, aop, 1u, (uint32)src, dst, dst);
-            eip = (eip + 2u) & 0xFFFFu;
+            if (mod == 3u) {
+                int dst = to_reg ? reg : rm;
+                int src = to_reg ? rm  : reg;
+                if (is_word)
+                    emit_call_alu16 (&em_s, aop, 1u, (uint32)src, dst, dst);
+                else
+                    emit_call_alu8 (&em_s, aop, 1u, (uint32)src, dst, dst);
+                eip = (eip + pfx_len + 2u) & 0xFFFFu;
+                em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+                n_insns++;
+                continue;
+            }
+            int32 disp = 0; uint32 dlen = 0;
+            if (!jit_rm16_read_disp (paddr, pg1, modrm, &disp, &dlen))
+                break;
+            uint32 sseg = jit_rm16_default_seg (mod, (uint32)rm, seg_ovr);
+            uint32 desc = (sseg << 8) | (mod << 4) | (uint32)rm | (is_word ? (1u << 16) : 0u);
+            em_mov_x (&em_s, A64_X0, A64_X19);
+            em_mov_imm32 (&em_s, A64_W1, desc);
+            em_mov_imm32 (&em_s, A64_W2, (uint32)disp);
+            em_mov_imm32 (&em_s, A64_W3, is_word ? 1u : 0u);
+            em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_rm16_mem_rd_helper);
+            em_blr (&em_s, A64_X11);
+            if (to_reg) {
+                em_mov_w (&em_s, A64_W3, A64_W0);
+                if (is_word) em_ldrh_w (&em_s, A64_W2, A64_X19, reg_off16 (reg));
+                else         em_ldrb_w (&em_s, A64_W2, A64_X19, reg_off8 (reg));
+            } else {
+                em_mov_w (&em_s, A64_W2, A64_W0);
+                if (is_word) em_ldrh_w (&em_s, A64_W3, A64_X19, reg_off16 (reg));
+                else         em_ldrb_w (&em_s, A64_W3, A64_X19, reg_off8 (reg));
+            }
+            em_mov_x (&em_s, A64_X0, A64_X19);
+            em_mov_imm32 (&em_s, A64_W1, (uint32)aop);
+            em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)(is_word ? (void *)jit_alu16_helper : (void *)jit_alu8_helper));
+            em_blr (&em_s, A64_X11);
+            if (aop != 7) {
+                if (to_reg) {
+                    if (is_word) em_strh_w (&em_s, A64_W0, A64_X19, reg_off16 (reg));
+                    else         em_strb_w (&em_s, A64_W0, A64_X19, reg_off8 (reg));
+                } else {
+                    em_mov_w (&em_s, A64_W3, A64_W0);
+                    em_mov_x (&em_s, A64_X0, A64_X19);
+                    em_mov_imm32 (&em_s, A64_W1, desc);
+                    em_mov_imm32 (&em_s, A64_W2, (uint32)disp);
+                    em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_rm16_mem_wr_helper);
+                    em_blr (&em_s, A64_X11);
+                }
+            }
+            eip = (eip + pfx_len + 2u + dlen) & 0xFFFFu;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
             continue;
@@ -3882,35 +4291,217 @@ static uint32 jit_compile_rm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             n_insns++;
             continue;
         }
-        /* ALU r8, imm8 (0x80/0x82), r16, imm16 (0x81), r16, imm8 (0x83) */
-        if ((op == 0x80u || op == 0x81u || op == 0x82u || op == 0x83u) && seg_ovr < 0) {
+        /* ALU r/m8, imm8 (0x80/0x82), r/m16, imm16 (0x81), r/m16, imm8 (0x83) */
+        if (op == 0x80u || op == 0x81u || op == 0x82u || op == 0x83u) {
             uint8 modrm = x86_phys_rd8 (paddr + 1u);
-            if ((modrm >> 6) != 3) break;
+            uint32 mod = (modrm >> 6) & 3u;
             int aop = (modrm >> 3) & 7;
             int rm  = modrm & 7;
-            if (op == 0x83u) {
-                int8 s8 = (int8)x86_phys_rd8 (paddr + 2u);
-                emit_call_alu16 (&em_s, aop, 0u, (uint32)(uint16)(int16)s8, rm, rm);
-                eip = (eip + 3u) & 0xFFFFu;
-            } else if (op == 0x81u) {
-                uint16 imm = (uint16)x86_phys_rd8 (paddr + 2u) |
-                             ((uint16)x86_phys_rd8 (paddr + 3u) << 8);
-                emit_call_alu16 (&em_s, aop, 0u, imm, rm, rm);
-                eip = (eip + 4u) & 0xFFFFu;
+            t_bool is_word = (op == 0x81u || op == 0x83u);
+            uint32 isz = (op == 0x81u) ? 2u : 1u;
+            int32 disp = 0; uint32 dlen = 0;
+            if (mod != 3u && !jit_rm16_read_disp (paddr, pg1, modrm, &disp, &dlen))
+                break;
+            if (((paddr + 2u + dlen + isz - 1u) >> 12) != pg1)
+                break;
+            uint32 imm = 0;
+            if (op == 0x83u)
+                imm = (uint32)(uint16)(int16)(int8)x86_phys_rd8 (paddr + 2u + dlen);
+            else if (op == 0x81u)
+                imm = (uint32)x86_phys_rd8 (paddr + 2u + dlen) | ((uint32)x86_phys_rd8 (paddr + 3u + dlen) << 8);
+            else
+                imm = (uint32)x86_phys_rd8 (paddr + 2u + dlen);
+            if (mod == 3u) {
+                if (is_word) emit_call_alu16 (&em_s, aop, 0u, imm, rm, rm);
+                else         emit_call_alu8 (&em_s, aop, 0u, imm, rm, rm);
             } else {
-                uint8 imm = x86_phys_rd8 (paddr + 2u);
-                emit_call_alu8 (&em_s, aop, 0u, imm, rm, rm);
+                uint32 sseg = jit_rm16_default_seg (mod, (uint32)rm, seg_ovr);
+                uint32 desc = (sseg << 8) | (mod << 4) | (uint32)rm | (is_word ? (1u << 16) : 0u);
+                em_mov_x (&em_s, A64_X0, A64_X19);
+                em_mov_imm32 (&em_s, A64_W1, desc);
+                em_mov_imm32 (&em_s, A64_W2, (uint32)disp);
+                em_mov_imm32 (&em_s, A64_W3, is_word ? 1u : 0u);
+                em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_rm16_mem_rd_helper);
+                em_blr (&em_s, A64_X11);
+                em_mov_w (&em_s, A64_W2, A64_W0);
+                em_mov_x (&em_s, A64_X0, A64_X19);
+                em_mov_imm32 (&em_s, A64_W1, (uint32)aop);
+                em_mov_imm32 (&em_s, A64_W3, imm);
+                em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)(is_word ? (void *)jit_alu16_helper : (void *)jit_alu8_helper));
+                em_blr (&em_s, A64_X11);
+                if (aop != 7) {
+                    em_mov_w (&em_s, A64_W3, A64_W0);
+                    em_mov_x (&em_s, A64_X0, A64_X19);
+                    em_mov_imm32 (&em_s, A64_W1, desc);
+                    em_mov_imm32 (&em_s, A64_W2, (uint32)disp);
+                    em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_rm16_mem_wr_helper);
+                    em_blr (&em_s, A64_X11);
+                }
+            }
+            eip = (eip + pfx_len + 2u + dlen + isz) & 0xFFFFu;
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            n_insns++;
+            continue;
+        }
+        /* TEST r/m8, r8 (0x84) / TEST r/m16, r16 (0x85) */
+        if (op == 0x84u || op == 0x85u) {
+            uint8 modrm = x86_phys_rd8 (paddr + 1u);
+            uint32 mod = (modrm >> 6) & 3u;
+            int reg = (modrm >> 3) & 7;
+            int rm  = modrm & 7;
+            t_bool is_word = (op == 0x85u);
+            if (mod == 3u) {
+                if (is_word) emit_call_alu16 (&em_s, 0x14, 1u, (uint32)reg, rm, rm);
+                else         emit_call_alu8 (&em_s, 0x14, 1u, (uint32)reg, rm, rm);
+                eip = (eip + pfx_len + 2u) & 0xFFFFu;
+            } else {
+                int32 disp = 0; uint32 dlen = 0;
+                if (!jit_rm16_read_disp (paddr, pg1, modrm, &disp, &dlen))
+                    break;
+                uint32 sseg = jit_rm16_default_seg (mod, (uint32)rm, seg_ovr);
+                uint32 desc = (sseg << 8) | (mod << 4) | (uint32)rm | (is_word ? (1u << 16) : 0u);
+                em_mov_x (&em_s, A64_X0, A64_X19);
+                em_mov_imm32 (&em_s, A64_W1, desc);
+                em_mov_imm32 (&em_s, A64_W2, (uint32)disp);
+                em_mov_imm32 (&em_s, A64_W3, is_word ? 1u : 0u);
+                em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_rm16_mem_rd_helper);
+                em_blr (&em_s, A64_X11);
+                em_mov_w (&em_s, A64_W2, A64_W0);
+                em_mov_x (&em_s, A64_X0, A64_X19);
+                em_mov_imm32 (&em_s, A64_W1, 4u);
+                if (is_word) em_ldrh_w (&em_s, A64_W3, A64_X19, reg_off16 (reg));
+                else         em_ldrb_w (&em_s, A64_W3, A64_X19, reg_off8 (reg));
+                em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)(is_word ? (void *)jit_alu16_helper : (void *)jit_alu8_helper));
+                em_blr (&em_s, A64_X11);
+                eip = (eip + pfx_len + 2u + dlen) & 0xFFFFu;
+            }
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            n_insns++;
+            continue;
+        }
+        /* TEST AL, imm8 (0xA8) / TEST AX, imm16 (0xA9) */
+        if ((op == 0xA8u || op == 0xA9u) && seg_ovr < 0) {
+            if (op == 0xA8u) {
+                uint8 imm = x86_phys_rd8 (paddr + 1u);
+                emit_call_alu8 (&em_s, 0x14, 0u, imm, 0, 0);
+                eip = (eip + 2u) & 0xFFFFu;
+            } else {
+                uint16 imm = (uint16)x86_phys_rd8 (paddr + 1u) |
+                             ((uint16)x86_phys_rd8 (paddr + 2u) << 8);
+                emit_call_alu16 (&em_s, 0x14, 0u, imm, REG_AX, REG_AX);
                 eip = (eip + 3u) & 0xFFFFu;
             }
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
             continue;
         }
-        /* JMP rel8 (0xEB) within same page */
-        if (op == 0xEBu && seg_ovr < 0) {
-            int8 d = (int8)x86_phys_rd8 (paddr + 1u);
-            uint32 next_eip = (eip + 2u) & 0xFFFFu;
-            uint32 target   = (uint32)((int32)next_eip + (int32)d) & 0xFFFFu;
+        /* TEST r/m8, imm8 (0xF6 /0) / TEST r/m16, imm16 (0xF7 /0) */
+        if (op == 0xF6u || op == 0xF7u) {
+            uint8 modrm = x86_phys_rd8 (paddr + 1u);
+            uint32 mod = (modrm >> 6) & 3u;
+            int sub = (modrm >> 3) & 7;
+            int rm  = modrm & 7;
+            if (sub != 0 && sub != 1) break;
+            t_bool is_word = (op == 0xF7u);
+            uint32 isz = is_word ? 2u : 1u;
+            int32 disp = 0; uint32 dlen = 0;
+            if (mod != 3u && !jit_rm16_read_disp (paddr, pg1, modrm, &disp, &dlen))
+                break;
+            if (((paddr + 2u + dlen + isz - 1u) >> 12) != pg1)
+                break;
+            uint32 imm = is_word
+                ? ((uint32)x86_phys_rd8 (paddr + 2u + dlen) | ((uint32)x86_phys_rd8 (paddr + 3u + dlen) << 8))
+                : (uint32)x86_phys_rd8 (paddr + 2u + dlen);
+            if (mod == 3u) {
+                em_mov_x (&em_s, A64_X0, A64_X19);
+                em_mov_imm32 (&em_s, A64_W1, 4u);
+                if (is_word) em_ldrh_w (&em_s, A64_W2, A64_X19, reg_off16 (rm));
+                else         em_ldrb_w (&em_s, A64_W2, A64_X19, reg_off8 (rm));
+                em_mov_imm32 (&em_s, A64_W3, imm);
+                em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)(is_word ? (void *)jit_alu16_helper : (void *)jit_alu8_helper));
+                em_blr (&em_s, A64_X11);
+            } else {
+                uint32 sseg = jit_rm16_default_seg (mod, (uint32)rm, seg_ovr);
+                uint32 desc = (sseg << 8) | (mod << 4) | (uint32)rm | (is_word ? (1u << 16) : 0u);
+                em_mov_x (&em_s, A64_X0, A64_X19);
+                em_mov_imm32 (&em_s, A64_W1, desc);
+                em_mov_imm32 (&em_s, A64_W2, (uint32)disp);
+                em_mov_imm32 (&em_s, A64_W3, is_word ? 1u : 0u);
+                em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_rm16_mem_rd_helper);
+                em_blr (&em_s, A64_X11);
+                em_mov_w (&em_s, A64_W2, A64_W0);
+                em_mov_x (&em_s, A64_X0, A64_X19);
+                em_mov_imm32 (&em_s, A64_W1, 4u);
+                em_mov_imm32 (&em_s, A64_W3, imm);
+                em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)(is_word ? (void *)jit_alu16_helper : (void *)jit_alu8_helper));
+                em_blr (&em_s, A64_X11);
+            }
+            eip = (eip + pfx_len + 2u + dlen + isz) & 0xFFFFu;
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            n_insns++;
+            continue;
+        }
+        /* Shifts/rotates: 0xC0/0xC1 (imm8), 0xD0/0xD1 (1), 0xD2/0xD3 (CL) */
+        if (op == 0xC0u || op == 0xC1u || op == 0xD0u || op == 0xD1u || op == 0xD2u || op == 0xD3u) {
+            uint8 modrm = x86_phys_rd8 (paddr + 1u);
+            uint32 mod = (modrm >> 6) & 3u;
+            int sub = (modrm >> 3) & 7;
+            int rm  = modrm & 7;
+            t_bool is_word = ((op & 1u) != 0u);
+            t_bool is_imm  = (op == 0xC0u || op == 0xC1u);
+            t_bool is_cl   = (op == 0xD2u || op == 0xD3u);
+            int32 disp = 0; uint32 dlen = 0;
+            if (mod != 3u && !jit_rm16_read_disp (paddr, pg1, modrm, &disp, &dlen))
+                break;
+            uint32 ilen = is_imm ? 1u : 0u;
+            if (is_imm && (((paddr + 2u + dlen) >> 12) != pg1))
+                break;
+            uint32 cnt_imm = is_imm ? (uint32)x86_phys_rd8 (paddr + 2u + dlen) : 1u;
+            uint32 sseg = jit_rm16_default_seg (mod, (uint32)rm, seg_ovr);
+            uint32 desc = (sseg << 8) | (mod << 4) | (uint32)rm | (is_word ? (1u << 16) : 0u);
+            if (mod == 3u) {
+                if (is_word) em_ldrh_w (&em_s, A64_W2, A64_X19, reg_off16 (rm));
+                else         em_ldrb_w (&em_s, A64_W2, A64_X19, reg_off8 (rm));
+            } else {
+                em_mov_x (&em_s, A64_X0, A64_X19);
+                em_mov_imm32 (&em_s, A64_W1, desc);
+                em_mov_imm32 (&em_s, A64_W2, (uint32)disp);
+                em_mov_imm32 (&em_s, A64_W3, is_word ? 1u : 0u);
+                em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_rm16_mem_rd_helper);
+                em_blr (&em_s, A64_X11);
+                em_mov_w (&em_s, A64_W2, A64_W0);
+            }
+            em_mov_x (&em_s, A64_X0, A64_X19);
+            em_mov_imm32 (&em_s, A64_W1, (uint32)sub);
+            if (is_cl) em_ldrb_w (&em_s, A64_W3, A64_X19, reg_off8 (REG_CX));
+            else       em_mov_imm32 (&em_s, A64_W3, cnt_imm);
+            em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)(is_word ? (void *)jit_shift16_helper : (void *)jit_shift8_helper));
+            em_blr (&em_s, A64_X11);
+            if (mod == 3u) {
+                if (is_word) em_strh_w (&em_s, A64_W0, A64_X19, reg_off16 (rm));
+                else         em_strb_w (&em_s, A64_W0, A64_X19, reg_off8 (rm));
+            } else {
+                em_mov_w (&em_s, A64_W3, A64_W0);
+                em_mov_x (&em_s, A64_X0, A64_X19);
+                em_mov_imm32 (&em_s, A64_W1, desc);
+                em_mov_imm32 (&em_s, A64_W2, (uint32)disp);
+                em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_rm16_mem_wr_helper);
+                em_blr (&em_s, A64_X11);
+            }
+            eip = (eip + pfx_len + 2u + dlen + ilen) & 0xFFFFu;
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            n_insns++;
+            continue;
+        }
+        /* JMP rel8 (0xEB) / JMP rel16 (0xE9) */
+        if ((op == 0xEBu || op == 0xE9u) && seg_ovr < 0) {
+            uint32 need = (op == 0xEBu) ? 2u : 3u;
+            if (((paddr + need - 1u) >> 12) != pg1) break;
+            int32 disp = (op == 0xEBu)
+                ? (int32)(int8)x86_phys_rd8 (paddr + 1u)
+                : (int32)(int16)((uint16)x86_phys_rd8 (paddr + 1u) | ((uint16)x86_phys_rd8 (paddr + 2u) << 8));
+            uint32 next_eip = (eip + need) & 0xFFFFu;
+            uint32 target   = (uint32)((int32)next_eip + disp) & 0xFFFFu;
             uint32 tpa      = (cs_base + target) & a20;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
@@ -3926,30 +4517,119 @@ static uint32 jit_compile_rm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
                 eip = target;
                 continue;
             }
+            if ((tpa >> 12) == pg1) {
+                emit_16_chain_exit (&em_s, cs_base, target, flags_key, pg1, cur_pgen,
+                                    eip_off, target, chains, &n_chains, exit_patches, &n_exit_patches);
+                term_wrote_eip = TRUE;
+            }
             eip = target;
             break;
         }
-        /* Jcc rel8 (0x70..0x7F) self-loop back to start_eip */
-        if (op >= 0x70u && op <= 0x7Fu && seg_ovr < 0) {
-            int8 d = (int8)x86_phys_rd8 (paddr + 1u);
-            uint32 next_eip = (eip + 2u) & 0xFFFFu;
-            uint32 target   = (uint32)((int32)next_eip + (int32)d) & 0xFFFFu;
+        /* Jcc rel8 (0x70..0x7F) / Jcc rel16 (0x0F 80..8F) */
+        if (((op >= 0x70u && op <= 0x7Fu) || op == 0x0Fu) && seg_ovr < 0) {
+            uint32 cc = 0;
+            int32 disp = 0;
+            uint32 need = 2u;
+            if (op == 0x0Fu) {
+                uint8 op2 = x86_phys_rd8 (paddr + 1u);
+                if (op2 < 0x80u || op2 > 0x8Fu) break;
+                if (((paddr + 3u) >> 12) != pg1) break;
+                cc = op2 & 0xFu;
+                disp = (int32)(int16)((uint16)x86_phys_rd8 (paddr + 2u) | ((uint16)x86_phys_rd8 (paddr + 3u) << 8));
+                need = 4u;
+            } else {
+                cc = op & 0xFu;
+                disp = (int32)(int8)x86_phys_rd8 (paddr + 1u);
+            }
+            uint32 next_eip = (eip + need) & 0xFFFFu;
+            uint32 target   = (uint32)((int32)next_eip + disp) & 0xFFFFu;
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            n_insns++;
+            em_mov_x (&em_s, A64_X0, A64_X19);
+            em_mov_imm32 (&em_s, A64_W1, cc);
+            em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_rm16_cond_eval);
+            em_blr (&em_s, A64_X11);
             if (target == start_eip && !have_loop) {
-                em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
-                em_mov_x (&em_s, A64_X0, A64_X19);
-                em_mov_imm32 (&em_s, A64_W1, (uint32)(op & 0xFu));
-                em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_rm16_cond_eval);
-                em_blr (&em_s, A64_X11);
                 uint32 b_done = em_cbz_placeholder (&em_s, A64_W0, FALSE);
                 em_subs_w_imm (&em_s, A64_WZR, A64_W20, 4095u);
                 int32 rel = (int32)loop_top_idx - (int32)em_s.n;
                 em (&em_s, 0x54000000u | (((uint32)rel & 0x7FFFFu) << 5) | A64_LS);
                 em_patch_cbz (&em_s, b_done, em_s.n);
                 eip = next_eip;
-                n_insns++;
                 have_loop = TRUE;
                 break;
             }
+            uint32 b_not_taken = em_cbz_placeholder (&em_s, A64_W0, FALSE);
+            uint32 tpa = (cs_base + target) & a20;
+            uint32 fpa = (cs_base + next_eip) & a20;
+            if ((tpa >> 12) == pg1) {
+                emit_16_chain_exit (&em_s, cs_base, target, flags_key, pg1, cur_pgen,
+                                    eip_off, target, chains, &n_chains, exit_patches, &n_exit_patches);
+            } else {
+                em_movz_w (&em_s, A64_W9, target, 0u);
+                em_str_w (&em_s, A64_W9, A64_X19, eip_off);
+                exit_patches[n_exit_patches++] = em_b_placeholder (&em_s);
+            }
+            em_patch_cbz (&em_s, b_not_taken, em_s.n);
+            if ((fpa >> 12) == pg1) {
+                emit_16_chain_exit (&em_s, cs_base, next_eip, flags_key, pg1, cur_pgen,
+                                    eip_off, next_eip, chains, &n_chains, exit_patches, &n_exit_patches);
+            } else {
+                em_movz_w (&em_s, A64_W9, next_eip, 0u);
+                em_str_w (&em_s, A64_W9, A64_X19, eip_off);
+            }
+            eip = next_eip;
+            term_wrote_eip = TRUE;
+            break;
+        }
+        /* CALL rel16 (0xE8) */
+        if (op == 0xE8u && seg_ovr < 0) {
+            if (((paddr + 2u) >> 12) != pg1) break;
+            int32 disp = (int32)(int16)((uint16)x86_phys_rd8 (paddr + 1u) | ((uint16)x86_phys_rd8 (paddr + 2u) << 8));
+            uint32 ret_ip = (eip + 3u) & 0xFFFFu;
+            uint32 target = (uint32)((int32)ret_ip + disp) & 0xFFFFu;
+            uint32 tpa    = (cs_base + target) & a20;
+            em_mov_x (&em_s, A64_X0, A64_X19);
+            em_mov_imm32 (&em_s, A64_W1, ret_ip);
+            em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_rm16_push16_helper);
+            em_blr (&em_s, A64_X11);
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            n_insns++;
+            if ((tpa >> 12) == pg1) {
+                emit_16_chain_exit (&em_s, cs_base, target, flags_key, pg1, cur_pgen,
+                                    eip_off, target, chains, &n_chains, exit_patches, &n_exit_patches);
+                term_wrote_eip = TRUE;
+            }
+            eip = target;
+            break;
+        }
+        /* RET near (0xC3 / 0xC2 imm16) */
+        if ((op == 0xC3u || op == 0xC2u) && seg_ovr < 0) {
+            uint32 pop_extra = 0;
+            uint32 need = 1u;
+            if (op == 0xC2u) {
+                if (((paddr + 2u) >> 12) != pg1) break;
+                need = 3u;
+                pop_extra = (uint32)x86_phys_rd8 (paddr + 1u) | ((uint32)x86_phys_rd8 (paddr + 2u) << 8);
+            }
+            em_mov_x (&em_s, A64_X0, A64_X19);
+            em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_rm16_pop16_helper);
+            em_blr (&em_s, A64_X11);
+            em_str_w (&em_s, A64_W0, A64_X19, eip_off);
+            if (pop_extra != 0u) {
+                em_ldrh_w (&em_s, A64_W9, A64_X19, reg_off16 (REG_SP));
+                if (pop_extra < 4096u) {
+                    em_add_w_imm (&em_s, A64_W9, A64_W9, pop_extra);
+                } else {
+                    em_mov_imm32 (&em_s, A64_W10, pop_extra);
+                    em_add_w (&em_s, A64_W9, A64_W9, A64_W10);
+                }
+                em_strh_w (&em_s, A64_W9, A64_X19, reg_off16 (REG_SP));
+            }
+            eip = (eip + need) & 0xFFFFu;
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            n_insns++;
+            term_wrote_eip = TRUE;
             break;
         }
         /* LOOP rel8 (0xE2) */
@@ -3981,8 +4661,13 @@ static uint32 jit_compile_rm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
     if (n_insns == 0 || (n_insns < 2u && !have_loop))
         return 0;
 
-    em_mov_imm32 (&em_s, A64_W9, eip);
-    em_str_w (&em_s, A64_W9, A64_X19, eip_off);
+    if (!term_wrote_eip) {
+        em_mov_imm32 (&em_s, A64_W9, eip);
+        em_str_w (&em_s, A64_W9, A64_X19, eip_off);
+    }
+    uint32 exit_lbl = em_s.n;
+    for (uint32 ep = 0; ep < n_exit_patches; ep++)
+        em_patch_b (&em_s, exit_patches[ep], exit_lbl);
     em_leave (&em_s);
 
     size_t byte_len = (size_t)em_s.n * 4u;
@@ -3990,6 +4675,28 @@ static uint32 jit_compile_rm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
         jit_flush_vcpu (jv);
     jit_mark_page (ctx, start_pa, (eip - start_eip) & 0xFFFFu);
     uint8 *dst = jv->arena + jv->arena_used;
+    void *dst_body = (void *)(dst + loop_top_idx * 4u);
+
+    for (uint32 c = 0; c < n_chains; c++) {
+        RM16_CHAIN_SITE *cs = &chains[c];
+        uint32 set_idx = ((cs->target_pa >> 4) ^ (cs->target_eip * 2654435761u)) & (JIT_CACHE_SETS - 1u);
+        void *tbody = jit_slot_lookup_body (jv, set_idx, cs->target_pa, cs->target_eip, cs->target_flags, cs->target_pgen);
+        if (tbody != NULL) {
+            ptrdiff_t rel = ((const uint8 *)tbody - (dst + cs->code_idx * 4u)) >> 2;
+            if (rel >= -0x02000000 && rel <= 0x01FFFFFF)
+                code_buf[cs->code_idx] = 0x14000000u | ((uint32)rel & 0x03FFFFFFu);
+        } else if (jv->chain_count < JIT_MAX_CHAIN_LINKS) {
+            JIT_CHAIN_LINK *lk = &jv->chain_links[jv->chain_count++];
+            lk->insn_ptr  = (uint32 *)(void *)(dst + cs->code_idx * 4u);
+            lk->start_pa  = cs->target_pa;
+            lk->start_eip = cs->target_eip;
+            lk->flags_key = cs->target_flags;
+            lk->gen       = jv->gen;
+            lk->page_idx  = cs->target_pg;
+            lk->page_gen  = cs->target_pgen;
+        }
+    }
+
     jit_write_begin (dst, byte_len);
     memcpy (dst, code_buf, byte_len);
     jit_write_end (dst, byte_len);
@@ -4000,23 +4707,18 @@ static uint32 jit_compile_rm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
     slot->flags_key = flags_key;
     slot->gen       = jv->gen;
     slot->page_idx  = pg1;
-    slot->page_gen  = jit_page_gen[pg1];
+    slot->page_gen  = cur_pgen;
     slot->hits      = 0;
     slot->fn        = (x86_jit_fn)(void *)dst;
+    slot->body      = dst_body;
     jv->stat_compiled_16++;
+    jit_apply_chain_links (jv, dst, dst_body, cs_base, start_eip, flags_key, pg1, cur_pgen);
     return slot->fn (ctx);
 }
 
 /* =========================================================================
  * 16-Bit Protected-Mode Block Compiler (D=0, paged via Software TLB)
  * ========================================================================= */
-typedef struct {
-    uint8  mod, reg, rm;
-    t_bool is_mem;
-    uint16 disp;
-    int    default_seg;
-} MODRM16;
-
 static t_bool decode_modrm16 (const uint8 *page_ptr, uint32 *off, MODRM16 *m)
 {
     if (*off >= 0x1000u)
@@ -4135,9 +4837,16 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
     uint32 eip_off = (uint32)offsetof (X86_CPU_CTX, eip);
     uint32 uflag_valid = ((flags_key & 4u) ? 2u : 0u) | 1u;
     uint32 seg_ok = (flags_key >> 8) & 0x3Fu;
+    uint32 cs_base = lin_pc - (ctx->eip & 0xFFFFu);
+    uint32 cur_pgen = (pg < JIT_BITMAP_PAGES) ? atomic_load_explicit (&jit_page_gen[pg], memory_order_acquire) : 0u;
     t_bool term_wrote_eip = FALSE;
+    RM16_CHAIN_SITE chains[4];
+    uint32 n_chains = 0;
+    uint32 exit_patches[4];
+    uint32 n_exit_patches = 0;
 
     em_enter (&em_s, uflag_valid);
+    uint32 loop_top_idx = em_s.n;
 
     while (n_insns < JIT_MAX_INSNS && em_s.n < (JIT_MAX_EMIT - 160u) && off < 0x1000u) {
         uint32 insn_ip = ip16;
@@ -4258,6 +4967,52 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             continue;
         }
 
+        /* PUSH ES/CS/SS/DS (0x06/0x0E/0x16/0x1E) */
+        if ((op == 0x06u || op == 0x0Eu || op == 0x16u || op == 0x1Eu) && seg_ovr == -1) {
+            if (!(seg_ok & (1u << SEG_SS))) break;
+            uint32 seg_i = (op >> 3) & 3u;
+            em_ldrh_w (&em_s, A64_W9, A64_X19, reg_off16 (REG_SP));
+            em_sub_w_imm (&em_s, A64_W9, A64_W9, 2u);
+            em_ubfx_w (&em_s, A64_W9, A64_W9, 0u, 16u);
+            emit_seg_add (&em_s, SEG_SS);
+            em_ldrh_w (&em_s, A64_W10, A64_X19, (uint32)offsetof (X86_CPU_CTX, seg[seg_i]));
+            em_tlb_store (&em_s, A64_W10, 2u, insn_ip);
+            em_ldrh_w (&em_s, A64_W9, A64_X19, reg_off16 (REG_SP));
+            em_sub_w_imm (&em_s, A64_W9, A64_W9, 2u);
+            em_strh_w (&em_s, A64_W9, A64_X19, reg_off16 (REG_SP));
+            off = op_off + 1u;
+            ip16 = (ip16 + 1u) & 0xFFFFu;
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            n_insns++;
+            continue;
+        }
+
+        /* XCHG AX, r16 (0x91..0x97) */
+        if (op >= 0x91u && op <= 0x97u && seg_ovr == -1) {
+            int r = op & 7;
+            em_ldrh_w (&em_s, A64_W9, A64_X19, reg_off16 (REG_AX));
+            em_ldrh_w (&em_s, A64_W10, A64_X19, reg_off16 (r));
+            em_strh_w (&em_s, A64_W10, A64_X19, reg_off16 (REG_AX));
+            em_strh_w (&em_s, A64_W9, A64_X19, reg_off16 (r));
+            off = op_off + 1u;
+            ip16 = (ip16 + 1u) & 0xFFFFu;
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            n_insns++;
+            continue;
+        }
+
+        /* CBW (0x98) */
+        if (op == 0x98u && seg_ovr == -1) {
+            em_ldrb_w (&em_s, A64_W9, A64_X19, reg_off8 (0));
+            em (&em_s, 0x13001D29u); /* sxtb w9, w9 */
+            em_strh_w (&em_s, A64_W9, A64_X19, reg_off16 (REG_AX));
+            off = op_off + 1u;
+            ip16 = (ip16 + 1u) & 0xFFFFu;
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            n_insns++;
+            continue;
+        }
+
         /* MOV r/m8 <-> r8 (0x88 / 0x8A) */
         if (op == 0x88u || op == 0x8Au) {
             uint32 noff = op_off + 1u;
@@ -4369,6 +5124,118 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             continue;
         }
 
+        /* ALU r/m8 <-> r8 (0x00,0x02, ..., 0x38,0x3A) */
+        if ((op & 0xC0u) == 0 && ((op & 7u) == 0u || (op & 7u) == 2u)) {
+            uint32 noff = op_off + 1u;
+            MODRM16 m;
+            if (!decode_modrm16 (page_ptr, &noff, &m)) break;
+            if (m.is_mem) {
+                int s = (seg_ovr != -1) ? seg_ovr : m.default_seg;
+                if (!(seg_ok & (1u << s))) break;
+            }
+            int aop = (op >> 3) & 7;
+            t_bool dst_is_rm = ((op & 7u) == 0u);
+            if (dst_is_rm) {
+                if (m.is_mem) {
+                    emit_ea16_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load (&em_s, A64_W2, 1u, insn_ip);
+                } else {
+                    em_ldrb_w (&em_s, A64_W2, A64_X19, reg_off8 (m.rm));
+                }
+                em_mov_x (&em_s, A64_X0, A64_X19);
+                em_mov_imm32 (&em_s, A64_W1, (uint32)aop);
+                em_ldrb_w (&em_s, A64_W3, A64_X19, reg_off8 (m.reg));
+                em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_alu8_helper);
+                em_blr (&em_s, A64_X11);
+                if (aop != 7) {
+                    if (m.is_mem) {
+                        em_mov_w (&em_s, A64_W10, A64_W0);
+                        emit_ea16_seg (&em_s, &m, seg_ovr);
+                        em_tlb_store (&em_s, A64_W10, 1u, insn_ip);
+                    } else {
+                        em_strb_w (&em_s, A64_W0, A64_X19, reg_off8 (m.rm));
+                    }
+                }
+            } else {
+                if (m.is_mem) {
+                    emit_ea16_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load (&em_s, A64_W3, 1u, insn_ip);
+                } else {
+                    em_ldrb_w (&em_s, A64_W3, A64_X19, reg_off8 (m.rm));
+                }
+                em_mov_x (&em_s, A64_X0, A64_X19);
+                em_mov_imm32 (&em_s, A64_W1, (uint32)aop);
+                em_ldrb_w (&em_s, A64_W2, A64_X19, reg_off8 (m.reg));
+                em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_alu8_helper);
+                em_blr (&em_s, A64_X11);
+                if (aop != 7)
+                    em_strb_w (&em_s, A64_W0, A64_X19, reg_off8 (m.reg));
+            }
+            ip16 = (ip16 + pfx_len + (noff - op_off)) & 0xFFFFu;
+            off = noff;
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            n_insns++;
+            continue;
+        }
+
+        /* ALU AL, imm8 / ALU AX, imm16 */
+        if ((op & 0xC0u) == 0 && ((op & 7u) == 4u || (op & 7u) == 5u) && seg_ovr == -1) {
+            int aop = (op >> 3) & 7;
+            if ((op & 7u) == 4u) {
+                if (op_off + 2u > 0x1000u) break;
+                emit_call_alu8 (&em_s, aop, 0u, page_ptr[op_off + 1u], 0, 0);
+                off = op_off + 2u;
+                ip16 = (ip16 + 2u) & 0xFFFFu;
+            } else {
+                if (op_off + 3u > 0x1000u) break;
+                uint16 imm = (uint16)page_ptr[op_off + 1u] | ((uint16)page_ptr[op_off + 2u] << 8);
+                emit_call_alu16 (&em_s, aop, 0u, imm, REG_AX, REG_AX);
+                off = op_off + 3u;
+                ip16 = (ip16 + 3u) & 0xFFFFu;
+            }
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            n_insns++;
+            continue;
+        }
+
+        /* Group 1: r/m8, imm8 (0x80/0x82) */
+        if (op == 0x80u || op == 0x82u) {
+            uint32 noff = op_off + 1u;
+            MODRM16 m;
+            if (!decode_modrm16 (page_ptr, &noff, &m)) break;
+            if (m.is_mem) {
+                int s = (seg_ovr != -1) ? seg_ovr : m.default_seg;
+                if (!(seg_ok & (1u << s))) break;
+            }
+            if (noff + 1u > 0x1000u) break;
+            uint8 imm = page_ptr[noff++];
+            if (m.is_mem) {
+                emit_ea16_seg (&em_s, &m, seg_ovr);
+                em_tlb_load (&em_s, A64_W2, 1u, insn_ip);
+            } else {
+                em_ldrb_w (&em_s, A64_W2, A64_X19, reg_off8 (m.rm));
+            }
+            em_mov_x (&em_s, A64_X0, A64_X19);
+            em_mov_imm32 (&em_s, A64_W1, (uint32)m.reg);
+            em_movz_w (&em_s, A64_W3, imm, 0u);
+            em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_alu8_helper);
+            em_blr (&em_s, A64_X11);
+            if (m.reg != 7) {
+                if (m.is_mem) {
+                    em_mov_w (&em_s, A64_W10, A64_W0);
+                    emit_ea16_seg (&em_s, &m, seg_ovr);
+                    em_tlb_store (&em_s, A64_W10, 1u, insn_ip);
+                } else {
+                    em_strb_w (&em_s, A64_W0, A64_X19, reg_off8 (m.rm));
+                }
+            }
+            ip16 = (ip16 + pfx_len + (noff - op_off)) & 0xFFFFu;
+            off = noff;
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            n_insns++;
+            continue;
+        }
+
         /* ALU r/m16 <-> r16 (0x01,0x03, ..., 0x39,0x3B) */
         if ((op & 0xC0u) == 0 && ((op & 7u) == 1u || (op & 7u) == 3u)) {
             uint32 noff = op_off + 1u;
@@ -4465,8 +5332,8 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             continue;
         }
 
-        /* TEST r/m16, r16 (0x85) */
-        if (op == 0x85u) {
+        /* TEST r/m8, r8 (0x84) / TEST r/m16, r16 (0x85) */
+        if (op == 0x84u || op == 0x85u) {
             uint32 noff = op_off + 1u;
             MODRM16 m;
             if (!decode_modrm16 (page_ptr, &noff, &m)) break;
@@ -4474,16 +5341,19 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
                 int s = (seg_ovr != -1) ? seg_ovr : m.default_seg;
                 if (!(seg_ok & (1u << s))) break;
             }
+            t_bool is_word = (op == 0x85u);
             if (m.is_mem) {
                 emit_ea16_seg (&em_s, &m, seg_ovr);
-                em_tlb_load (&em_s, A64_W2, 2u, insn_ip);
+                em_tlb_load (&em_s, A64_W2, is_word ? 2u : 1u, insn_ip);
             } else {
-                em_ldrh_w (&em_s, A64_W2, A64_X19, reg_off16 (m.rm));
+                if (is_word) em_ldrh_w (&em_s, A64_W2, A64_X19, reg_off16 (m.rm));
+                else         em_ldrb_w (&em_s, A64_W2, A64_X19, reg_off8 (m.rm));
             }
             em_mov_x (&em_s, A64_X0, A64_X19);
             em_mov_imm32 (&em_s, A64_W1, 4u); /* AND flags */
-            em_ldrh_w (&em_s, A64_W3, A64_X19, reg_off16 (m.reg));
-            em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_alu16_helper);
+            if (is_word) em_ldrh_w (&em_s, A64_W3, A64_X19, reg_off16 (m.reg));
+            else         em_ldrb_w (&em_s, A64_W3, A64_X19, reg_off8 (m.reg));
+            em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)(is_word ? (void *)jit_alu16_helper : (void *)jit_alu8_helper));
             em_blr (&em_s, A64_X11);
             ip16 = (ip16 + pfx_len + (noff - op_off)) & 0xFFFFu;
             off = noff;
@@ -4492,22 +5362,205 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             continue;
         }
 
-        /* Jcc rel8 (0x70..0x7F) */
-        if (op >= 0x70u && op <= 0x7Fu && seg_ovr == -1) {
-            if (op_off + 2u > 0x1000u) break;
-            int32 disp = (int32)(int8)page_ptr[op_off + 1u];
-            uint32 fall = (insn_ip + 2u) & 0xFFFFu;
-            uint32 targ = (uint32)((int32)fall + disp) & 0xFFFFu;
+        /* TEST AL, imm8 (0xA8) / TEST AX, imm16 (0xA9) */
+        if ((op == 0xA8u || op == 0xA9u) && seg_ovr == -1) {
+            if (op == 0xA8u) {
+                if (op_off + 2u > 0x1000u) break;
+                emit_call_alu8 (&em_s, 0x14, 0u, page_ptr[op_off + 1u], 0, 0);
+                off = op_off + 2u;
+                ip16 = (ip16 + 2u) & 0xFFFFu;
+            } else {
+                if (op_off + 3u > 0x1000u) break;
+                uint16 imm = (uint16)page_ptr[op_off + 1u] | ((uint16)page_ptr[op_off + 2u] << 8);
+                emit_call_alu16 (&em_s, 0x14, 0u, imm, REG_AX, REG_AX);
+                off = op_off + 3u;
+                ip16 = (ip16 + 3u) & 0xFFFFu;
+            }
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
-            emit_eval_jcc (&em_s, op & 0x0F);
+            n_insns++;
+            continue;
+        }
+
+        /* TEST r/m8, imm8 (0xF6 /0) / TEST r/m16, imm16 (0xF7 /0) */
+        if (op == 0xF6u || op == 0xF7u) {
+            uint32 noff = op_off + 1u;
+            MODRM16 m;
+            if (!decode_modrm16 (page_ptr, &noff, &m) || (m.reg != 0 && m.reg != 1)) break;
+            if (m.is_mem) {
+                int s = (seg_ovr != -1) ? seg_ovr : m.default_seg;
+                if (!(seg_ok & (1u << s))) break;
+            }
+            t_bool is_word = (op == 0xF7u);
+            uint32 isz = is_word ? 2u : 1u;
+            if (noff + isz > 0x1000u) break;
+            uint32 imm = is_word
+                ? ((uint32)page_ptr[noff] | ((uint32)page_ptr[noff + 1u] << 8))
+                : (uint32)page_ptr[noff];
+            noff += isz;
+            if (m.is_mem) {
+                emit_ea16_seg (&em_s, &m, seg_ovr);
+                em_tlb_load (&em_s, A64_W2, isz, insn_ip);
+            } else {
+                if (is_word) em_ldrh_w (&em_s, A64_W2, A64_X19, reg_off16 (m.rm));
+                else         em_ldrb_w (&em_s, A64_W2, A64_X19, reg_off8 (m.rm));
+            }
+            em_mov_x (&em_s, A64_X0, A64_X19);
+            em_mov_imm32 (&em_s, A64_W1, 4u);
+            em_movz_w (&em_s, A64_W3, imm, 0u);
+            em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)(is_word ? (void *)jit_alu16_helper : (void *)jit_alu8_helper));
+            em_blr (&em_s, A64_X11);
+            ip16 = (ip16 + pfx_len + (noff - op_off)) & 0xFFFFu;
+            off = noff;
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            n_insns++;
+            continue;
+        }
+
+        /* Shifts/rotates: 0xC0/0xC1 (imm8), 0xD0/0xD1 (1), 0xD2/0xD3 (CL) */
+        if (op == 0xC0u || op == 0xC1u || op == 0xD0u || op == 0xD1u || op == 0xD2u || op == 0xD3u) {
+            uint32 noff = op_off + 1u;
+            MODRM16 m;
+            if (!decode_modrm16 (page_ptr, &noff, &m)) break;
+            if (m.is_mem) {
+                int s = (seg_ovr != -1) ? seg_ovr : m.default_seg;
+                if (!(seg_ok & (1u << s))) break;
+            }
+            t_bool is_word = ((op & 1u) != 0u);
+            t_bool is_imm  = (op == 0xC0u || op == 0xC1u);
+            t_bool is_cl   = (op == 0xD2u || op == 0xD3u);
+            uint32 cnt_imm = 1u;
+            if (is_imm) {
+                if (noff + 1u > 0x1000u) break;
+                cnt_imm = (uint32)page_ptr[noff++];
+            }
+            if (m.is_mem) {
+                emit_ea16_seg (&em_s, &m, seg_ovr);
+                em_tlb_load (&em_s, A64_W2, is_word ? 2u : 1u, insn_ip);
+            } else {
+                if (is_word) em_ldrh_w (&em_s, A64_W2, A64_X19, reg_off16 (m.rm));
+                else         em_ldrb_w (&em_s, A64_W2, A64_X19, reg_off8 (m.rm));
+            }
+            em_mov_x (&em_s, A64_X0, A64_X19);
+            em_mov_imm32 (&em_s, A64_W1, (uint32)m.reg);
+            if (is_cl) em_ldrb_w (&em_s, A64_W3, A64_X19, reg_off8 (REG_CX));
+            else       em_mov_imm32 (&em_s, A64_W3, cnt_imm);
+            em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)(is_word ? (void *)jit_shift16_helper : (void *)jit_shift8_helper));
+            em_blr (&em_s, A64_X11);
+            if (m.is_mem) {
+                em_mov_w (&em_s, A64_W10, A64_W0);
+                emit_ea16_seg (&em_s, &m, seg_ovr);
+                em_tlb_store (&em_s, A64_W10, is_word ? 2u : 1u, insn_ip);
+            } else {
+                if (is_word) em_strh_w (&em_s, A64_W0, A64_X19, reg_off16 (m.rm));
+                else         em_strb_w (&em_s, A64_W0, A64_X19, reg_off8 (m.rm));
+            }
+            ip16 = (ip16 + pfx_len + (noff - op_off)) & 0xFFFFu;
+            off = noff;
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            n_insns++;
+            continue;
+        }
+
+        /* INC/DEC r/m8 (0xFE /0,/1) and INC/DEC r/m16 (0xFF /0,/1) */
+        if (op == 0xFEu || op == 0xFFu) {
+            uint32 noff = op_off + 1u;
+            MODRM16 m;
+            if (!decode_modrm16 (page_ptr, &noff, &m) || (m.reg != 0 && m.reg != 1)) break;
+            if (m.is_mem) {
+                int s = (seg_ovr != -1) ? seg_ovr : m.default_seg;
+                if (!(seg_ok & (1u << s))) break;
+            }
+            t_bool is_word = (op == 0xFFu);
+            if (is_word) {
+                if (m.is_mem) {
+                    emit_ea16_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load (&em_s, A64_W2, 2u, insn_ip);
+                } else {
+                    em_ldrh_w (&em_s, A64_W2, A64_X19, reg_off16 (m.rm));
+                }
+                em_mov_x (&em_s, A64_X0, A64_X19);
+                em_mov_imm32 (&em_s, A64_W1, (m.reg == 0) ? 8u : 9u);
+                em_mov_imm32 (&em_s, A64_W3, 1u);
+                em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_alu16_helper);
+                em_blr (&em_s, A64_X11);
+                if (m.is_mem) {
+                    em_mov_w (&em_s, A64_W10, A64_W0);
+                    emit_ea16_seg (&em_s, &m, seg_ovr);
+                    em_tlb_store (&em_s, A64_W10, 2u, insn_ip);
+                } else {
+                    em_strh_w (&em_s, A64_W0, A64_X19, reg_off16 (m.rm));
+                }
+            } else {
+                if (m.is_mem) {
+                    emit_ea16_seg (&em_s, &m, seg_ovr);
+                    em_tlb_load (&em_s, A64_W2, 1u, insn_ip);
+                } else {
+                    em_ldrb_w (&em_s, A64_W2, A64_X19, reg_off8 (m.rm));
+                }
+                em_mov_x (&em_s, A64_X0, A64_X19);
+                em_mov_imm32 (&em_s, A64_W1, (uint32)m.reg);
+                em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_alu8_incdec_helper);
+                em_blr (&em_s, A64_X11);
+                if (m.is_mem) {
+                    em_mov_w (&em_s, A64_W10, A64_W0);
+                    emit_ea16_seg (&em_s, &m, seg_ovr);
+                    em_tlb_store (&em_s, A64_W10, 1u, insn_ip);
+                } else {
+                    em_strb_w (&em_s, A64_W0, A64_X19, reg_off8 (m.rm));
+                }
+            }
+            ip16 = (ip16 + pfx_len + (noff - op_off)) & 0xFFFFu;
+            off = noff;
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            n_insns++;
+            continue;
+        }
+
+        /* Jcc rel8 (0x70..0x7F) / Jcc rel16 (0x0F 80..8F) */
+        if (((op >= 0x70u && op <= 0x7Fu) || op == 0x0Fu) && seg_ovr == -1) {
+            uint32 cc = 0;
+            int32 disp = 0;
+            uint32 need = 2u;
+            if (op == 0x0Fu) {
+                if (op_off + 4u > 0x1000u) break;
+                uint8 op2 = page_ptr[op_off + 1u];
+                if (op2 < 0x80u || op2 > 0x8Fu) break;
+                cc = op2 & 0xFu;
+                disp = (int32)(int16)((uint16)page_ptr[op_off + 2u] | ((uint16)page_ptr[op_off + 3u] << 8));
+                need = 4u;
+            } else {
+                if (op_off + 2u > 0x1000u) break;
+                cc = op & 0xFu;
+                disp = (int32)(int8)page_ptr[op_off + 1u];
+            }
+            uint32 fall = (insn_ip + need) & 0xFFFFu;
+            uint32 targ = (uint32)((int32)fall + disp) & 0xFFFFu;
+            uint32 t_lin = cs_base + targ;
+            uint32 f_lin = cs_base + fall;
+            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            emit_eval_jcc (&em_s, (int)cc);
             uint32 b_not_taken = em_cbz_placeholder (&em_s, A64_W9, FALSE);
-            em_movz_w (&em_s, A64_W10, targ, 0u);
-            uint32 b_end = em_b_placeholder (&em_s);
+            if ((t_lin & 0xFFFFF000u) == (lin_pc & 0xFFFFF000u) && pg < JIT_BITMAP_PAGES) {
+                uint32 t_pa = pa_page | (t_lin & 0xFFFu);
+                uint32 t_flags = (flags_key & 0xFFFFu) | (targ << 16);
+                emit_16_chain_exit (&em_s, t_pa, t_lin, t_flags, pg, cur_pgen,
+                                    eip_off, targ, chains, &n_chains, exit_patches, &n_exit_patches);
+            } else {
+                em_movz_w (&em_s, A64_W10, targ, 0u);
+                em_str_w (&em_s, A64_W10, A64_X19, eip_off);
+                exit_patches[n_exit_patches++] = em_b_placeholder (&em_s);
+            }
             em_patch_cbz (&em_s, b_not_taken, em_s.n);
-            em_movz_w (&em_s, A64_W10, fall, 0u);
-            em_patch_b (&em_s, b_end, em_s.n);
-            em_str_w (&em_s, A64_W10, A64_X19, eip_off);
-            off = op_off + 2u;
+            if ((f_lin & 0xFFFFF000u) == (lin_pc & 0xFFFFF000u) && pg < JIT_BITMAP_PAGES) {
+                uint32 f_pa = pa_page | (f_lin & 0xFFFu);
+                uint32 f_flags = (flags_key & 0xFFFFu) | (fall << 16);
+                emit_16_chain_exit (&em_s, f_pa, f_lin, f_flags, pg, cur_pgen,
+                                    eip_off, fall, chains, &n_chains, exit_patches, &n_exit_patches);
+            } else {
+                em_movz_w (&em_s, A64_W10, fall, 0u);
+                em_str_w (&em_s, A64_W10, A64_X19, eip_off);
+            }
+            off = op_off + need;
             n_insns++;
             term_wrote_eip = TRUE;
             break;
@@ -4521,10 +5574,18 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
                 ? (int32)(int8)page_ptr[op_off + 1u]
                 : (int32)(int16)((uint16)page_ptr[op_off + 1u] | ((uint16)page_ptr[op_off + 2u] << 8));
             uint32 targ = (uint32)((int32)((insn_ip + need) & 0xFFFFu) + disp) & 0xFFFFu;
-            em_movz_w (&em_s, A64_W10, targ, 0u);
-            em_str_w (&em_s, A64_W10, A64_X19, eip_off);
-            off = op_off + need;
+            uint32 t_lin = cs_base + targ;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            if ((t_lin & 0xFFFFF000u) == (lin_pc & 0xFFFFF000u) && pg < JIT_BITMAP_PAGES) {
+                uint32 t_pa = pa_page | (t_lin & 0xFFFu);
+                uint32 t_flags = (flags_key & 0xFFFFu) | (targ << 16);
+                emit_16_chain_exit (&em_s, t_pa, t_lin, t_flags, pg, cur_pgen,
+                                    eip_off, targ, chains, &n_chains, exit_patches, &n_exit_patches);
+            } else {
+                em_movz_w (&em_s, A64_W10, targ, 0u);
+                em_str_w (&em_s, A64_W10, A64_X19, eip_off);
+            }
+            off = op_off + need;
             n_insns++;
             term_wrote_eip = TRUE;
             break;
@@ -4537,6 +5598,7 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             int32 disp = (int32)(int16)((uint16)page_ptr[op_off + 1u] | ((uint16)page_ptr[op_off + 2u] << 8));
             uint32 ret_ip = (insn_ip + 3u) & 0xFFFFu;
             uint32 targ = (uint32)((int32)ret_ip + disp) & 0xFFFFu;
+            uint32 t_lin = cs_base + targ;
             em_ldrh_w (&em_s, A64_W9, A64_X19, reg_off16 (REG_SP));
             em_sub_w_imm (&em_s, A64_W9, A64_W9, 2u);
             em_ubfx_w (&em_s, A64_W9, A64_W9, 0u, 16u);
@@ -4546,10 +5608,17 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             em_ldrh_w (&em_s, A64_W9, A64_X19, reg_off16 (REG_SP));
             em_sub_w_imm (&em_s, A64_W9, A64_W9, 2u);
             em_strh_w (&em_s, A64_W9, A64_X19, reg_off16 (REG_SP));
-            em_movz_w (&em_s, A64_W10, targ, 0u);
-            em_str_w (&em_s, A64_W10, A64_X19, eip_off);
-            off = op_off + 3u;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
+            if ((t_lin & 0xFFFFF000u) == (lin_pc & 0xFFFFF000u) && pg < JIT_BITMAP_PAGES) {
+                uint32 t_pa = pa_page | (t_lin & 0xFFFu);
+                uint32 t_flags = (flags_key & 0xFFFFu) | (targ << 16);
+                emit_16_chain_exit (&em_s, t_pa, t_lin, t_flags, pg, cur_pgen,
+                                    eip_off, targ, chains, &n_chains, exit_patches, &n_exit_patches);
+            } else {
+                em_movz_w (&em_s, A64_W10, targ, 0u);
+                em_str_w (&em_s, A64_W10, A64_X19, eip_off);
+            }
+            off = op_off + 3u;
             n_insns++;
             term_wrote_eip = TRUE;
             break;
@@ -4594,6 +5663,9 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
         em_movz_w (&em_s, A64_W9, ip16, 0u);
         em_str_w (&em_s, A64_W9, A64_X19, eip_off);
     }
+    uint32 exit_lbl = em_s.n;
+    for (uint32 ep = 0; ep < n_exit_patches; ep++)
+        em_patch_b (&em_s, exit_patches[ep], exit_lbl);
     em_leave (&em_s);
 
     size_t byte_len = (size_t)em_s.n * 4u;
@@ -4601,6 +5673,29 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
         jit_flush_vcpu (jv);
     jit_mark_page (ctx, start_pa, off - (lin_pc & 0xFFFu));
     uint8 *dst = jv->arena + jv->arena_used;
+    void *dst_body = (void *)(dst + loop_top_idx * 4u);
+
+    for (uint32 c = 0; c < n_chains; c++) {
+        RM16_CHAIN_SITE *cs = &chains[c];
+        uint32 t_ip16 = cs->target_flags >> 16;
+        uint32 set_idx = ((cs->target_pa >> 2) ^ (cs->target_eip * 2654435761u) ^ (t_ip16 << 3)) & (JIT_CACHE_SETS - 1u);
+        void *tbody = jit_slot_lookup_body (jv, set_idx, cs->target_pa, cs->target_eip, cs->target_flags, cs->target_pgen);
+        if (tbody != NULL) {
+            ptrdiff_t rel = ((const uint8 *)tbody - (dst + cs->code_idx * 4u)) >> 2;
+            if (rel >= -0x02000000 && rel <= 0x01FFFFFF)
+                code_buf[cs->code_idx] = 0x14000000u | ((uint32)rel & 0x03FFFFFFu);
+        } else if (jv->chain_count < JIT_MAX_CHAIN_LINKS) {
+            JIT_CHAIN_LINK *lk = &jv->chain_links[jv->chain_count++];
+            lk->insn_ptr  = (uint32 *)(void *)(dst + cs->code_idx * 4u);
+            lk->start_pa  = cs->target_pa;
+            lk->start_eip = cs->target_eip;
+            lk->flags_key = cs->target_flags;
+            lk->gen       = jv->gen;
+            lk->page_idx  = cs->target_pg;
+            lk->page_gen  = cs->target_pgen;
+        }
+    }
+
     jit_write_begin (dst, byte_len);
     memcpy (dst, code_buf, byte_len);
     jit_write_end (dst, byte_len);
@@ -4611,10 +5706,12 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
     slot->flags_key = flags_key;
     slot->gen       = jv->gen;
     slot->page_idx  = pg;
-    slot->page_gen  = (pg < JIT_BITMAP_PAGES) ? jit_page_gen[pg] : 0u;
+    slot->page_gen  = cur_pgen;
     slot->hits      = 0;
     slot->fn        = (x86_jit_fn)(void *)dst;
+    slot->body      = dst_body;
     jv->stat_compiled_pm16++;
+    jit_apply_chain_links (jv, dst, dst_body, start_pa, lin_pc, flags_key, pg, cur_pgen);
     return slot->fn (ctx);
 }
 
