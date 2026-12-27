@@ -113,7 +113,7 @@ static const uint32 pin_gpr[8] = {
 #define A64_GT   12u
 #define A64_LE   13u
 
-#define JIT_ARENA_SIZE   (32u * 1024u * 1024u)
+#define JIT_ARENA_SIZE   (64u * 1024u * 1024u)
 #define JIT_CACHE_SETS   32768u
 #define JIT_CACHE_WAYS   2u
 #define JIT_HOT_THRESH   12u
