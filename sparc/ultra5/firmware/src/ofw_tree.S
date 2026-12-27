@@ -789,6 +789,7 @@ s_svc_inst2pkg:    .asciz "instance-to-package"
 s_svc_inst2path:   .asciz "instance-to-path"
 s_svc_interpret:   .asciz "interpret"
 s_svc_call_method: .asciz "call-method"
+s_svc_set_cb:      .asciz "set-callback"
 
     ! Native interpret Forth words & call-method names handled in ofw_cif.S
 s_fw_myself:       .asciz "my-self"

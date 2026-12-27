@@ -1460,6 +1460,32 @@ cif_cmt_ret_ok:
     retl
     nop
 
+cif_do_set_callback:
+    ! [IEEE1275] set-callback(new-func) -> old-func (stored at OF_SRAM_CALLBACK +0x038)
+    ldx     [%o0 + 8], %o5           ! nargs
+    cmp     %o5, 1
+    bl      %xcc, cif_fallback
+    nop
+    ldx     [%o0 + 24], %o1          ! a[0] = new callback
+    sethi   %hi(0x1FFF0000), %o4
+    sllx    %o4, 12, %o4
+    sethi   %hi(0x70000), %g1
+    or      %o4, %g1, %o4            ! %o4 = OBP scratch SRAM PA (0x1FFF0070000)
+    mov     0x38, %g1
+    ldxa    [%o4 + %g1] 0x14, %o3    ! %o3 = old_cb
+    stxa    %o1, [%o4 + %g1] 0x14    ! store new_cb
+    ldx     [%o0 + 16], %o4          ! nrets
+    cmp     %o4, 1
+    bl      %xcc, cif_scb_done
+    nop
+    sllx    %o5, 3, %o5
+    add     %o5, 24, %o5
+    stx     %o3, [%o0 + %o5]         ! ret[0] = old_cb
+cif_scb_done:
+    clr     %o0
+    retl
+    nop
+
 cif_fallback:
     hcall   1
     retl
@@ -1488,6 +1514,7 @@ cif_svc_table:
     .word s_svc_inst2path - ofw_tree_base,   cif_do_inst2path - cif_pc_ref
     .word s_svc_interpret - ofw_tree_base,   cif_do_interpret - cif_pc_ref
     .word s_svc_call_method - ofw_tree_base, cif_do_call_method - cif_pc_ref
+    .word s_svc_set_cb - ofw_tree_base,      cif_do_set_callback - cif_pc_ref
     .word 0, 0
 
 cif_interp_table:

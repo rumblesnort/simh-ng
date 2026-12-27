@@ -119,6 +119,7 @@ static t_uint64 of_kmem64_base = 0;
 static t_uint64 of_kmem64_end = 0;
 static t_uint64 of_kmem64_pagemask = 0;
 static t_uint64 of_kmem64_template = 0;
+static t_uint64 of_callback = 0;
 static uint32  of_unknown_log_cnt = 0;
 
 static t_bool of_trace_enabled(void)
@@ -152,6 +153,7 @@ static OF_MAP of_maps[OF_MAX_MAPS];
  *   +0x020: of_kmem64_pagemask (uint64)
  *   +0x028: of_kmem64_template (uint64)
  *   +0x030: of_map_count       (uint32, high-water slot count <= 1024)
+ *   +0x038: of_callback        (uint64)
  *   +0x040: ide_sectors[4]     (uint64 each: total 512-byte sectors per IDE unit)
  *   +0x100: of_ihandles[32]    (16 B each: used, phandle, ide_unit, flags)
  *   +0x400: of_maps[1024]      (32 B each: va, pa, size [0=free], mode)
@@ -163,6 +165,7 @@ static OF_MAP of_maps[OF_MAX_MAPS];
 #define OF_SRAM_KMEM64_MASK (U5_PROM_SCRATCH_OFF + 0x020u)
 #define OF_SRAM_KMEM64_TMPL (U5_PROM_SCRATCH_OFF + 0x028u)
 #define OF_SRAM_MAP_COUNT   (U5_PROM_SCRATCH_OFF + 0x030u)
+#define OF_SRAM_CALLBACK    (U5_PROM_SCRATCH_OFF + 0x038u)
 #define OF_SRAM_IDE_SECTS   (U5_PROM_SCRATCH_OFF + 0x040u)
 #define OF_SRAM_IHANDLES    (U5_PROM_SCRATCH_OFF + 0x100u)
 #define OF_SRAM_MAPS        (U5_PROM_SCRATCH_OFF + 0x400u)
@@ -179,6 +182,7 @@ static void of_sync_header_to_sram(void)
     ultra5_prom_patch_u64(OF_SRAM_KMEM64_MASK, of_kmem64_pagemask);
     ultra5_prom_patch_u64(OF_SRAM_KMEM64_TMPL, of_kmem64_template);
     ultra5_prom_patch_u32(OF_SRAM_MAP_COUNT,   of_map_hwm);
+    ultra5_prom_patch_u64(OF_SRAM_CALLBACK,    of_callback);
     for (u = 0; u < 4u; u++)
         ultra5_prom_patch_u64(OF_SRAM_IDE_SECTS + u * 8u,
                               (t_uint64)ultra5_ide_sector_count((int)u));
@@ -636,6 +640,7 @@ static void of_build_tree(void)
     of_kmem64_end = 0;
     of_kmem64_pagemask = 0;
     of_kmem64_template = 0;
+    of_callback = 0;
     memset(of_ihandles, 0, sizeof(of_ihandles));
 
     root = of_add_node(0, SPARC_MACH_OFW_NAME, "/");
@@ -2442,6 +2447,7 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
     of_kmem64_end = 0;
     of_kmem64_pagemask = 0;
     of_kmem64_template = 0;
+    of_callback = 0;
     of_phys_limit = (is_newboot && is_ramdisk_root) ? rd_pa : 0ULL;
 
     if (is_newboot) {
@@ -3161,6 +3167,7 @@ t_stat ultra5_prom_boot_device(int ide_unit)
                 of_kmem64_end = 0;
                 of_kmem64_pagemask = 0;
                 of_kmem64_template = 0;
+                of_callback = 0;
                 of_phys_limit = 0ULL;
                 of_phys_next = 0x00800000ULL;
                 of_virt_next = 0x00800000ULL;
@@ -3789,9 +3796,9 @@ static void handle_cif(SPARC_CPU *cpu)
                     (unsigned long long)a[0], (unsigned long long)sz, (unsigned long long)align,
                     (unsigned long long)va, (unsigned long long)pa);
     } else if (strcmp(svc, "set-callback") == 0) {
-        static t_uint64 of_callback = 0;
         t_uint64 old_cb = of_callback;
         of_callback = a[0];
+        ultra5_prom_patch_u64(OF_SRAM_CALLBACK, of_callback);
         sparc_asi_store(cpu, ret_va, ASI_P, 8, old_cb);
         if (of_trace_enabled())
             fprintf(stderr, "[OFW] set-callback(0x%llx) -> old=0x%llx\n",
