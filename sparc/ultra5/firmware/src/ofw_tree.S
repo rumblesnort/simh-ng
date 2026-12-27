@@ -786,6 +786,7 @@ s_svc_set_tt:      .asciz "SUNW,set-trap-table"
 s_svc_itlb_load:   .asciz "SUNW,itlb-load"
 s_svc_dtlb_load:   .asciz "SUNW,dtlb-load"
 s_svc_inst2pkg:    .asciz "instance-to-package"
+s_svc_inst2path:   .asciz "instance-to-path"
 s_svc_interpret:   .asciz "interpret"
 s_svc_call_method: .asciz "call-method"
 

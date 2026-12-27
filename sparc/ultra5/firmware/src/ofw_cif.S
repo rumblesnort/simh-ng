@@ -44,6 +44,7 @@
 !       * SUNW,itlb-load(idx, tte, va)
 !       * SUNW,dtlb-load(idx, tte, va)
 !       * instance-to-package(ihandle)
+!       * instance-to-path(ihandle, buf, len)
 !       * interpret(cmd, ...) [my-self, to my-self, depth, my-unit depth]
 !       * call-method(method, ih, ...) [nrets==0 guard, block-size, #blocks, #blocks64,
 !                                       SUNW,itlb-load, SUNW,dtlb-load, translate]
@@ -842,6 +843,59 @@ cif_i2p_err:
     retl
     nop
 
+! ==================== instance-to-path(ihandle, buf, buflen) ====================
+cif_do_inst2path:
+    ldx     [%o0 + 8], %o5           ! nargs >= 3
+    cmp     %o5, 3
+    bl      %xcc, cif_fallback
+    nop
+    ldx     [%o0 + 16], %o5          ! nrets >= 1
+    cmp     %o5, 1
+    bl      %xcc, cif_fallback
+    nop
+    ldx     [%o0 + 24], %o2          ! a[0] = ihandle
+    srl     %o2, 0, %o2
+    set     0xE0000000, %o5
+    srl     %o5, 0, %o5
+    sub     %o2, %o5, %o2            ! idx = ih - OF_IH_BASE
+    cmp     %o2, 32
+    bgeu    %xcc, cif_i2p_err
+    nop
+    sethi   %hi(0x1FFF0000), %o5
+    sllx    %o5, 12, %o5
+    sethi   %hi(0x70000), %o3
+    or      %o5, %o3, %o5
+    add     %o5, 0x100, %o5          ! OBP scratch SRAM ihandle table PA
+    sllx    %o2, 4, %o2              ! idx * 16
+    add     %o5, %o2, %o5
+    lduwa   [%o5] 0x14, %o3          ! used
+    brz     %o3, cif_i2p_err
+    nop
+    mov     4, %g1
+    lduwa   [%o5 + %g1] 0x14, %o2    ! phandle
+    set     OFW_PH_BASE, %o5
+    srl     %o5, 0, %o5
+    sub     %o2, %o5, %o2            ! id = phandle - OFW_PH_BASE
+    srlx    %o2, 32, %g1
+    cmp     %g1, 0
+    bne     cif_fallback
+    nop
+    cmp     %o2, OFW_NNODES
+    bgeu    cif_fallback
+    nop
+    set     ofw_nodes_table - cif_pc_ref, %o5
+    add     %o4, %o5, %o5
+    sllx    %o2, 5, %o2              ! id * 32
+    add     %o5, %o2, %o5
+    lduw    [%o5 + 20], %o2          ! path_off
+    set     ofw_tree_base - cif_pc_ref, %g1
+    add     %o4, %g1, %g1
+    add     %g1, %o2, %o2            ! %o2 = src path ptr
+    ldx     [%o0 + 32], %o1          ! %o1 = dst buf
+    ldx     [%o0 + 40], %o3          ! %o3 = buflen
+    ba      cif_p2p_loop
+    clr     %o5                      ! %o5 = index/length
+
 ! ==================== interpret(cmd_str, ...) ====================
 ! Natively handles IEEE 1275 Forth words used by NetBSD/sparc64 ofwboot:
 !   "my-self", "to my-self", "depth", "my-unit depth"
@@ -1431,6 +1485,7 @@ cif_svc_table:
     .word s_svc_itlb_load - ofw_tree_base,   cif_do_itlb_load - cif_pc_ref
     .word s_svc_dtlb_load - ofw_tree_base,   cif_do_dtlb_load - cif_pc_ref
     .word s_svc_inst2pkg - ofw_tree_base,    cif_do_inst2pkg - cif_pc_ref
+    .word s_svc_inst2path - ofw_tree_base,   cif_do_inst2path - cif_pc_ref
     .word s_svc_interpret - ofw_tree_base,   cif_do_interpret - cif_pc_ref
     .word s_svc_call_method - ofw_tree_base, cif_do_call_method - cif_pc_ref
     .word 0, 0
