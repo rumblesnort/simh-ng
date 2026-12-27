@@ -235,7 +235,7 @@ wait_timer:
     jalr    $t9
     nop
 
-    lw      $t9, 0x98($s0)      # halt
+    lw      $t9, 0x9C($s0)      # [DEC-TCFW]: halt (0x9C)
     jalr    $t9
     nop
 
@@ -273,7 +273,7 @@ fail_msg:
     lw      $t9, 0x30($s0)
     jalr    $t9
     nop
-    lw      $t9, 0x98($s0)
+    lw      $t9, 0x9C($s0)      # [DEC-TCFW]: halt (0x9C)
     jalr    $t9
     nop
 
