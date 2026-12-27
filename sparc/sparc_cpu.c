@@ -1414,7 +1414,14 @@ t_stat sim_instr(void)
                         sparc_irq_dirty = 1u;
                     }
                     if (!(sparc_cpu.stick_cmpr & (1ULL << 63)) && pre_sdelta <= (t_uint64)n) {
+#if SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
+                        /* [US2E] Hummingbird STICK_CMPR signals SOFTINT[0] (TICK_INT);
+                         * Linux sparc64 hbtick clears bit 0 via %clear_softint, so
+                         * raising bit 16 causes an infinite PIL-14 interrupt storm. */
+                        sparc_cpu.softint |= 1u;
+#else
                         sparc_cpu.softint |= (1u << 16); /* [US2E] STICK_INT */
+#endif
                         sparc_irq_dirty = 1u;
                     }
                     sim_interval -= (int32)n;
@@ -1499,7 +1506,12 @@ tick_advance:
         }
         if (!(sparc_cpu.stick_cmpr & (1ULL << 63)) &&
             ((sparc_cpu.tick & 0x7FFFFFFFFFFFFFFFULL) == (sparc_cpu.stick_cmpr & 0x7FFFFFFFFFFFFFFFULL))) {
+#if SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
+            /* [US2E] Hummingbird STICK_CMPR signals SOFTINT[0] (TICK_INT). */
+            sparc_cpu.softint |= 1u;
+#else
             sparc_cpu.softint |= (1u << 16); /* [US2E] STICK_INT */
+#endif
             sparc_irq_dirty = 1u;
         }
         sim_interval--;

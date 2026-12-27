@@ -2563,20 +2563,22 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
         else if (off == 0x2408) *val = sabre.tsb_base;
         else if (off >= 0x2C00 && off < 0x2C80) *val = sabre.imr[(off - 0x2C00) >> 3];
         /*
-         * [US12] STP2220 SysIO OBIO IMR/ICR offset 0x28 (0x3028 / 0x3828) maps
-         * to onboard serial zs0 (INO 0x28, vector 0x7e8) in Solaris 8 sun4u,
-         * not linear slot 0x25.
+         * [US12] STP2220 SysIO OBIO/error IMR/ICR cover INOs 0x20..0x3F
+         * (offsets 0x3000..0x30FF and 0x3800..0x38FF), including error/thermal
+         * INOs 0x34..0x36 (0x30A0..0x30B0) and 0x2A (0x3050).
+         * Offset 0x28 (0x3028 / 0x3828) maps to onboard serial zs0 (INO 0x28,
+         * vector 0x7e8) in Solaris 8 sun4u, not linear slot 0x25.
          */
-        else if (off >= 0x3000 && off < 0x3080) {
+        else if (off >= 0x3000 && off < 0x3100) {
             uint32 rel = (uint32)(off - 0x3000ULL);
             uint32 idx = (rel == 0x28u) ? 0x28u : (0x20u + (rel >> 3));
-            *val = sabre.imr[idx];
+            *val = (idx < 64u) ? sabre.imr[idx] : 0ULL;
         }
         else if (off >= 0x3400 && off < 0x3480) *val = sabre.icr[(off - 0x3400) >> 3];
-        else if (off >= 0x3800 && off < 0x3880) {
+        else if (off >= 0x3800 && off < 0x3900) {
             uint32 rel = (uint32)(off - 0x3800ULL);
             uint32 idx = (rel == 0x28u) ? 0x28u : (0x20u + (rel >> 3));
-            *val = sabre.icr[idx];
+            *val = (idx < 64u) ? sabre.icr[idx] : 0ULL;
         }
 #endif
 #if SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
@@ -2928,7 +2930,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
         else if (off >= 0x2C00 && off < 0x2C80) {
             sabre.imr[(off - 0x2C00) >> 3] = val;
             sparc_irq_dirty = 1u;
-        } else if (off >= 0x3000 && off < 0x3080) {
+        } else if (off >= 0x3000 && off < 0x3100) {
             /* [US12] Solaris 8 sun4u maps zs0 IMR to 0x3028 (INO 0x28, vec 0x7e8). */
             uint32 rel = (uint32)(off - 0x3000ULL);
             uint32 idx = (rel == 0x28u) ? 0x28u : (0x20u + (rel >> 3));
@@ -2941,7 +2943,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             uint32 idx = (uint32)((off - 0x3400) >> 3);
             sabre.icr[idx] = ((val & 3ULL) == 0ULL) ? 0ULL : val;
             sparc_irq_dirty = 1u;
-        } else if (off >= 0x3800 && off < 0x3880) {
+        } else if (off >= 0x3800 && off < 0x3900) {
             /* [US12] Solaris 8 sun4u maps zs0 ICR to 0x3828 (INO 0x28, vec 0x7e8). */
             uint32 rel = (uint32)(off - 0x3800ULL);
             uint32 idx = (rel == 0x28u) ? 0x28u : (0x20u + (rel >> 3));
