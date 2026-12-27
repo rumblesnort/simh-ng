@@ -1,3 +1,4 @@
+; Modified for simh-ng (Copyright (c) 2026 Richard Fogle); upstream b-dmitry1/BIOS (MIT).
 ; Shift / special key status codes
 %define KEYB_FLAGS_INS_DN	0x8000
 %define KEYB_FLAGS_CAPS_DN	0x4000
@@ -68,18 +69,37 @@ int09:
 
 	mov si, ax
 	and si, 0x7F
+	; Bounds-check against 0x50-byte ASCII lookup tables (scancodes >= 0x50
+	; such as PgDn/Ins/Del/F11/F12 return AL=0 with AH=scancode).
+	cmp si, ascii_normal_end - ascii_normal
+	jae int09_no_ascii
 
 	; Convert to ASCII
 	mov al, [keyboard_flags]
 	test al, 0x03
 	jnz int09_use_shift
 
-	; TODO: add tables for CTRL and ALT
-	
 	add si, ascii_normal
 do_xlat:
 	mov al, [cs:si]
+	test byte [keyboard_flags], 0x04	; Ctrl held -> map A-Z / a-z to 0x01..0x1A
+	jz int09_ok
+	cmp al, 'a'
+	jb .chk_ctrl_upper
+	cmp al, 'z'
+	ja int09_ok
+	and al, 0x1F
+	jmp int09_ok
+.chk_ctrl_upper:
+	cmp al, 'A'
+	jb int09_ok
+	cmp al, 'Z'
+	ja int09_ok
+	and al, 0x1F
+	jmp int09_ok
 
+int09_no_ascii:
+	xor al, al
 	jmp int09_ok
 
 int09_use_shift:
@@ -92,6 +112,7 @@ ascii_normal:
 	db "dfghjkl;'~", 0, "\zxcv"
 	db "bnm,./", 0, "*", 0, " ", 0, 0, 0, 0, 0, 0
 	db 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+ascii_normal_end:
 
 ascii_shift:
 	db 0, 27, "!@#$%^&*()_+", 8, 9

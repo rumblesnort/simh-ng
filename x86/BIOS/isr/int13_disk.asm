@@ -1,9 +1,6 @@
-; Disk BIOS
+; Modified for simh-ng (Copyright (c) 2026 Richard Fogle); upstream b-dmitry1/BIOS (MIT).
+; Disk BIOS ([IBM-PCAT], [EDD], [ELTORITO])
 ;
-
-%if (USE_SPI_SDCARD)
-%include "drivers/sdcard.asm"
-%endif
 
 %if (USE_IDE_HDD == 1)
 %include "drivers/ide.asm"
@@ -16,10 +13,6 @@ int13:
 	mov bp, sp
 	or word [bp+6], 0x0200
 	pop bp
-%if (HYPER_13H == 1)
-%include "drivers/hdd_hyper.asm"
-	iret
-%else
 
 	cld
 
@@ -97,6 +90,19 @@ int13_no_drive:
 	pop ds
 	pop ax
 	mov ah, 15
+	stc
+	jmp iret_carry
+
+int13_write_protect:
+	; [IBM-PCAT] / [RBIL] INT 13h status 03h = write-protected media
+	push ax
+	push ds
+	mov ax, 0x40
+	mov ds, ax
+	mov byte [disk_error], 0x03
+	pop ds
+	pop ax
+	mov ah, 0x03
 	stc
 	jmp iret_carry
 
@@ -301,25 +307,6 @@ int13_read_check_al_done:
 	pop bx
 	pop ax
 	jmp int13_success
-%else
-	push bx
-	push cx
-	push dx
-	push si
-	push di
-	push bp
-
-	push ax
-
-	mov bp, ax
-	and bp, 0xFF00
-
-	call int13_calc_lba
-
-%if (USE_SPI_SDCARD == 1)
-	jmp sd_read
-%endif
-
 %endif
 	jmp int13_not_ready
 
@@ -360,6 +347,15 @@ int13_write_check_al_done:
 	jc int13_not_ready
 	jmp int13_success
 .write_fd0:
+	; [ELTORITO] Emulated CD floppy is read-only; never write through to real FDC.
+	push ax
+	push ds
+	mov ax, ELTORITO_STATE_SEG
+	mov ds, ax
+	cmp byte [0], 1
+	pop ds
+	pop ax
+	je int13_write_protect
 	push ax
 	push bx
 	push cx
@@ -371,24 +367,6 @@ int13_write_check_al_done:
 	pop ax
 	jc int13_not_ready
 	jmp int13_success
-%else
-	push bx
-	push cx
-	push dx
-	push si
-	push di
-	push bp
-
-	push ax
-
-	mov bp, ax
-	and bp, 0xFF00
-
-	call int13_calc_lba
-
-%if (USE_SPI_SDCARD == 1)
-	jmp sd_write
-%endif
 %endif	; USE_IDE_HDD
 	jmp int13_not_ready
 
@@ -794,5 +772,3 @@ int13_eltorito_status:
 	pop ax
 	pop ds
 	jmp int13_success
-
-%endif	; hypercall

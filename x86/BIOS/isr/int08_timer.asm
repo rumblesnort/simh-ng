@@ -1,4 +1,5 @@
-	; Timer interrupt
+; Modified for simh-ng (Copyright (c) 2026 Richard Fogle); upstream b-dmitry1/BIOS (MIT).
+	; Timer interrupt ([IBM-PCAT] INT 08h)
 int08:
 	push ax
 	push ds
@@ -19,7 +20,7 @@ int08:
 	xor ax, ax
 	mov [ticks_low], ax
 	mov [ticks_high], ax
-	mov [new_day], al
+	mov byte [new_day], 1		; [IBM-PCAT] BDA 0040:0070 = 1 on midnight rollover
 
 int08_not_midnight:
 

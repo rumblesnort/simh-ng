@@ -1,3 +1,4 @@
+; Modified for simh-ng (Copyright (c) 2026 Richard Fogle); upstream b-dmitry1/BIOS (MIT).
 ; BIOS parameter block
 
 bios_data:
@@ -5,7 +6,7 @@ bios_data:
 	dw 0x378, 0x278, 0, 0x9FC0	; 0x08 - LPT1-3 + EBDA segment (0x9FC00 MP 1.4 table)
 
 bios_equip:
-	dw 0x082D		; 0x10 - equipment
+	dw 0x082F		; 0x10 - equipment ([IBM-PCAT]: floppy + x87 FPU + PS/2 mouse + 80x25 color + 4 COM)
 
 	db 0			; 0x12 - OEM codes
 lowram_size:

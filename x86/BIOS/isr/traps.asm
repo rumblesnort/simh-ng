@@ -1,3 +1,4 @@
+; Modified for simh-ng (Copyright (c) 2026 Richard Fogle); upstream b-dmitry1/BIOS (MIT).
 	; Traps / faults
 	; If your system working properly this will never be executed
 	; Otherwise you will see red error code in the top left corner of the screen
@@ -51,12 +52,12 @@ int03:
 	iret
 
 int04:
-	mov bl, 'O'
-	jmp trap
+	; [IBM-PCAT] Default BIOS INT 04h (INTO overflow) returns cleanly via IRET.
+	iret
 
 int05:
-	mov bl, 'B'
-	jmp trap
+	; [IBM-PCAT] Default BIOS INT 05h (Print Screen / BOUND) returns cleanly via IRET.
+	iret
 
 int06:
 	mov bl, 'I'

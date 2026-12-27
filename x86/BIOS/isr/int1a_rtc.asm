@@ -1,3 +1,4 @@
+; Modified for simh-ng (Copyright (c) 2026 Richard Fogle); upstream b-dmitry1/BIOS (MIT).
 	; RTC (IBM PC/AT INT 1Ah: 00h/01h BDA ticks, 02h-05h MC146818 CMOS RTC)
 int1a:
 	cmp ah, 0x00

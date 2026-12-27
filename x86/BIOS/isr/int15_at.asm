@@ -1,4 +1,5 @@
-	; Partial implementation of PC/AT int 15h
+; Modified for simh-ng (Copyright (c) 2026 Richard Fogle); upstream b-dmitry1/BIOS (MIT).
+	; Partial implementation of PC/AT int 15h ([IBM-PCAT], [IBM-PS2], [RBIL], [ACPI])
 	; Designed for use with FPGA / emulator and
 	; Intel 386EX / Texas Instruments 486 / Cyrix 486 CPUs
 
@@ -17,6 +18,8 @@ int15:
 	je int15_ps2_mouse
 	cmp ax, 0xE801
 	je int15_memsize2
+	cmp ax, 0xE820
+	je int15_e820
 	cmp ah, 0x8A
 	je int15_memsize3
 
@@ -277,18 +280,163 @@ int15_a20_get_support:
 	clc
 	jmp iret_carry
 
+; Read MC146818 CMOS register index in AL -> returns byte in AL
+int15_cmos_read:
+	out 0x70, al
+	in al, 0x71
+	ret
+
 int15_memsize:
 	mov ax, EXT_RAM_SIZE
 	clc
 	jmp iret_carry
 
+; [RBIL] INT 15h AX=E801h: Get Memory Size for >64M Configurations
+; Out: AX = CX = KB between 1 MB and 16 MB (max 0x3C00 = 15,360 KB)
+;      BX = DX = 64 KB blocks above 16 MB (from CMOS 0x34/0x35)
 int15_memsize2:
-	mov ax, EXT_RAM_SIZE
+	mov al, 0x35
+	call int15_cmos_read
+	mov bh, al
+	mov al, 0x34
+	call int15_cmos_read
+	mov bl, al
+	or bx, bx
+	jz .e801_le16m
+	mov ax, 0x3C00			; 15,360 KB (1 MB .. 16 MB)
+	jmp .e801_done
+.e801_le16m:
+	mov al, 0x18
+	call int15_cmos_read
+	mov ah, al
+	mov al, 0x17
+	call int15_cmos_read
+	cmp ax, 0x3C00
+	jbe .e801_done
+	mov ax, 0x3C00
+.e801_done:
 	mov cx, ax
-	xor bx, bx
 	mov dx, bx
 	clc
 	jmp iret_carry
+
+; [ACPI] / [RBIL] INT 15h AX=E820h: Query System Address Map
+; In:  EAX = 0xE820, EBX = continuation (0..4), ECX >= 20, EDX = 'SMAP', ES:DI = buf
+; Out: CF = 0, EAX = 'SMAP', ECX = 20, EBX = next index (or 0 on last entry)
+cpu 386
+int15_e820:
+	cmp edx, 0x534D4150		; 'SMAP'
+	jne .e820_err
+	cmp ecx, 20
+	jb .e820_err
+	cmp ebx, 5
+	jae .e820_err
+
+	push edx
+
+	; Zero 20-byte Address Range Descriptor at ES:DI
+	xor eax, eax
+	mov dword [es:di + 0], eax
+	mov dword [es:di + 4], eax
+	mov dword [es:di + 8], eax
+	mov dword [es:di + 12], eax
+	mov dword [es:di + 16], eax
+
+	cmp bl, 0
+	je .e820_low_ram
+	cmp bl, 1
+	je .e820_ebda
+	cmp bl, 2
+	je .e820_rom
+	cmp bl, 3
+	je .e820_ext_ram
+
+	; Entry 4: High APIC (IOAPIC 0xFEC00000 / LAPIC 0xFEE00000) & BIOS ROM alias
+	mov dword [es:di + 0], 0xFEC00000
+	mov dword [es:di + 8], 0x01400000
+	mov dword [es:di + 16], 2	; Type 2 = Reserved
+	xor ebx, ebx			; End of map
+	jmp .e820_done
+
+.e820_low_ram:
+	; Entry 0: Low conventional RAM (matches BDA 0040:0013 / INT 12h)
+	push ds
+	mov ax, 0x40
+	mov ds, ax
+	xor eax, eax
+	mov ax, [lowram_size]
+	pop ds
+	shl eax, 10			; KB -> bytes (635 KB = 0x0009EC00)
+	mov dword [es:di + 8], eax
+	mov dword [es:di + 16], 1	; Type 1 = Usable RAM
+	mov ebx, 1
+	jmp .e820_done
+
+.e820_ebda:
+	; Entry 1: Reserved top-of-base-RAM (El Torito, FDC bounce, EBDA / MP 1.4)
+	push ds
+	mov ax, 0x40
+	mov ds, ax
+	xor eax, eax
+	mov ax, [lowram_size]
+	pop ds
+	shl eax, 10			; Base = lowram_size * 1024 (0x0009EC00)
+	mov dword [es:di + 0], eax
+	mov edx, 0x000A0000
+	sub edx, eax			; Length = 0xA0000 - base (0x00001400)
+	mov dword [es:di + 8], edx
+	mov dword [es:di + 16], 2	; Type 2 = Reserved
+	mov ebx, 2
+	jmp .e820_done
+
+.e820_rom:
+	; Entry 2: Reserved system BIOS ROM hole (0xE0000..0xFFFFF)
+	mov dword [es:di + 0], 0x000E0000
+	mov dword [es:di + 8], 0x00020000
+	mov dword [es:di + 16], 2	; Type 2 = Reserved
+	mov ebx, 3
+	jmp .e820_done
+
+.e820_ext_ram:
+	; Entry 3: Extended RAM above 1 MB (computed dynamically from CMOS 0x34/0x35)
+	xor eax, eax
+	mov al, 0x35
+	call int15_cmos_read
+	mov ah, al
+	mov al, 0x34
+	call int15_cmos_read
+	test ax, ax
+	jz .e820_ext_le16m
+	shl eax, 16			; 64 KB blocks above 16 MB -> bytes
+	add eax, 0x00F00000		; + 15 MB (1 MB .. 16 MB)
+	adc dword [es:di + 12], 0
+	jmp .e820_ext_store
+.e820_ext_le16m:
+	xor eax, eax
+	mov al, 0x18
+	call int15_cmos_read
+	mov ah, al
+	mov al, 0x17
+	call int15_cmos_read
+	shl eax, 10			; 1 KB blocks above 1 MB -> bytes
+.e820_ext_store:
+	mov dword [es:di + 0], 0x00100000
+	mov dword [es:di + 8], eax
+	mov dword [es:di + 16], 1	; Type 1 = Usable RAM
+	mov ebx, 4
+
+.e820_done:
+	pop edx
+	mov eax, 0x534D4150		; 'SMAP'
+	mov ecx, 20
+	clc
+	jmp iret_carry
+
+.e820_err:
+	mov ah, 0x86
+	stc
+	jmp iret_carry
+cpu 8086
 
 int15_memsize3:
 	mov ax, EXT_RAM_SIZE

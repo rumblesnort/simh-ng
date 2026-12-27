@@ -1,3 +1,4 @@
+; Modified for simh-ng (Copyright (c) 2026 Richard Fogle); upstream b-dmitry1/BIOS (MIT).
 	; Set interrupt controller (PICs 8259) registers
 	mov al, 0x11	; ICW1: Edge triggered mode, cascade, ICW4 needed
 	out 0x20, al

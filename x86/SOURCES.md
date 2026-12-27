@@ -51,36 +51,46 @@ All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_ji
 
 12. **`[ATA2]` & `[SFF8020I]` — _ANSI X3.279-1996 (ATA-2)_ & _SFF-8020i ATAPI CD-ROM Specification (Rev. 2.6)_**
     - ANSI / Small Form Factor Committee
-    - Used for: Primary/Secondary IDE PIO taskfile (`0x1F0`–`0x1F7`, `0x3F6`, `0x170`–`0x177`, `0x376`), `IDENTIFY DEVICE` (`0xEC`), `IDENTIFY PACKET DEVICE` (`0xA1`), `PACKET` (`0xA0`) SCSI/MMC CD-ROM commands, and El Torito bootable CD-ROM loading.
+    - Used for: Primary/Secondary IDE PIO taskfile (`0x1F0`–`0x1F7`, `0x3F6`, `0x170`–`0x177`, `0x376`), `IDENTIFY DEVICE` (`0xEC`), `IDENTIFY PACKET DEVICE` (`0xA1`), and `PACKET` (`0xA0`) SCSI/MMC CD-ROM commands.
 
-13. **`[DP8390]` — _National Semiconductor DP8390D/NS32490D NIC Network Interface Controller Datasheet_**
+13. **`[EDD]` & `[ELTORITO]` — _Phoenix / T13 Enhanced Disk Drive (EDD) Specification (Rev. 1.1 / 3.0)_ & _Phoenix / IBM "El Torito" Bootable CD-ROM Format Specification (Version 1.0, Jan 1995)_**
+    - Phoenix Technologies / IBM / T13 Technical Committee
+    - Used for: Extended LBA `INT 13h` (`AH=41h`–`48h`, `AH=4Bh`), Disk Address Packet (`DAP`), Boot Record Volume Descriptor (LBA 17), Boot Catalog validation, No-Emulation and Floppy-Emulation (read-only write-protected `DL=0x00`) CD-ROM booting (`x86/BIOS/bios.asm`, `x86/BIOS/isr/int13_disk.asm`).
+
+14. **`[ACPI]` — _Advanced Configuration and Power Interface (ACPI) Specification (System Address Map / `INT 15h AX=E820h`)_**
+    - Intel / Microsoft / Toshiba (Rev. 1.0–6.x)
+    - Used for: `INT 15h AX=E820h` `'SMAP'` 20-byte Address Range Descriptor enumeration (`x86/BIOS/isr/int15_at.asm`).
+
+15. **`[DP8390]` — _National Semiconductor DP8390D/NS32490D NIC Network Interface Controller Datasheet_**
     - National Semiconductor Corporation (Novell NE2000 ISA/PCI Ethernet at `0x300`, IRQ 10)
     - Used for: DP8390 ring buffer, remote DMA (`0x310`), page 0–2 registers, and `sim_ether` SLiRP `nat:` packet TX/RX (`x86/x86_ne2000.c`).
 
-14. **`[NS16550]` — _National Semiconductor PC16550D Universal Asynchronous Receiver/Transmitter Datasheet_**
+16. **`[NS16550]` — _National Semiconductor PC16550D Universal Asynchronous Receiver/Transmitter Datasheet_**
     - National Semiconductor Corporation
     - Used for: 4× COM1–COM4 UARTs (`0x3F8`, `0x2F8`, `0x3E8`, `0x2E8`) and Hayes/USRobotics AT modem emulation (`x86/x86_chipset.c`).
 
-15. **`[SB16-HW]` — _Sound Blaster Series Hardware Programming Guide_**
+17. **`[SB16-HW]` — _Sound Blaster Series Hardware Programming Guide_**
     - Creative Technology Ltd. (1996)
     - Used for: Sound Blaster 16 ISA I/O registers (`0x220`–`0x22F`, OPL3 stub `0x388`–`0x38B`), CT1745 Mixer (`0x224`/`0x225`, IRQ/DMA setup `0x80`/`0x81`, IRQ status `0x82`), DSP v4.05 commands (`0x14`/`0x1C`/`0x40`–`0x42`/`0x48`/`0xB0`–`0xCF`/`0xD0`–`0xDA`/`0xE0`–`0xE8`/`0xF2`/`0xF3`), 8-bit/16-bit DMA playback on ISA DMA1 Ch 1 / DMA2 Ch 5, and IRQ 5 acknowledgement (`0x22E`/`0x22F`) (`x86/x86_sb16.c`).
 
-16. **`[RBIL]` & `[UNDOC-DOS]` — _Ralf Brown's Interrupt List (Rev. 61)_ & _Undocumented DOS (2nd ed., Schulman et al.)_**
+18. **`[RBIL]` & `[UNDOC-DOS]` — _Ralf Brown's Interrupt List (Rev. 61)_ & _Undocumented DOS (2nd ed., Schulman et al.)_**
     - Public DOS/Windows 95 system programming references
     - Used for: MS-DOS 4.0–7.1 List of Lists (`INT 21h AH=52h`, `LoL+0x16` CDS array, `LoL+0x21` `LASTDRIVE`), Swappable Data Area (`INT 21h AX=5D06h`), Current Directory Structure (`CDS`, 88 bytes), System File Table (`SFT`, 59 bytes), DOS Network Redirector interface (`INT 2Fh AX=1100h`–`112Eh`), Extended Error Information (`INT 21h AH=59h`), and Windows 95 / MS-DOS 7.1 Long File Name API (`INT 21h AX=71xxh`, `WIN32_FIND_DATA` 318-byte structure) (`x86/x86_hostfs.c`, `x86/hostfs/hostfs.asm`).
 
-17. **`[IBM-LX]`, `[WIN95-DDK]`, & `[W95-SECR]` — _IBM OS/2 Linear Executable (LE/LX) Module Format_, _Microsoft Windows 95 DDK (`VMM.INC`, `VWIN32.INC`)_, & _Windows 95 System Programming Secrets_ (M. Pietrek, 1995)**
+19. **`[IBM-LX]`, `[WIN95-DDK]`, & `[W95-SECR]` — _IBM OS/2 Linear Executable (LE/LX) Module Format_, _Microsoft Windows 95 DDK (`VMM.INC`, `VWIN32.INC`)_, & _Windows 95 System Programming Secrets_ (M. Pietrek, 1995)**
     - Public binary format and Windows 95 Ring-0 VxD ABI documentation
     - Used for: Clean-room ELF32-to-LE VxD linker (`x86/hostfs/mk_vxd.py`), Windows 4.00 `VxD_Desc_Block` (`DDB`) layout, `VMM` services (`Get_DDB` `0x00010146`, `Hook_V86_Int_Chain` `0x00010041`), `Client_Reg_Struc` register frame, and `VWIN32_Int21Dispatch` (`0x002A0010`) Win32 service table hook (`x86/hostfs/hostfs_vxd.asm`, `x86/x86_hostfs.c`).
 
 ## 2. Vendored Permissive BIOS (`x86/BIOS/`, MIT License)
 
-- **Origin**: Vendored from MIT-licensed `b-dmitry1/BIOS` (`Copyright (c) 2025 b-dmitry1`, license preserved verbatim in `x86/BIOS/LICENSE`).
-- **Local clean-room additions under `x86/BIOS/`** (BSD-3-Clause / MIT compatible):
-  - `bios.asm`: SIMH build flags (`SIMH_BUILD`), `empty_slave_hw_int` PIC EOI for IRQ 8–15, IDE/ATAPI/El Torito boot integration.
+- **Origin**: Vendored from MIT-licensed `b-dmitry1/BIOS` (`Copyright (c) 2025 b-dmitry1`, license preserved verbatim in `x86/BIOS/LICENSE`). Unused upstream FPGA hardware drivers (`chipselect`, `spi`, `pll`, `cache`, `compact_fpga_*`, `usb`, `sdcard`, `hdd_hyper`) and `_make.bat` were pruned in favor of a clean-room BSD-3-Clause `x86/BIOS/Makefile` (`NASM -f bin -Werror`, exact 65,536-byte assertion).
+- **Local clean-room additions under `x86/BIOS/`** (marked `"Modified for simh-ng"`, BSD-3-Clause / MIT compatible):
+  - `bios.asm`: `empty_slave_hw_int` PIC EOI for IRQ 8–15, `int76_hdd` IDE completion flag, IDE/ATAPI/El Torito boot integration, and safe `"No bootable device found."` / `INT 18h` fallback.
+  - `data/biosdata.asm`: 635 KB conventional RAM reservation for El Torito / FDC bounce / EBDA MP 1.4 (`0x9FC00`), standard PC/AT `0x1E..0x3E` keyboard ring buffer, PS/2 mouse callback fields, and `0x082F` equipment word with x87 FPU bit set (`[IBM-PCAT]`).
+  - `isr/int08_timer.asm`, `isr/int09_keyboard.asm`, `isr/int19.asm`, `isr/traps.asm`: midnight rollover flag `1`, `0x50`-byte ASCII table bounds check + Ctrl translation, clean `INT 19h` reboot, and safe `INT 03h`/`04h`/`05h` `IRET` handlers (`[IBM-PCAT]`).
   - `isr/int10_video_setmode.asm` & `isr/int10_video_svga.asm`: VGA Mode `6Ah` (`800×600×4bpp`), 64-entry EGA/VGA DAC palette initialization, and clean-room VBE 2.0 (`INT 10h AH=4Fh`) up to `1920×1080`.
-  - `isr/int13_disk.asm`: Extended LBA `INT 13h` (`AH=41h`–`48h`) and ATAPI/El Torito CD-ROM boot support.
-  - `isr/int15_at.asm`: Extended memory queries (`AH=88h`, `AX=E801h`, `AX=E820h`), System Configuration table (`AH=C0h`, feature byte `0xE4` indicating PS/2 pointing device), and IBM PS/2 mouse BIOS (`AH=C2h`, subfunctions `00h`–`07h`).
+  - `isr/int13_disk.asm`: Extended LBA `INT 13h` (`AH=41h`–`48h`, `AH=4Bh`) (`[EDD]`) and ATAPI/El Torito CD-ROM boot support with read-only floppy-emulation write-protect (`[ELTORITO]`).
+  - `isr/int15_at.asm`: Extended memory queries (`AH=88h`, conformant `AX=E801h` + ACPI `AX=E820h` `'SMAP'` memory map backed by CMOS `0x34`/`0x35`), System Configuration table (`AH=C0h`, feature byte `0xE4` indicating PS/2 pointing device), APM CPU idle (`AX=5305h`), and IBM PS/2 mouse BIOS (`AH=C2h`, subfunctions `00h`–`07h`, `INT 74h`).
   - `isr/int1a_rtc.asm`: RTC date/time read/write (`AH=02h`–`05h`) and PCI BIOS (`AX=B101h`–`B10Dh`).
 
 ## 3. Permissive BSD/MIT Hardware Cross-References (Factual Verification Only — No Code Copied)

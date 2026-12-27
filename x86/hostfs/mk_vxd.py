@@ -16,6 +16,7 @@ import struct
 import sys
 
 # ELF32 constants
+EM_386       = 3
 SHT_PROGBITS = 1
 SHT_SYMTAB   = 2
 SHT_STRTAB   = 3
@@ -34,16 +35,27 @@ LE_FIX_TGT32   = 0x10        # Internal target, 8-bit obj num, 32-bit target off
 
 
 def parse_elf32(data):
+    if len(data) < 52:
+        raise ValueError("Input too small to be an ELF32 header")
     if data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
         raise ValueError("Input must be 32-bit little-endian ELF")
+    e_machine = struct.unpack_from("<H", data, 18)[0]
+    if e_machine != EM_386:
+        raise ValueError(f"Input ELF e_machine must be EM_386 (3), got {e_machine}")
     e_shoff = struct.unpack_from("<I", data, 32)[0]
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 46)
+    if e_shnum == 0 or e_shentsize < 40:
+        raise ValueError("Invalid ELF32 section header table")
+    if e_shoff + e_shnum * e_shentsize > len(data):
+        raise ValueError("ELF32 section header table extends past EOF")
+    if e_shstrndx >= e_shnum:
+        raise ValueError(f"ELF32 e_shstrndx ({e_shstrndx}) out of range (e_shnum={e_shnum})")
 
     shdrs = []
     for i in range(e_shnum):
         off = e_shoff + i * e_shentsize
         fields = struct.unpack_from("<IIIIIIIIII", data, off)
-        shdrs.append({
+        shdr = {
             "idx": i,
             "name_off": fields[0],
             "type": fields[1],
@@ -55,15 +67,26 @@ def parse_elf32(data):
             "info": fields[7],
             "addralign": max(fields[8], 1),
             "entsize": fields[9],
-        })
+        }
+        if shdr["type"] != SHT_NOBITS and shdr["offset"] + shdr["size"] > len(data):
+            raise ValueError(f"ELF32 section {i} extends past EOF")
+        shdrs.append(shdr)
 
-    shstr_off = shdrs[e_shstrndx]["offset"]
-    def get_str(tab_off, pos):
-        end = data.index(b"\x00", tab_off + pos)
+    shstr_sec = shdrs[e_shstrndx]
+    shstr_off = shstr_sec["offset"]
+    shstr_size = shstr_sec["size"]
+
+    def get_str(tab_off, tab_size, pos):
+        if pos >= tab_size:
+            raise ValueError(f"ELF32 string offset {pos} out of range ({tab_size})")
+        limit = tab_off + tab_size
+        end = data.find(b"\x00", tab_off + pos, limit)
+        if end < 0:
+            raise ValueError("Unterminated string in ELF32 string table")
         return data[tab_off + pos:end].decode("ascii", "replace")
 
     for s in shdrs:
-        s["name"] = get_str(shstr_off, s["name_off"])
+        s["name"] = get_str(shstr_off, shstr_size, s["name_off"])
 
     # Layout all SHF_ALLOC sections sequentially into Object 1
     sec_base = {}
@@ -85,12 +108,16 @@ def parse_elf32(data):
     sym_by_name = {}
     for s in shdrs:
         if s["type"] == SHT_SYMTAB:
-            str_off = shdrs[s["link"]]["offset"]
+            if s["link"] >= e_shnum:
+                raise ValueError(f"ELF32 symtab link ({s['link']}) out of range")
+            str_sec = shdrs[s["link"]]
+            str_off = str_sec["offset"]
+            str_size = str_sec["size"]
             count = s["size"] // 16
             for i in range(count):
                 st_name, st_val, st_size, st_info, st_other, st_shndx = \
                     struct.unpack_from("<IIIBBH", data, s["offset"] + i * 16)
-                name = get_str(str_off, st_name) if st_name else ""
+                name = get_str(str_off, str_size, st_name) if st_name else ""
                 syms.append({
                     "name": name,
                     "val": st_val,
@@ -115,11 +142,15 @@ def parse_elf32(data):
             r_off, r_info = struct.unpack_from("<II", data, s["offset"] + i * 8)
             r_type = r_info & 0xFF
             r_sym  = r_info >> 8
+            if r_sym >= len(syms):
+                raise ValueError(f"ELF32 relocation symbol index {r_sym} out of range")
             sym = syms[r_sym]
             if sym["shndx"] not in sec_base:
                 raise ValueError(f"Unresolved external symbol: {sym['name']}")
             sym_addr = sec_base[sym["shndx"]] + sym["val"]
             loc = base + r_off
+            if loc + 4 > len(image):
+                raise ValueError(f"ELF32 relocation offset 0x{loc:x} out of image bounds ({len(image)})")
             addend = struct.unpack_from("<i", image, loc)[0]
             if r_type == R_386_32:
                 target = (sym_addr + addend) & 0xFFFFFFFF
@@ -137,9 +168,14 @@ def parse_elf32(data):
 def build_le_vxd(mod_name, ddb_symbol, image, sym_by_name, fixups):
     if ddb_symbol not in sym_by_name:
         raise ValueError(f"Exported DDB symbol '{ddb_symbol}' not found")
-    ddb_off = sym_by_name[ddb_symbol]
     if len(image) == 0:
         raise ValueError("Empty VxD image")
+    ddb_off = sym_by_name[ddb_symbol]
+    if ddb_off < 0 or ddb_off >= len(image):
+        raise ValueError(f"DDB offset 0x{ddb_off:x} out of range for image size {len(image)}")
+    for src_off, _tgt_off in fixups:
+        if src_off < 0 or src_off + 4 > len(image):
+            raise ValueError(f"Fixup source offset 0x{src_off:x} out of range for image size {len(image)}")
 
     num_pages = (len(image) + LE_PAGE_SIZE - 1) // LE_PAGE_SIZE
     last_page_size = len(image) - (num_pages - 1) * LE_PAGE_SIZE
@@ -279,11 +315,16 @@ def main():
     if len(sys.argv) != 3:
         print(f"Usage: {sys.argv[0]} <input.o> <output.vxd>", file=sys.stderr)
         sys.exit(2)
-    obj_data = open(sys.argv[1], "rb").read()
-    image, syms, fixups = parse_elf32(obj_data)
-    vxd = build_le_vxd("HOSTFS", "HOSTFS_DDB", image, syms, fixups)
-    with open(sys.argv[2], "wb") as f:
-        f.write(vxd)
+    try:
+        with open(sys.argv[1], "rb") as f:
+            obj_data = f.read()
+        image, syms, fixups = parse_elf32(obj_data)
+        vxd = build_le_vxd("HOSTFS", "HOSTFS_DDB", image, syms, fixups)
+        with open(sys.argv[2], "wb") as f:
+            f.write(vxd)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
     print(f"Built {sys.argv[2]} ({len(vxd)} bytes; image={len(image)}B, "
           f"DDB=0x{syms['HOSTFS_DDB']:x}, fixups={len(fixups)})")
 

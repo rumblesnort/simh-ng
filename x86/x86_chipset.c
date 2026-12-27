@@ -467,7 +467,7 @@ static void cmos_reset (void)
     cmos_ram[0x0D] = 0x80u;     /* CMOS battery valid */
     cmos_ram[0x10] = 0x40u;     /* Drive A: 1.44 MB 3.5" floppy, Drive B: none */
     cmos_ram[0x12] = 0xF0u;     /* Fixed disk C: extended type (reg 0x19) */
-    cmos_ram[0x14] = 0x05u;     /* Equipment: 1 floppy, FPU, EGA/VGA */
+    cmos_ram[0x14] = 0x07u;     /* Equipment: 1 floppy, FPU, PS/2 pointing device, EGA/VGA */
     cmos_ram[0x15] = 0x80u;     /* 640 KB base memory (0x0280) */
     cmos_ram[0x16] = 0x02u;
     cmos_ram[0x19] = 47u;       /* Fixed disk C: user-defined type 47 */
@@ -487,10 +487,21 @@ static void cmos_reset (void)
     cmos_ram[0x22] = 0x04u;
     cmos_ram[0x23] = 63u;       /* sectors per track */
     uint32 ext_kb = (x86_sys.mem_size > 0x100000u) ? ((x86_sys.mem_size - 0x100000u) / 1024u) : 0u;
+    if (ext_kb > 0xFFFFu)
+        ext_kb = 0xFFFFu;
     cmos_ram[0x17] = (uint8)(ext_kb & 0xFFu);
     cmos_ram[0x18] = (uint8)((ext_kb >> 8) & 0xFFu);
     cmos_ram[0x30] = cmos_ram[0x17];
     cmos_ram[0x31] = cmos_ram[0x18];
+    /* [IBM-PCAT] / [RBIL] CMOS 34h-35h: extended memory above 16 MB in 64 KB blocks. */
+    {
+        uint32 ext16_64k = (x86_sys.mem_size > 0x1000000u)
+            ? ((x86_sys.mem_size - 0x1000000u) / 65536u) : 0u;
+        if (ext16_64k > 0xFFFFu)
+            ext16_64k = 0xFFFFu;
+        cmos_ram[0x34] = (uint8)(ext16_64k & 0xFFu);
+        cmos_ram[0x35] = (uint8)((ext16_64k >> 8) & 0xFFu);
+    }
     {
         /* [IBM-PCAT] CMOS 2Eh-2Fh: 16-bit sum of bytes 10h-2Dh (big-endian). */
         uint16 sum = 0;

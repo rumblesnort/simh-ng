@@ -1,3 +1,4 @@
+; Modified for simh-ng (Copyright (c) 2026 Richard Fogle); upstream b-dmitry1/BIOS (MIT).
 cpu 8086
 
 %include "config.inc"
@@ -24,10 +25,6 @@ start:
 
 	cli
 	cld
-
-	; If we have 386EX CPU we may need to program Chip Select Unit
-	; as soon as possible
-%include "drivers/chipselect.asm"
 
 	; Setup segments
 	mov ax, 0x40
@@ -268,16 +265,6 @@ no_rom:
 	call putchv
 
 
-
-	; This is a good place to activate CPU's PLL to run at full speed
-	; The memory test performed at the next step will help to check
-	; system stability in a full speed mode
-%if (ACTIVATE_PLL == 1)
-%include "drivers/pll.asm"
-	call pll_enable
-%endif
-
-
 %if (RAM_TEST == 1)
 	; Perform 0 - 640 KB RAM test
 	; Can be runned several times
@@ -297,15 +284,6 @@ begin_memory_test:
 	mov al, 10
 	call putchv
 %endif
-
-
-	; Memory test OK, so now we can enable CPU's cache
-%if (ENABLE_CACHE == 1)
-
-%include "drivers/cache.asm"
-	call cache_enable
-%endif
-
 
 
 	; Timer 1: 15 us / 0x12
@@ -338,21 +316,6 @@ begin_memory_test:
 	out 0x40, al
 	out 0x40, al
 
-
-	; Ok, lets try to initialize FPGA's USB1 and USB2 for keyboard and mouse
-%if (USE_COMPACT_FPGA_USB == 1)
-	mov si, msg_usb1_init
-	call putsv
-	call usb1_init
-	mov si, msg_ok
-	call putsv
-	mov si, msg_usb2_init
-	call putsv
-	call usb1_init
-	mov si, msg_ok
-	call putsv
-%endif
-
 	;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 	mov ax, 0x0000
@@ -373,14 +336,14 @@ begin_memory_test:
 	rep stosw
 %endif
 
+	; Clear any stale El Torito floppy emulation state before probing boot devices
+	push ds
+	mov ax, ELTORITO_STATE_SEG
+	mov ds, ax
+	mov byte [0], 0
+	pop ds
 
-
-%if (USE_SPI_SDCARD == 1)
-	; Try to find and initialize SD-card
-	call sd_init
-%endif
-
-	; If we reached this point -> we have disk and can boot now
+	; Attempt boot: floppy (DL=0x00), then HDD (DL=0x80), then El Torito CD (DL=0xE0)
 	mov si, msg_bootsector
 	call putsv
 
@@ -411,27 +374,27 @@ begin_memory_test:
 	cmp word [es:0x7C00], 0x0000	; Skip data-only boot sector with no boot code
 	jne .boot_loaded
 .try_cd:
-	; El Torito CD-ROM boot (DL=0xE0) using scratch segment 0x0800
+	; El Torito CD-ROM boot (DL=0xE0) using scratch segment 0x0800 [ELTORITO]
 	mov ax, 0x0800
 	mov es, ax
 	xor bx, bx
 	xor dx, dx
 	mov ax, 17			; Primary/Boot Volume Descriptor at LBA 17
 	call atapi_read_sector
-	jc .boot_loaded			; fallback if no CD
+	jc .no_boot_device
 	cmp word [es:0x01], 0x4443	; 'CD'
-	jne .boot_loaded
+	jne .no_boot_device
 	cmp word [es:0x03], 0x3030	; '00'
-	jne .boot_loaded
+	jne .no_boot_device
 	cmp word [es:0x07], 0x4C45	; 'EL'
-	jne .boot_loaded
+	jne .no_boot_device
 	mov ax, [es:0x47]		; Boot Catalog LBA low16
 	mov dx, [es:0x49]		; Boot Catalog LBA high16
 	xor bx, bx
 	call atapi_read_sector
-	jc .boot_loaded
+	jc .no_boot_device
 	cmp byte [es:0x20], 0x88	; Bootable entry?
-	jne .boot_loaded
+	jne .no_boot_device
 	; [ELTORITO] Check boot media type (0=no emulation, 1=1.2M, 2=1.44M, 3=2.88M)
 	mov bl, [es:0x21]
 	and bl, 0x0F
@@ -495,7 +458,7 @@ begin_memory_test:
 	mov ds, cx
 	mov byte [0], 0
 	pop ds
-	jmp .boot_loaded
+	jmp .no_boot_device
 .cd_no_emul:
 	mov cx, [es:0x26]		; 512-byte sector count
 	add cx, 3
@@ -514,7 +477,7 @@ begin_memory_test:
 	pop cx
 .cd_load_loop:
 	call atapi_read_sector
-	jc .boot_loaded
+	jc .no_boot_device
 	add ax, 1
 	adc dx, 0
 	push ax
@@ -524,6 +487,18 @@ begin_memory_test:
 	pop ax
 	loop .cd_load_loop
 	mov dx, 0x00E0
+	jmp .boot_loaded
+
+.no_boot_device:
+	; [IBM-PCAT] Never jump to stale 0000:7C00 when all boot media fail.
+	mov si, msg_no_boot_device
+	call putsv
+	int 0x18
+.halt_noboot:
+	sti
+	hlt
+	jmp .halt_noboot
+
 .boot_loaded:
 	push dx			; save actual boot drive in DL for 0000:7C00
 
@@ -582,11 +557,6 @@ begin_memory_test:
 	jmp (0x0000):0x7C00
 
 %include "console.asm"
-
-%if (USE_COMPACT_FPGA_USB == 1)
-%include "drivers/compact_fpga_usb.asm"
-%include "drivers/compact_fpga_hid.asm"
-%endif
 
 ; Memory test
 ; In:
@@ -752,20 +722,11 @@ int76_hdd:
 %include "isr/int19.asm"
 %include "isr/int1a_rtc.asm"
 
-; SPI controller for SD-card or W25Q128 flash ROM
-%include "drivers/spi.asm"
-
 %include "drivers/i8042.asm"
 
 ; BIOS messages
 msg_reset:
 	db "x86 embedded BIOS R3", 13, 10, "github.com/b-dmitry1/BIOS", 13, 10, 0
-
-msg_usb1_init:
-	db "USB 1 init", 0
-
-msg_usb2_init:
-	db "USB 2 init", 0
 
 msg_ok:
 	db "OK", 13, 10, 0
@@ -785,22 +746,11 @@ msg_kbok:
 msg_bootsector:
 	db 13, 10, "Boot sector: ", 0
 
+msg_no_boot_device:
+	db 13, 10, "No bootable device found.", 13, 10, 0
+
 msg_failed:
 	db 'failed', 0
-
-msg_sd_init:
-	db 13, 10, 13, 10, "HDD0: ", 0
-msg_sd_init_error:
-	db "not found", 13, 10, 0
-msg_sd_init_mmc:
-	db "MMC", 13, 10, 0
-msg_sd_init_sdv1:
-	db "SDv1", 13, 10, 0
-msg_sd_init_sdv2:
-	db "SDv2", 13, 10, 0
-
-msg_sd_init_sdv2_block:
-	db "SD mode: Block", 13, 10, 0
 
 ; Tables
 int1e:

@@ -1,4 +1,5 @@
 
+; Modified for simh-ng (Copyright (c) 2026 Richard Fogle); upstream b-dmitry1/BIOS (MIT).
 ; CPU types
 %define CPU_X86			0
 %define CPU_386EX		1
@@ -52,20 +53,11 @@
 ; 0x80 - drive C: (HDD 0)
 %define BOOT_DRIVE		0x00
 
-; Set to enable disk BIOS hyper call
-; Emulator use only! All int 13h code will be removed
-%define HYPER_13H		0
-
 ; Set to enable IDE HDD controller
 %define USE_IDE_HDD		1
 
-; Set to 1 if SPI SD-card is used
-%define USE_SPI_SDCARD		0
-
 ; Set to 1 to make disks read-only
 %define DISKS_READONLY		0
-
-
 
 ; Set to 1 if zeroing of high memory area (0x100000-0x10FFF0) is needed
 %define CLEAR_HMA		0
@@ -77,24 +69,6 @@
 ; Set to 1 if you don't need cga glyphs
 ; This will save 1 KB of ROM
 %define NO_CGA_GLYPHS		0
-
-; Set to 1 if a very simple FPGA USB controller is used
-%define USE_COMPACT_FPGA_USB	0
-
-
-
-; Set to 1 if you don't need mouse report from FPGA USB controller
-%define FPGA_USB_NO_MOUSE	0
-
-
-
-; Set to 1 if your CPU contains PLL (clock multiplier)
-; Please activate only if your system working good at normal speed
-%define ACTIVATE_PLL		0
-
-
-; Set to 1 if your CPU contains cache memory and you need to enable it
-%define ENABLE_CACHE		0
 
 ; [ELTORITO] Emulated floppy state (16B) and 2 KB ATAPI sector bounce buffer
 ; in reserved top-of-base-RAM (below FDC bounce 0x9F800 & MP 1.4 table 0x9FC00).

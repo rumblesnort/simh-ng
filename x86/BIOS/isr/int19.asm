@@ -1,2 +1,6 @@
+; Modified for simh-ng (Copyright (c) 2026 Richard Fogle); upstream b-dmitry1/BIOS (MIT).
+; [IBM-PCAT] INT 19h: Bootstrap Loader - re-attempt boot cleanly instead of halting.
 int19:
-	hlt
+	cli
+	cld
+	jmp (START_SEGMENT):start
