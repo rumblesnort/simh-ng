@@ -30,6 +30,7 @@
 
 #include "alpha_defs.h"
 #include "alpha_sys_defs.h"
+#include "alpha_nfsd.h"
 #include "sim_ether.h"
 #include "sim_timer.h"
 
@@ -473,6 +474,14 @@ static void tu_deliver_rx (TU_NIC *nic, const uint8 *data, uint32 len)
 tu_deliver_rx_ex (nic, data, len, FALSE);
 }
 
+static void tu_nfsd_deliver_rx (void *ctx, const uint8 *frame, uint32 flen)
+{
+TU_NIC *nic = (TU_NIC *) ctx;
+/* Defer IRQ evaluation until tu_process_tx() finishes so multi-fragment
+   NFSv2 replies coalesce into a single RI interrupt. */
+tu_deliver_rx_ex (nic, frame, flen, TRUE);
+}
+
 static void tu_process_tx (TU_NIC *nic)
 {
 uint8 des_raw[16];
@@ -542,14 +551,16 @@ while (guard++ < 64) {
                 }
             }
         else if (nic->attached && flen > 0) {
-            ETH_PACK pkt;
-            memset (&pkt, 0, sizeof (pkt));
-            memcpy (pkt.msg, frame, flen);
-            pkt.len = (flen < ETH_MIN_PACKET) ? ETH_MIN_PACKET : flen;
-            sim_debug (1u, &tu_dev, "TX eth_write len=%u dst=%02X:%02X:%02X:%02X:%02X:%02X type=%02X%02X\n",
-                       pkt.len, frame[0], frame[1], frame[2], frame[3], frame[4], frame[5],
-                       flen >= 14 ? frame[12] : 0, flen >= 14 ? frame[13] : 0);
-            eth_write (&nic->eth, &pkt, NULL);
+            if (!alpha_nfsd_handle_tx (frame, flen, tu_nfsd_deliver_rx, nic)) {
+                ETH_PACK pkt;
+                memset (&pkt, 0, sizeof (pkt));
+                memcpy (pkt.msg, frame, flen);
+                pkt.len = (flen < ETH_MIN_PACKET) ? ETH_MIN_PACKET : flen;
+                sim_debug (1u, &tu_dev, "TX eth_write len=%u dst=%02X:%02X:%02X:%02X:%02X:%02X type=%02X%02X\n",
+                           pkt.len, frame[0], frame[1], frame[2], frame[3], frame[4], frame[5],
+                           flen >= 14 ? frame[12] : 0, flen >= 14 ? frame[13] : 0);
+                eth_write (&nic->eth, &pkt, NULL);
+                }
             }
         flen = 0;
         }

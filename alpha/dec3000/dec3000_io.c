@@ -6,6 +6,7 @@
 
 #include "alpha_defs.h"
 #include "alpha_hostfs.h"
+#include "alpha_nfsd.h"
 #include "alpha_sys_defs.h"
 #include "sim_disk.h"
 #include "sim_ether.h"
@@ -621,6 +622,19 @@ for (i = 0; i < 4u; i++) {
 lance_eval_irq ();
 }
 
+static void lance_deliver_rx (const ETH_PACK *pkt);
+
+static void lance_nfsd_deliver_rx (void *ctx, const uint8 *frame, uint32 flen)
+{
+ETH_PACK rx_pkt;
+uint32 n = (flen > sizeof (rx_pkt.msg)) ? (uint32) sizeof (rx_pkt.msg) : flen;
+(void) ctx;
+memset (&rx_pkt, 0, sizeof (rx_pkt));
+memcpy (rx_pkt.msg, frame, n);
+rx_pkt.len = n;
+lance_deliver_rx (&rx_pkt);
+}
+
 static void lance_process_tx (void)
 {
 static ETH_PACK tx_pkt;
@@ -649,7 +663,8 @@ for (guard = 0; guard < lance_tlen; guard++) {
                    "LANCE TX idx=%u baddr=0x%06X tmd1=0x%04X len=%u et=0x%02X%02X dst=%02X:%02X:%02X:%02X:%02X:%02X\n",
                    lance_tx_idx, baddr, tmd1, tx_pkt.len, tx_pkt.msg[12], tx_pkt.msg[13],
                    tx_pkt.msg[0], tx_pkt.msg[1], tx_pkt.msg[2], tx_pkt.msg[3], tx_pkt.msg[4], tx_pkt.msg[5]);
-        eth_write (&ln_eth, &tx_pkt, NULL);
+        if (!alpha_nfsd_handle_tx (tx_pkt.msg, tx_pkt.len, lance_nfsd_deliver_rx, NULL))
+            eth_write (&ln_eth, &tx_pkt, NULL);
         tx_flen = 0u;
         }
     lance_wr16 (da + 6u, 0u);

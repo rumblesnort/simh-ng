@@ -14,6 +14,7 @@
 #define ALPHA_HOSTFS_H
 
 #include "alpha_defs.h"
+#include <stddef.h>
 
 /* Uniform paravirtual 16-byte MMIO window (fits within EV4/EV5 40-bit PA_MASK
    and EV6 44-bit PA_MASK; disjoint from RAM, ROMBASE, CIA, Tsunami, KN15AA). */
@@ -83,5 +84,6 @@ extern DEVICE hostfs_dev;
 
 t_bool alpha_hostfs_read  (t_uint64 pa, t_uint64 *val, uint32 lnt);
 t_bool alpha_hostfs_write (t_uint64 pa, t_uint64 val, uint32 lnt);
+t_bool alpha_hostfs_get_root_copy (char *buf, size_t sz, t_bool *ro_out);
 
 #endif /* ALPHA_HOSTFS_H */

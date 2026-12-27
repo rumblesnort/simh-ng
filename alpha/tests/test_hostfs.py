@@ -84,7 +84,7 @@ def test_security_and_ro(host_dir, outside_file):
             out.append(f"DEP -B {pa + i:X} {b:02X}")
         return out
 
-    def doorbell_test(label, op, flags, rel_path, expected_status):
+    def doorbell_test(label, op, flags, rel_path, expected_status, ro=True):
         # Build 64-byte HOSTFS_REQ at HOSTFS_REQ_PA
         req = struct.pack(
             "<IIiiQQIIQQII",
@@ -124,11 +124,12 @@ def test_security_and_ro(host_dir, outside_file):
             (0x28 << 26) | (0 << 21) | (1 << 16) | 0x0C,    # ldl $0, 12($1)
             0x00000000,                                     # call_pal HALT
         )
+        attach_flag = "-R " if ro else ""
         cmds = [
             "SET CPU ES40",
             "SET CPU 256M",
             "SET CPU NOJIT",
-            f"ATTACH -R HOSTFS {host_dir}",
+            f"ATTACH {attach_flag}HOSTFS {host_dir}",
             "SHOW HOSTFS STATE",
             *write_bytes_cmds(HOSTFS_REQ_PA, req),
             *write_bytes_cmds(HOSTFS_PATH_PA, rel_path.encode("ascii")),
@@ -166,6 +167,11 @@ def test_security_and_ro(host_dir, outside_file):
     doorbell_test("security: reject escaping symlink", 1, 0, "escape_link", -13)
     # Write/create on -R RO attach -> HOSTFS_EROFS (-30)
     doorbell_test("security: reject write on -R attach", 1, 1 | 4, "newfile.txt", -30)
+    # FIFO open must fail immediately with HOSTFS_EACCES (-13) instead of stalling
+    if hasattr(os, "mkfifo"):
+        doorbell_test("security: reject FIFO open", 1, 0, "pipe_node", -13)
+    # Dangling symlink create on RW attach must fail with HOSTFS_EACCES (-13)
+    doorbell_test("security: reject dangling symlink create", 1, 1 | 4, "dangling_link", -13, ro=False)
 
 
 def run_srm_session(host_dir, jit_flag, commands, stop_marker, timeout=12.0):
@@ -293,6 +299,9 @@ def main():
         with open(os.path.join(host_dir, "hello.txt"), "w") as f:
             f.write("hello hostfs\n")
         os.symlink(outside_file, os.path.join(host_dir, "escape_link"))
+        os.symlink(os.path.join(outer, "nonexistent_target"), os.path.join(host_dir, "dangling_link"))
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(os.path.join(host_dir, "pipe_node"))
         with open(os.path.join(host_dir, "t1.elf"), "wb") as f:
             f.write(make_alpha_elf(ELF_PA, 0x1111))
         with open(os.path.join(host_dir, "t2.elf"), "wb") as f:

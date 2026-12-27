@@ -90,6 +90,14 @@ All assembly source files, definitions, simulator hardware models, and tooling u
     - DEC Order No. `EC-R2VZA-TE`
     - Used for: Perfect-filtering 16-address Setup Frame broadcast retention (`FF:FF:FF:FF:FF:FF`) and SIA Connectivity (`CSR13`/`CSR14`) NWay Auto-Negotiation Complete (`CSR5` bit 4 `LNPANC`, §4.3.6) in `alpha/alpha_tulip.c`.
 
+18. **ONC RPC / XDR / NFSv2 / Portmap Specifications (`alpha/alpha_nfsd.{h,c}`)**
+    - **`[RFC1057]`** — Sun Microsystems, *RPC: Remote Procedure Call Protocol Specification Version 2* (IETF RFC 1057, 1988)
+    - **`[RFC1014]`** — Sun Microsystems, *XDR: External Data Representation Standard* (IETF RFC 1014, 1987)
+    - **`[RFC4506]`** — M. Eisler, *XDR: External Data Representation Standard* (IETF RFC 4506, 2006)
+    - **`[RFC1094]`** — Sun Microsystems, *NFS: Network File System Protocol Specification Version 2*, incl. Appendix A (*Mount Protocol Specification v1*) (IETF RFC 1094, 1989)
+    - **`[RFC1833]`** — R. Srinivasan, *Binding Protocols for ONC RPC Version 2 (Portmap v2)* (IETF RFC 1833, 1995)
+    - Used for: Clean-room in-simulator SLiRP UDP NFSv2/MOUNTv1-v2/PORTMAPv2 responder on `10.0.2.2` (`/hostfs`, `/host`, `/`) backed by `HOSTFS`, with IPv4 fragmentation/reassembly for 8 KB `READ`/`WRITE`.
+
 ## 2. Permissive BSD / MIT Hardware Cross-References
 
 Factual register-layout and quirk cross-verification only (no code copied or adapted):
