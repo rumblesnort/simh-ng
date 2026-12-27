@@ -985,7 +985,9 @@ static void of_build_tree(void)
         of_set_str(pci_n, "name", "pci");
         of_set_str(pci_n, "device_type", "pci");
         of_set_str(pci_n, "compatible", "pci108e,a001");
-        of_set_str(pci_n, "model", "SUNW,hummingbird");
+        /* OS QUIRK (Linux 7.0 sparc64): irq_trans_init matches model "SUNW,sabre"
+         * on /pci@1f,0; "SUNW,hummingbird" leaves ebus children (su/se) on irq=1. */
+        of_set_str(pci_n, "model", "SUNW,sabre");
         of_set_u32(pci_n, "#address-cells", 3);
         of_set_u32(pci_n, "#size-cells", 2);
         of_set_u32(pci_n, "#interrupt-cells", 1);
