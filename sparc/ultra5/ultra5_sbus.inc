@@ -103,8 +103,25 @@ static uint8 sbus_zs_read(uint32 off)
         case 1: /* RR1: All Sent (0x01) */
             res = 0x01u;
             break;
-        case 2: /* RR2: Interrupt vector */
+        case 2: /* [Z8530] RR2: Interrupt vector (Ch B includes status when VIS=1) */
             res = sbus_zs.wr[1][2];
+            if (ch == 0u && (sbus_zs.wr[1][9] & 0x01u)) {
+                t_bool rx_ie = ((sbus_zs.wr[1][1] & 0x18u) != 0) || !sbus_zs.ch1_wr1_written;
+                t_bool tx_ie = ((sbus_zs.wr[1][1] & 0x02u) != 0) || !sbus_zs.ch1_wr1_written;
+                uint8 code = 0x03u; /* no interrupt pending */
+                if (rx_ie && se_rx_cnt > 0u)
+                    code = 0x06u;   /* Ch A RX char available */
+                else if (tx_ie && sbus_zs.tx_irq_pend)
+                    code = 0x04u;   /* Ch A TX buffer empty */
+                if (sbus_zs.wr[1][9] & 0x10u) {
+                    /* Status High: bits 6:4 are bit-reversed code */
+                    uint8 rev = (uint8)(((code & 1u) << 2) | (code & 2u) | ((code >> 2) & 1u));
+                    res = (uint8)((res & ~0x70u) | (rev << 4));
+                } else {
+                    /* Status Low: bits 3:1 */
+                    res = (uint8)((res & ~0x0Eu) | (code << 1));
+                }
+            }
             break;
         case 3: /* RR3: Interrupt Pending (valid on Channel A) */
             if (ch == 1u) {
