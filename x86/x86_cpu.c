@@ -2597,6 +2597,10 @@ static t_stat x86_exec_0f (X86_CPU_CTX *ctx)
         return SCPE_OK;
     }
 
+    case 0x77: /* EMMS (MMX not supported on Pentium Pro) -> architectural #UD [INTEL-SDM Vol. 2A] */
+        x86_exception (ctx, 6, 0u, FALSE);
+        return SCPE_OK;
+
     case 0xAF: { /* IMUL r16/32, r/m16/32 */
         modrm = fetch_u8 (ctx);
         int reg = (modrm >> 3) & 7;
