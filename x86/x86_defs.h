@@ -68,9 +68,10 @@
 #define PPRO_FEAT_CMOV      (1u << 15)
 #define PPRO_CPUID_EDX      (PPRO_FEAT_FPU | PPRO_FEAT_DE  | \
                              PPRO_FEAT_PSE | PPRO_FEAT_TSC | PPRO_FEAT_MSR | \
-                             PPRO_FEAT_PAE | PPRO_FEAT_MCE | PPRO_FEAT_CX8 | \
+                             PPRO_FEAT_MCE | PPRO_FEAT_CX8 | \
                              PPRO_FEAT_APIC | PPRO_FEAT_MTRR | PPRO_FEAT_PGE | \
                              PPRO_FEAT_MCA | PPRO_FEAT_CMOV)
+                             /* PAE omitted until PAE 3-level paging is implemented. */
 
 /* Key P6 MSRs */
 #define MSR_IA32_TSC        0x00000010u

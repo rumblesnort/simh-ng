@@ -2448,22 +2448,6 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             continue;
         }
 
-        /* XCHG r32, r32 (0x87 reg-reg) */
-        if (op == 0x87u) {
-            uint32 noff = off + 1u;
-            MODRM32 m;
-            if (!decode_modrm32 (page_ptr, &noff, &m) || m.is_mem) break;
-            if (m.reg != m.rm) {
-                em_mov_w (&em_s, A64_W9, pin_gpr[m.reg]);
-                em_mov_w (&em_s, pin_gpr[m.reg], pin_gpr[m.rm]);
-                em_mov_w (&em_s, pin_gpr[m.rm], A64_W9);
-            }
-            off = noff;
-            em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
-            n_insns++;
-            continue;
-        }
-
         /* REP MOVSB/MOVSD/STOSB/STOSD (0xF3 A4/A5/AA/AB) */
         if (op == 0xF3u) {
             if (off + 2u > 0x1000u) break;

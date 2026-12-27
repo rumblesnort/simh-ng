@@ -263,7 +263,8 @@ static inline uint32 tlb_make_tag (X86_CPU_CTX *ctx, uint32 lin)
 static inline t_bool tlb_is_direct_ram_page (uint32 pa_base)
 {
     return (pa_base < 0x000A0000u) ||
-           (pa_base >= 0x00100000u && (pa_base + 0x1000u) <= x86_sys.mem_size);
+           (pa_base >= 0x00100000u && x86_sys.mem_size >= 0x1000u &&
+            pa_base <= (x86_sys.mem_size - 0x1000u));
 }
 
 
@@ -2548,6 +2549,12 @@ static t_stat x86_exec_0f (X86_CPU_CTX *ctx)
         x86_exception (ctx, 6, 0u, FALSE);
         return SCPE_OK;
 
+    case 0x0D: /* PREFETCH / PREFETCHW (NOP on PPro) */
+    case 0x18: /* Hint NOP / prefetch group (0F 18 /r) */
+    case 0x1F: /* Multi-byte NOP (0F 1F /r) [INTEL-SDM] Vol. 2B */
+        (void)ea_calc (ctx, fetch_u8 (ctx), NULL, NULL);
+        return SCPE_OK;
+
     case 0x20: { /* MOV r32, CRn */
         if ((ctx->cr0 & CR0_PE) && x86_cpl (ctx) > 0u) { x86_exception (ctx, 13, 0u, TRUE); return SCPE_OK; }
         modrm = fetch_u8 (ctx);
@@ -2777,8 +2784,10 @@ static t_stat x86_exec_0f (X86_CPU_CTX *ctx)
     }
     case 0xC7: { /* CMPXCHG8B m64 (/1) [INTEL-SDM] Vol. 2A */
         modrm = fetch_u8 (ctx);
-        if (((modrm >> 3) & 7) != 1)
-            return STOP_INVOP;
+        if (((modrm >> 3) & 7) != 1) {
+            x86_exception (ctx, 6, 0u, FALSE);
+            return SCPE_OK;
+        }
         uint32 ea = ea_calc (ctx, modrm, NULL, NULL);
         t_uint64 exp = (t_uint64)ctx->er[REG_AX] | ((t_uint64)ctx->er[REG_DX] << 32);
         t_uint64 des = (t_uint64)ctx->er[REG_BX] | ((t_uint64)ctx->er[REG_CX] << 32);
@@ -3078,7 +3087,8 @@ static t_stat x86_exec_0f (X86_CPU_CTX *ctx)
     }
 
     default:
-        return STOP_INVOP;
+        x86_exception (ctx, 6, 0u, FALSE);
+        return SCPE_OK;
     }
 }
 
@@ -3380,6 +3390,77 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
         set_r8 (ctx, REG_AX, res);
         set_r8 (ctx, 4, 0);
         set_szp8 (ctx, res);
+        break;
+    }
+    case 0xD6: /* SALC (undocumented Set AL from Carry) */
+        set_r8 (ctx, REG_AX, (ctx->eflags & FL_CF) ? 0xFFu : 0x00u);
+        break;
+    case 0x27: { /* DAA [INTEL-SDM] Vol. 2A */
+        uint8 old_al = get_r8 (ctx, REG_AX);
+        uint32 old_cf = ctx->eflags & FL_CF;
+        uint8 al = old_al;
+        ctx->eflags &= ~FL_CF;
+        if ((old_al & 0x0Fu) > 9u || (ctx->eflags & FL_AF)) {
+            al = (uint8)(old_al + 6u);
+            if (old_cf || (uint32)old_al + 6u > 0xFFu)
+                ctx->eflags |= FL_CF;
+            ctx->eflags |= FL_AF;
+        } else {
+            ctx->eflags &= ~FL_AF;
+        }
+        if (old_al > 0x99u || old_cf) {
+            al = (uint8)(al + 0x60u);
+            ctx->eflags |= FL_CF;
+        }
+        set_r8 (ctx, REG_AX, al);
+        set_szp8 (ctx, al);
+        break;
+    }
+    case 0x2F: { /* DAS [INTEL-SDM] Vol. 2A */
+        uint8 old_al = get_r8 (ctx, REG_AX);
+        uint32 old_cf = ctx->eflags & FL_CF;
+        uint8 al = old_al;
+        ctx->eflags &= ~FL_CF;
+        if ((old_al & 0x0Fu) > 9u || (ctx->eflags & FL_AF)) {
+            al = (uint8)(old_al - 6u);
+            if (old_cf || old_al < 6u)
+                ctx->eflags |= FL_CF;
+            ctx->eflags |= FL_AF;
+        } else {
+            ctx->eflags &= ~FL_AF;
+        }
+        if (old_al > 0x99u || old_cf) {
+            al = (uint8)(al - 0x60u);
+            ctx->eflags |= FL_CF;
+        }
+        set_r8 (ctx, REG_AX, al);
+        set_szp8 (ctx, al);
+        break;
+    }
+    case 0x37: { /* AAA [INTEL-SDM] Vol. 2A */
+        uint8 al = get_r8 (ctx, REG_AX);
+        uint8 ah = get_r8 (ctx, 4);
+        if ((al & 0x0Fu) > 9u || (ctx->eflags & FL_AF)) {
+            set_r8 (ctx, REG_AX, (uint8)((al + 6u) & 0x0Fu));
+            set_r8 (ctx, 4, (uint8)(ah + 1u));
+            ctx->eflags |= (FL_AF | FL_CF);
+        } else {
+            set_r8 (ctx, REG_AX, (uint8)(al & 0x0Fu));
+            ctx->eflags &= ~(FL_AF | FL_CF);
+        }
+        break;
+    }
+    case 0x3F: { /* AAS [INTEL-SDM] Vol. 2A */
+        uint8 al = get_r8 (ctx, REG_AX);
+        uint8 ah = get_r8 (ctx, 4);
+        if ((al & 0x0Fu) > 9u || (ctx->eflags & FL_AF)) {
+            set_r8 (ctx, REG_AX, (uint8)((al - 6u) & 0x0Fu));
+            set_r8 (ctx, 4, (uint8)(ah - 1u));
+            ctx->eflags |= (FL_AF | FL_CF);
+        } else {
+            set_r8 (ctx, REG_AX, (uint8)(al & 0x0Fu));
+            ctx->eflags &= ~(FL_AF | FL_CF);
+        }
         break;
     }
 
@@ -4111,6 +4192,9 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
     case 0xEF: { uint16 p = get_r16 (ctx, REG_DX); if (v86_check_io (ctx, p, ctx->op32 ? 4u : 2u)) { if (ctx->op32) x86_io_wr32 (p, ctx->er[REG_AX]); else x86_io_wr16 (p, get_r16 (ctx, REG_AX)); } break; }
 
     /* Flag ops & HLT */
+    case 0xF1: /* ICEBP / INT1 (vector 1, #DB) */
+        x86_intr (ctx, 1u);
+        break;
     case 0xF4:
         if ((ctx->cr0 & CR0_PE) && x86_cpl (ctx) > 0u) {
             x86_exception (ctx, 13, 0u, TRUE);
@@ -4185,7 +4269,7 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
             set_r8 (ctx, 4, (uint8)(int8)((int32)num % (int32)dv));
             break;
         }
-        default: return STOP_INVOP;
+        default: x86_exception (ctx, 6, 0u, FALSE); break;
         }
         break;
     }
@@ -4237,7 +4321,7 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
                 ctx->er[REG_DX] = (uint32)(int32)(num % dv);
                 break;
             }
-            default: return STOP_INVOP;
+            default: x86_exception (ctx, 6, 0u, FALSE); break;
             }
             break;
         }
@@ -4285,7 +4369,7 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
             set_r16 (ctx, REG_DX, (uint16)(int16)(num % dv));
             break;
         }
-        default: return STOP_INVOP;
+        default: x86_exception (ctx, 6, 0u, FALSE); break;
         }
         break;
     }
@@ -4386,7 +4470,8 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
     }
 
     default:
-        return STOP_INVOP;
+        x86_exception (ctx, 6, 0u, FALSE);
+        break;
     }
 
     return SCPE_OK;
@@ -4744,9 +4829,15 @@ t_stat x86_cpu_reset (DEVICE *dptr)
     if (r != SCPE_OK)
         return r;
     atomic_store_explicit (&x86_reset_pending, FALSE, memory_order_release);
+    /* Preserve live fault_jb buffers across guest-initiated warm resets so
+     * sim_instr()'s setjmp() remains valid for post-reset faults. */
+    jmp_buf saved_jb[X86_MAX_CPUS];
+    for (uint32 i = 0; i < X86_MAX_CPUS; i++)
+        memcpy (saved_jb[i], x86_cpus[i].fault_jb, sizeof (saved_jb[i]));
     memset (x86_cpus, 0, sizeof (x86_cpus));
     for (uint32 i = 0; i < X86_MAX_CPUS; i++) {
         X86_CPU_CTX *ctx = &x86_cpus[i];
+        memcpy (ctx->fault_jb, saved_jb[i], sizeof (ctx->fault_jb));
         ctx->apic_id = i;
         x86_tlb_flush_all (ctx);
         ctx->tlb_rd  = x86_tlbs[i].rd;

@@ -112,21 +112,50 @@ def read_until(master_fd: int, deadline: float, marker: str | None = None) -> by
     return bytes(buf)
 
 
-def run_mode(binary: str, rom_path: str, mode_cmd: str, timeout_s: float) -> tuple[bool, str]:
-    with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as tf:
-        ini_path = tf.name
-        tf.write(
-            f"{mode_cmd}\n"
-            f"ATTACH ROM {rom_path}\n"
-            "BOOT CPU\n"
-        )
+def strip_echoed_lines(text: str, cmds: list[str]) -> str:
+    """Strip SIMH command-echo lines so assertions only inspect command output."""
+    cmd_set = {c.strip() for c in cmds}
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if s in cmd_set:
+            continue
+        if s.startswith("sim>"):
+            rest = s[4:].strip()
+            if rest == "" or rest in cmd_set:
+                continue
+        out_lines.append(line)
+    return "\n".join(out_lines)
 
-    master_fd, slave_fd = pty.openpty()
+
+def run_mode(binary: str, rom_path: str, mode_cmd: str, timeout_s: float) -> tuple[bool, str]:
+    ini_path = ""
+    master_fd = -1
+    slave_fd = -1
     proc = None
     out = bytearray()
+    exit_rc: int | None = None
+    write_err: str | None = None
     t0 = time.monotonic()
     deadline = t0 + timeout_s
+    cmds = [
+        "EXAMINE 500-503",
+        "SHOW VGA TEXT",
+        "SHOW VGA MODE",
+        "SHOW CPU JIT",
+        "SHOW HOSTFS STATE",
+        "QUIT",
+    ]
     try:
+        with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as tf:
+            ini_path = tf.name
+            tf.write(
+                f"{mode_cmd}\n"
+                f"ATTACH ROM {rom_path}\n"
+                "BOOT CPU\n"
+            )
+
+        master_fd, slave_fd = pty.openpty()
         proc = subprocess.Popen(
             [binary, ini_path],
             stdin=slave_fd,
@@ -148,23 +177,19 @@ def run_mode(binary: str, rom_path: str, mode_cmd: str, timeout_s: float) -> tup
             os.write(master_fd, b"\x05")
             out.extend(read_until(master_fd, min(deadline, t0 + 6.0), marker="sim>"))
 
-        cmds = [
-            "EXAMINE 500-503",
-            "SHOW VGA TEXT",
-            "SHOW VGA MODE",
-            "SHOW CPU JIT",
-            "SHOW HOSTFS STATE",
-            "QUIT",
-        ]
         for cmd in cmds:
-            os.write(master_fd, (cmd + "\n").encode("ascii"))
+            try:
+                os.write(master_fd, (cmd + "\n").encode("ascii"))
+            except OSError as exc:
+                write_err = f"write failed on {cmd!r}: {exc}"
+                break
             if cmd == "QUIT":
                 out.extend(read_until(master_fd, min(deadline, time.monotonic() + 2.0)))
             else:
                 out.extend(read_until(master_fd, min(deadline, time.monotonic() + 2.5), marker="\nsim>"))
 
         try:
-            proc.wait(timeout=2.0)
+            exit_rc = proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
             pass
     finally:
@@ -179,30 +204,43 @@ def run_mode(binary: str, rom_path: str, mode_cmd: str, timeout_s: float) -> tup
             except OSError:
                 pass
             try:
-                proc.wait(timeout=2.0)
+                exit_rc = proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 pass
-        try:
-            os.close(master_fd)
-        except OSError:
-            pass
-        try:
-            os.unlink(ini_path)
-        except OSError:
-            pass
+        if master_fd >= 0:
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+        if ini_path:
+            try:
+                os.unlink(ini_path)
+            except OSError:
+                pass
 
-    text = sanitize(bytes(out))
+    raw_text = sanitize(bytes(out))
+    text = strip_echoed_lines(raw_text, cmds)
+    if write_err is not None:
+        return False, f"{mode_cmd}: FAIL ({write_err})\n--- tail ---\n" + "\n".join(raw_text.splitlines()[-25:])
+
+    jit_pat = (
+        r"^JIT:\s+(?:ENABLED|unavailable)\b"
+        if mode_cmd == "SET CPU JIT"
+        else r"^JIT:\s+(?:DISABLED|unavailable)\b"
+    )
     checks = [
         ("low RAM 0x500..0x503 == EF BE AD DE", r"500:\s*EF\s+501:\s*BE\s+502:\s*AD\s+503:\s*DE"),
-        ("VGA text shows SIMH-OK", r"00\|\s*SIMH-OK"),
-        ("VGA mode 80x25", r"80x25"),
-        ("VGA nonblack > 0", r"nonblack=[1-9]\d*/"),
-        ("SHOW CPU JIT output", r"JIT"),
-        ("SHOW HOSTFS STATE output", r"HostFS"),
+        ("VGA text shows SIMH-OK", r"^00\|\s*SIMH-OK"),
+        ("VGA mode 80x25", r"^VGA Mode:.*VGA Text 80x25\s*\|"),
+        ("VGA nonblack > 0", r"^VGA Mode:.*nonblack=[1-9]\d*/"),
+        (f"SHOW CPU JIT ({mode_cmd})", jit_pat),
+        ("SHOW HOSTFS STATE output", r"^HOSTFS:\s+(?:attached|detached)\s+root="),
     ]
-    missing = [name for name, pat in checks if not re.search(pat, text, re.IGNORECASE)]
+    missing = [name for name, pat in checks if not re.search(pat, text, re.MULTILINE)]
+    if exit_rc != 0:
+        missing.append(f"clean exit (got rc={exit_rc})")
     if missing:
-        return False, f"{mode_cmd}: FAIL (missing: {', '.join(missing)})\n--- tail ---\n" + "\n".join(text.splitlines()[-25:])
+        return False, f"{mode_cmd}: FAIL (missing: {', '.join(missing)})\n--- tail ---\n" + "\n".join(raw_text.splitlines()[-25:])
     elapsed = time.monotonic() - t0
     return True, f"{mode_cmd}: PASS ({elapsed:.2f}s)"
 

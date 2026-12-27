@@ -144,6 +144,9 @@ static uint32 *vga_ensure_fb (uint32 w, uint32 h)
     uint32 need = w * h;
     if (need == 0)
         return NULL;
+    /* Guarantee at least 640x400 so Mode 13h 2x scaling can never overrun. */
+    if (need < 640u * 400u)
+        need = 640u * 400u;
     if (need > vga_fb_cap) {
         uint32 *nb = (uint32 *)realloc (vga_fb, (size_t)need * sizeof (uint32));
         if (!nb)
@@ -358,12 +361,27 @@ static void vbe_update_mode (void)
         vga.vbe_w = w;
         vga.vbe_h = h;
         vga.vbe_bpp = bpp;
-        vga.vbe_virt_w = (vga.vbe_reg[VBE_DISPI_INDEX_VIRT_WIDTH] >= w)
-                         ? vga.vbe_reg[VBE_DISPI_INDEX_VIRT_WIDTH] : w;
+        uint32 bpp_bytes = (bpp + 7u) / 8u;
+        uint32 vw = (vga.vbe_reg[VBE_DISPI_INDEX_VIRT_WIDTH] >= w)
+                    ? vga.vbe_reg[VBE_DISPI_INDEX_VIRT_WIDTH] : w;
+        if (bpp >= 8u && bpp_bytes > 0u) {
+            uint32 max_vw = 8184u / bpp_bytes; /* CR13/CR51 max pitch = 8184 B */
+            if (max_vw < w) max_vw = w;
+            if (vw > max_vw) vw = max_vw;
+        }
+        vga.vbe_virt_w = vw;
+        if (vga.vbe_reg[VBE_DISPI_INDEX_X_OFFSET] >= vga.vbe_virt_w)
+            vga.vbe_reg[VBE_DISPI_INDEX_X_OFFSET] = 0u;
+        if (bpp >= 8u && bpp_bytes > 0u && vga.vbe_virt_w > 0u) {
+            uint32 max_yoff = X86_VGA_VRAM_SIZE / (vga.vbe_virt_w * bpp_bytes);
+            if (vga.vbe_reg[VBE_DISPI_INDEX_Y_OFFSET] > max_yoff)
+                vga.vbe_reg[VBE_DISPI_INDEX_Y_OFFSET] = 0u;
+        }
         if (!(en & VBE_DISPI_NOCLEARMEM) && vga.vram) {
-            uint32 bytes = (bpp == 4u) ? (4u * 65536u) : (vga.vbe_virt_w * h * ((bpp + 7u) / 8u));
+            t_uint64 bytes = (bpp == 4u) ? (4ull * 65536ull)
+                                         : ((t_uint64)vga.vbe_virt_w * h * bpp_bytes);
             if (bytes > X86_VGA_VRAM_SIZE) bytes = X86_VGA_VRAM_SIZE;
-            memset (vga.vram, 0, bytes);
+            memset (vga.vram, 0, (size_t)bytes);
         }
         /*
          * Sync S3 Trio64V+ CRTC/Sequencer registers on packed/direct VBE modes
@@ -1580,8 +1598,15 @@ static inline uint32 vga_dac_argb (uint8 idx)
     return 0xFF000000u | (r << 16) | (g << 8) | b;
 }
 
-static void vga_detect_geometry (uint32 *out_w, uint32 *out_h, uint32 *out_bpp,
-                                 uint32 *out_stride, const char **out_desc)
+typedef enum {
+    VGA_MODE_TEXT = 0,
+    VGA_MODE_PLANAR,
+    VGA_MODE_13H,
+    VGA_MODE_PACKED
+} VGA_MODE_KIND;
+
+static VGA_MODE_KIND vga_detect_geometry (uint32 *out_w, uint32 *out_h, uint32 *out_bpp,
+                                          uint32 *out_stride, const char **out_desc)
 {
     if (vga.vbe_enabled && vga.vbe_bpp == 4u && vga.vbe_w >= 320u && vga.vbe_h >= 200u) {
         *out_w = vga.vbe_w;
@@ -1589,7 +1614,7 @@ static void vga_detect_geometry (uint32 *out_w, uint32 *out_h, uint32 *out_bpp,
         *out_bpp = 4u;
         *out_stride = vga.vbe_virt_w / 8u;
         *out_desc = "VBE SVGA 4bpp";
-        return;
+        return VGA_MODE_PLANAR;
     }
     if ((vga.gc[6] & 0x01u) == 0 && !vga.vbe_enabled) {
         *out_w = 640u;
@@ -1597,7 +1622,7 @@ static void vga_detect_geometry (uint32 *out_w, uint32 *out_h, uint32 *out_bpp,
         *out_bpp = 0u;      /* Text mode */
         *out_stride = 160u;
         *out_desc = "VGA Text 80x25";
-        return;
+        return VGA_MODE_TEXT;
     }
     /* S3 Trio64V+ extended CRTC mode (also synced by VBE packed/direct modes) */
     if ((vga.crtc[0x31] & 0x08u) || (vga.crtc[0x58] & 0x10u) || (vga.s3_advfunc & 0x0001u)) {
@@ -1632,7 +1657,7 @@ static void vga_detect_geometry (uint32 *out_w, uint32 *out_h, uint32 *out_bpp,
             *out_bpp = bpp;
             *out_stride = stride ? stride : (w * ((bpp + 7u) / 8u));
             *out_desc = "S3 Trio64V+ SVGA";
-            return;
+            return VGA_MODE_PACKED;
         }
     }
     if (vga.vbe_enabled && vga.vbe_w >= 320u && vga.vbe_h >= 200u) {
@@ -1641,7 +1666,7 @@ static void vga_detect_geometry (uint32 *out_w, uint32 *out_h, uint32 *out_bpp,
         *out_bpp = vga.vbe_bpp;
         *out_stride = vga.vbe_virt_w * ((vga.vbe_bpp + 7u) / 8u);
         *out_desc = "VBE SVGA";
-        return;
+        return VGA_MODE_PACKED;
     }
     /* Mode 13h (Chain-4 320x200 256-color) */
     if (vga.seq[4] & 0x08u) {
@@ -1650,7 +1675,7 @@ static void vga_detect_geometry (uint32 *out_w, uint32 *out_h, uint32 *out_bpp,
         *out_bpp = 8u;
         *out_stride = 320u;
         *out_desc = "VGA Mode 13h (320x200x8 -> 2x)";
-        return;
+        return VGA_MODE_13H;
     }
     /* Standard VGA 16-color planar (Mode 0Dh/0Eh/10h/12h 640x480, Mode 6Ah 800x600) */
     uint32 w = ((uint32)vga.crtc[1] + 1u) * 8u;
@@ -1668,6 +1693,7 @@ static void vga_detect_geometry (uint32 *out_w, uint32 *out_h, uint32 *out_bpp,
     *out_bpp = 4u;
     *out_stride = stride;
     *out_desc = "VGA Planar 16-color";
+    return VGA_MODE_PLANAR;
 }
 
 static int vga_cp437_hi_row (uint8 ch, uint32 gy, uint8 *out)
@@ -1705,7 +1731,7 @@ uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
 {
     uint32 w = 640u, h = 400u, bpp = 0u, stride = 160u;
     const char *desc = NULL;
-    vga_detect_geometry (&w, &h, &bpp, &stride, &desc);
+    VGA_MODE_KIND mode = vga_detect_geometry (&w, &h, &bpp, &stride, &desc);
     *out_w = w;
     *out_h = h;
 
@@ -1714,7 +1740,7 @@ uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
         return NULL;
 
     /* 80x25 Text Mode (640x400) */
-    if (bpp == 0u) {
+    if (mode == VGA_MODE_TEXT) {
         const uint8 *txt = vga.text_ram;
         for (uint32 row = 0; row < 25u; row++) {
             for (uint32 col = 0; col < 80u; col++) {
@@ -1745,7 +1771,7 @@ uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
     }
 
     /* 4bpp Planar Graphics (Mode 12h 640x480, Mode 6Ah/102h 800x600, etc.) */
-    if (bpp == 4u) {
+    if (mode == VGA_MODE_PLANAR) {
         uint32 pal[16];
         for (int i = 0; i < 16; i++)
             pal[i] = vga_dac_argb (vga.attr[i] & 0x3Fu);
@@ -1774,7 +1800,7 @@ uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
     }
 
     /* Mode 13h (320x200 -> 640x400 2x scaled) */
-    if (!vga.vbe_enabled && (vga.seq[4] & 0x08u) && !(vga.crtc[0x31] & 0x08u)) {
+    if (mode == VGA_MODE_13H) {
         for (uint32 y = 0; y < 200u; y++) {
             uint32 *p0 = &fb[(y * 2u) * 640u];
             uint32 *p1 = p0 + 640u;
@@ -1797,9 +1823,9 @@ uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
         for (uint32 i = 0; i < 256u; i++)
             pal256[i] = vga_dac_argb ((uint8)i);
         for (uint32 y = 0; y < h; y++) {
-            uint32 base = (y + yoff) * stride + xoff;
+            t_uint64 base = ((t_uint64)y + yoff) * stride + xoff;
             uint32 *dst = &fb[y * w];
-            if (base + w <= X86_VGA_VRAM_SIZE) {
+            if (base <= X86_VGA_VRAM_SIZE && (t_uint64)w <= (t_uint64)X86_VGA_VRAM_SIZE - base) {
                 const uint8 *src = &vga.vram[base];
                 for (uint32 x = 0; x < w; x++)
                     dst[x] = pal256[src[x]];
@@ -1807,9 +1833,9 @@ uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
         }
     } else if (bpp == 15u || bpp == 16u) {
         for (uint32 y = 0; y < h; y++) {
-            uint32 base = (y + yoff) * stride + xoff * 2u;
+            t_uint64 base = ((t_uint64)y + yoff) * stride + (t_uint64)xoff * 2ull;
             uint32 *dst = &fb[y * w];
-            if (base + w * 2u <= X86_VGA_VRAM_SIZE) {
+            if (base <= X86_VGA_VRAM_SIZE && (t_uint64)w * 2ull <= (t_uint64)X86_VGA_VRAM_SIZE - base) {
                 const uint8 *src = &vga.vram[base];
                 for (uint32 x = 0; x < w; x++) {
                     uint16 p = (uint16)src[x * 2u] | ((uint16)src[x * 2u + 1u] << 8);
@@ -1829,9 +1855,9 @@ uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
         }
     } else if (bpp == 24u) {
         for (uint32 y = 0; y < h; y++) {
-            uint32 base = (y + yoff) * stride + xoff * 3u;
+            t_uint64 base = ((t_uint64)y + yoff) * stride + (t_uint64)xoff * 3ull;
             uint32 *dst = &fb[y * w];
-            if (base + w * 3u <= X86_VGA_VRAM_SIZE) {
+            if (base <= X86_VGA_VRAM_SIZE && (t_uint64)w * 3ull <= (t_uint64)X86_VGA_VRAM_SIZE - base) {
                 const uint8 *src = &vga.vram[base];
                 for (uint32 x = 0; x < w; x++) {
                     uint32 b = src[x * 3u + 0u];
@@ -1843,9 +1869,9 @@ uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
         }
     } else if (bpp == 32u) {
         for (uint32 y = 0; y < h; y++) {
-            uint32 base = (y + yoff) * stride + xoff * bpp_bytes;
+            t_uint64 base = ((t_uint64)y + yoff) * stride + (t_uint64)xoff * bpp_bytes;
             uint32 *dst = &fb[y * w];
-            if (base + w * 4u <= X86_VGA_VRAM_SIZE) {
+            if (base <= X86_VGA_VRAM_SIZE && (t_uint64)w * 4ull <= (t_uint64)X86_VGA_VRAM_SIZE - base) {
                 const uint8 *src = &vga.vram[base];
                 for (uint32 x = 0; x < w; x++) {
                     uint32 b = src[x * 4u + 0u];
@@ -2133,6 +2159,8 @@ static void vga_process_menu_actions (void)
         }
         case X86_MENU_BREAK:
             stop_cpu = 1;
+            x86_cpu_wake (0u);
+            x86_cpu_wake (1u);
             break;
         default:
             break;

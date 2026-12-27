@@ -146,7 +146,6 @@ typedef struct hostfs_dir_list {
 typedef struct hostfs_file_slot {
     t_bool in_use;
     int    fd;
-    char   host_path[PATH_MAX];
 } HOSTFS_FILE_SLOT;
 
 typedef struct hostfs_search_slot {
@@ -1621,7 +1620,6 @@ static uint8 handle_int2f (void)
         }
         hfs.files[slot].in_use = TRUE;
         hfs.files[slot].fd = fd;
-        strcpy (hfs.files[slot].host_path, hpath);
 
         char dummy_p[260], sfn_leaf[260];
         split_rel_parent_leaf (sfn_rel, dummy_p, sizeof (dummy_p), sfn_leaf, sizeof (sfn_leaf));

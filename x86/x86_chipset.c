@@ -2590,8 +2590,9 @@ void x86_mp_build_tables (void)
  * ========================================================================= */
 static inline t_bool phys_is_direct_ram (uint32 paddr, uint32 size)
 {
-    return (paddr + size <= 0x000A0000u) ||
-           (paddr >= 0x00100000u && (paddr + size) <= x86_sys.mem_size);
+    return (paddr <= 0x000A0000u && size <= 0x000A0000u - paddr) ||
+           (paddr >= 0x00100000u && paddr <= x86_sys.mem_size &&
+            size <= x86_sys.mem_size - paddr);
 }
 
 static t_bool periph_mmio_rd (uint32 addr, uint32 size, uint32 *out_v)
@@ -3314,6 +3315,11 @@ static inline t_uint64 x86_monotonic_ns (void)
 
 void x86_chipset_reset (void)
 {
+    /* Acquire I/O lock before APIC lock to match the live I/O thread and
+     * device->x86_pic_set_irq() lock order (avoiding AB-BA deadlock during
+     * guest-initiated warm resets while the I/O thread is active). */
+    x86_io_lock_acquire ();
+    pthread_mutex_lock (&x86_apic_lock);
     x86_next_poll_ns = 0;
     x86_next_pit_ns = 0;
     pic_reset ();
@@ -3358,6 +3364,8 @@ void x86_chipset_reset (void)
         if (x86_periphs[i]->reset)
             x86_periphs[i]->reset (&x86_bus);
     }
+    pthread_mutex_unlock (&x86_apic_lock);
+    x86_io_lock_release ();
 }
 
 static pthread_mutex_t x86_io_wait_mu = PTHREAD_MUTEX_INITIALIZER;
