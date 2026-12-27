@@ -3866,9 +3866,11 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
              * WORKAROUND: Win95C VMM32 runs with IOPL==3, CR4.VME==0 and currently
              * relies on PM IDT dispatch for INT 15h/1Ch/2Ah/2Fh hooks; restrict
              * direct IVT dispatch to INT 10h (required by Win2K Ke386CallBios,
-             * where IDT[0x10] is KiTrap10 rather than a V86 monitor) until full
-             * Win95C V86 ARPL/IVT reflection is audited. */
-            if (vec == 0x10u) {
+             * where IDT[0x10] is KiTrap10 rather than a V86 monitor) and INT 4Bh
+             * (required by Win98 SE VMM32 VDS lock/unlock AX=8103h/8104h, where
+             * IDT[0x4B] is VMM's unexpected-interrupt crash handler while
+             * IVT[0x4B] points to the V86 ARPL/UD callback stub). */
+            if (vec == 0x10u || vec == 0x4Bu) {
                 push16 (ctx, (uint16)((ctx->eflags & 0x7FD5u) | 0x0002u));
                 push16 (ctx, ctx->seg[SEG_CS]);
                 push16 (ctx, (uint16)(ctx->eip & 0xFFFFu));
