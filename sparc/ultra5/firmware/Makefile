@@ -17,6 +17,7 @@ $(PROM_BIN): src/ultra5_prom.S src/ofw_cif.S src/ofw_tree.S src/ofw_hostfs.S too
 	$(ASM) src/ultra5_prom.S -o $@ --base 0x1FFF0000000
 
 test: all
+	$(PYTHON) tests/test_sparc_asm.py
 	$(PYTHON) tests/run_sparc_tests.py --simh $(SIMH) --prom-bin $(PROM_BIN)
 
 clean:

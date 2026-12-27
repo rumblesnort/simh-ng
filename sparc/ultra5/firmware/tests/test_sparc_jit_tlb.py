@@ -132,7 +132,7 @@ wait_tick:
     set     0x00100000, %g5
     sethi   %hi(0x1FFF0000), %g6
     sllx    %g6, 12, %g6
-    set     ram_fn, %g7
+    set     ram_fn & 0xFFFFFFFF, %g7
     or      %g7, %g6, %g7
     mov     0, %g4
 copy_lp:
@@ -177,7 +177,7 @@ ram_fn:
     set     0x00100000, %g5
     sethi   %hi(0x1FFF0000), %g6
     sllx    %g6, 12, %g6
-    set     bpr_fn, %g7
+    set     bpr_fn & 0xFFFFFFFF, %g7
     or      %g7, %g6, %g7
     mov     0, %g4
 bpr_copy:
@@ -247,10 +247,11 @@ bpr_lz:
     sllx    %g7, 63, %g7
     set     0x00100003, %o2         ! L=0 | W=1 | G=1
     or      %g7, %o2, %g7
+    set     0x2000, %o3
 ins_lp:
     stxa    %g6, [%o1] 0x58
     stxa    %g7, [%g0] 0x5C
-    add     %g6, 0x2000, %g6
+    add     %g6, %o3, %g6
     subcc   %g4, 1, %g4
     bne     ins_lp
     nop
@@ -315,7 +316,7 @@ f_eq_ok:
     set     0x00100000, %g5
     sethi   %hi(0x1FFF0000), %g6
     sllx    %g6, 12, %g6
-    set     alias_fn, %g7
+    set     alias_fn & 0xFFFFFFFF, %g7
     or      %g7, %g6, %g7
     mov     0, %g4
 al_copy:
@@ -407,7 +408,7 @@ alias_fn:
     set     0x00100000, %g5
     sethi   %hi(0x1FFF0000), %g6
     sllx    %g6, 12, %g6
-    set     cwp_fn, %g7
+    set     cwp_fn & 0xFFFFFFFF, %g7
     or      %g7, %g6, %g7
     mov     0, %g4
 cwp_copy:
@@ -501,7 +502,7 @@ cwp_fn:
     ! Copy caller stub (jmpl to callee + accumulate) to 0x100000
     sethi   %hi(0x1FFF0000), %g4
     sllx    %g4, 12, %g4
-    set     xp_caller, %o0
+    set     xp_caller & 0xFFFFFFFF, %o0
     or      %o0, %g4, %o0
     mov     0, %o2
 xp_c1:
@@ -512,7 +513,7 @@ xp_c1:
     bl      xp_c1
     nop
     ! Copy callee stub to 0x102000
-    set     xp_callee, %o0
+    set     xp_callee & 0xFFFFFFFF, %o0
     or      %o0, %g4, %o0
     mov     0, %o2
 xp_c2:
@@ -593,7 +594,7 @@ xp_callee:
     ! Copy test routine to 0x100000
     sethi   %hi(0x1FFF0000), %o4
     sllx    %o4, 12, %o4
-    set     cd_fn, %o0
+    set     cd_fn & 0xFFFFFFFF, %o0
     or      %o0, %o4, %o0
     mov     0, %o2
 cd_cp:

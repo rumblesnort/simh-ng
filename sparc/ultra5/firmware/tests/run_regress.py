@@ -63,6 +63,7 @@ def main() -> int:
     args = ap.parse_args()
 
     suite = [
+        ("test_sparc_asm", "test_sparc_asm.py", [], 30.0),
         ("run_sparc_tests", "run_sparc_tests.py", ["--simh", args.simh, "--prom-bin", args.prom_bin], 60.0),
         ("test_sparc_jit_tlb", "test_sparc_jit_tlb.py", ["--simh", args.simh], 60.0),
         ("test_ultra5_hw", "test_ultra5_hw.py", ["--simh", args.simh], 60.0),

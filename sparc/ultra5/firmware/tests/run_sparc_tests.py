@@ -322,13 +322,13 @@ base_case:
     ! Build CIF args for finddevice("/")
     sethi   %hi(0x1FFF0000), %g6
     sllx    %g6, 12, %g6
-    set     svc_finddev, %g5
+    set     svc_finddev & 0xFFFFFFFF, %g5
     or      %g5, %g6, %g5
     stx     %g5, [%o0 + 0]
     mov     1, %g5
     stx     %g5, [%o0 + 8]          ! nargs = 1
     stx     %g5, [%o0 + 16]         ! nrets = 1
-    set     str_root, %g5
+    set     str_root & 0xFFFFFFFF, %g5
     or      %g5, %g6, %g5
     stx     %g5, [%o0 + 24]         ! arg0 = "/"
     mov     %o0, %g7
