@@ -118,7 +118,6 @@ def run_mode(binary: str, rom_path: str, mode_cmd: str, timeout_s: float) -> tup
         tf.write(
             f"{mode_cmd}\n"
             f"ATTACH ROM {rom_path}\n"
-            "SET VGA HEADLESS\n"
             "BOOT CPU\n"
         )
 
@@ -140,11 +139,14 @@ def run_mode(binary: str, rom_path: str, mode_cmd: str, timeout_s: float) -> tup
         slave_fd = -1
 
         # Let the micro-ROM execute to CLI; HLT (takes milliseconds)
-        out.extend(read_until(master_fd, min(deadline, t0 + 1.5)))
-
-        # Break cleanly to sim> via Ctrl-E
-        os.write(master_fd, b"\x05")
-        out.extend(read_until(master_fd, min(deadline, t0 + 4.0), marker="sim>"))
+        out.extend(read_until(master_fd, min(deadline, t0 + 3.0), marker="HLT instruction"))
+        # Wait for the sim> prompt after HLT (or break via Ctrl-E if still running)
+        if not re.search(r"sim>\s*$", sanitize(bytes(out))):
+            chunk = read_until(master_fd, min(deadline, t0 + 4.0), marker="sim>")
+            out.extend(chunk)
+        if not re.search(r"sim>\s*$", sanitize(bytes(out))):
+            os.write(master_fd, b"\x05")
+            out.extend(read_until(master_fd, min(deadline, t0 + 6.0), marker="sim>"))
 
         cmds = [
             "EXAMINE 500-503",
@@ -159,7 +161,7 @@ def run_mode(binary: str, rom_path: str, mode_cmd: str, timeout_s: float) -> tup
             if cmd == "QUIT":
                 out.extend(read_until(master_fd, min(deadline, time.monotonic() + 2.0)))
             else:
-                out.extend(read_until(master_fd, min(deadline, time.monotonic() + 2.5), marker="sim>"))
+                out.extend(read_until(master_fd, min(deadline, time.monotonic() + 2.5), marker="\nsim>"))
 
         try:
             proc.wait(timeout=2.0)
