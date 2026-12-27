@@ -146,17 +146,30 @@ static uint16 bswap16(uint16 v)
     return (uint16)(((v & 0xFFu) << 8) | ((v >> 8) & 0xFFu));
 }
 
-static uint32 hme_rd_le32(const uint8 *p)
+static uint32 hme_rd_desc32(const uint8 *p)
 {
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS
+    /* [STP2002QFP] SBus HME descriptors are big-endian. */
+    return ((uint32)p[0] << 24) | ((uint32)p[1] << 16) | ((uint32)p[2] << 8) | (uint32)p[3];
+#else
     return (uint32)p[0] | ((uint32)p[1] << 8) | ((uint32)p[2] << 16) | ((uint32)p[3] << 24);
+#endif
 }
 
-static void hme_wr_le32(uint8 *p, uint32 v)
+static void hme_wr_desc32(uint8 *p, uint32 v)
 {
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS
+    /* [STP2002QFP] SBus HME descriptors are big-endian. */
+    p[0] = (uint8)((v >> 24) & 0xFFu);
+    p[1] = (uint8)((v >> 16) & 0xFFu);
+    p[2] = (uint8)((v >> 8) & 0xFFu);
+    p[3] = (uint8)(v & 0xFFu);
+#else
     p[0] = (uint8)(v & 0xFFu);
     p[1] = (uint8)((v >> 8) & 0xFFu);
     p[2] = (uint8)((v >> 16) & 0xFFu);
     p[3] = (uint8)((v >> 24) & 0xFFu);
+#endif
 }
 
 static void hme_update_irq(void)
@@ -248,8 +261,8 @@ static void hme_deliver_rx(const uint8 *data, uint32 len)
 
     if (!ultra5_dma_copy_from_guest(erx_ring + hme.rx_idx * 8u, des_raw, 8u))
         return;
-    flags = hme_rd_le32(des_raw);
-    daddr = hme_rd_le32(des_raw + 4);
+    flags = hme_rd_desc32(des_raw);
+    daddr = hme_rd_desc32(des_raw + 4);
     if (!(flags & HME_DESC_OWN))
         return;
 
@@ -259,7 +272,7 @@ static void hme_deliver_rx(const uint8 *data, uint32 len)
     if (cs_start < flen)
         csum = hme_ones_comp_sum(frame + cs_start, flen - cs_start);
 
-    hme_wr_le32(des_raw, ((flen & 0x3FFFu) << 16) | (csum & 0xFFFFu));
+    hme_wr_desc32(des_raw, ((flen & 0x3FFFu) << 16) | (csum & 0xFFFFu));
     ultra5_dma_copy_to_guest(erx_ring + hme.rx_idx * 8u, des_raw, 4u);
 
     hme.rx_idx = (hme.rx_idx + 1u) % ring_size;
@@ -287,8 +300,8 @@ static void hme_process_tx(void)
         uint32 flags, daddr, seg_len;
         if (!ultra5_dma_copy_from_guest(etx_ring + hme.tx_idx * 8u, des_raw, 8u))
             break;
-        flags = hme_rd_le32(des_raw);
-        daddr = hme_rd_le32(des_raw + 4);
+        flags = hme_rd_desc32(des_raw);
+        daddr = hme_rd_desc32(des_raw + 4);
         if (!(flags & HME_DESC_OWN))
             break;
 
@@ -305,7 +318,7 @@ static void hme_process_tx(void)
             pkt_len += seg_len;
         }
 
-        hme_wr_le32(des_raw, flags & ~HME_DESC_OWN);
+        hme_wr_desc32(des_raw, flags & ~HME_DESC_OWN);
         ultra5_dma_copy_to_guest(etx_ring + hme.tx_idx * 8u, des_raw, 4u);
         hme.tx_idx = (hme.tx_idx + 1u) % ring_size;
         count++;
@@ -511,6 +524,14 @@ static void hme_reg_write(uint32 off, uint32 val)
 t_uint64 ultra5_hme_read(uint32 off, uint32 size)
 {
     uint32 v = hme_reg_read(off & ~3u);
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS
+    /* [STP2002QFP] SBus HME registers are big-endian (native SPARC order). */
+    if (size == 4u)
+        return (t_uint64)v;
+    if (size == 2u)
+        return (t_uint64)((v >> ((2u - (off & 2u)) * 8u)) & 0xFFFFu);
+    return (t_uint64)((v >> ((3u - (off & 3u)) * 8u)) & 0xFFu);
+#else
     if (size == 4u)
         return (t_uint64)bswap32(v);
     if (size == 2u) {
@@ -518,17 +539,28 @@ t_uint64 ultra5_hme_read(uint32 off, uint32 size)
         return (t_uint64)bswap16(h);
     }
     return (t_uint64)((v >> ((off & 3u) * 8u)) & 0xFFu);
+#endif
 }
 
 void ultra5_hme_write(uint32 off, uint32 size, t_uint64 val)
 {
     uint32 v;
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS
+    /* [STP2002QFP] SBus HME registers are big-endian (native SPARC order). */
+    if (size == 4u)
+        v = (uint32)val;
+    else if (size == 2u)
+        v = (uint32)(val & 0xFFFFu);
+    else
+        v = (uint32)(val & 0xFFu);
+#else
     if (size == 4u)
         v = bswap32((uint32)val);
     else if (size == 2u)
         v = (uint32)bswap16((uint16)val);
     else
         v = (uint32)(val & 0xFFu);
+#endif
     hme_reg_write(off & ~3u, v);
 }
 

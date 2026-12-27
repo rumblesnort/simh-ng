@@ -38,7 +38,11 @@
 
 #if SPARC_MACH_BUS == SPARC_BUS_SBUS
 
-/* [US12] SysIO onboard interrupt numbers (mapped into sabre.imr[0x20..0x2F]) */
+/*
+ * [US12] SysIO onboard interrupt numbers (mapped into sabre.imr[0x20..0x2F]).
+ * On STP2220, Solaris 8 writes the zs0 IMR/ICR at offsets 0x3028/0x3828 while
+ * using INO 0x28 (vector 0x7e8) in the OFW tree and interrupt delivery.
+ */
 #define SBUS_INO_SCSI       0x20u
 #define SBUS_INO_ETH        0x21u
 #define SBUS_INO_ZS         0x28u
@@ -57,10 +61,11 @@ void sbus_zs_update_irq(void)
     t_bool rx_ie = (sbus_zs.wr[1][1] & 0x18u) != 0;
     t_bool tx_ie = (sbus_zs.wr[1][1] & 0x02u) != 0;
     t_bool level = mie && ((rx_ie && se_rx_cnt > 0u) || (tx_ie && sbus_zs.tx_irq_pend));
-    if (getenv("SPARC_ZS_TRACE"))
-        fprintf(stderr, "[ZS] IRQ mie=%d rx_ie=%d tx_ie=%d tx_p=%d -> lvl=%d imr28=0x%llx icr28=0x%llx\n",
+    if (getenv("SPARC_ZS_TRACE") && strcmp(getenv("SPARC_ZS_TRACE"), "2") != 0)
+        fprintf(stderr, "[ZS] IRQ mie=%d rx_ie=%d tx_ie=%d tx_p=%d -> lvl=%d imr=0x%llx icr=0x%llx pstate=0x%x pil=%u irx=0x%llx\n",
                 (int)mie, (int)rx_ie, (int)tx_ie, (int)sbus_zs.tx_irq_pend, (int)level,
-                (unsigned long long)sabre.imr[SBUS_INO_ZS], (unsigned long long)sabre.icr[SBUS_INO_ZS]);
+                (unsigned long long)sabre.imr[SBUS_INO_ZS], (unsigned long long)sabre.icr[SBUS_INO_ZS],
+                sparc_cpu.pstate, sparc_cpu.pil, (unsigned long long)sparc_cpu.intr_rx_reg);
     ultra5_set_irq(SBUS_INO_ZS, level);
 }
 
@@ -118,9 +123,10 @@ static uint8 sbus_zs_read(uint32 off)
             res = 0x00u;
             break;
         }
-        if (getenv("SPARC_ZS_TRACE") && zs_rd_cnt < 60u) {
+        if (getenv("SPARC_ZS_TRACE") && (zs_rd_cnt < 60u || strcmp(getenv("SPARC_ZS_TRACE"), "2") == 0)) {
             zs_rd_cnt++;
-            fprintf(stderr, "[ZS] RD ch=%u r=%u -> 0x%02x\n", ch, reg, res);
+            fprintf(stderr, "[ZS] RD ch=%u r=%u -> 0x%02x pc=0x%llx\n",
+                    ch, reg, res, (unsigned long long)sparc_cpu.pc);
         }
     }
     return res;
@@ -133,8 +139,8 @@ static void sbus_zs_write(uint32 off, uint8 val)
 
     if (is_data) {
         if (getenv("SPARC_ZS_TRACE"))
-            fprintf(stderr, "[ZS] TX ch=%u '0x%02x' wr1_1=0x%02x wr1_9=0x%02x\n",
-                    ch, val, sbus_zs.wr[ch][1], sbus_zs.wr[ch][9]);
+            fprintf(stderr, "[ZS] TX ch=%u '0x%02x' wr1_1=0x%02x wr1_9=0x%02x pc=0x%llx\n",
+                    ch, val, sbus_zs.wr[ch][1], sbus_zs.wr[ch][9], (unsigned long long)sparc_cpu.pc);
         if (ch == 1u) {
             sim_putchar(val);
             sbus_zs.tx_irq_pend = TRUE;

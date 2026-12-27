@@ -2551,9 +2551,22 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
         else if (off == 0x2400) *val = sabre.iommu_ctrl;
         else if (off == 0x2408) *val = sabre.tsb_base;
         else if (off >= 0x2C00 && off < 0x2C80) *val = sabre.imr[(off - 0x2C00) >> 3];
-        else if (off >= 0x3000 && off < 0x3080) *val = sabre.imr[0x20u + ((off - 0x3000) >> 3)];
+        /*
+         * [US12] STP2220 SysIO OBIO IMR/ICR offset 0x28 (0x3028 / 0x3828) maps
+         * to onboard serial zs0 (INO 0x28, vector 0x7e8) in Solaris 8 sun4u,
+         * not linear slot 0x25.
+         */
+        else if (off >= 0x3000 && off < 0x3080) {
+            uint32 rel = (uint32)(off - 0x3000ULL);
+            uint32 idx = (rel == 0x28u) ? 0x28u : (0x20u + (rel >> 3));
+            *val = sabre.imr[idx];
+        }
         else if (off >= 0x3400 && off < 0x3480) *val = sabre.icr[(off - 0x3400) >> 3];
-        else if (off >= 0x3800 && off < 0x3880) *val = sabre.icr[0x20u + ((off - 0x3800) >> 3)];
+        else if (off >= 0x3800 && off < 0x3880) {
+            uint32 rel = (uint32)(off - 0x3800ULL);
+            uint32 idx = (rel == 0x28u) ? 0x28u : (0x20u + (rel >> 3));
+            *val = sabre.icr[idx];
+        }
 #endif
 #if SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
         /* [US2E]/[SB100SM] Hummingbird STICK MMIO: 0xF060/F068 = CMP lo/hi, 0xF070/F078 = STICK lo/hi */
@@ -2674,20 +2687,27 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
             *val = sbus_auxio_reg;
             return TRUE;
         }
+#if SPARC_MACH_HAS_FAS
         if (addr >= 0xE8800000u && addr < 0xE8800010u) {
             *val = sbus_dma_read(addr - 0xE8800000u);
-            return TRUE;
-        }
-        if (addr >= 0xE8400000u && addr < 0xE8400010u) {
-            *val = sbus_dma_read(addr - 0xE8400000u);
             return TRUE;
         }
         if (addr >= 0xE8810000u && addr < 0xE8810040u) {
             *val = sbus_esp_read(addr - 0xE8810000u);
             return TRUE;
         }
+#else
+        if (addr >= 0xE8400000u && addr < 0xE8400010u) {
+            *val = sbus_dma_read(addr - 0xE8400000u);
+            return TRUE;
+        }
+        if (addr >= 0xE8800000u && addr < 0xE8800040u) {
+            *val = sbus_esp_read(addr - 0xE8800000u);
+            return TRUE;
+        }
+#endif
 #if SPARC_MACH_HAS_HME
-        if (addr >= 0xE8C00000u && addr < 0xE8C00100u) {
+        if (addr >= 0xE8C00000u && addr < 0xE8C00108u) {
             *val = ultra5_hme_read(addr - 0xE8C00000u, size);
             return TRUE;
         }
@@ -2898,16 +2918,26 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             sabre.imr[(off - 0x2C00) >> 3] = val;
             sparc_irq_dirty = 1u;
         } else if (off >= 0x3000 && off < 0x3080) {
-            uint32 idx = 0x20u + (uint32)((off - 0x3000ULL) >> 3);
+            /* [US12] Solaris 8 sun4u maps zs0 IMR to 0x3028 (INO 0x28, vec 0x7e8). */
+            uint32 rel = (uint32)(off - 0x3000ULL);
+            uint32 idx = (rel == 0x28u) ? 0x28u : (0x20u + (rel >> 3));
             if (idx < 64u) sabre.imr[idx] = val;
+            if (getenv("SPARC_ZS_TRACE"))
+                fprintf(stderr, "[SYSIO] IMR W off=0x%llx idx=0x%x val=0x%llx\n",
+                        (unsigned long long)off, idx, (unsigned long long)val);
             sparc_irq_dirty = 1u;
         } else if (off >= 0x3400 && off < 0x3480) {
             uint32 idx = (uint32)((off - 0x3400) >> 3);
             sabre.icr[idx] = ((val & 3ULL) == 0ULL) ? 0ULL : val;
             sparc_irq_dirty = 1u;
         } else if (off >= 0x3800 && off < 0x3880) {
-            uint32 idx = 0x20u + (uint32)((off - 0x3800ULL) >> 3);
+            /* [US12] Solaris 8 sun4u maps zs0 ICR to 0x3828 (INO 0x28, vec 0x7e8). */
+            uint32 rel = (uint32)(off - 0x3800ULL);
+            uint32 idx = (rel == 0x28u) ? 0x28u : (0x20u + (rel >> 3));
             if (idx < 64u) sabre.icr[idx] = ((val & 3ULL) == 0ULL) ? 0ULL : val;
+            if (getenv("SPARC_ZS_TRACE"))
+                fprintf(stderr, "[SYSIO] ICR W off=0x%llx idx=0x%x val=0x%llx\n",
+                        (unsigned long long)off, idx, (unsigned long long)val);
             sparc_irq_dirty = 1u;
         }
 #endif
@@ -3094,20 +3124,27 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             sbus_auxio_reg = (uint8)val;
             return TRUE;
         }
+#if SPARC_MACH_HAS_FAS
         if (addr >= 0xE8800000u && addr < 0xE8800010u) {
             sbus_dma_write(addr - 0xE8800000u, (uint32)val);
-            return TRUE;
-        }
-        if (addr >= 0xE8400000u && addr < 0xE8400010u) {
-            sbus_dma_write(addr - 0xE8400000u, (uint32)val);
             return TRUE;
         }
         if (addr >= 0xE8810000u && addr < 0xE8810040u) {
             sbus_esp_write(addr - 0xE8810000u, (uint8)val);
             return TRUE;
         }
+#else
+        if (addr >= 0xE8400000u && addr < 0xE8400010u) {
+            sbus_dma_write(addr - 0xE8400000u, (uint32)val);
+            return TRUE;
+        }
+        if (addr >= 0xE8800000u && addr < 0xE8800040u) {
+            sbus_esp_write(addr - 0xE8800000u, (uint8)val);
+            return TRUE;
+        }
+#endif
 #if SPARC_MACH_HAS_HME
-        if (addr >= 0xE8C00000u && addr < 0xE8C00100u) {
+        if (addr >= 0xE8C00000u && addr < 0xE8C00108u) {
             ultra5_hme_write(addr - 0xE8C00000u, size, val);
             return TRUE;
         }
