@@ -133,6 +133,8 @@ def break_to_sim(proc: subprocess.Popen, master: int, wait_fn, timeout: float = 
     swallows 0x05 instead of raising SIGINT. Fall back to sending SIGINT
     directly so scp.c's int_handler sets stop_cpu = TRUE.
     """
+    if wait_fn(b"sim>", 0.05, mark):
+        return True
     os.write(master, b"\x05")
     if wait_fn(b"sim>", min(1.5, timeout), mark):
         return True

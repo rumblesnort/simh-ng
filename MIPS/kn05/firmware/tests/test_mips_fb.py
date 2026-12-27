@@ -313,9 +313,9 @@ def test_ultrix_pmag_ba_fb_reboot():
             raise AssertionError("[ds5900 ULTRIX PMAG-BA reboot] Timed out waiting for # prompt")
         mark = len(buf)
         os.write(master, b"/etc/halt\r")
-        wait_for(b"halted", 15.0, mark)
-        if not break_to_sim(proc, master, wait_for, 10.0, mark):
-            raise AssertionError("[ds5900 ULTRIX PMAG-BA reboot] Failed to reach sim> after /etc/halt")
+        if not wait_for(b"sim>", 15.0, mark):
+            if not break_to_sim(proc, master, wait_for, 10.0, mark):
+                raise AssertionError("[ds5900 ULTRIX PMAG-BA reboot] Failed to reach sim> after /etc/halt")
         mark = len(buf)
         os.write(master, b"RESET\nGO\n")
         if not wait_for(b">> ", 10.0, mark):

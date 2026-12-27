@@ -230,7 +230,7 @@ def main():
 
             buf.clear()
             os.write(master, b"/etc/umount /mnt; /bin/sync; /bin/sync; /etc/halt\r")
-            read_until(b"halted", 10.0)
+            read_until(b"sim>", 10.0)
         finally:
             close_proc(proc, master)
 
