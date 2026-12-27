@@ -1614,7 +1614,16 @@ static void vga_detect_geometry (uint32 *out_w, uint32 *out_h, uint32 *out_bpp,
                      (cm == 0x03u || cm == 0x02u) ? 15u :
                      ((vga.crtc[0x50] & 0x30u) == 0x30u) ? 32u :
                      ((vga.crtc[0x50] & 0x30u) == 0x10u) ? 16u : 8u;
-        if (cm == 0x02u || cm == 0x04u)
+        /* [S3-TRIO64VP] §16.2: Windows 2000 s3.sys programs CR01 in doubled
+         * pixel-clock units with CR67=0x50 (cm=0x05) for 16-bpp modes
+         * (e.g. CR01=0x9F -> 1280x480 instead of 640x480). Halve the width
+         * when it matches 2x standard 4:3 resolutions so Win95C's 1x CR01
+         * (e.g. 800x600, 1024x768) remains untouched. */
+        if (cm == 0x02u || cm == 0x04u ||
+            ((cm == 0x03u || cm == 0x05u) &&
+             ((w == 1280u && h == 480u) ||
+              (w == 1600u && h == 600u) ||
+              (w == 2048u && h == 768u))))
             w >>= 1;
         uint32 stride = s3_pitch_bytes ();
         if (w >= 320u && w <= X86_VGA_MAX_W && h >= 200u && h <= X86_VGA_MAX_H) {
@@ -2323,11 +2332,12 @@ t_stat x86_vga_show_mode (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
     }
     uint8 imr0 = 0, irr0 = 0, isr0 = 0, imr1 = 0, irr1 = 0, isr1 = 0;
     x86_pic_get_debug (&imr0, &irr0, &isr0, &imr1, &irr1, &isr1);
-    fprintf (st, "VGA Mode: %s | %ux%u | %u bpp | stride=%u | VBE=%s | LFB=%08X | bank=%u | a000_wr=%u | s3_ge=%u | s3(%02X/%02X/%02X/%02X/%02X/%04X) | kbd(cmd=%02X q=%u/%u pace=%u/%u mouse=%d) | pic(%02X/%02X/%02X %02X/%02X/%02X) | nonblack=%u/%u\n",
+    fprintf (st, "VGA Mode: %s | %ux%u | %u bpp | stride=%u | VBE=%s | LFB=%08X | bank=%u | a000_wr=%u | s3_ge=%u | s3(%02X/%02X/%02X/%02X/%02X/%04X cr01=%02X cr13=%02X cr51=%02X sr15=%02X sr18=%02X) | kbd(cmd=%02X q=%u/%u pace=%u/%u mouse=%d) | pic(%02X/%02X/%02X %02X/%02X/%02X) | nonblack=%u/%u\n",
              mdesc, w, h, bpp, stride, vga.vbe_enabled ? "ON" : "OFF",
              x86_vga_get_lfb_base (), vga.svga_bank, vga.a000_wr_cnt, vga.s3_ge_ops,
              vga.crtc[0x31], vga.crtc[0x50], vga.crtc[0x53], vga.crtc[0x58],
              vga.crtc[0x67], vga.s3_advfunc,
+             vga.crtc[0x01], vga.crtc[0x13], vga.crtc[0x51], vga.seq[0x15], vga.seq[0x18],
              kbd.cmd_byte, kbd.q_head, kbd.q_tail, kbd.pace_head, kbd.pace_tail,
              (int)kbd.mouse_enabled,
              imr0, irr0, isr0, imr1, irr1, isr1,
