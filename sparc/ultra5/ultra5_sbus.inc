@@ -226,6 +226,7 @@ static void sbus_zs_write(uint32 off, uint8 val)
 #define ESP_PHASE_DATA_IN   0x01u
 #define ESP_PHASE_CMD       0x02u
 #define ESP_PHASE_STAT      0x03u
+#define ESP_PHASE_MSG_OUT   0x06u
 #define ESP_PHASE_MSG_IN    0x07u
 
 #define ESP_INT_SEL         0x01u
@@ -629,6 +630,31 @@ static void sbus_esp_do_info_xfer(t_bool use_dma)
         } else {
             sbus_esp_raise(ESP_INT_BSERV, ESP_PHASE_DATA_OUT);
         }
+    } else if (sbus_esp.phase == ESP_PHASE_MSG_OUT) {
+        /* [FAS366] Consume outbound message bytes (e.g. wide/sync negotiation) and enter CMD */
+        if (use_dma && xfer > 0u) {
+            sbus_esp.dma_addr += xfer;
+            sbus_esp.tcount = 0u;
+            sbus_esp.stat |= ESP_STAT_TC;
+        } else {
+            sbus_esp_fifo_clear();
+        }
+        sbus_esp_raise(ESP_INT_BSERV, ESP_PHASE_CMD);
+    } else if (sbus_esp.phase == ESP_PHASE_CMD) {
+        uint8 cdb[16];
+        uint32 n = 0u;
+        memset(cdb, 0, sizeof(cdb));
+        if (use_dma && xfer > 0u) {
+            n = (xfer > 16u) ? 16u : xfer;
+            (void)ultra5_dma_copy_from_guest(sbus_esp.dma_addr, cdb, n);
+            sbus_esp.dma_addr += n;
+            sbus_esp.tcount = (xfer > n) ? (xfer - n) : 0u;
+            if (sbus_esp.tcount == 0u) sbus_esp.stat |= ESP_STAT_TC;
+        } else {
+            while (sbus_esp.fifo_cnt > 0u && n < 16u)
+                cdb[n++] = sbus_esp_fifo_pop();
+        }
+        sbus_esp_exec_cdb(sbus_esp.pending_target, cdb, n);
     } else {
         sbus_esp_raise(ESP_INT_BSERV, sbus_esp.phase);
     }
@@ -679,6 +705,23 @@ static void sbus_esp_run_pending_dma(void)
         }
     } else if (op == 2u) {
         sbus_esp_do_info_xfer(TRUE);
+    } else if (op == 3u) {
+        /* [FAS366] SELECT_WITH_ATN_STOP (0x43/0xC3): selection timeout or pause in MSG_OUT */
+        uint8 target = sbus_esp.pending_target;
+        int unit = sbus_esp_target_to_unit(target);
+        t_bool attached = (unit >= 0) && ultra5_ide_is_attached(unit);
+        if (!attached) {
+            sbus_esp.step = 0x00u;
+            sbus_esp_raise(ESP_INT_DISCON, ESP_PHASE_DATA_OUT);
+        } else {
+            if (sbus_esp.pending_len > 0u) {
+                sbus_esp.dma_addr += sbus_esp.pending_len;
+                sbus_esp.tcount = 0u;
+                sbus_esp.stat |= ESP_STAT_TC;
+            }
+            sbus_esp.step = 0x01u;
+            sbus_esp_raise(ESP_INT_BSERV | ESP_INT_FCMP, ESP_PHASE_MSG_OUT);
+        }
     }
 }
 
@@ -687,6 +730,9 @@ static void sbus_esp_exec_cmd(uint8 cmd)
     t_bool use_dma = (cmd & 0x80u) != 0u;
     uint8 base = (uint8)(cmd & 0x7Fu);
     sbus_esp.cmd = cmd;
+    if (getenv("SPARC_ESP_TRACE"))
+        fprintf(stderr, "[ESP] CMD 0x%02x busid=%u tc=%u fifo=%u csr=0x%08x\n",
+                cmd, sbus_esp.busid, sbus_esp.tcount, sbus_esp.fifo_cnt, sbus_esp.dma_csr);
 
     switch (base) {
     case 0x00: /* NOP */
@@ -725,6 +771,29 @@ static void sbus_esp_exec_cmd(uint8 cmd)
     case 0x12: /* MESSAGE ACCEPTED */
         sbus_esp_raise(ESP_INT_DISCON, ESP_PHASE_DATA_OUT);
         break;
+    case 0x43: { /* SELECT WITH ATN AND STOP [FAS366] */
+        uint8 target = sbus_esp.busid & 0x0Fu;
+        int unit = sbus_esp_target_to_unit(target);
+        t_bool attached = (unit >= 0) && ultra5_ide_is_attached(unit);
+        sbus_esp.pending_target = target;
+        if (use_dma) {
+            sbus_esp.pending_dma_op = 3u;
+            sbus_esp.pending_cmd = cmd;
+            sbus_esp.pending_len = sbus_esp.tcount;
+            if (sbus_esp.dma_csr & ESP_DMA_EN)
+                sbus_esp_run_pending_dma();
+            break;
+        }
+        sbus_esp_fifo_clear();
+        if (!attached) {
+            sbus_esp.step = 0x00u;
+            sbus_esp_raise(ESP_INT_DISCON, ESP_PHASE_DATA_OUT);
+        } else {
+            sbus_esp.step = 0x01u;
+            sbus_esp_raise(ESP_INT_BSERV | ESP_INT_FCMP, ESP_PHASE_MSG_OUT);
+        }
+        break;
+    }
     case 0x41: /* SELECT WITHOUT ATN */
     case 0x42: /* SELECT WITH ATN */
     case 0x46: { /* SELECT WITH ATN3 */
