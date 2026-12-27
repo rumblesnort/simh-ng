@@ -444,6 +444,7 @@ static void xa_handle_close_req(void)
         }
         sim_printf("%%NEWS5000-XA: Window closed; broke to sim>\n");
         stop_cpu = 1;
+        mips_idle_wake();
     }
 }
 
@@ -617,6 +618,9 @@ static t_stat xa_svc(UNIT *uptr)
                 xa_dirty = FALSE;
             }
         }
+    } else if (xa_vid_open) {
+        vid_close();
+        xa_vid_open = FALSE;
     }
 #endif
     if (!(xa_dev.flags & DEV_DIS) && xa_window_en)

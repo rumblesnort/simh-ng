@@ -435,8 +435,14 @@ static t_bool xna_poll_rx(void)
         rx_len = pkt.len;
         if (rx_len < ETH_MIN_PACKET)
             rx_len = ETH_MIN_PACKET;
-        if (rx_len > ETH_MAX_PACKET - 4u)
-            rx_len = ETH_MAX_PACKET - 4u;
+        if (rx_len > ETH_MAX_PACKET)
+            rx_len = ETH_MAX_PACKET;
+
+        {
+            uint32 desc_max = (uint32)desc[0] | ((uint32)desc[1] << 8);
+            if (desc_max > 0u && rx_len > desc_max)
+                rx_len = desc_max;
+        }
 
         buf_pa = le32_get(desc + 4) & 0x1FFFFFFFu;
         Map_WriteB(buf_pa, (int32)rx_len, pkt.msg);

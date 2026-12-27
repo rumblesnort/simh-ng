@@ -147,7 +147,7 @@ static uint32 vdma_gio_adrs = 0;
 static uint32 vdma_run = 0;
 static uint32 imc_dbg_cnt = 0;
 
-static t_bool ip22_phys_rw(t_uint64 pa, uint32 width, t_uint64 *val, t_bool is_write);
+static t_bool ip22_phys_rw(t_uint64 pa, uint32 width, t_uint64 *val, t_bool is_write, t_bool is_debug);
 static t_uint64 be_load(const uint8 *buf, uint32 off, uint32 width);
 static void be_store(uint8 *buf, uint32 off, uint32 width, t_uint64 val);
 static uint32 ram_be_load32(uint32 ram_off);
@@ -231,7 +231,7 @@ static void ip22_vdma_exec(void)
                 chunk = (page_rem >= 2u && (page_rem & 1u) == 0u) ? 2u : 1u;
             pa = ip22_vdma_translate(cur_mem);
             if (gio_to_mem) {
-                ip22_phys_rw((t_uint64)gio, chunk, &val, FALSE);
+                ip22_phys_rw((t_uint64)gio, chunk, &val, FALSE, FALSE);
                 if (pa >= IP22_RAM_BASE && pa + chunk <= IP22_RAM_BASE + ip22_ram_size)
                     be_store(ip22_ram, (uint32)(pa - IP22_RAM_BASE), chunk, val);
             } else {
@@ -240,7 +240,7 @@ static void ip22_vdma_exec(void)
                 } else if (pa >= IP22_RAM_BASE && pa + chunk <= IP22_RAM_BASE + ip22_ram_size) {
                     val = be_load(ip22_ram, (uint32)(pa - IP22_RAM_BASE), chunk);
                 }
-                ip22_phys_rw((t_uint64)gio, chunk, &val, TRUE);
+                ip22_phys_rw((t_uint64)gio, chunk, &val, TRUE, FALSE);
             }
             if (!is_fill)
                 cur_mem += chunk;
@@ -289,6 +289,8 @@ static void ip22_io_log_once(t_uint64 pa, t_bool is_write, const char *tag, uint
     uint32 i;
     uint32 p32 = (uint32)pa;
     uint8 wflag = is_write ? 1u : 0u;
+    if (!(ip22_dev.dctrl & 0x08u))
+        return;
     for (i = 0; i < io_seen_cnt; i++) {
         if (io_seen_pa[i] == p32 && io_seen_wr[i] == wflag)
             return;
@@ -2350,7 +2352,7 @@ void ip22_kbc_mouse_event(int32 dx, int32 dy, t_bool b1, t_bool b2, t_bool b3)
    5. Physical Bus Read / Write
    ====================================================================== */
 
-static t_bool ip22_phys_rw(t_uint64 pa, uint32 width, t_uint64 *val, t_bool is_write)
+static t_bool ip22_phys_rw(t_uint64 pa, uint32 width, t_uint64 *val, t_bool is_write, t_bool is_debug)
 {
     const IP22_MODEL *m = &ip22_models[ip22_model_idx];
 
@@ -2403,13 +2405,15 @@ static t_bool ip22_phys_rw(t_uint64 pa, uint32 width, t_uint64 *val, t_bool is_w
         return TRUE;
     }
 
-    /* Boot PROM: 0x1FC00000..0x1FC7FFFF */
+    /* Boot PROM: 0x1FC00000..0x1FC7FFFF (read-only to guest; writable by loader/debug) */
     if (pa >= IP22_PHYS_ROM_BASE && pa + width <= IP22_PHYS_ROM_END) {
         uint32 off = (uint32)(pa - IP22_PHYS_ROM_BASE);
-        if (is_write)
-            be_store(ip22_rom, off, width, *val);
-        else
+        if (is_write) {
+            if (is_debug)
+                be_store(ip22_rom, off, width, *val);
+        } else {
             *val = be_load(ip22_rom, off, width);
+        }
         return TRUE;
     }
 
@@ -2812,31 +2816,31 @@ static t_bool ip22_phys_rw(t_uint64 pa, uint32 width, t_uint64 *val, t_bool is_w
         return TRUE;
     }
 
-    if (pa >= 0x1F000000ULL)
-        ip22_io_log_once(pa, is_write, "UNHANDLED", width, (uint32)*val);
     if (!is_write)
         *val = 0;
+    if (pa >= 0x1F000000ULL)
+        ip22_io_log_once(pa, is_write, "UNHANDLED", width, (uint32)*val);
     return TRUE;
 }
 
 t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
 {
-    return ip22_phys_rw(pa, width, val, FALSE);
+    return ip22_phys_rw(pa, width, val, FALSE, FALSE);
 }
 
 t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
 {
-    return ip22_phys_rw(pa, width, &val, TRUE);
+    return ip22_phys_rw(pa, width, &val, TRUE, FALSE);
 }
 
 void mips_phys_read_debug(t_uint64 pa, uint32 width, t_uint64 *val)
 {
-    ip22_phys_rw(pa, width, val, FALSE);
+    ip22_phys_rw(pa, width, val, FALSE, TRUE);
 }
 
 void mips_phys_write_debug(t_uint64 pa, uint32 width, t_uint64 val)
 {
-    ip22_phys_rw(pa, width, &val, TRUE);
+    ip22_phys_rw(pa, width, &val, TRUE, TRUE);
 }
 
 static t_stat rom_reset(DEVICE *dptr)

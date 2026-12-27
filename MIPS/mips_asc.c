@@ -416,10 +416,15 @@ static void rz_cmd(uint32 cmd)
         while (rz_fifo_c > 0)
             rz_buf[i++] = rz_fifo_rd();
         if ((cmd & 0x80u) && ioasic_scsi_dma_enabled()) {
+            uint32 dma_len;
             rz_stat &= ~STS_TC;
             rz_txc = (rz_txi == 0) ? RZ_MAXFR : rz_txi;
-            ioasic_scsi_dma_from_mem(&rz_buf[i], rz_txc);
-            i += rz_txc;
+            dma_len = (i < RZ_MAXFR) ? (RZ_MAXFR - i) : 0u;
+            if (dma_len > rz_txc)
+                dma_len = rz_txc;
+            if (dma_len > 0u)
+                ioasic_scsi_dma_from_mem(&rz_buf[i], dma_len);
+            i += dma_len;
             rz_txc = 0;
             rz_stat |= STS_TC;
         }

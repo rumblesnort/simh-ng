@@ -31,6 +31,7 @@
 import os
 import pty
 import select
+import shutil
 import subprocess
 import sys
 import time
@@ -221,6 +222,10 @@ def test_irix_ng1_x11_and_reboot():
         assert wait_for(b"login:", 240.0, start_idx), "Timed out waiting for IRIX login:"
         m = len(buf)
         os.write(master, b"root\r")
+        ok = wait_for(b"Password:", 10.0, m)
+        if ok:
+            m = len(buf)
+            os.write(master, b"Welcome08#\r")
         assert wait_for(b"TERM =", 30.0, m) or wait_for(b"# ", 5.0, m), "Login failed"
         if b"TERM =" in buf[m:]:
             m = len(buf)
@@ -232,11 +237,16 @@ def test_irix_ng1_x11_and_reboot():
         out_h = buf[m:].decode("latin1", "replace")
         assert "Graphics board: Indy 24-bit" in out_h, f"Missing NG1 24-bit in hinv:\n{out_h}"
 
+    clone_disk = f"/Volumes/Games/Atlas/MIPS/irix_rz1_test_{os.getpid()}.dsk"
     try:
+        try:
+            subprocess.run(["cp", "-c", IRIX_DISK, clone_disk], check=True, timeout=60)
+        except Exception:
+            shutil.copy2(IRIX_DISK, clone_disk)
         assert wait_for(b"sim>", 10.0), "Timed out waiting for sim>"
         m = len(buf)
         ini = (f"set cpu INDY-R4400\nset cpu 128m\nset ng1 enable\nset ng1 headless\n"
-               f"load -r {ROM}\nattach rz1 {IRIX_DISK}\ngo\n")
+               f"load -r {ROM}\nattach rz1 {clone_disk}\ngo\n")
         os.write(master, ini.encode())
         assert wait_for(b">> ", 15.0, m), "Timed out waiting for >> "
         m = len(buf)
@@ -289,6 +299,11 @@ def test_irix_ng1_x11_and_reboot():
         print(f"[PASS] IP22 IRIX 6.5.22m NG1 + Xsgi + 4Dwm + xclock + reboot from FB (DRAW_OPS={d_ops}, PIXELS={pix})")
     finally:
         safe_close_proc(proc, master)
+        try:
+            if os.path.exists(clone_disk):
+                os.unlink(clone_disk)
+        except OSError:
+            pass
 
 
 def test_midi_device():

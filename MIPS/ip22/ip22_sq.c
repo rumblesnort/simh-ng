@@ -202,7 +202,7 @@ static void sq_deliver_rx(const uint8 *data, uint32 rx_len)
 
 static void sq_tx_flush(void)
 {
-    uint8 pkt[1536];
+    uint8 pkt[ETH_FRAME_SIZE];
     uint32 len = 0;
     uint32 desc = sq.tx_nbdp;
     uint32 guard = 0;
@@ -241,6 +241,8 @@ static void sq_tx_flush(void)
             memset(&txp, 0, sizeof(txp));
             if (len < 60u)
                 len = 60u;
+            if (len > sizeof(txp.msg))
+                len = (uint32)sizeof(txp.msg);
             memcpy(txp.msg, pkt, len);
             txp.len = len;
             r = eth_write(&sq.eth, &txp, NULL);
@@ -278,11 +280,13 @@ static void sq_tx_flush(void)
 static t_stat sq_svc(UNIT *uptr)
 {
     ETH_PACK rxp;
+    uint32 budget = 16u;
     if (!sq.attached)
         return SCPE_OK;
     sim_activate(uptr, uptr->wait);
-    if ((sq.rx_ctrl & SQ_DMA_ACTIVE) && sq.rx_nbdp != 0 &&
-        eth_read(&sq.eth, &rxp, NULL) > 0) {
+    while (budget-- > 0u && (sq.rx_ctrl & SQ_DMA_ACTIVE) && sq.rx_nbdp != 0) {
+        if (eth_read(&sq.eth, &rxp, NULL) <= 0)
+            break;
         sq_deliver_rx(rxp.msg, rxp.len);
     }
     return SCPE_OK;

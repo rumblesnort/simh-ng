@@ -433,12 +433,7 @@ static void rzb_cmd(uint32 cmd)
                 aio.is_write = FALSE;
                 aio.len = len;
                 aio.xfer = 0u;
-                if (mips_ncpus == 1u && len <= 16384u) {
-                    rzb_aio_work(&aio);
-                } else {
-                    mips_async_io_submit_work(rzb_aio_work, NULL, &aio);
-                    mips_async_io_wait_all();
-                }
+                rzb_aio_work(&aio);
                 xfer = aio.xfer;
                 if (xfer > 0)
                     rzb_pmaz_to_sram(rzb_buf, xfer);
@@ -459,12 +454,7 @@ static void rzb_cmd(uint32 cmd)
                 aio.is_write = TRUE;
                 aio.len = len;
                 aio.xfer = 0u;
-                if (mips_ncpus == 1u && len <= 16384u) {
-                    rzb_aio_work(&aio);
-                } else {
-                    mips_async_io_submit_work(rzb_aio_work, NULL, &aio);
-                    mips_async_io_wait_all();
-                }
+                rzb_aio_work(&aio);
                 xfer = aio.xfer;
                 rzb_txc = (len > xfer) ? (len - xfer) : 0u;
                 if (rzb_txc == 0) rzb_stat |= STS_TC;
@@ -564,8 +554,9 @@ uint32 mips_tc_asc_read(uint32 slot, uint32 off, uint32 width)
     if (off < 0x0A0000u) {
         uint32 v = 0;
         uint32 soff = off - 0x080000u;
-        if (soff + width <= PMAZ_SRAM_SIZE)
-            memcpy(&v, pmaz1_sram + soff, width);
+        uint32 w = (width > sizeof(v)) ? (uint32)sizeof(v) : width;
+        if (soff + w <= PMAZ_SRAM_SIZE)
+            memcpy(&v, pmaz1_sram + soff, w);
         return v;
     }
     if (off >= 0x3C0000u && off < 0x400000u)
@@ -586,7 +577,8 @@ void mips_tc_asc_write(uint32 slot, uint32 off, uint32 width, uint32 data)
     }
     if (off < 0x0A0000u) {
         uint32 soff = off - 0x080000u;
-        if (soff + width <= PMAZ_SRAM_SIZE)
-            memcpy(pmaz1_sram + soff, &data, width);
+        uint32 w = (width > sizeof(data)) ? (uint32)sizeof(data) : width;
+        if (soff + w <= PMAZ_SRAM_SIZE)
+            memcpy(pmaz1_sram + soff, &data, w);
     }
 }

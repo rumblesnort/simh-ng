@@ -344,7 +344,7 @@ void magnum_vxl_fill_write(uint32 off, uint32 val, uint8 *vram, uint32 vram_size
                 uint32 row = vxl.fill_addr + dy * vxl.w;
                 if (row >= vram_size)
                     break;
-                if (row + fw > vram_size)
+                if (fw > vram_size - row)
                     fw = vram_size - row;
                 memset(vram + row, c, fw);
             }
@@ -357,7 +357,7 @@ void magnum_vxl_fill_write(uint32 off, uint32 val, uint8 *vram, uint32 vram_size
                 uint32 srow = src_base + dy * 4u;
                 uint32 drow = vxl.fill_addr + dy * vxl.w;
                 uint32 bits;
-                if (srow + 4u > vram_size || drow >= vram_size)
+                if (srow >= vram_size || vram_size - srow < 4u || drow >= vram_size)
                     break;
                 bits = (uint32)vram[srow]
                      | ((uint32)vram[srow + 1u] << 8)

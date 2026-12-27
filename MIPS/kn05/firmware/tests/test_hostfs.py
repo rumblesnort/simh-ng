@@ -30,6 +30,8 @@ import time
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
 ASM_TOOL = os.path.join(REPO_ROOT, "MIPS", "kn05", "firmware", "tools", "mips_asm.py")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_timeout import install_watchdog
 
 
 def sanitize(data: bytes) -> str:
@@ -47,7 +49,7 @@ def assemble_mips(src: str, base: int, big_endian: bool, tmpdir: str, name: str)
     cmd = [sys.executable, ASM_TOOL, s_path, "-o", b_path, "--base", hex(base)]
     if big_endian:
         cmd.append("--big-endian")
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
     if res.returncode != 0:
         raise RuntimeError(f"mips_asm failed for {name}:\n{res.stdout}\n{res.stderr}")
     with open(b_path, "rb") as f:
@@ -504,11 +506,12 @@ def run_sim_session(sim_bin: str, ini_lines: list, commands: list, prompt: str, 
                     break
     finally:
         try:
-            proc.terminate()
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
             proc.wait(timeout=2)
         except Exception:
             try:
-                proc.kill()
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                proc.wait(timeout=1)
             except Exception:
                 pass
         try:
@@ -613,6 +616,7 @@ def test_board(board: str, sim_bin: str) -> None:
 
 
 def main():
+    install_watchdog(180.0, os.path.basename(__file__))
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin-dir", default=os.path.join(REPO_ROOT, "BIN"))
     ap.add_argument("--boards", default="ds5900,magnum,ip22,news5000")

@@ -81,7 +81,9 @@ uint32 mips_current_cpu_id(void)
 }
 
 static t_uint64 idle_last_pc[MIPS_MAX_CPUS];
+#if MIPS_HAS_ARM64_JIT
 static uint32 idle_jit_streak[MIPS_MAX_CPUS];
+#endif
 static uint32 idle_interp_streak[MIPS_MAX_CPUS];
 static uint32 idle_store_epoch[MIPS_MAX_CPUS];
 static uint32 idle_last_store_epoch[MIPS_MAX_CPUS];

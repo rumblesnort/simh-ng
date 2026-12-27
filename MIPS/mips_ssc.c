@@ -208,8 +208,11 @@ static t_stat ssc_reset(DEVICE *dptr)
 uint32 mips_ssc_read(uint32 offset)
 {
     if (offset >= 0x400u && offset < 0x800u) {
+        uint32 off = offset - 0x400u;
+        uint32 avail = 1024u - off;
+        uint32 n = (avail < 4u) ? avail : 4u;
         uint32 v = 0;
-        memcpy(&v, ssc_nvram + (offset - 0x400u), 4);
+        memcpy(&v, ssc_nvram + off, n);
         return v;
     }
     switch (offset & 0x3FCu) {
@@ -242,7 +245,10 @@ uint32 mips_ssc_read(uint32 offset)
 void mips_ssc_write(uint32 offset, uint32 data)
 {
     if (offset >= 0x400u && offset < 0x800u) {
-        memcpy(ssc_nvram + (offset - 0x400u), &data, 4);
+        uint32 off = offset - 0x400u;
+        uint32 avail = 1024u - off;
+        uint32 n = (avail < 4u) ? avail : 4u;
+        memcpy(ssc_nvram + off, &data, n);
         return;
     }
     switch (offset & 0x3FCu) {

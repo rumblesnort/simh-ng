@@ -206,6 +206,8 @@ static void ln1_do_init(void)
     uint32 rlen_code, tlen_code;
 
     ln1_mode = ln1_sram_r16(iba + 0);
+    /* [AM7990]: Honor logical physical address (PADR) from init block */
+    ln1_sram_read(iba + 2, ln1_mac, 6);
     rdra_lo  = ln1_sram_r16(iba + 16);
     rdra_hi  = ln1_sram_r16(iba + 18);
     tdra_lo  = ln1_sram_r16(iba + 20);
@@ -220,6 +222,13 @@ static void ln1_do_init(void)
     ln1_rx_idx = 0;
     ln1_tx_idx = 0;
 
+    if (ln1_unit.flags & UNIT_ATT) {
+        ETH_MAC macs[2];
+        memcpy(macs[0], ln1_mac, 6);
+        memset(macs[1], 0xFF, 6);
+        eth_filter(&ln1_eth, 2, macs, TRUE, (ln1_mode & 0x8000u) != 0);
+    }
+
     ln1_csr[0] |= LN1_CSR0_IDON;
     if (ln1_csr[0] & LN1_CSR0_STRT) {
         ln1_csr[0] |= LN1_CSR0_RXON | LN1_CSR0_TXON;
@@ -231,9 +240,14 @@ static void ln1_do_init(void)
 static void ln1_tx_poll(void)
 {
     uint32 count;
+    ETH_PACK pkt;
+    uint32 pkt_len = 0;
+    t_bool in_chain = FALSE;
+
     if (!(ln1_csr[0] & LN1_CSR0_TXON) || ln1_tx_len == 0)
         return;
 
+    memset(&pkt, 0, sizeof(pkt));
     for (count = 0; count < ln1_tx_len; count++) {
         uint32 daddr = ln1_tx_ring + (ln1_tx_idx * 8u);
         uint16 tmd0 = ln1_sram_r16(daddr + 0);
@@ -244,13 +258,26 @@ static void ln1_tx_poll(void)
 
         {
             uint32 baddr = ((uint32)(tmd1 & 0xFFu) << 16) | tmd0;
-            uint32 len = (uint32)((-(int16)tmd2) & 0x0FFFu);
-            if (len > 0 && len <= 1536u && (ln1_unit.flags & UNIT_ATT)) {
-                ETH_PACK pkt;
+            uint32 seg_len = (uint32)((-(int16)tmd2) & 0x0FFFu);
+            if (tmd1 & LN1_MD1_STP) {
                 memset(&pkt, 0, sizeof(pkt));
-                ln1_sram_read(baddr, pkt.msg, len);
-                pkt.len = (len < 60u) ? 60u : len;
-                eth_write(&ln1_eth, &pkt, NULL);
+                pkt_len = 0;
+                in_chain = TRUE;
+            }
+            if (in_chain && seg_len > 0 && pkt_len < sizeof(pkt.msg)) {
+                uint32 copy_len = seg_len;
+                if (copy_len > sizeof(pkt.msg) - pkt_len)
+                    copy_len = (uint32)sizeof(pkt.msg) - pkt_len;
+                ln1_sram_read(baddr, pkt.msg + pkt_len, copy_len);
+                pkt_len += copy_len;
+            }
+            if ((tmd1 & LN1_MD1_ENP) && in_chain) {
+                if (pkt_len > 0 && pkt_len <= sizeof(pkt.msg) && (ln1_unit.flags & UNIT_ATT)) {
+                    pkt.len = (pkt_len < 60u) ? 60u : pkt_len;
+                    eth_write(&ln1_eth, &pkt, NULL);
+                }
+                pkt_len = 0;
+                in_chain = FALSE;
             }
             ln1_sram_w16(daddr + 2, tmd1 & ~LN1_MD1_OWN);
             ln1_sram_w16(daddr + 6, 0);
@@ -279,9 +306,23 @@ static void ln1_rx_callback(int status)
         {
             uint32 baddr = ((uint32)(rmd1 & 0xFFu) << 16) | rmd0;
             uint32 max_len = (uint32)((-(int16)rmd2) & 0x0FFFu);
+            uint32 frame_len = (pkt.len < 60u) ? 60u : pkt.len;
+            uint32 wire_len = frame_len + 4u; /* [AM7990]: include 4-byte FCS */
             uint32 copy_len = (pkt.len <= max_len) ? pkt.len : max_len;
+            uint32 msg_len = (wire_len <= max_len) ? wire_len : max_len;
+            static const uint8 zero_fcs[4] = { 0, 0, 0, 0 };
             ln1_sram_write(baddr, pkt.msg, copy_len);
-            ln1_sram_w16(daddr + 6, (uint16)(copy_len & 0x0FFFu));
+            if (copy_len < msg_len) {
+                uint32 pad_len = msg_len - copy_len;
+                uint32 z = (pad_len <= 4u) ? pad_len : 4u;
+                uint32 p = copy_len;
+                while (p + z < msg_len) {
+                    ln1_sram_write(baddr + p, zero_fcs, 1);
+                    p++;
+                }
+                ln1_sram_write(baddr + p, zero_fcs, z);
+            }
+            ln1_sram_w16(daddr + 6, (uint16)(msg_len & 0x0FFFu));
             ln1_sram_w16(daddr + 2, (rmd1 & ~LN1_MD1_OWN) | LN1_MD1_STP | LN1_MD1_ENP);
             ln1_csr[0] |= LN1_CSR0_RINT;
         }
@@ -334,7 +375,12 @@ static t_stat ln1_attach(UNIT *uptr, CONST char *cptr)
     if (uptr->filename)
         strcpy(uptr->filename, cptr);
     eth_mac_fmt(ln1_mac, buf);
-    eth_filter(&ln1_eth, 1, (ETH_MAC *)&ln1_mac, 0, 0);
+    {
+        ETH_MAC macs[2];
+        memcpy(macs[0], ln1_mac, 6);
+        memset(macs[1], 0xFF, 6);
+        eth_filter(&ln1_eth, 2, macs, TRUE, FALSE);
+    }
     sim_activate_after(uptr, 10000);
     return SCPE_OK;
 }
@@ -392,8 +438,9 @@ uint32 mips_tc_lance_read(uint32 slot, uint32 off, uint32 width)
     ln1_tc_slot = slot;
     if (off < PMAD_SRAM_SIZE) {
         uint32 v = 0;
-        if (off + width <= PMAD_SRAM_SIZE)
-            memcpy(&v, pmad1_sram + off, width);
+        uint32 w = (width > sizeof(v)) ? (uint32)sizeof(v) : width;
+        if (off + w <= PMAD_SRAM_SIZE)
+            memcpy(&v, pmad1_sram + off, w);
         return v;
     }
     if (off >= 0x100000u && off < 0x140000u) {
@@ -414,8 +461,9 @@ void mips_tc_lance_write(uint32 slot, uint32 off, uint32 width, uint32 data)
 {
     ln1_tc_slot = slot;
     if (off < PMAD_SRAM_SIZE) {
-        if (off + width <= PMAD_SRAM_SIZE)
-            memcpy(pmad1_sram + off, &data, width);
+        uint32 w = (width > sizeof(data)) ? (uint32)sizeof(data) : width;
+        if (off + w <= PMAD_SRAM_SIZE)
+            memcpy(pmad1_sram + off, &data, w);
         return;
     }
     if (off >= 0x100000u && off < 0x140000u) {

@@ -193,6 +193,7 @@ typedef struct {
     t_bool is_8bit;
     t_bool window_en;
     t_bool capture_en;
+    t_bool capture_inited;
     t_bool vid_open;
     t_bool mouse_b1;
     t_bool mouse_b2;
@@ -929,6 +930,13 @@ static void ng1_exec_go(void)
         int32 lx1 = (x0 > x1) ? x0 : x1;
         int32 ly0 = (y0 < y1) ? y0 : y1;
         int32 ly1 = (y0 > y1) ? y0 : y1;
+        if (lx0 < 0) lx0 = 0;
+        if (lx1 >= (int32)NG1_W) lx1 = (int32)NG1_W - 1;
+        if (ly0 < 0) ly0 = 0;
+        if (ly1 >= (int32)NG1_H) ly1 = (int32)NG1_H - 1;
+        if (lx0 > lx1 || ly0 > ly1) {
+            return;
+        }
         int32 y_start = (dy > 0) ? ly1 : ly0;
         int32 y_end   = (dy > 0) ? (ly0 - 1) : (ly1 + 1);
         int32 y_step  = (dy > 0) ? -1 : 1;
@@ -1690,6 +1698,7 @@ static t_stat ng1_set_capture(UNIT *uptr, int32 val, CONST char *cptr, void *des
 {
     (void)uptr; (void)cptr; (void)desc;
     ng1.capture_en = (val != 0);
+    ng1.capture_inited = TRUE;
     return ng1_reset(&ng1_dev);
 }
 
@@ -1785,8 +1794,14 @@ static t_stat ng1_set_snapshot(UNIT *uptr, int32 val, CONST char *cptr, void *de
                   ng1.smask_x[0], ng1.smask_y[0], ng1.smask_x[1], ng1.smask_y[1],
                   ng1.smask_x[2], ng1.smask_y[2], ng1.smask_x[3], ng1.smask_y[3]);
         sim_debug(0x01, &ng1_dev, "SNAP_PROBE toolchest(85,50)=(vram=0x%08X,olay=0x%02X,cid=0x%02X,pup=0x%02X) icon(317,535)=(vram=0x%08X,olay=0x%02X,cid=0x%02X,pup=0x%02X)\n",
-                  ng1.vram[50 * NG1_W + 85], ng1.olay[50 * NG1_W + 85], ng1.cid[50 * NG1_W + 85], ng1.pup[50 * NG1_W + 85],
-                  ng1.vram[535 * NG1_W + 317], ng1.olay[535 * NG1_W + 317], ng1.cid[535 * NG1_W + 317], ng1.pup[535 * NG1_W + 317]);
+                  ng1.vram[50 * NG1_W + 85],
+                  ng1.olay ? ng1.olay[50 * NG1_W + 85] : 0u,
+                  ng1.cid ? ng1.cid[50 * NG1_W + 85] : 0u,
+                  ng1.pup ? ng1.pup[50 * NG1_W + 85] : 0u,
+                  ng1.vram[535 * NG1_W + 317],
+                  ng1.olay ? ng1.olay[535 * NG1_W + 317] : 0u,
+                  ng1.cid ? ng1.cid[535 * NG1_W + 317] : 0u,
+                  ng1.pup ? ng1.pup[535 * NG1_W + 317] : 0u);
         for (i = 0; i < 32u; i++) {
             if (ng1.xmap_modes[i] != 0u)
                 sim_debug(0x01, &ng1_dev, "SNAP_XMAP[%u] mode=0x%06X\n", i, ng1.xmap_modes[i]);
@@ -1854,8 +1869,10 @@ static t_stat ng1_reset(DEVICE *dptr)
     ng1.mod_cmd_r = FALSE;
     ng1.mod_alt_l = FALSE;
     ng1.mod_alt_r = FALSE;
-    if (!ng1.capture_en && !ng1.vid_open)
+    if (!ng1.capture_inited) {
         ng1.capture_en = TRUE;
+        ng1.capture_inited = TRUE;
+    }
 #ifdef USE_SIM_VIDEO
     if (!(ng1_dev.flags & DEV_DIS) && ng1.window_en && !ng1.vid_open) {
         int flags = SIM_VID_RESIZABLE | (ng1.capture_en ? SIM_VID_INPUTCAPTURED : 0);

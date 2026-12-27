@@ -362,6 +362,8 @@ static void sn_do_tx(void)
             }
         }
         pkt.len = (pkt_size > off) ? pkt_size : off;
+        if (pkt.len > sizeof(pkt.msg))
+            pkt.len = (uint32)sizeof(pkt.msg);
         if (pkt.len < 60u)
             pkt.len = 60u;
 

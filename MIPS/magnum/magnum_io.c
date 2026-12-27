@@ -1180,6 +1180,7 @@ uint8 *mips_ram_ptr(t_addr *ram_size)
         free(magnum_ram);
         magnum_ram_size = (t_addr)cpu_unit.capac;
         magnum_ram = (uint8 *)calloc(1, (size_t)magnum_ram_size);
+        mips_board_ram_set(magnum_ram, 0, magnum_ram_size);
     }
     if (ram_size)
         *ram_size = magnum_ram_size;

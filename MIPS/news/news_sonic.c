@@ -199,8 +199,9 @@ uint32 news5000_sonic_sram_read(uint32 off, uint32 width)
 {
     uint32 a = off & SN_SRAM_MASK;
     uint32 v = 0;
+    uint32 w = (width > 4u) ? 4u : width;
     uint32 i;
-    for (i = 0; i < width; i++)
+    for (i = 0; i < w; i++)
         v = (v << 8) | sn_sram[(a + i) & SN_SRAM_MASK];
     return v;
 }
@@ -208,9 +209,10 @@ uint32 news5000_sonic_sram_read(uint32 off, uint32 width)
 void news5000_sonic_sram_write(uint32 off, uint32 width, uint32 val)
 {
     uint32 a = off & SN_SRAM_MASK;
+    uint32 w = (width > 4u) ? 4u : width;
     uint32 i;
-    for (i = 0; i < width; i++)
-        sn_sram[(a + i) & SN_SRAM_MASK] = (uint8)(val >> ((width - 1u - i) * 8u));
+    for (i = 0; i < w; i++)
+        sn_sram[(a + i) & SN_SRAM_MASK] = (uint8)(val >> ((w - 1u - i) * 8u));
 }
 
 uint32 news5000_sonic_csr_read(uint32 off)
@@ -317,6 +319,8 @@ static void sn_do_tx(void)
                 pkt.msg[off++] = sn_sram[(addr + k) & SN_SRAM_MASK];
         }
         pkt.len = (pkt_size > off) ? pkt_size : off;
+        if (pkt.len > sizeof(pkt.msg))
+            pkt.len = (uint32)sizeof(pkt.msg);
         if (pkt.len < 60u)
             pkt.len = 60u;
 

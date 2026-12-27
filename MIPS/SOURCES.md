@@ -1,3 +1,7 @@
+<!--
+  Copyright (c) 2026, Richard Fogle
+  SPDX-License-Identifier: BSD-3-Clause
+-->
 # DEC MIPS (R4400) & DECsystem 5900/260 (KN05) Clean-Room Sources
 
 All source files, definitions, REX PROM firmware, assembler tooling, and tests under `MIPS/` and `MIPS/kn05/` are authored clean-room from published Digital Equipment Corporation (DEC), MIPS Technologies, Zilog, NCR/Symbios, and Dallas Semiconductor hardware manuals and architecture reference specifications (with the NCR 53C94 state machine in `mips_asc.c` adapted from upstream SIMH's MIT-licensed `VAX/vax4xx_rz94.c`). No DEC/Compaq/HP binary KN05/KN03 PROM firmware images were copied or disassembled into these sources.
@@ -122,3 +126,23 @@ All source files, definitions, REX PROM firmware, assembler tooling, and tests u
   - `ip22`: `PA 0x1FBF0000` (unused gap below Boot PROM `0x1FC00000` and above HPC3/INT2/IOC `0x1FB80000..0x1FBDFFFF`).
   - `news5000`: `PA 0x1FBF0000` (unused gap below Boot PROM `0x1FC00000` and above APbus/local I/O).
   - `magnum`: `PA 0x8000E000` (`MAGNUM_HOSTFS_OFF = 0xE000` inside wired 128 KB R4030 local I/O window `VA 0xE0000000 -> PA 0x80000000`, unused page right below LED `0xF000`).
+- **[SGI-NEWPORT]**: Silicon Graphics, Inc., *Newport (NG1 / XL) REX3 / VC2 / XMAP9 / CMAP Graphics Hardware Specification* (`MIPS/ip22/ip22_newport.c`).
+- **[LINUX-SGI]**: Linux/MIPS SGI IP22 hardware documentation summaries (register offsets and bit definitions only — no GPL code copied).
+- **[SGI-HAL2]**: Silicon Graphics, Inc., *HAL2 Audio Subsystem Specification* (48 kHz stereo PCM DMA via HPC3 PBUS, `MIPS/ip22/ip22_hal2.h`).
+- **[SGI-MIDI]**: Silicon Graphics, Inc., *Indy/Indigo2 Serial MIDI Port Specification* (`MIPS/ip22/ip22_midi.h`).
+- **[MIDI-1.0]**: MIDI Manufacturers Association, *MIDI 1.0 Detailed Specification*.
+- **[COREMIDI]**: Apple Inc., *CoreMIDI Framework Reference* (macOS host MIDI bridge in `MIPS/ip22/ip22_midi.h`).
+- **[SGI-EFS]**: Silicon Graphics, Inc., *Extent File System (EFS) On-Disk Format Reference*.
+- **[MC146818]**: Motorola, *MC146818 / MC146818A Real-Time Clock Plus RAM Data Sheet*.
+- **[KN02-AA]**: Digital Equipment Corporation, *DECstation 5000/200 (KN02-AA) System Architecture Reference*.
+- **[ULTRIX45]**: Digital Equipment Corporation, *ULTRIX V4.5 (RISC)* — black-box boot, device probing, and networking regression target only.
+
+## Additional Clean-Room Component Entries
+
+- **`MIPS/ip22/ip22_newport.c`**: SGI Indy/Indigo2 Newport (NG1 / XL) REX3/VC2/XMAP9/CMAP 24-bit/8-bit graphics controller (`[SGI-NEWPORT]`, `[SGI-IP22]`).
+- **`MIPS/ip22/ip22_hal2.h`**: SGI IP22 HAL2 48 kHz audio subsystem & WAV/SDL2 output (`[SGI-HAL2]`, `[SGI-HPC3]`).
+- **`MIPS/ip22/ip22_midi.h`**: SGI IP22 serial MIDI bridge supporting loopback, file, and macOS CoreMIDI (`[SGI-MIDI]`, `[MIDI-1.0]`, `[COREMIDI]`).
+- **`MIPS/magnum/magnum_sound.c`**: MIPS Magnum R4000 Jazz audio controller (`MIPSSND.SYS`, `[R4030]`).
+- **`MIPS/mips_periph.c`**: Shared MIPS peripheral registration and helper routines (`[R4400UM]`, `[KN05SYS]`).
+- **`MIPS/mips_jit.c`**: Clean-room ARM64 dynamic binary translator for MIPS-I/III with portable C fallback (`[R4400UM]`, `[R3000UM]`).
+- **`MIPS/mips_macos_menu.m`**: Native macOS AppKit menu bar and PNG screenshot export helper (`SIM_VID_RESIZABLE` SDL2 integration).
