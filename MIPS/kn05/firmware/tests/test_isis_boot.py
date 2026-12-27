@@ -162,6 +162,7 @@ def run_ultrix_boot():
             )
         out = buf.decode("latin1", errors="replace")
         for expected in (
+            "real mem = 67108864",
             "KN5800 processor",
             "DECsystem 5840 server",
             "xmi 0 at address 0x11800000",
@@ -182,12 +183,12 @@ def run_ultrix_boot():
             )
         mark = len(buf)
         time.sleep(0.1)
-        os.write(master, b"echo ISIS_OK; ls /vmunix\r")
-        if not read_until(b"/vmunix", 10.0, mark):
+        os.write(master, b"cd /dev && sh MAKEDEV ra0 && dd if=/dev/rra0a of=/dev/null bs=512 count=16\r")
+        if not read_until(b"16+0 records out", 20.0, mark):
             raise AssertionError(
-                f"[isis-ultrix-4.5] Timed out waiting for shell output:\n{buf[mark:].decode('latin1', 'replace')[-800:]}"
+                f"[isis-ultrix-4.5] Expected KDM70 mapped DMA read on /dev/rra0a:\n{buf[mark:].decode('latin1', 'replace')[-1000:]}"
             )
-        print("[isis-ultrix-4.5] ULTRIX V4.5 boot + shell PASSED!")
+        print("[isis-ultrix-4.5] ULTRIX V4.5 boot + KDM70 DMA read + shell PASSED!")
     finally:
         close_proc(proc, master)
 

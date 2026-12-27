@@ -67,11 +67,8 @@
 #define PTE_V           0x80000000u
 #define VAX_IDLE_ULT1X  0x04u
 
-static inline uint32 ReadL(uint32 pa)
-{
-    (void)pa;
-    return 0;
-}
+extern uint32 kn210_readl(uint32 pa);
+#define ReadL(pa)       kn210_readl(pa)
 #define MT_MAXFR        (1 << 16)
 
 #define INT_V_RQ        0

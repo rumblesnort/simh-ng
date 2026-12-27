@@ -1180,7 +1180,18 @@ rex_getbitmap:
     sw      $t0, 0($a0)
     li      $t1, WS_RAM_BYTES
     lw      $t1, 0($t1)
+    # ULTRIX V4.5 scales VAX-heritage UQ systems (DS_5800/5400/5500) by
+    # (pages << 9) >> 12 (1 bit per 512-byte page instead of 4 KB page).
+    # Without this, real mem is reported as RAM / 8.
+    li      $t2, DMA_MODE_UQ
+    bnez    $t2, gb_vax_units
+    nop
     srl     $t1, $t1, 17        # num 32-page (128KB) words = ram_bytes / (4096*32)
+    b       gb_fill
+    nop
+gb_vax_units:
+    srl     $t1, $t1, 14        # num 32-page (16KB) words = ram_bytes / (512*32)
+gb_fill:
     addiu   $t2, $a0, 4
     li      $t3, -1
     sll     $v0, $t1, 2         # return bitmap bytes

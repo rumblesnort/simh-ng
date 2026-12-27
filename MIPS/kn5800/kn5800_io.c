@@ -316,6 +316,18 @@ t_stat set_vec(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
     return SCPE_NOFNC;
 }
 
+/* [KDM70] [UQSSP]: Read 32-bit host-RAM map register (PTE) for KDM70
+   RQ_MAPXFER (bit 31 set in MSCP buffer descriptor; map base PA in RW_MAP). */
+uint32 kn210_readl(uint32 pa)
+{
+    uint32 v = 0;
+    ensure_ram();
+    pa &= 0x1FFFFFFFu;
+    if ((t_addr)pa + 4u <= kn5800_ram_size)
+        memcpy(&v, kn5800_ram + pa, 4);
+    return v;
+}
+
 /* Direct 32-bit physical RAM DMA for KDM70 on XMI */
 int32 Map_ReadB(uint32 ba, int32 bc, uint8 *buf)
 {
@@ -488,7 +500,15 @@ static t_bool xmi_read(uint32 node, uint32 off, t_uint64 *val)
         }
         if (off >= 0x44u && off < 0x46u) {
             if (tq_rd(&dat, (int32)(tq_dib.ba + 2), READ) == SCPE_OK) {
-                *val = (uint32)(dat & 0xFFFFu);
+                uint32 sa = (uint32)(dat & 0xFFFFu);
+                /* [KDM70] [UQSSP]: KDM70 on XMI is not a Q22-bus controller;
+                   clear SA_S1C_Q22 (0x0200) during Step 1 so ULTRIX uq_map_buf()
+                   uses the 512-entry UBAKDM map (ubasetup) instead of Q-bus
+                   qbasetup() (which reserves 513 entries and overruns
+                   kdminit()'s 2048-byte map buffer). */
+                if ((sa & 0xF800u) == 0x0800u)
+                    sa &= ~0x0200u;
+                *val = sa;
                 return TRUE;
             }
             return FALSE;
@@ -510,7 +530,15 @@ static t_bool xmi_read(uint32 node, uint32 off, t_uint64 *val)
         }
         if (off >= 0x44u && off < 0x46u) {
             if (rq_rd(&dat, (int32)(rq_dib.ba + 2), READ) == SCPE_OK) {
-                *val = (uint32)(dat & 0xFFFFu);
+                uint32 sa = (uint32)(dat & 0xFFFFu);
+                /* [KDM70] [UQSSP]: KDM70 on XMI is not a Q22-bus controller;
+                   clear SA_S1C_Q22 (0x0200) during Step 1 so ULTRIX uq_map_buf()
+                   uses the 512-entry UBAKDM map (ubasetup) instead of Q-bus
+                   qbasetup() (which reserves 513 entries and overruns
+                   kdminit()'s 2048-byte map buffer). */
+                if ((sa & 0xF800u) == 0x0800u)
+                    sa &= ~0x0200u;
+                *val = sa;
                 return TRUE;
             }
             return FALSE;

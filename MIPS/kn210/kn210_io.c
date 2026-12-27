@@ -292,6 +292,16 @@ static t_bool cqbic_translate(uint32 qba, uint32 *pa_out)
     }
 }
 
+uint32 kn210_readl(uint32 pa)
+{
+    uint32 v = 0;
+    ensure_ram();
+    pa &= 0x1FFFFFFFu;
+    if ((t_addr)pa + 4u <= kn210_ram_size)
+        memcpy(&v, kn210_ram + pa, 4);
+    return v;
+}
+
 int32 Map_ReadB(uint32 ba, int32 bc, uint8 *buf)
 {
     int32 i;
