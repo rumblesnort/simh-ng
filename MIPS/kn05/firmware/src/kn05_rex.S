@@ -82,7 +82,7 @@
 .equ WS_BOOT_TGT,    0xA0001004
 .equ WS_ENVP,        0xA0001010   # NULL-terminated legacy PMAX envp[]
 .equ WS_PMAX_LBA,    0xA0001014   # byte offset for legacy PMAX lseek/read
-.equ WS_BITMAP,      0xA0002000   # Legacy PMAX memory bitmap (up to 4096B = 128MB)
+.equ WS_BITMAP,      0xA0010000   # Legacy PMAX memory bitmap (up to 64 KB below 0x80030000)
 .equ WS_LINEBUF,     0xA0001100
 .equ WS_ARGV,        0xA0001200
 .equ WS_ARG_STRS,    0xA0001240
@@ -345,12 +345,14 @@ skip_baud_env:
     li      $a1, WS_ARG_STRS
     jal     rex_setenv
     nop
-    # Build contiguous memory bitmap (1 bit per 4 KB page) at WS_BITMAP
+    # Build contiguous memory bitmap (1 byte per 4 KB page) at WS_BITMAP
+    # ULTRIX V4.5 KN230 checks one entry per 4 KB page: filling only
+    # ram_bytes>>15 bytes yielded real mem = ram_bytes/8 (8 MB on 64 MB).
     li      $a0, WS_BITMAP
     li      $a1, 0xFF
     li      $t0, WS_RAM_BYTES
     lw      $a2, 0($t0)
-    srl     $a2, $a2, 15        # ram_bytes / (4096 * 8) bytes
+    srl     $a2, $a2, 12        # ram_bytes / 4096 entries
     jal     rex_memset
     nop
     li      $a0, WS_ARG_STRS
