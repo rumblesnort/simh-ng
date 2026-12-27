@@ -1624,14 +1624,14 @@ sii_sram_put:
     bnez    $t0, ssp_g4
     nop
     andi    $t1, $a0, 1
-    andi    $t2, $a0, ~1
+    andi    $t2, $a0, 0xFFFE
     sll     $t2, $t2, 1
     or      $t2, $t2, $t1
     b       ssp_wr
     nop
 ssp_g4:
     andi    $t1, $a0, 3
-    andi    $t2, $a0, ~3
+    andi    $t2, $a0, 0xFFFC
     sll     $t2, $t2, 1
     or      $t2, $t2, $t1
 ssp_wr:
@@ -1647,14 +1647,14 @@ sii_sram_get:
     bnez    $t0, ssg_g4
     nop
     andi    $t1, $a0, 1
-    andi    $t2, $a0, ~1
+    andi    $t2, $a0, 0xFFFE
     sll     $t2, $t2, 1
     or      $t2, $t2, $t1
     b       ssg_rd
     nop
 ssg_g4:
     andi    $t1, $a0, 3
-    andi    $t2, $a0, ~3
+    andi    $t2, $a0, 0xFFFC
     sll     $t2, $t2, 1
     or      $t2, $t2, $t1
 ssg_rd:

@@ -77,6 +77,7 @@ def main() -> int:
         total_timeout = float(env_tot) if env_tot else 900.0
 
     suite = [
+        ("test_mips_asm", "test_mips_asm.py", [], 30.0),
         ("run_mips_tests", "run_mips_tests.py", ["--simh", args.simh, "--rex-bin", args.rex_bin], 60.0),
         ("test_mips_fb", "test_mips_fb.py", [], 180.0),
         ("test_netbsd_boot", "test_netbsd_boot.py", [], 180.0),

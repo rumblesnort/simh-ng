@@ -19,7 +19,7 @@ NEWS5000_BIN := $(BUILD_DIR)/news5000_rom.bin
 IP22_BIN := $(BUILD_DIR)/ip22_arcs.bin
 MAGNUM_BIN := $(BUILD_DIR)/magnum_arc.bin
 
-.PHONY: all clean test test-fb test-hostfs test-regress
+.PHONY: all clean test test-asm test-fb test-hostfs test-regress
 
 all: $(REX_BIN) $(KMIN_BIN) $(XINE_BIN) $(KN02_BIN) $(KN01_BIN) $(KN230_BIN) $(KN210_BIN) $(KN5800_BIN) $(NEWS5000_BIN) $(IP22_BIN) $(MAGNUM_BIN)
 
@@ -79,7 +79,10 @@ $(IP22_BIN): ../../ip22/firmware/ip22_arcs.S tools/mips_asm.py Makefile
 $(MAGNUM_BIN): ../../magnum/firmware/magnum_arc.S tools/mips_asm.py Makefile
 	$(ASM) ../../magnum/firmware/magnum_arc.S -o $@ --base 0xBFC00000
 
-test: all
+test-asm:
+	$(PYTHON) tests/test_mips_asm.py
+
+test: all test-asm
 	$(PYTHON) tests/run_mips_tests.py --simh $(SIMH) --rex-bin $(REX_BIN)
 
 test-fb: $(REX_BIN) $(KN02_BIN) $(KN01_BIN) $(XINE_BIN)
