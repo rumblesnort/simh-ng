@@ -64,7 +64,22 @@ static DEBTAB dka_debug[] = {
     { NULL,   0 }
     };
 
+/* Debug flags for IOASIC / SCC / RTC / KN15AA tracing (set dec3000 debug=...) */
+#define DEC3000_DBG_IOASIC  0x0001u
+#define DEC3000_DBG_SCC     0x0002u
+#define DEC3000_DBG_RTC     0x0004u
+#define DEC3000_DBG_KN15AA  0x0008u
+
+static DEBTAB dec3000_debug[] = {
+    { "IOASIC", DEC3000_DBG_IOASIC, "IOASIC CSR/SSR/SIR/SIMR/DMA pointer accesses" },
+    { "SCC",    DEC3000_DBG_SCC,    "Z85C30 SCC register and data accesses" },
+    { "RTC",    DEC3000_DBG_RTC,    "MC146818 TOY/RTC control and IRQ activity" },
+    { "KN15AA", DEC3000_DBG_KN15AA, "KN15AA IMR/IR/IOSLOT accesses" },
+    { NULL,     0 }
+    };
+
 extern DEVICE dka_dev;
+extern DEVICE dec3000_dev;
 
 static uint8 dec3000_rom[ROMSIZE];
 
@@ -227,6 +242,18 @@ else {
         return rr0;
         }
     if (r == 1u) return 0x01u;
+    if (r == 2u) {                                      /* Z85C30 RR2: Channel B returns status-modified vector */
+        if ((ch & 1u) != 0u) {
+            uint32 base = ch & ~1u;
+            uint32 v = c->wr[2] & ~0x0Eu;
+            if (scc_ch[base].rbr_cnt > 0u)      return v | 0x0Cu;   /* Ch A Rx */
+            if (scc_ch[base].tx_ip)             return v | 0x08u;   /* Ch A Tx */
+            if (scc_ch[base + 1u].rbr_cnt > 0u) return v | 0x04u;   /* Ch B Rx */
+            if (scc_ch[base + 1u].tx_ip)        return v | 0x00u;   /* Ch B Tx */
+            return v | 0x06u;                                       /* No pending int */
+            }
+        return c->wr[2];
+        }
     if (r == 3u) {                                      /* Z85C30 RR3 exists on Channel A (0/2) */
         uint32 base = ch & ~1u;
         if ((ch & 1u) != 0u) return 0u;
@@ -253,6 +280,13 @@ if (is_data) {
         }
     return;
     }
+{
+    static uint32 scc_ctl_dbg = 0;
+    if (scc_ctl_dbg < 120u) {
+        scc_ctl_dbg++;
+        sim_debug (DEC3000_DBG_SCC, &dec3000_dev, "SCC[%u] WR CTL(ptr=%u) <- 0x%02X\n", ch, c->reg_ptr, v);
+        }
+}
 if (c->reg_ptr == 0u) {
     uint8 cmd = (v >> 3) & 0x07u;
     if (cmd == 0u)      c->reg_ptr = v & 0x07u;         /* Point Low (R0..R7) */
@@ -1698,7 +1732,16 @@ if (off >= 0x200000u && off < 0x200400u) {              /* TOY/RTC */
     uint32 idx = (off >> 2) & 0x7Fu;
     if (idx <= 0x09u && !(rtc_ram[0x0B] & 0x80u)) rtc_sync_to_ram ();
     *val = rtc_ram[idx];
-    if (idx == 0x0Cu) { rtc_ram[0x0C] = 0; int_req[2] = 0u; alpha_irq_dirty = 1u; }
+    if (idx == 0x0Cu) {
+        static uint32 rtc_c_rds = 0;
+        rtc_c_rds++;
+        if (rtc_c_rds <= 5u || (rtc_c_rds % 500u) == 0u)
+            sim_debug (DEC3000_DBG_RTC, &dec3000_dev, "RTC RD [0x0C] #%u -> 0x%02X (int_req2=%u)\n",
+                       rtc_c_rds, (uint8) *val, int_req[2]);
+        rtc_ram[0x0C] = 0;
+        int_req[2] = 0u;
+        alpha_irq_dirty = 1u;
+        }
     return;
     }
 }
@@ -1711,13 +1754,24 @@ if (off == 0x40040u) { comm1_rdma_ptr = (uint32) dat; return; }
 if (off == 0x40050u) { comm2_xdma_ptr = (uint32) dat; return; }
 if (off == 0x40060u) { comm2_rdma_ptr = (uint32) dat; return; }
 if (off == 0x40100u) {
+    sim_debug (DEC3000_DBG_IOASIC, &dec3000_dev, "IOASIC WR SSR <- 0x%08X (was 0x%08X)\n", (uint32) dat, ioasic_ssr);
     ioasic_ssr = (uint32) dat;
     ioasic_drain_comm_tx (&comm1_xdma_ptr, 0x80000000u, 0x80000000u, TRUE);
     ioasic_drain_comm_tx (&comm2_xdma_ptr, 0x20000000u, 0x08000000u, TRUE);
     return;
     }
-if (off == 0x40110u) { ioasic_sir &= (uint32) dat; kn15aa_eval_irq (); return; }
-if (off == 0x40120u) { ioasic_simr = (uint32) dat; kn15aa_eval_irq (); return; }
+if (off == 0x40110u) {
+    sim_debug (DEC3000_DBG_IOASIC, &dec3000_dev, "IOASIC WR SIR <- 0x%08X (was 0x%08X)\n", (uint32) dat, ioasic_sir);
+    ioasic_sir &= (uint32) dat;
+    kn15aa_eval_irq ();
+    return;
+    }
+if (off == 0x40120u) {
+    sim_debug (DEC3000_DBG_IOASIC, &dec3000_dev, "IOASIC WR SIMR <- 0x%08X (was 0x%08X)\n", (uint32) dat, ioasic_simr);
+    ioasic_simr = (uint32) dat;
+    kn15aa_eval_irq ();
+    return;
+    }
 if (off == 0xC0000u) { lance_wr (0u, (uint16) dat); return; }
 if (off == 0xC0004u) { lance_wr (1u, (uint16) dat); return; }
 if (off >= 0x100000u && off < 0x100020u) {
@@ -1732,6 +1786,8 @@ if (off >= 0x180000u && off < 0x180020u) {
     }
 if (off >= 0x200000u && off < 0x200400u) {
     uint32 idx = (off >> 2) & 0x7Fu;
+    if (idx >= 0x0Au && idx <= 0x0Du)
+        sim_debug (DEC3000_DBG_RTC, &dec3000_dev, "RTC WR [0x%02X] <- 0x%02X\n", idx, (uint8) dat);
     if (idx != 0x0Cu && idx != 0x0Du) rtc_ram[idx] = (uint8) dat;
     return;
     }
@@ -1854,7 +1910,12 @@ if (pa == KN15AA_IOSLOT)      {
     return TRUE;
     }
 if (pa == KN15AA_IOSLOT_MASK) { kn15aa_ioslot_mask = (uint32) dat; return TRUE; }
-if (pa == KN15AA_IMR_WR)      { kn15aa_imr = (uint32) dat & 0xFFu; kn15aa_eval_irq (); return TRUE; }
+if (pa == KN15AA_IMR_WR) {
+    sim_debug (DEC3000_DBG_KN15AA, &dec3000_dev, "KN15AA WR IMR <- 0x%02X (was 0x%02X)\n", (uint32) dat & 0xFFu, kn15aa_imr);
+    kn15aa_imr = (uint32) dat & 0xFFu;
+    kn15aa_eval_irq ();
+    return TRUE;
+    }
 if (pa == KN15AA_ERR)         { return TRUE; }
 if (pa >= KN15AA_SGMAP_BASE && pa < KN15AA_IMR_WR) {
     uint32 idx = (uint32) ((pa - KN15AA_SGMAP_BASE) >> 2) & 0x7FFFu;
@@ -1993,8 +2054,24 @@ switch (func) {
             }
         break;
     case 0x02u: {                                       /* CCB_PUTS */
+        /*
+         * Route CCB_PUTS through scc_wr() (COMM1 / SCC0 Ch B) rather than calling
+         * sim_putchar() directly so Z85C30 TX interrupts (SIR_SCC0 -> SCB 0x800)
+         * fire when enabled via CCB_SET_TERM_INT. Matches alcor_io.c / clipper_io.c
+         * where OpenVMS OPDRIVER otherwise prints the first banner and sleeps
+         * forever in SCH$IDLE waiting for a TX-complete interrupt.
+         */
         t_uint64 va = R[18];
         uint32 len = (uint32) (R[19] & 0xFFFFu), i;
+        {
+            static uint32 ccb_puts_dbg = 0;
+            if (ccb_puts_dbg < 20u) {
+                ccb_puts_dbg++;
+                sim_debug (DEC3000_DBG_SCC, &dec3000_dev,
+                           "CCB_PUTS len=%u (wr1=0x%02X wr9=0x%02X simr=0x%08X)\n",
+                           len, scc_ch[1].wr[1], scc_ch[1].wr[9], ioasic_simr);
+                }
+        }
         for (i = 0; i < len; i++) {
             t_uint64 pa = ccb_va_to_pa (va + i);
             uint8 ch = ADDR_IS_MEM (pa) ? (uint8) ((M[pa >> 3] >> ((pa & 7u) * 8u)) & 0xFFu) : 0;
@@ -2004,12 +2081,30 @@ switch (func) {
         break;
         }
     case 0x03u:                                         /* CCB_RESET_TERM */
-    case 0x04u:                                         /* CCB_SET_TERM_INT */
     case 0x05u:                                         /* CCB_SET_TERM_CTL */
     case 0x21u:                                         /* CCB_RESET_ENV */
     case 0x23u:                                         /* CCB_SET_ENV */
         ret = 0ULL;
         break;
+    case 0x04u: {                                       /* CCB_SET_TERM_INT */
+        uint32 mask = (uint32) (R[18] & 0xFFFFFFFFu);
+        uint32 tx_mode = mask & 3u;
+        uint32 rx_mode = (mask >> 8) & 3u;
+        sim_debug (DEC3000_DBG_SCC, &dec3000_dev,
+                   "CCB_SET_TERM_INT mask=0x%08X (tx=%u rx=%u)\n",
+                   mask, tx_mode, rx_mode);
+        if (tx_mode == 0u)      scc_ch[1].wr[1] &= (uint8) ~0x02u;
+        else if (tx_mode != 3u) scc_ch[1].wr[1] |= 0x02u;
+        if (rx_mode == 0u)      scc_ch[1].wr[1] &= (uint8) ~0x10u;
+        else if (rx_mode != 3u) scc_ch[1].wr[1] |= 0x10u;
+        if (scc_ch[1].wr[1] & 0x12u) {
+            scc_ch[0].wr[9] |= 0x08u;
+            scc_ch[1].wr[9] |= 0x08u;
+            }
+        scc_eval_irq (1u);
+        ret = 0ULL;
+        break;
+        }
     case 0x10u: {                                       /* CCB_OPEN */
         t_uint64 va = R[17];
         uint32 len = (uint32) (R[18] & 0xFFu), i;
@@ -2128,7 +2223,8 @@ DEVICE rom_dev = {
 static UNIT dec3000_unit = { UDATA (NULL, 0, 0) };
 DEVICE dec3000_dev = {
     "DEC3000", &dec3000_unit, NULL, NULL, 1, 16, 8, 1, 16, 8,
-    NULL, NULL, &dec3000_reset, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+    NULL, NULL, &dec3000_reset, NULL, NULL, NULL, NULL,
+    DEV_DEBUG, 0, dec3000_debug, NULL, NULL, NULL, NULL, NULL, NULL
     };
 
 /* Stubs for shared alpha_periph.c */
