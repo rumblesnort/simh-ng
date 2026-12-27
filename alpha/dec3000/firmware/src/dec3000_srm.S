@@ -67,7 +67,7 @@ dec3000_srm_main:
     AND     r1, 0xDF, r1
     CMPEQ   r1, 0x42, r1
     BEQ     r1, 1b
-    ; Scan command line for "4" (DKA400 vs DKA0) and "-s"/"-S" (single-user flag)
+    ; Scan command line for "4" (DKA400), "1" (DKA100), default DKA0, and "-s"/"-S"
     MOV     0, r9
     MOV     0, r11
 2:  LDQ_U   r2, 0(r17)
@@ -75,6 +75,8 @@ dec3000_srm_main:
     BEQ     r2, 3f
     CMPEQ   r2, 0x34, r3
     BNE     r3, 4f
+    CMPEQ   r2, 0x31, r3
+    BNE     r3, 5f
     CMPEQ   r2, 0x2D, r3                ; '-'
     BEQ     r3, 22f
     LDQ_U   r3, 1(r17)
@@ -85,14 +87,20 @@ dec3000_srm_main:
     BEQ     r3, 22f
     MOV     1, r11
     BR      r31, 22f
-4:  MOV     1, r9                       ; unit 4 (CD-ROM)
+4:  MOV     4, r9                       ; unit 4 (CD-ROM)
+    BR      r31, 22f
+5:  MOV     1, r9                       ; unit 1 (DKA100)
 22: ADDQ    r17, 1, r17
     BR      r31, 2b
 3:  ; Open boot device via CCB_OPEN (0x10)
     MOV     0x10, r16
-    LI      r17, dev_dka400
-    LI      r18, dev_dka0
-    CMOVEQ  r9, r18, r17
+    LI      r17, dev_dka0
+    CMPEQ   r9, 1, r3
+    LI      r18, dev_dka100
+    CMOVNE  r3, r18, r17
+    CMPEQ   r9, 4, r3
+    LI      r18, dev_dka400
+    CMOVNE  r3, r18, r17
     LI      r18, dev_dka0_s
     CMOVNE  r11, r18, r17
     LI      r1, 0xFFFFFC0000000000
@@ -209,6 +217,8 @@ srm_prompt:
     .asciz  ">>> "
 dev_dka400:
     .asciz  "DKA400"
+dev_dka100:
+    .asciz  "DKA100"
 dev_dka0:
     .asciz  "DKA0  "
 dev_dka0_s:

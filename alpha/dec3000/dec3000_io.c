@@ -1648,6 +1648,46 @@ switch (reg & 15u) {
                     }
                 a->irq = TRUE; tcds_eval_irq ();
                 break;
+            case 0x18u: {                               /* TRANSFER PAD */
+                /*
+                 * NCR 53C94 Transfer Pad (0x18, or 0x98 with DMA bit):
+                 * Discards target DATA IN bytes (or pads DATA OUT with 0x00)
+                 * without writing/reading host DMA memory. Used by OpenVMS
+                 * PKZDRIVER to drain the remainder of a 512-byte sector after
+                 * a shorter Transfer Info read (e.g. tc=32 followed by 0x98 tc=480).
+                 */
+                uint8 phase = a->regs[4] & 0x07u;
+                uint32 tc_bit = (v & 0x80u) ? 0x10u : 0x00u;
+                uint32 xfer = a->tc_cnt ? a->tc_cnt :
+                              ((a->data_len > a->data_pos) ? (a->data_len - a->data_pos) : 0u);
+                if (phase == 0x01u) {                   /* DATA IN: discard */
+                    if (a->data_pos + xfer >= a->data_len) {
+                        a->data_pos = a->data_len;
+                        phase = 0x03u;                  /* STATUS */
+                        }
+                    else {
+                        a->data_pos += xfer;
+                        }
+                    }
+                else if (phase == 0x00u) {              /* DATA OUT: zero-pad */
+                    if (a->data_pos < a->data_len) {
+                        uint32 rem = a->data_len - a->data_pos;
+                        uint32 n = (xfer < rem) ? xfer : rem;
+                        memset (a->data_buf + a->data_pos, 0, n);
+                        a->data_pos += n;
+                        }
+                    if (a->data_pos >= a->data_len)
+                        phase = 0x03u;
+                    }
+                else {
+                    phase = 0x03u;
+                    }
+                a->tc_cnt = 0;
+                a->regs[4] = (uint8) (0x80u | tc_bit | phase);
+                a->regs[5] = 0x10u;                     /* BS (Bus Service) */
+                a->irq = TRUE; tcds_eval_irq ();
+                break;
+                }
             default:
                 break;
             }
@@ -1695,7 +1735,11 @@ return TRUE;
 
 static void tcds_reg_rd (uint32 off, t_uint64 *val)
 {
-if (off == 0x08u) { *val = 0x0000007Fu; return; }         /* host_ids */
+if (off == 0x08u) {
+    *val = 0x0000007Fu;
+    sim_debug (TCDS_DBG_REG, &dka_dev, "TCDS RD HOST_IDS(0x08) -> 0x%08X\n", (uint32) *val);
+    return;
+    }         /* host_ids */
 if (off == 0x40000u) {
     *val = tcds_cir;
     sim_debug (TCDS_DBG_REG, &dka_dev, "TCDS RD CIR -> 0x%08X\n", tcds_cir);
@@ -2206,8 +2250,19 @@ switch (func) {
             dev[i] = ADDR_IS_MEM (pa) ? (char) ((M[pa >> 3] >> ((pa & 7u) * 8u)) & 0xFFu) : 0;
             }
         dev[i] = 0;
-        if (strstr (dev, "400") || strstr (dev, " 4 ")) ccb_boot_unit = 4u;
-        else                                            ccb_boot_unit = 0u;
+        if (strncmp (dev, "DKA", 3) == 0 && dev[3] >= '0' && dev[3] <= '6') {
+            ccb_boot_unit = (uint32) (dev[3] - '0');
+            }
+        else if (strncmp (dev, "SCSI", 4) == 0) {
+            unsigned bus = 0, slot = 0, chan = 0, tid = 0;
+            if (sscanf (dev, "SCSI %u %u %u %u", &bus, &slot, &chan, &tid) == 4 && tid <= 6u)
+                ccb_boot_unit = tid;
+            else
+                ccb_boot_unit = 0u;
+            }
+        else {
+            ccb_boot_unit = 0u;
+            }
         if (strstr (dev, " S") != NULL) ccb_boot_single = TRUE;
         else if (strncmp (dev, "DKA", 3) == 0) ccb_boot_single = FALSE;
         ret = 1ULL;
@@ -2249,10 +2304,54 @@ switch (func) {
         t_uint64 va = R[18];
         uint32 maxl = (uint32) (R[19] & 0xFFFFFFFFu), i;
         const char *val = NULL;
+        static char boot_dev_str[16];
+        static char boot_path_str[32];
         if (var == 0x01u) val = "B";
-        else if (var == 0x02u || var == 0x03u) val = (ccb_boot_unit == 4u) ? "DKA400" : "DKA0";
-        else if (var == 0x04u) val = (ccb_boot_unit == 4u) ? "SCSI 0 6 0 4 400 0 0" : "SCSI 0 6 0 0 0 0 0";
-        else if (var == 0x07u || var == 0x08u) val = (ccb_boot_unit == 4u) ? "" : (ccb_boot_single ? "S" : "A");
+        else if (var == 0x02u || var == 0x03u) {
+            if (ccb_boot_unit == 0u) val = "DKA0";
+            else {
+                snprintf (boot_dev_str, sizeof (boot_dev_str), "DKA%u00", ccb_boot_unit);
+                val = boot_dev_str;
+                }
+            }
+        else if (var == 0x04u) {
+            snprintf (boot_path_str, sizeof (boot_path_str), "SCSI 0 6 0 %u %u 0 0",
+                      ccb_boot_unit, ccb_boot_unit * 100u);
+            val = boot_path_str;
+            }
+        else if (var == 0x07u || var == 0x08u) {
+            /*
+             * Match alcor_io.c: parse optional "-fl <flags>" from the SRM
+             * command buffer at PA 0x7E000 (e.g., "b dka100 -fl 0,0" for
+             * OpenVMS SYS0; without it, APB treats default "A" as [SYSA.]).
+             * Preserve existing fallback ("", "S", "A") when -fl is omitted
+             * so DU 4.0E / BSD boot behavior is unchanged.
+             */
+            static char osflags[32];
+            char cmd[128];
+            uint32 k, fi = 0;
+            osflags[0] = '\0';
+            for (k = 0; k < sizeof (cmd) - 1u; k++) {
+                uint8 ch = ReadPB (0x7E000ULL + k);
+                cmd[k] = (char) ch;
+                if (ch == 0u) break;
+                }
+            cmd[k] = '\0';
+            for (k = 0; cmd[k] != '\0'; k++) {
+                if (cmd[k] == '-' && (cmd[k + 1] == 'f' || cmd[k + 1] == 'F') &&
+                    (cmd[k + 2] == 'l' || cmd[k + 2] == 'L')) {
+                    uint32 p = k + 3u;
+                    while (cmd[p] == ' ' || cmd[p] == '\t') p++;
+                    while (cmd[p] != '\0' && cmd[p] != ' ' && cmd[p] != '\t' &&
+                           fi < sizeof (osflags) - 1u)
+                        osflags[fi++] = cmd[p++];
+                    osflags[fi] = '\0';
+                    break;
+                    }
+                }
+            val = (fi > 0u) ? osflags :
+                  ((ccb_boot_unit == 4u) ? "" : (ccb_boot_single ? "S" : "A"));
+            }
         else if (var == 0x09u) val = "ON";
         else if (var == 0x0Fu) val = "0";
         else if (var == 0x12u) val = "serial";
@@ -2265,6 +2364,8 @@ switch (func) {
          * are attached. Returning "7 7" sets both scsi0 and scsi1 host IDs to 7.
          */
         else if (var == 0x42u) val = "7 7";
+        sim_debug (TCDS_DBG_REG, &dka_dev, "CCB_GET_ENV var=0x%02X -> %s\n",
+                   var, val ? val : "<UNDEF>");
         if (val == NULL) {
             ret = 0x8000000000000000ULL;
             break;

@@ -150,28 +150,31 @@ vms_post_scb_common:
     BR      r31, 5f
 13: HW_MFPR sp, PT_SSP
 5:
-    ; Set target hardware mode BEFORE writing to target stack, and save align
+    ; Translate aligned target frame VA (r12) using target mode (r10) -> PA (r11)
+    ; BEFORE modifying sp or EV5_ICM/EV5_DTB_CM, so nested DTBM faults cannot read
+    ; stale PT_PS (old mode) or clobber PT_ENT_* with a PALcode EXC_ADDR.
+    AND     sp, 0x3F, r12               ; align offset bytes
+    HW_MTPR r12, PT_ENT_INT
+    BIC     sp, 0x3F, r12
+    LDA     r12, -VMS_FRAME_SIZE(r12)
+    BSR     r14, vms_post_scb_stack_va_to_pa
+    MOV     r12, sp                     ; commit new aligned target SP after validation
+    HW_ST/VQ r2, VMS_FRM_R2(r11)
+    HW_ST/VQ r3, VMS_FRM_R3(r11)
+    HW_ST/VQ r4, VMS_FRM_R4(r11)
+    HW_ST/VQ r5, VMS_FRM_R5(r11)
+    HW_ST/VQ r6, VMS_FRM_R6(r11)
+    HW_ST/VQ r7, VMS_FRM_R7(r11)
+    HW_MFPR r13, PT_ENT_MM
+    HW_ST/VQ r13, VMS_FRM_PC(r11)
+    HW_MFPR r14, PT_PS
+    HW_MFPR r12, PT_ENT_INT
+    SLL     r12, 56, r12
+    BIS     r14, r12, r14
+    HW_ST/VQ r14, VMS_FRM_PS(r11)       ; old PS | (SPA << 56) saved in frame
     SLL     r10, 3, r13
     HW_MTPR r13, EV5_ICM
     HW_MTPR r13, EV5_DTB_CM
-    AND     sp, 0x3F, r12               ; align offset bytes
-    HW_MTPR r12, PT_ENT_INT
-    BIC     sp, 0x3F, sp
-    LDA     sp, -VMS_FRAME_SIZE(sp)
-    HW_ST/Q r2, VMS_FRM_R2(sp)
-    HW_ST/Q r3, VMS_FRM_R3(sp)
-    HW_ST/Q r4, VMS_FRM_R4(sp)
-    HW_ST/Q r5, VMS_FRM_R5(sp)
-    HW_ST/Q r6, VMS_FRM_R6(sp)
-    HW_ST/Q r7, VMS_FRM_R7(sp)
-    ; Now sp page is guaranteed in DTB: store saved PC & old PS|SPA, then reload regs
-    HW_MFPR r13, PT_ENT_MM
-    HW_ST/Q r13, VMS_FRM_PC(sp)
-    HW_MFPR r11, PT_PS
-    HW_MFPR r12, PT_ENT_INT
-    SLL     r12, 56, r12
-    BIS     r11, r12, r11
-    HW_ST/Q r11, VMS_FRM_PS(sp)         ; old PS | (SPA << 56) saved in frame
     HW_MFPR r8, PT_ENT_UNA
     HW_MFPR r9, PT_ENT_IF
     HW_MFPR r10, PT_ENT_SYS
@@ -2506,6 +2509,127 @@ vms_rscc_handler:
     BIS     r12, r8, v0
     HW_ST/VQ v0, 0(r9)
     HW_REI
+
+; -----------------------------------------------------------------------------
+; Translate 64B-aligned target exception stack frame VA (r12) for target mode
+; (r10 = 0..3) to PA (r11). Matches pal_ev6_vms.S vms_pal_va_to_pa_nonk_stack
+; ([AARM3] Part II-A Sec. 5.3 / Sec. 6.7):
+;   - Kernel target (r10 == 0): accept KSEG or valid PTBR mapping; HALT if KSP
+;     is invalid.
+;   - Non-kernel target (r10 != 0): check write-enable bit (12 + r10), valid,
+;     and FOW; on fault, roll back caller SP, back up CHM* PC by 4 so REI
+;     retries after paging in the stack page, re-set EV5_ASTRR for ASTs, and
+;     deliver SCB_{TNV,ACV,FOW} in Kernel mode.
+; Preserves r2..r7, r10, r12, r14; clobbers r8, r9, r11, r13.
+; -----------------------------------------------------------------------------
+vms_post_scb_stack_va_to_pa:
+    SRL     r12, 41, r11
+    AND     r11, 3, r11
+    CMPEQ   r11, 2, r13                 ; KSEG?
+    BEQ     r13, 1f
+    BNE     r10, vms_nonk_stk_acv       ; KSEG is never writable from E/S/U
+    ZAPNOT  r12, 0x1F, r11
+    RET     (r14)
+1:  SLL     r12, 21, r13
+    SRA     r13, 21, r13
+    CMPEQ   r13, r12, r13               ; Canonical 43-bit sign-extension?
+    BEQ     r13, 2f
+    HW_MFPR r11, PT_VMS_PTBR
+    BEQ     r11, 2f
+    SLL     r12, 21, r13
+    SRL     r13, 54, r13
+    S8ADDQ  r13, r11, r11
+    HW_LD/VQ r11, 0(r11)                ; L1 PTE
+    BLBC    r11, 3f
+    SRL     r11, 32, r11
+    SLL     r11, 13, r11
+    SLL     r12, 31, r13
+    SRL     r13, 54, r13
+    S8ADDQ  r13, r11, r11
+    HW_LD/VQ r11, 0(r11)                ; L2 PTE
+    BLBC    r11, 3f
+    SRL     r11, 32, r11
+    SLL     r11, 13, r11
+    SLL     r12, 41, r13
+    SRL     r13, 54, r13
+    S8ADDQ  r13, r11, r11
+    HW_LD/VQ r11, 0(r11)                ; L3 PTE
+    BEQ     r10, 5f                     ; Kernel target: only require V=1
+    ADDQ    r10, 12, r13                ; Non-kernel write enable = 12 + mode
+    SRL     r11, r13, r13
+    BLBC    r13, vms_nonk_stk_acv
+    BLBC    r11, vms_nonk_stk_tnv
+    AND     r11, 4, r13                 ; PTE<FOW>
+    BNE     r13, vms_nonk_stk_fow
+    BR      r31, 6f
+5:  BLBC    r11, vms_ksp_invalid_halt
+6:  SRL     r11, 32, r11
+    SLL     r11, 13, r11
+    LDA     r13, 0x1FFF(r31)
+    AND     r12, r13, r13
+    BIS     r11, r13, r11
+    RET     (r14)
+2:  BNE     r10, vms_nonk_stk_acv
+vms_ksp_invalid_halt:
+    BR      r31, _srm_halt_to_prompt
+3:  BEQ     r10, vms_ksp_invalid_halt
+    SRL     r11, 8, r13                 ; L1/L2 PTE<KRE>
+    BLBC    r13, vms_nonk_stk_acv
+vms_nonk_stk_tnv:
+    LDA     r8, SCB_TNV(r31)
+    BR      r31, vms_nonk_stk_fault
+vms_nonk_stk_acv:
+    LDA     r8, SCB_ACV(r31)
+    BR      r31, vms_nonk_stk_fault
+vms_nonk_stk_fow:
+    LDA     r8, SCB_FOW(r31)
+vms_nonk_stk_fault:
+    ; Restore caller SP if we switched modes (old_mode != target_mode)
+    HW_MFPR r11, PT_PS
+    SRL     r11, 3, r11
+    AND     r11, 3, r11                 ; old_mode
+    CMPEQ   r11, r10, r13
+    BNE     r13, 14f
+    CMPEQ   r11, 0, r13
+    BNE     r13, 10f
+    CMPEQ   r11, 1, r13
+    BNE     r13, 11f
+    CMPEQ   r11, 2, r13
+    BNE     r13, 12f
+    HW_MFPR sp, PT_USP
+    BR      r31, 14f
+10: HW_MFPR sp, PT_KSP
+    BR      r31, 14f
+11: HW_MFPR sp, PT_ESP
+    BR      r31, 14f
+12: HW_MFPR sp, PT_SSP
+14:
+    ; Restore caller PC (backing up by 4 for CHM* so REI retries after page-in)
+    HW_MFPR r11, PT_ENT_MM
+    HW_MFPR r13, PT_ENT_UNA             ; original SCB offset
+    LDA     r9, SCB_CHMK(r31)
+    CMPULT  r13, r9, r9
+    BNE     r9, 15f
+    LDA     r9, (SCB_CHMU + 1)(r31)
+    CMPULT  r13, r9, r9
+    BEQ     r9, 15f
+    SUBQ    r11, 4, r11
+    BR      r31, 16f
+15: LDA     r9, SCB_KAST(r31)
+    CMPULT  r13, r9, r9
+    BNE     r9, 16f
+    LDA     r9, (SCB_UAST + 1)(r31)
+    CMPULT  r13, r9, r9
+    BEQ     r9, 16f
+    MOV     1, r9
+    SLL     r9, r10, r9
+    HW_MFPR r13, EV5_ASTRR
+    BIS     r13, r9, r13
+    HW_MTPR r13, EV5_ASTRR
+16: HW_MTPR r11, EV5_EXC_ADDR
+    MOV     r12, r9                     ; r4_arg = faulting VA
+    MOV     1, r10                      ; r5_arg = write
+    BR      r31, vms_post_scb_fault_same_ipl
 
     .align  3
 vms_scc_state:
