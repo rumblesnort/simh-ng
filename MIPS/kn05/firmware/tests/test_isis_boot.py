@@ -168,6 +168,10 @@ def run_ultrix_boot():
             "xmi 0 at address 0x11800000",
             "kdm0 at xmi0 node 5",
             "uq24 at kdm0",
+            "vaxbi11 at xmi0 node 11",
+            "xbib at vaxbi11 node 0",
+            "xna0 at vaxbi11 node 1",
+            "xna0: DEC DEBNI Ethernet Interface",
             "ra0 at uq24 slave 0",
             "ULTRIX V4.5",
         ):
@@ -188,7 +192,14 @@ def run_ultrix_boot():
             raise AssertionError(
                 f"[isis-ultrix-4.5] Expected KDM70 mapped DMA read on /dev/rra0a:\n{buf[mark:].decode('latin1', 'replace')[-1000:]}"
             )
-        print("[isis-ultrix-4.5] ULTRIX V4.5 boot + KDM70 DMA read + shell PASSED!")
+        mark = len(buf)
+        time.sleep(0.1)
+        os.write(master, b"/etc/ifconfig xna0 10.0.2.15 netmask 255.255.255.0 up && /etc/ifconfig xna0\r")
+        if not read_until(b"RUNNING", 15.0, mark):
+            raise AssertionError(
+                f"[isis-ultrix-4.5] Expected xna0 UP/RUNNING via XNA CMD ring + IPL 15 IRQ:\n{buf[mark:].decode('latin1', 'replace')[-1000:]}"
+            )
+        print("[isis-ultrix-4.5] ULTRIX V4.5 boot + KDM70 DMA read + xna0 UP + shell PASSED!")
     finally:
         close_proc(proc, master)
 
@@ -336,8 +347,8 @@ def main():
     with open(tmp_disk, "wb") as f:
         f.truncate(1024 * 1024)
     try:
-        run_case("isis-1cpu-64m", "SET CPU 64M\nSET CPU 1CPU", "Node0=XMP Node4=XMA Node5=KDM70(MSCP) Node6=XBI Node7=KDM70(TMSCP) Node8=DEMNA(XNA)", tmp_disk)
-        run_case("isis-4cpu-256m", "SET CPU 256M\nSET CPU 4CPU", "Node0=XMP Node1=XMP Node2=XMP Node3=XMP Node4=XMA Node5=KDM70(MSCP) Node6=XBI Node7=KDM70(TMSCP) Node8=DEMNA(XNA)", tmp_disk)
+        run_case("isis-1cpu-64m", "SET CPU 64M\nSET CPU 1CPU", "Node0=XMP Node4=XMA Node5=KDM70(MSCP) Node7=KDM70(TMSCP) Node8=DEMNA(XNA) Node11=XBI(VAXBI11)", tmp_disk)
+        run_case("isis-4cpu-256m", "SET CPU 256M\nSET CPU 4CPU", "Node0=XMP Node1=XMP Node2=XMP Node3=XMP Node4=XMA Node5=KDM70(MSCP) Node7=KDM70(TMSCP) Node8=DEMNA(XNA) Node11=XBI(VAXBI11)", tmp_disk)
         run_smp_4cpu_test()
         run_ultrix_boot()
         print("All Isis (KN5800 DECsystem 5800) XMI/SMP/KDM70 + ULTRIX V4.5 checks PASSED!")

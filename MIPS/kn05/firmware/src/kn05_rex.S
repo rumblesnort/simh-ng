@@ -435,7 +435,9 @@ exc_normal:
     nop
 
 # ============================================================================
-# REX Callback Vector Table (44 entries, 0x00..0xAC)
+# REX Callback Vector Table (45 entries, 0x00..0xB0)
+# [KN02-AA] / [DEC-TCFW]: 0x94 is reserved, so console_init=0x98, halt=0x9C,
+# showfault=0xA0, gettcinfo=0xA4, execute_cmd=0xA8, rex=0xAC, bootinit_i=0xB0.
 # ============================================================================
 .align 4
 rex_callvec:
@@ -476,13 +478,14 @@ rex_callvec:
     .word rex_stub_zero     # 0x88 disableintr
     .word rex_stub_zero     # 0x8C enableintr
     .word rex_stub_zero     # 0x90 testintr
-    .word rex_stub_zero     # 0x94 console_init
-    .word rex_halt          # 0x98
-    .word rex_stub_zero     # 0x9C showfault
-    .word rex_gettcinfo     # 0xA0
-    .word rex_execute_cmd   # 0xA4
-    .word rex_rex           # 0xA8 rex
-    .word rex_stub_neg1     # 0xAC bootinit_i
+    .word rex_stub_zero     # 0x94 reserved
+    .word rex_stub_zero     # 0x98 console_init
+    .word rex_halt          # 0x9C halt
+    .word rex_stub_zero     # 0xA0 showfault
+    .word rex_gettcinfo     # 0xA4 gettcinfo
+    .word rex_execute_cmd   # 0xA8 execute_cmd
+    .word rex_rex           # 0xAC rex
+    .word rex_stub_neg1     # 0xB0 bootinit_i
 
 # ============================================================================
 # Console I/O (SCC1 Ch B)
@@ -2203,7 +2206,7 @@ pm_rd_ret:
     jr      $ra
     nop
 
-# rex(int c) callback (0xA8): 'b' (0x62) = warm reboot, anything else = halt
+# rex(int c) callback (0xAC): 'b' (0x62) = warm reboot, anything else = halt
 rex_rex:
     li      $t0, 0x62           # 'b'
     bne     $a0, $t0, rex_halt
@@ -2258,7 +2261,7 @@ rr_tlb_done:
     bnez    $t1, rr_io_done
     nop
     li      $t1, DMA_MODE_UQ
-    bnez    $t1, rr_io_done
+    bnez    $t1, rr_uq_reset
     nop
     li      $t1, DMA_MODE_PMAZ
     bnez    $t1, rr_kn02_csr
@@ -2267,6 +2270,22 @@ rr_tlb_done:
     sw      $zero, 0($t0)
     li      $t0, IOASIC_CSR
     sw      $zero, 0($t0)
+    b       rr_io_done
+    nop
+rr_uq_reset:
+    # [KN5800SYS] [XMI]: On KN5800 warm reboot, disable CPU clock IRQ and
+    # assert XBER_NRST on XMI Node 8 (DEMNA) & Node 11 (XBI -> VAXBI11 DEBNI)
+    # so adapters return to UNINIT before the rebooted kernel probes them.
+    li      $t1, HAS_CCA
+    beqz    $t1, rr_io_done
+    nop
+    li      $t0, 0xB0000000
+    sw      $zero, 0($t0)
+    li      $t2, 0x00000002     # [XMI]: XBER_NRST (bit 1)
+    li      $t0, 0xB1C00004     # XMI Node 8 (DEMNA) XBER
+    sw      $t2, 0($t0)
+    li      $t0, 0xB1D80004     # XMI Node 11 (XBI) XBER
+    sw      $t2, 0($t0)
     b       rr_io_done
     nop
 rr_kn02_csr:

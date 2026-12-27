@@ -73,9 +73,11 @@ All source files, definitions, REX PROM firmware, assembler tooling, and tests u
 - **[CQBIC]**: Digital Equipment Corporation, *CQBIC (CVAX Q22-bus Interface Chip) Technical Manual*.
 - **[CVAXSSC]**: Digital Equipment Corporation, *CVAX System Support Chip (DC339) User's Guide*.
 - **[UQSSP]**: Digital Equipment Corporation, *UQSSP / MSCP Storage Architecture Reference Manual*.
-- **[XMI]**: Digital Equipment Corporation, *XMI (eXtended Memory Interconnect) Architecture Specification*.
-- **[VAXBI]**: Digital Equipment Corporation, *VAXBI System Architecture Reference Manual*.
+- **[XMI]**: Digital Equipment Corporation, *XMI (eXtended Memory Interconnect) Architecture Specification* (`XDEV`, `XBER` W1C error summary bit 31 & `XBER_NRST` bit 1).
+- **[VAXBI]**: Digital Equipment Corporation, *VAXBI System Architecture Reference Manual* (`BIDEV`, `BICSR` `BICSR_BROKE` bit 12 W1C & `BICSR_NRST` bit 10, 16 BI nodes × 8 KB, `xbib` DWMBA/B BIIC `0x00010107`, `DEBNI` `0x00010118`).
 - **[KDM70]**: Digital Equipment Corporation, *KDM70 XMI Storage Controller User's Guide*.
+- **[DEMNA]**: Digital Equipment Corporation, *DEMNA (XMI) / DEBNI (VAXBI) XNA Ethernet Adapter Port Architecture* (`XPST`, `XPD1`/`XPD2` MAC & interrupt-coalescing completion counter, `XPUD`, `XPC`, `XPPD`, `XPP`, 1 KB Port Data Block, 9×104B CMD/TX ring, 64×16B RX ring + 4-byte FCS; `kn5800_xna.c`).
+- **[DEC-TCFW]**: Digital Equipment Corporation, *TURBOchannel Firmware Specification* (REX callback vector table `0x00..0xB0`, including `0x94` reserved, `0x9C` `halt`, `0xA4` `gettcinfo`, `0xA8` `execute_cmd`, `0xAC` `rex`).
 - **[BT459]**: Brooktree *Bt459 135 MHz Monolithic CMOS 256x24 Color Palette RAMDAC* Data Sheet.
 - **[BT455]**: Brooktree *Bt455 16-Color Palette RAMDAC* Data Sheet.
 - **[BT431]**: Brooktree *Bt431 Monolithic 64x64 Cursor Generator* Data Sheet.
@@ -95,7 +97,7 @@ All source files, definitions, REX PROM firmware, assembler tooling, and tests u
 - **[KN210SYS]**: Digital Equipment Corporation, *DECsystem 5400 (KN210 / MIPSfair) Q-bus System Manual*.
 - **[KN220SYS]**: Digital Equipment Corporation, *DECsystem 5500 (KN220 / MIPSfair-2) Q-bus System Manual*.
 - **[KN230SYS]**: Digital Equipment Corporation, *DECsystem 5100 (KN230 / MIPSmate) System Manual*.
-- **[KN5800SYS]**: Digital Equipment Corporation, *DECsystem 5800 Series (KN5800 / Isis) XMI/VAXBI SMP System Manual* (including `kn5800_xna.c` DEMNA Node 8 Ethernet & `rex_rex` warm reboot).
+- **[KN5800SYS]**: Digital Equipment Corporation, *DECsystem 5800 Series (KN5800 / Isis) XMI/VAXBI SMP System Manual* (`kn5800_io.c` XMI Node 8 `DEMNA` + Node 11 `XBI`/`vaxbi11` `DEBNI` `xna0`, `CAUSE_IP2`/IACK `0x54` device/console/XNA interrupt routing matching `kn5800_splm[5]=0xF801`, `CAUSE_IP3` `hardclock`, and `rex_rex` warm reboot).
 - **[NEWS5000]**: Sony Corporation, *NEWS NWS-5000 Series Hardware Architecture* (R4400 Big-Endian, APbus, Z85230 ESCC, MK48T02 RTC/NVRAM, IDROM).
 - **[SPIFI3]**: Hewlett-Packard, *SPIFI3-SE (1TV3-0302) SCSI-2 Protocol Controller* & Sony *CXD8403Q DMAC3* Architecture.
 - **[DP83932]**: National Semiconductor, *DP83932B SONIC (Systems-Oriented Network Interface Controller)* Data Sheet (`news_sonic.c`, `magnum_sonic.c`).

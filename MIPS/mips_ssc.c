@@ -54,6 +54,11 @@ static uint32 ssc_cbtcr = 0;
 static uint32 ssc_led = 0;
 static uint32 ssc_rxcs = 0;
 static uint32 ssc_rxdb = 0;
+#define SSC_RX_FIFO_SIZE 256u
+static uint8 ssc_rx_fifo[SSC_RX_FIFO_SIZE];
+static uint32 ssc_rx_head = 0;
+static uint32 ssc_rx_tail = 0;
+static uint32 ssc_rx_count = 0;
 static uint32 ssc_txcs = SSC_CSR_DONE;
 static uint32 ssc_txdb = 0;
 static uint32 ssc_iccs = 0;
@@ -118,20 +123,37 @@ static void ssc_update_tx_irq(void)
         kn210_ipl16_clr(KN210_IRQ_TX);
 }
 
+static void ssc_rx_advance(void)
+{
+    if (!(ssc_rxcs & SSC_CSR_DONE) && ssc_rx_count > 0u) {
+        ssc_rxdb = (uint32)ssc_rx_fifo[ssc_rx_head];
+        ssc_rx_head = (ssc_rx_head + 1u) % SSC_RX_FIFO_SIZE;
+        ssc_rx_count--;
+        ssc_rxcs |= SSC_CSR_DONE;
+        ssc_update_rx_irq();
+    }
+}
+
 static t_stat ssc_rx_svc(UNIT *uptr)
 {
     int32 c;
     sim_activate(uptr, uptr->wait);
-    if (ssc_rxcs & SSC_CSR_DONE)
-        return SCPE_OK;
+    /* Always poll keyboard so Ctrl-E (SCPE_STOP) is never blocked by RXDB */
     c = sim_poll_kbd();
-    if (c < SCPE_KFLAG)
+    if (c < SCPE_KFLAG) {
+        ssc_rx_advance();
         return c;
-    if (c & SCPE_BREAK)
+    }
+    if (c & SCPE_BREAK) {
+        ssc_rx_advance();
         return SCPE_OK;
-    ssc_rxdb = (uint32)(c & 0xFF);
-    ssc_rxcs |= SSC_CSR_DONE;
-    ssc_update_rx_irq();
+    }
+    if (ssc_rx_count < SSC_RX_FIFO_SIZE) {
+        ssc_rx_fifo[ssc_rx_tail] = (uint8)(c & 0xFFu);
+        ssc_rx_tail = (ssc_rx_tail + 1u) % SSC_RX_FIFO_SIZE;
+        ssc_rx_count++;
+    }
+    ssc_rx_advance();
     return SCPE_OK;
 }
 
@@ -159,6 +181,9 @@ static t_stat ssc_reset(DEVICE *dptr)
 
     ssc_rxcs = 0;
     ssc_rxdb = 0;
+    ssc_rx_head = 0;
+    ssc_rx_tail = 0;
+    ssc_rx_count = 0;
     ssc_txcs = SSC_CSR_DONE;
     ssc_txdb = 0;
     ssc_iccs = 0;
@@ -240,13 +265,14 @@ void mips_ssc_write(uint32 offset, uint32 data)
     case 0x8C:
         ssc_txdb = data & 0xFFu;
         sim_putchar_s((int32)(data & 0x7Fu));
-        if (ssc_txcs & SSC_CSR_IE) {
-            ssc_txcs &= ~SSC_CSR_DONE;
-            ssc_update_tx_irq();
-            sim_activate(&ssc_unit[1], ssc_unit[1].wait);
-        } else {
-            ssc_txcs |= SSC_CSR_DONE;
-        }
+        /* [CVAXSSC]: Writing TXDB always clears TXCS.RDY (DONE) and starts
+           asynchronous serialization regardless of TXCS.IE. Leaving DONE=1 when
+           IE=0 causes ULTRIX ssc_cnstart() (which writes TXDB before setting
+           TXCS.IE) to trigger immediate recursive TX interrupts inside splx()
+           and overflow the kernel stack on long console bursts. */
+        ssc_txcs &= ~SSC_CSR_DONE;
+        ssc_update_tx_irq();
+        sim_activate(&ssc_unit[1], ssc_unit[1].wait);
         break;
     case 0x100: ssc_tcr[0] = data; break;
     case 0x104: ssc_tir[0] = data; break;

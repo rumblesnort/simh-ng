@@ -60,10 +60,13 @@ extern int32 tq_inta(void);
 extern DIB tq_dib;
 extern DEVICE tq_dev;
 extern DEVICE xna_dev;
-extern t_bool kn5800_xna_read(uint32 off, t_uint64 *val);
+extern t_bool kn5800_xna_read(uint32 off, uint32 width, t_uint64 *val);
 extern t_bool kn5800_xna_write(uint32 off, uint32 width, t_uint64 val);
-extern t_bool kn5800_xna_irq_pending(void);
-extern uint32 kn5800_xna_iack(void);
+extern t_bool kn5800_xna_bi_read(uint32 off, uint32 width, t_uint64 *val);
+extern t_bool kn5800_xna_bi_write(uint32 off, uint32 width, t_uint64 val);
+extern t_bool kn5800_xna_irq_level(uint32 ipl);
+extern uint32 kn5800_xna_iack(uint32 ipl);
+extern void kn5800_xna_bus_reset(void);
 
 #define KN5800_ROM_SIZE     (256u * 1024u)
 #define KN5800_MAX_CPUS     4u
@@ -76,9 +79,11 @@ extern uint32 kn5800_xna_iack(void);
 
 #define KN5800_NODE_XMA         4u
 #define KN5800_NODE_KDM70       5u
-#define KN5800_NODE_XBI         6u
 #define KN5800_NODE_KDM70_TAPE  7u
 #define KN5800_NODE_XNA         8u
+#define KN5800_NODE_XBI         11u     /* [KN5800SYS]: vaxbi11 (PA 0x36000000) */
+#define KN5800_VAXBI11_BASE     0x36000000ULL /* 0x20000000 + (11 << 25) */
+#define KN5800_VAXBI11_END      0x36020000ULL /* 16 BI nodes x 8KB */
 
 #define KN5800_CSR_CLK_IE   0x00008000u
 #define KN5800_CSR_IPI_PEND 0x10000000u
@@ -100,6 +105,8 @@ static uint32 kn5800_kdm_pd = 0;
 static t_bool kn5800_kdm_s1 = FALSE;
 static uint32 kn5800_kdm_tape_pd = 0;
 static t_bool kn5800_kdm_tape_s1 = FALSE;
+static uint32 kn5800_xbi_regs[32];
+static uint32 kn5800_bi0_regs[32];
 static uint8 kn5800_cca[4096];
 
 static t_stat rom_reset(DEVICE *dptr);
@@ -154,11 +161,12 @@ static t_stat kn5800_show_info(FILE *st, UNIT *uptr, int32 val, CONST void *desc
     fprintf(st, "DECsystem 5800 (KN5800) XMI Bus (S/N KN58-XMI-0001): ");
     for (i = 0; i < mips_ncpus && i < KN5800_MAX_CPUS; i++)
         fprintf(st, "Node%u=XMP ", i);
-    fprintf(st, "Node4=XMA Node5=KDM70(MSCP) Node6=XBI");
+    fprintf(st, "Node4=XMA Node5=KDM70(MSCP)");
     if (!(tq_dev.flags & DEV_DIS))
         fprintf(st, " Node7=KDM70(TMSCP)");
     if (!(xna_dev.flags & DEV_DIS))
         fprintf(st, " Node8=DEMNA(XNA)");
+    fprintf(st, " Node11=XBI(VAXBI11)");
     return SCPE_OK;
 }
 
@@ -189,22 +197,36 @@ static void kn5800_update_irqs(void)
 {
     uint32 i;
     for (i = 0; i < mips_ncpus && i < KN5800_MAX_CPUS; i++) {
-        if ((i == 0 && (kn5800_rq_pending || kn5800_tq_pending || kn5800_xna_irq_pending())) ||
+        /* [KN5800SYS]: ULTRIX kn5800_splm[5] (splbio/splimp/spltty/splcons =
+           0xF801) masks only CAUSE_IP2 (kn5800_intr0 -> IACK 0x50/0x54).
+           Route all IPL 14/15 devices (KDM70, XNA IPL 14/15, SSC console RX/TX)
+           through CAUSE_IP2 so spltty()/splimp()/splbio() mask them atomically.
+           CAUSE_IP3 (kn5800_intr1) is clock level (masked only by splclock =
+           0xF001). */
+        if ((i == 0 && (kn5800_rq_pending || kn5800_tq_pending ||
+                        kn5800_xna_irq_level(0u) || kn5800_xna_irq_level(1u) ||
+                        (kn5800_ipl16_pending & (KN5800_IRQ_RX | KN5800_IRQ_TX)) != 0u)) ||
             (kn5800_cpu_csr[i] & KN5800_CSR_IPI_PEND))
             mips_irq_set(i, CAUSE_IP2);
         else
             mips_irq_clr(i, CAUSE_IP2);
 
-        if (kn5800_cpu_csr[i] & KN5800_CSR_CLK_PEND)
+        if ((kn5800_cpu_csr[i] & KN5800_CSR_CLK_PEND) ||
+            (i == 0 && kn5800_xna_irq_level(2u)))
             mips_irq_set(i, CAUSE_IP3);
         else
             mips_irq_clr(i, CAUSE_IP3);
 
-        if (i == 0 && (kn5800_ipl16_pending & (KN5800_IRQ_RX | KN5800_IRQ_TX)) != 0)
+        if (i == 0 && kn5800_xna_irq_level(3u))
             mips_irq_set(i, CAUSE_IP4);
         else
             mips_irq_clr(i, CAUSE_IP4);
     }
+}
+
+void kn5800_xna_irq_notify(void)
+{
+    kn5800_update_irqs();
 }
 
 void kn5800_sync_cca(void)
@@ -237,6 +259,9 @@ static t_stat kn5800_reset(DEVICE *dptr)
     kn5800_kdm_s1 = TRUE;
     kn5800_kdm_tape_pd = 0;
     kn5800_kdm_tape_s1 = TRUE;
+    memset(kn5800_xbi_regs, 0, sizeof(kn5800_xbi_regs));
+    memset(kn5800_bi0_regs, 0, sizeof(kn5800_bi0_regs));
+    kn5800_bi0_regs[0] = 0x00010107u; /* [VAXBI] DWMBA/B BIIC (xbib) */
     tq_dib.ba = 0x10001940u;
     memset(kn5800_cca, 0, sizeof(kn5800_cca));
     kn5800_sync_cca();
@@ -417,6 +442,9 @@ static uint32 kn5800_iack(uint32 off)
         return 0;
     }
     if (off == 0x54u) {
+        /* [KN5800SYS]: CAUSE_IP2 device IACK (masked by splbio/splimp/spltty/
+           splcons = 0xF801): KDM70 MSCP/TMSCP, SSC console RX (0xF8) / TX
+           (0xFC), and XNA Ethernet (IPL 14/15). */
         if (kn5800_rq_pending) {
             int32 v = rq_inta();
             kn5800_rq_pending = FALSE;
@@ -429,16 +457,6 @@ static uint32 kn5800_iack(uint32 off)
             kn5800_update_irqs();
             return (uint32)(v & 0x1FF);
         }
-        if (kn5800_xna_irq_pending()) {
-            uint32 v = kn5800_xna_iack();
-            kn5800_update_irqs();
-            return v & 0x1FFu;
-        }
-        return 0;
-    }
-    if (off == 0x58u)
-        return 0;
-    if (off == 0x5Cu) {
         if (kn5800_ipl16_pending & KN5800_IRQ_RX) {
             kn5800_ipl16_pending &= ~KN5800_IRQ_RX;
             kn5800_update_irqs();
@@ -448,6 +466,32 @@ static uint32 kn5800_iack(uint32 off)
             kn5800_ipl16_pending &= ~KN5800_IRQ_TX;
             kn5800_update_irqs();
             return 0xFCu;
+        }
+        if (kn5800_xna_irq_level(0u)) {
+            uint32 v = kn5800_xna_iack(0u);
+            kn5800_update_irqs();
+            return v & 0xFFFCu;
+        }
+        if (kn5800_xna_irq_level(1u)) {
+            uint32 v = kn5800_xna_iack(1u);
+            kn5800_update_irqs();
+            return v & 0xFFFCu;
+        }
+        return 0;
+    }
+    if (off == 0x58u) {
+        if (kn5800_xna_irq_level(2u)) {
+            uint32 v = kn5800_xna_iack(2u);
+            kn5800_update_irqs();
+            return v & 0xFFFCu;
+        }
+        return 0;
+    }
+    if (off == 0x5Cu) {
+        if (kn5800_xna_irq_level(3u)) {
+            uint32 v = kn5800_xna_iack(3u);
+            kn5800_update_irqs();
+            return v & 0xFFFCu;
         }
         return 0;
     }
@@ -467,10 +511,13 @@ static t_bool xmi_node_present(uint32 node)
     return FALSE;
 }
 
-static t_bool xmi_read(uint32 node, uint32 off, t_uint64 *val)
+static t_bool xmi_read(uint32 node, uint32 off, uint32 width, t_uint64 *val)
 {
     if (!xmi_node_present(node))
         return FALSE;
+
+    if (node == KN5800_NODE_XNA)
+        return kn5800_xna_read(off, width, val);
 
     if (off == 0x00u) {
         if (node < KN5800_MAX_CPUS)
@@ -479,15 +526,16 @@ static t_bool xmi_read(uint32 node, uint32 off, t_uint64 *val)
             *val = KN5800_XDEV_XMA;
         else if (node == KN5800_NODE_KDM70 || node == KN5800_NODE_KDM70_TAPE)
             *val = KN5800_XDEV_KDM70;
-        else if (node == KN5800_NODE_XNA)
-            *val = KN5800_XDEV_XNA;
         else
             *val = KN5800_XDEV_XBI;
         return TRUE;
     }
 
-    if (node == KN5800_NODE_XNA)
-        return kn5800_xna_read(off, val);
+    if (node == KN5800_NODE_XBI) {
+        uint32 idx = (off & 0x7Cu) >> 2;
+        *val = (off < 0x80u) ? kn5800_xbi_regs[idx] : 0u;
+        return TRUE;
+    }
 
     if (node == KN5800_NODE_KDM70_TAPE) {
         int32 dat = 0;
@@ -560,6 +608,21 @@ static t_bool xmi_write(uint32 node, uint32 off, uint32 width, t_uint64 val)
 
     if (node == KN5800_NODE_XNA)
         return kn5800_xna_write(off, width, val);
+
+    if (node == KN5800_NODE_XBI) {
+        uint32 idx = (off & 0x7Cu) >> 2;
+        if (idx == 1u) {
+            /* [XMI] [VAXBI]: XBER bit 1 (0x00000002) is NRST (resets downstream
+               VAXBI11 nodes); upper error bits (e.g. XMI_ES 0x80000000) are W1C. */
+            if (((uint32)val & 0x00000002u) != 0u)
+                kn5800_xna_bus_reset();
+            kn5800_xbi_regs[1] &= ~(uint32)val;
+            return TRUE;
+        }
+        if (off < 0x80u && idx != 0u)
+            kn5800_xbi_regs[idx] = (uint32)val;
+        return TRUE;
+    }
 
     if (node == KN5800_NODE_KDM70_TAPE) {
         if (off >= 0x40u && off < 0x42u) {
@@ -657,7 +720,21 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
         /* XMI 16-node space (0x11800000..0x11FFFFFF, 512KB per node) */
         uint32 node = (uint32)((pa - 0x11800000ULL) >> 19);
         uint32 off = (uint32)((pa - 0x11800000ULL) & 0x7FFFFu);
-        ok = xmi_read(node, off, val);
+        ok = xmi_read(node, off, width, val);
+    } else if (pa >= KN5800_VAXBI11_BASE && pa < KN5800_VAXBI11_END) {
+        /* [VAXBI]: VAXBI11 16-node space (8KB per BI node) via XMI Node 11 XBI */
+        uint32 bi_node = (uint32)((pa - KN5800_VAXBI11_BASE) >> 13);
+        uint32 bi_off = (uint32)(pa & 0x1FFFu);
+        if (bi_node == 0u) {
+            uint32 idx = (bi_off & 0x7Cu) >> 2;
+            uint32 w = (bi_off < 0x80u) ? kn5800_bi0_regs[idx] : 0u;
+            *val = (bi_off < 0x80u) ? w : 0u;
+            ok = TRUE;
+        } else if (bi_node == 1u && !(xna_dev.flags & DEV_DIS)) {
+            ok = kn5800_xna_bi_read(bi_off, width, val);
+        } else {
+            ok = FALSE;
+        }
     } else if (pa >= 0x40000000ULL && pa < 0x40001000ULL) {
         /* Vectorized IACK page (kn5800_vectors: PA 0x40000000..0x40000FFF) */
         *val = kn5800_iack((uint32)(pa - 0x40000000ULL));
@@ -758,6 +835,24 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
         uint32 node = (uint32)((pa - 0x11800000ULL) >> 19);
         uint32 off = (uint32)((pa - 0x11800000ULL) & 0x7FFFFu);
         ok = xmi_write(node, off, width, val);
+    } else if (pa >= KN5800_VAXBI11_BASE && pa < KN5800_VAXBI11_END) {
+        /* [VAXBI]: VAXBI11 16-node space via XMI Node 11 XBI */
+        uint32 bi_node = (uint32)((pa - KN5800_VAXBI11_BASE) >> 13);
+        uint32 bi_off = (uint32)(pa & 0x1FFFu);
+        if (bi_node == 0u) {
+            uint32 idx = (bi_off & 0x7Cu) >> 2;
+            if (bi_off < 0x80u) {
+                uint32 w = (uint32)val;
+                if (idx == 1u)
+                    w &= ~0x1000u; /* [VAXBI]: BICSR_BROKE (0x1000) is W1C */
+                kn5800_bi0_regs[idx] = w;
+            }
+            ok = TRUE;
+        } else if (bi_node == 1u && !(xna_dev.flags & DEV_DIS)) {
+            ok = kn5800_xna_bi_write(bi_off, width, val);
+        } else {
+            ok = FALSE;
+        }
     } else if (pa == 0x1FF800FCULL && (uint32)val == 0x48414C54u) {
         uint32 cpu = current_cpu_id();
         if (cpu > 0u)
