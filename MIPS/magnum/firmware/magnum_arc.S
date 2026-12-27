@@ -88,6 +88,8 @@
 .equ WS_HFS_REQ,      0xA0002500     # 64-byte HOSTFS_REQ (PA 0x00002500)
 .equ WS_HFS_NAME,     0xA0002580     # 256-byte READDIR/magic buffer (PA 0x00002580)
 .equ WS_HFS_PATH,     0xA0002680     # 256-byte relative path buffer (PA 0x00002680)
+.equ WS_ENV_OSPART,   0xA0002780     # 64-byte dynamic OSLOADPARTITION buffer
+.equ WS_ENV_OSFILE,   0xA00027C0     # 64-byte dynamic OSLOADFILENAME buffer
 .equ WS_HFS_RAW,      0x80100000     # Flat raw binary load address (PA 0x00100000)
 .equ ARC_STACK_TOP,   0x8000FFF0
 .equ ARC_STAGE_BUF,   0xA3F00000     # Uncached DMA scratch buffer (top 1 MB of 64 MB RAM)
@@ -2093,11 +2095,27 @@ fge_syspart:
     b       fge_ret
     nop
 fge_osloadpart:
+    li      $t0, WS_ENV_OSPART
+    lbu     $t1, 0($t0)
+    bnez    $t1, fge_dyn_part
+    nop
     la      $v0, str_envv_osloadpart
     b       fge_ret
     nop
+fge_dyn_part:
+    move    $v0, $t0
+    b       fge_ret
+    nop
 fge_osloadfile:
+    li      $t0, WS_ENV_OSFILE
+    lbu     $t1, 0($t0)
+    bnez    $t1, fge_dyn_file
+    nop
     la      $v0, str_envv_osloadfile
+    b       fge_ret
+    nop
+fge_dyn_file:
+    move    $v0, $t0
 fge_ret:
     lw      $s0, 4($sp)
     lw      $ra, 0($sp)
@@ -2105,8 +2123,55 @@ fge_ret:
     jr      $ra
     nop
 
+# SetEnvironmentVariable(Name, Value) -> ARC_STATUS
 fv_set_env:
+    addiu   $sp, $sp, -16
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    sw      $s1, 8($sp)
+    move    $s0, $a0
+    move    $s1, $a1
+    la      $a1, str_envk_osloadpart
+    jal     arc_streq_ci
+    nop
+    bnez    $v0, fse_part
+    nop
+    move    $a0, $s0
+    la      $a1, str_envk_osloadfile
+    jal     arc_streq_ci
+    nop
+    bnez    $v0, fse_file
+    nop
+    b       fse_ok
+    nop
+fse_part:
+    li      $t0, WS_ENV_OSPART
+    b       fse_copy
+    nop
+fse_file:
+    li      $t0, WS_ENV_OSFILE
+fse_copy:
+    li      $t1, 62
+fse_lp:
+    beqz    $t1, fse_end
+    nop
+    lbu     $t2, 0($s1)
+    beqz    $t2, fse_end
+    nop
+    sb      $t2, 0($t0)
+    addiu   $s1, $s1, 1
+    addiu   $t0, $t0, 1
+    addiu   $t1, $t1, -1
+    b       fse_lp
+    nop
+fse_end:
+    sb      $zero, 0($t0)
+fse_ok:
     li      $v0, ESUCCESS
+    lw      $s1, 8($sp)
+    lw      $s0, 4($sp)
+    lw      $ra, 0($sp)
+    addiu   $sp, $sp, 16
     jr      $ra
     nop
 
@@ -2908,6 +2973,14 @@ arc_exec_cmd:
     nop
 
     move    $a0, $s0
+    la      $a1, cmd_setenv
+    li      $a2, 7
+    jal     arc_strneq
+    nop
+    bnez    $v0, aec_setenv
+    nop
+
+    move    $a0, $s0
     la      $a1, cmd_halt
     jal     arc_streq
     nop
@@ -2988,6 +3061,28 @@ aec_boot_disk:
 aec_ls_host:
     addiu   $a0, $s0, 8
     jal     cmd_ls_host_fn
+    nop
+    b       aec_done
+    nop
+
+aec_setenv:
+    # setenv KEY=VALUE (splits on first '=')
+    addiu   $a0, $s0, 7
+    move    $t0, $a0
+ase_find:
+    lbu     $t1, 0($t0)
+    beqz    $t1, aec_done
+    nop
+    li      $t2, 61                 # '='
+    beq     $t1, $t2, ase_eq
+    nop
+    addiu   $t0, $t0, 1
+    b       ase_find
+    nop
+ase_eq:
+    sb      $zero, 0($t0)
+    addiu   $a1, $t0, 1
+    jal     fv_set_env
     nop
     b       aec_done
     nop
@@ -3823,6 +3918,8 @@ cmd_ls_host:
     .asciiz "ls host:"
 cmd_boot_host:
     .asciiz "boot host:"
+cmd_setenv:
+    .asciiz "setenv "
 str_hfs_unatt:
     .asciiz "?HOSTFS not attached\r\n"
 str_hfs_err:

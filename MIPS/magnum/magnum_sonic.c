@@ -320,8 +320,9 @@ static t_bool sn_rx_deliver(const ETH_PACK *pkt)
     link = sn_field_rd(rda, 5u);
     if ((link & 1u) == 0u)
         sn_regs[SN_CRDA] = (uint16)link;
-    else
-        sn_regs[SN_ISR] |= SN_ISR_RDE;
+    /* [DP83932] Do not raise RDE on the delivered packet itself when EOL=1;
+     * if the driver fails to advance/re-arm CRDA before the next frame arrives,
+     * the in_use==0 check at the top of sn_rx_deliver() raises RDE cleanly. */
 
     sn_regs[SN_ISR] |= SN_ISR_PKTRX;
     sim_debug(SN_DBG_RX, &sn_dev, "RX len=%u rda=0x%08X st=0x%04X\n", tot_len, rda, status);
