@@ -52,8 +52,9 @@ extern void   dma8237_io_wr (uint32 port, uint32 val, uint32 lnt, t_bool *hit);
    ====================================================================== */
 
 static uint32 cia_ctrl = 0x00000020u;
-static uint32 cia_hae_mem = 0;
-static uint32 cia_hae_io = 0;
+static uint32 cia_cnfg = 0u;                            /* [CIA] 0 at reset (EV5 has no BWX; EV56 OSes set BWEN=1) */
+static uint32 cia_hae_mem = 0x00002028u;                /* [CIA] Reg1=0..512M, Reg2=512..640M, Reg3=640..704M */
+static uint32 cia_hae_io = 0x02000000u;                 /* [CIA] RegA=0..32M, RegB=32..64M (non-overlapping) */
 static uint32 cia_cfg_reg = 0;
 static uint32 cia_err = 0;
 static uint32 cia_err_mask = 0;
@@ -313,14 +314,14 @@ static uint8 isp_cfg[256];
 static uint32 dka_blk_sz[8] = { 512, 512, 512, 512, 2048, 512, 512, 512 };
 
 static UNIT dka_units[] = {
-    { UDATA (NULL, UNIT_ATTABLE | UNIT_DISABLE | UNIT_ROABLE, 0xFFFFFFFFu) },
-    { UDATA (NULL, UNIT_ATTABLE | UNIT_DISABLE | UNIT_ROABLE, 0xFFFFFFFFu) },
-    { UDATA (NULL, UNIT_ATTABLE | UNIT_DISABLE | UNIT_ROABLE, 0xFFFFFFFFu) },
-    { UDATA (NULL, UNIT_ATTABLE | UNIT_DISABLE | UNIT_ROABLE, 0xFFFFFFFFu) },
-    { UDATA (NULL, UNIT_ATTABLE | UNIT_DISABLE | UNIT_ROABLE | UNIT_RO, 0xFFFFFFFFu), 1 },
-    { UDATA (NULL, UNIT_ATTABLE | UNIT_DISABLE | UNIT_ROABLE, 0xFFFFFFFFu) },
-    { UDATA (NULL, UNIT_ATTABLE | UNIT_DISABLE | UNIT_ROABLE, 0xFFFFFFFFu) },
-    { UDATA (NULL, UNIT_ATTABLE | UNIT_DISABLE | UNIT_ROABLE, 0xFFFFFFFFu) }
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_DISABLE | UNIT_ROABLE, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_DISABLE | UNIT_ROABLE, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_DISABLE | UNIT_ROABLE, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_DISABLE | UNIT_ROABLE, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_DISABLE | UNIT_ROABLE | UNIT_RO, 0), 1 },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_DISABLE | UNIT_ROABLE, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_DISABLE | UNIT_ROABLE, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_DISABLE | UNIT_ROABLE, 0) }
 };
 
 static t_stat dka_attach (UNIT *uptr, CONST char *cptr)
@@ -330,13 +331,12 @@ uint32 tid = (uint32) (uptr - dka_units);
 dka_blk_sz[tid] = (uptr->u3 || tid == 4u) ? 2048u : 512u;
 if (uptr->u3 || tid == 4u)
     uptr->flags |= UNIT_RO;
+uptr->capac = 0;
 r = alpha_disk_attach (uptr, cptr, 512u);
-if (r == SCPE_OK && uptr->capac == 0 && uptr->fileref)
-    uptr->capac = (t_addr) (sim_fsize_ex (uptr->fileref) / 512u);
 return r;
 }
 
-static t_stat dka_detach (UNIT *uptr) { return alpha_disk_detach (uptr); }
+static t_stat dka_detach (UNIT *uptr) { uptr->capac = 0; return alpha_disk_detach (uptr); }
 
 static t_stat dka_set_cdrom (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 { (void) val; (void) cptr; (void) desc; uptr->u3 = 1; uptr->flags |= UNIT_RO; return SCPE_OK; }
@@ -356,7 +356,7 @@ static t_stat dka_reset (DEVICE *dptr) { (void) dptr; return SCPE_OK; }
 DEVICE dka_dev = {
     "DKA", dka_units, NULL, dka_mod, 8, 16, 31, 1, 16, 8,
     NULL, NULL, &dka_reset, NULL, &dka_attach, &dka_detach,
-    NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+    NULL, DEV_DISK, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
 
 static ALPHA_ISP_CTX alcor_isp = {
@@ -482,11 +482,24 @@ if (port == 0xA0u || port == 0xA1u)   return pic_rd (1u, port - 0xA0u);
 if (port == 0x4D0u || port == 0x4D1u) return elcr[port - 0x4D0u];
 if (port == 0x26u || port == 0x27u)   return elcr[port - 0x26u];
 if (port >= 0x40u && port <= 0x43u)   return pit_rd (port);
-if (port == 0x61u) { port61 ^= 0x10u; return port61; }
+if (port == 0x61u) return alpha_pit_port61_rd (&alcor_pit);
 if (port == 0x70u) return rtc_idx;
 if (port == 0x71u) {
-    uint8 v = rtc_ram[rtc_idx & 0x7Fu];
-    if ((rtc_idx & 0x7Fu) == 0x0Cu) { rtc_ram[0x0C] = 0; int_req[2] = 0u; alpha_irq_dirty = 1u; }
+    uint8 r = rtc_idx & 0x7Fu;
+    uint8 v = rtc_ram[r];
+    if (r == 0x0Au) {
+        /* [MC146818] Pulse UIP bit <7> for ~4ms before each 1Hz tick (Linux/Alpha RTC sync) */
+        if (!(rtc_ram[0x0Bu] & 0x80u) && (rtc_tick_div >= 1020u))
+            v |= 0x80u;
+        else
+            v &= 0x7Fu;
+        }
+    else if (r == 0x0Cu) {
+        rtc_ram[0x0C] = 0; int_req[2] = 0u; alpha_irq_dirty = 1u;
+        sim_rtcn_tick_ack (2000, TMR_CLK);
+        }
+    else if (r == 0x0Du)
+        v = 0x80u;
     return v;
     }
 return (lnt == L_BYTE) ? 0xFFu : ((lnt == L_WORD) ? 0xFFFFu : 0xFFFFFFFFu);
@@ -520,7 +533,7 @@ if (port == 0xA0u || port == 0xA1u)   { pic_wr (1u, port - 0xA0u, (uint8) val); 
 if (port == 0x4D0u || port == 0x4D1u) { elcr[port - 0x4D0u] = (uint8) val; return; }
 if (port == 0x26u || port == 0x27u)   { elcr[port - 0x26u] = (uint8) val; return; }
 if (port >= 0x40u && port <= 0x43u)   { pit_wr (port, (uint8) val); return; }
-if (port == 0x61u) { port61 = (uint8) ((port61 & 0xF0u) | (val & 0x0Fu)); return; }
+if (port == 0x61u) { alpha_pit_port61_wr (&alcor_pit, (uint8) val); return; }
 if (port == 0x70u) { rtc_idx = (uint8) (val & 0x7Fu); return; }
 if (port == 0x71u) {
     uint8 r = rtc_idx & 0x7Fu;
@@ -615,15 +628,27 @@ if (pa >= ROMBASE && pa < (ROMBASE + ROMSIZE)) {
 if (pa >= CIA_SPARSE_IO_BASE && pa < CIA_SPARSE_IO_END) {
     uint32 port, lane, slnt, v;
     cia_sparse_decode (pa, CIA_SPARSE_IO_BASE, &port, &lane, &slnt);
-    port |= (cia_hae_io & 0xFE000000u);
+    port &= 0x01FFFFFFu;
+    if (pa >= 0x00000085C0000000ULL)
+        port |= (cia_hae_io & 0xFE000000u);
     v = isa_io_rd (port, slnt);
     *val = ((t_uint64) v) << (lane * 8u);
     return TRUE;
     }
 if (pa >= CIA_SPARSE_MEM_BASE && pa < CIA_SPARSE_MEM_END) {
     uint32 addr, lane, slnt, v;
-    cia_sparse_decode (pa, CIA_SPARSE_MEM_BASE, &addr, &lane, &slnt);
-    addr = (addr & 0x1FFFFFFFu) | (cia_hae_mem & 0xE0000000u);
+    if (pa < 0x0000008400000000ULL) {
+        cia_sparse_decode (pa, 0x0000008000000000ULL, &addr, &lane, &slnt);
+        addr = (addr & 0x1FFFFFFFu) | (cia_hae_mem & 0xE0000000u);
+        }
+    else if (pa < 0x0000008500000000ULL) {
+        cia_sparse_decode (pa, 0x0000008400000000ULL, &addr, &lane, &slnt);
+        addr = (addr & 0x07FFFFFFu) | ((cia_hae_mem << 16) & 0xF8000000u);
+        }
+    else {
+        cia_sparse_decode (pa, 0x0000008500000000ULL, &addr, &lane, &slnt);
+        addr = (addr & 0x03FFFFFFu) | ((cia_hae_mem << 24) & 0xFC000000u);
+        }
     v = pci_mem_rd (addr, slnt);
     *val = ((t_uint64) v) << (lane * 8u);
     return TRUE;
@@ -659,6 +684,7 @@ if (pa >= CIA_CSR_BASE && pa < CIA_CSR_END) {
     switch (off) {
         case 0x0080u: *val = 0x02u; break;
         case 0x0100u: *val = cia_ctrl; break;
+        case 0x0140u: *val = cia_cnfg; break;
         case 0x0400u: *val = cia_hae_mem; break;
         case 0x0440u: *val = cia_hae_io; break;
         case 0x0480u: *val = cia_cfg_reg; break;
@@ -692,6 +718,32 @@ if (pa >= ALCOR_GRU_BASE && pa < ALCOR_GRU_END) {
         }
     return TRUE;
     }
+/* [CIA] DECchip 21172 CIA pass 2 EV56 BWX linear PCI spaces (500 5/400, 500 5/500 Bret) */
+if (pa >= CIA_BWX_MEM_BASE && pa < CIA_BWX_MEM_END) {
+    uint32 pci_addr = (uint32) (pa - CIA_BWX_MEM_BASE);
+    if (lnt == L_QUAD) {
+        t_uint64 lo = pci_mem_rd (pci_addr, L_LONG);
+        t_uint64 hi = pci_mem_rd (pci_addr + 4u, L_LONG);
+        *val = lo | (hi << 32);
+        }
+    else
+        *val = pci_mem_rd (pci_addr, lnt);
+    return TRUE;
+    }
+if (pa >= CIA_BWX_IO_BASE && pa < CIA_BWX_IO_END) {
+    *val = isa_io_rd ((uint32) (pa - CIA_BWX_IO_BASE), lnt);
+    return TRUE;
+    }
+if (pa >= CIA_BWX_CFG0_BASE && pa < CIA_BWX_CFG0_END) {
+    uint32 off = (uint32) (pa - CIA_BWX_CFG0_BASE);
+    *val = pci_cfg_rd (0u, (off >> 11) & 0x1Fu, (off >> 8) & 7u, off & 0xFFu, lnt);
+    return TRUE;
+    }
+if (pa >= CIA_BWX_CFG1_BASE && pa < CIA_BWX_CFG1_END) {
+    uint32 off = (uint32) (pa - CIA_BWX_CFG1_BASE);
+    *val = pci_cfg_rd ((off >> 16) & 0xFFu, (off >> 11) & 0x1Fu, (off >> 8) & 7u, off & 0xFFu, lnt);
+    return TRUE;
+    }
 *val = (lnt == L_BYTE) ? 0xFFULL : ((lnt == L_WORD) ? 0xFFFFULL : ((lnt == L_LONG) ? 0xFFFFFFFFULL : 0xFFFFFFFFFFFFFFFFULL));
 return TRUE;
 }
@@ -710,15 +762,27 @@ if (pa >= ROMBASE && pa < (ROMBASE + ROMSIZE)) {
 if (pa >= CIA_SPARSE_IO_BASE && pa < CIA_SPARSE_IO_END) {
     uint32 port, lane, slnt, v;
     cia_sparse_decode (pa, CIA_SPARSE_IO_BASE, &port, &lane, &slnt);
-    port |= (cia_hae_io & 0xFE000000u);
+    port &= 0x01FFFFFFu;
+    if (pa >= 0x00000085C0000000ULL)
+        port |= (cia_hae_io & 0xFE000000u);
     v = (uint32) (dat >> (lane * 8u));
     isa_io_wr (port, v, slnt);
     return TRUE;
     }
 if (pa >= CIA_SPARSE_MEM_BASE && pa < CIA_SPARSE_MEM_END) {
     uint32 addr, lane, slnt, v;
-    cia_sparse_decode (pa, CIA_SPARSE_MEM_BASE, &addr, &lane, &slnt);
-    addr = (addr & 0x1FFFFFFFu) | (cia_hae_mem & 0xE0000000u);
+    if (pa < 0x0000008400000000ULL) {
+        cia_sparse_decode (pa, 0x0000008000000000ULL, &addr, &lane, &slnt);
+        addr = (addr & 0x1FFFFFFFu) | (cia_hae_mem & 0xE0000000u);
+        }
+    else if (pa < 0x0000008500000000ULL) {
+        cia_sparse_decode (pa, 0x0000008400000000ULL, &addr, &lane, &slnt);
+        addr = (addr & 0x07FFFFFFu) | ((cia_hae_mem << 16) & 0xF8000000u);
+        }
+    else {
+        cia_sparse_decode (pa, 0x0000008500000000ULL, &addr, &lane, &slnt);
+        addr = (addr & 0x03FFFFFFu) | ((cia_hae_mem << 24) & 0xFC000000u);
+        }
     v = (uint32) (dat >> (lane * 8u));
     pci_mem_wr (addr, v, slnt);
     return TRUE;
@@ -748,6 +812,7 @@ if (pa >= CIA_CSR_BASE && pa < CIA_CSR_END) {
     uint32 off = (uint32) (pa - CIA_CSR_BASE);
     switch (off) {
         case 0x0100u: cia_ctrl = (uint32) dat; break;
+        case 0x0140u: cia_cnfg = (uint32) dat; break;
         case 0x0400u: cia_hae_mem = (uint32) dat; break;
         case 0x0440u: cia_hae_io = (uint32) dat; break;
         case 0x0480u: cia_cfg_reg = (uint32) dat; break;
@@ -780,6 +845,31 @@ if (pa >= ALCOR_GRU_BASE && pa < ALCOR_GRU_END) {
             break;
         default: break;
         }
+    return TRUE;
+    }
+/* [CIA] DECchip 21172 CIA pass 2 EV56 BWX linear PCI spaces (500 5/400, 500 5/500 Bret) */
+if (pa >= CIA_BWX_MEM_BASE && pa < CIA_BWX_MEM_END) {
+    uint32 pci_addr = (uint32) (pa - CIA_BWX_MEM_BASE);
+    if (lnt == L_QUAD) {
+        pci_mem_wr (pci_addr, (uint32) (dat & 0xFFFFFFFFu), L_LONG);
+        pci_mem_wr (pci_addr + 4u, (uint32) (dat >> 32), L_LONG);
+        }
+    else
+        pci_mem_wr (pci_addr, (uint32) dat, lnt);
+    return TRUE;
+    }
+if (pa >= CIA_BWX_IO_BASE && pa < CIA_BWX_IO_END) {
+    isa_io_wr ((uint32) (pa - CIA_BWX_IO_BASE), (uint32) dat, lnt);
+    return TRUE;
+    }
+if (pa >= CIA_BWX_CFG0_BASE && pa < CIA_BWX_CFG0_END) {
+    uint32 off = (uint32) (pa - CIA_BWX_CFG0_BASE);
+    pci_cfg_wr (0u, (off >> 11) & 0x1Fu, (off >> 8) & 7u, off & 0xFFu, (uint32) dat, lnt);
+    return TRUE;
+    }
+if (pa >= CIA_BWX_CFG1_BASE && pa < CIA_BWX_CFG1_END) {
+    uint32 off = (uint32) (pa - CIA_BWX_CFG1_BASE);
+    pci_cfg_wr ((off >> 16) & 0xFFu, (off >> 11) & 0x1Fu, (off >> 8) & 7u, off & 0xFFu, (uint32) dat, lnt);
     return TRUE;
     }
 return TRUE;
@@ -1017,7 +1107,8 @@ static t_stat cia_reset (DEVICE *dptr)
 {
 (void) dptr;
 cia_ctrl = 0x00000020u;
-cia_hae_mem = 0; cia_hae_io = 0; cia_cfg_reg = 0;
+cia_cnfg = 0u;
+cia_hae_mem = 0x00002028u; cia_hae_io = 0x02000000u; cia_cfg_reg = 0;
 cia_err = 0; cia_err_mask = 0; cia_syn = 0;
 cia_w_base[0] = 0; cia_w_base[1] = 0x40000001u; cia_w_base[2] = 0; cia_w_base[3] = 0;
 cia_w_mask[0] = 0; cia_w_mask[1] = 0x3FF00000u; cia_w_mask[2] = 0; cia_w_mask[3] = 0;
@@ -1025,8 +1116,10 @@ cia_t_base[0] = 0; cia_t_base[1] = 0; cia_t_base[2] = 0; cia_t_base[3] = 0;
 gru_int_req = 0; gru_int_mask = 0; gru_int_edge = 0; gru_int_hilo = 0x80000000u; gru_int_lvl = 0;
 memset (isp_cfg, 0, sizeof (isp_cfg));
 isp_cfg[0x00] = 0x77u; isp_cfg[0x01] = 0x10u; isp_cfg[0x02] = 0x20u; isp_cfg[0x03] = 0x10u;
-isp_cfg[0x04] = 0x07u; isp_cfg[0x08] = 0x02u; isp_cfg[0x0A] = 0x00u; isp_cfg[0x0B] = 0x01u; isp_cfg[0x3D] = 0x01u;
-isp_cfg[0x3C] = 12u;
+isp_cfg[0x04] = 0x07u; isp_cfg[0x08] = 0x02u; isp_cfg[0x0A] = 0x00u; isp_cfg[0x0B] = 0x01u;
+isp_cfg[0x10] = 0x01u; isp_cfg[0x11] = 0x80u;           /* I/O BAR0 = 0x8000 */
+isp_cfg[0x17] = 0x09u;                                  /* MEM BAR1 = 0x09000000 */
+isp_cfg[0x3D] = 0x01u; isp_cfg[0x3C] = 12u;
 alpha_isp_reset (&alcor_isp);
 alpha_pic_reset (&alcor_pic);
 int_req[1] = 0u;

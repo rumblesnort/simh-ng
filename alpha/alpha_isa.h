@@ -64,6 +64,8 @@ typedef struct {
 void  alpha_pit_reset (ALPHA_PIT_CTX *ctx);
 uint8 alpha_pit_rd (ALPHA_PIT_CTX *ctx, uint32 port);
 void  alpha_pit_wr (ALPHA_PIT_CTX *ctx, uint32 port, uint8 v);
+uint8 alpha_pit_port61_rd (ALPHA_PIT_CTX *ctx);
+void  alpha_pit_port61_wr (ALPHA_PIT_CTX *ctx, uint8 v);
 
 /* ---- NS16550A Dual UART (COM1 / COM2) ---- */
 #define ALPHA_UART_RX_FIFO_SZ   64u

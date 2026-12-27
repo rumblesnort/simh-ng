@@ -31,7 +31,8 @@ void alpha_pic_eval_irq (ALPHA_PIC_CTX *ctx)
 {
 uint8 m_pend = (uint8) (ctx->chip[0].irr & ~ctx->chip[0].imr);
 uint8 s_pend = (uint8) (ctx->chip[1].irr & ~ctx->chip[1].imr);
-if (s_pend) m_pend |= 0x04u;
+if (s_pend && !(ctx->chip[0].imr & 0x04u))
+    m_pend |= 0x04u;
 if (ctx->set_out_irq)
     ctx->set_out_irq (m_pend != 0u);
 }
@@ -51,7 +52,8 @@ uint8 alpha_pic_iack (ALPHA_PIC_CTX *ctx)
 {
 uint8 m = (uint8) (ctx->chip[0].irr & ~ctx->chip[0].imr);
 uint32 i;
-if (ctx->chip[1].irr & ~ctx->chip[1].imr) m |= 0x04u;
+if ((ctx->chip[1].irr & ~ctx->chip[1].imr) && !(ctx->chip[0].imr & 0x04u))
+    m |= 0x04u;
 for (i = 0; i < 8u; i++) {
     if (m & (1u << i)) {
         if (i == 2u) {
@@ -85,6 +87,8 @@ uint8 alpha_pic_iack_irq (ALPHA_PIC_CTX *ctx)
 {
 uint8 pend0 = (uint8) (ctx->chip[0].irr & ~ctx->chip[0].imr);
 uint32 i;
+if ((ctx->chip[1].irr & ~ctx->chip[1].imr) && !(ctx->chip[0].imr & 0x04u))
+    pend0 |= 0x04u;
 for (i = 0; i < 8u; i++) {
     if (pend0 & (1u << i)) {
         if (i == 2u) {
@@ -199,6 +203,50 @@ if (c->rw_mode == 1u)      { c->reload = (c->reload & 0xFF00u) | v; c->count = c
 else if (c->rw_mode == 2u) { c->reload = (c->reload & 0x00FFu) | ((uint16) v << 8); c->count = c->reload; }
 else if (!c->w_msb)        { c->reload = (c->reload & 0xFF00u) | v; c->w_msb = 1u; }
 else                       { c->reload = (c->reload & 0x00FFu) | ((uint16) v << 8); c->w_msb = 0u; c->count = c->reload; }
+}
+
+/* Port 0x61 (PC/AT System Control Port B): refresh toggle bit <4> and PIT Ch 2 OUT2 bit <5>.
+   Linux/Alpha calibrate_cycle_frequency() and Windows NT HAL stall timers poll bit <5>
+   while gating Channel 2 via bit <0>. */
+uint8 alpha_pit_port61_rd (ALPHA_PIT_CTX *ctx)
+{
+ctx->port61 ^= 0x10u;
+if (ctx->port61 & 1u) {
+    ALPHA_PIT_CH *c2 = &ctx->ch[2];
+    uint16 rld = c2->reload ? c2->reload : 0xFFFFu;
+    if (c2->mode == 2u || c2->mode == 3u) {
+        if (c2->count > 16u) c2->count -= 16u;
+        else c2->count = rld;
+        if (c2->mode == 3u)
+            c2->out = (c2->count > (rld >> 1)) ? 1u : 0u;
+        else
+            c2->out = (c2->count <= 16u) ? 0u : 1u;
+        }
+    else {
+        if (c2->count > 16u) {
+            c2->count -= 16u;
+            c2->out = 0u;
+            }
+        else {
+            c2->count = 0u;
+            c2->out = 1u;
+            }
+        }
+    }
+if (ctx->ch[2].out) ctx->port61 |= 0x20u;
+else                ctx->port61 &= (uint8) ~0x20u;
+return ctx->port61;
+}
+
+void alpha_pit_port61_wr (ALPHA_PIT_CTX *ctx, uint8 v)
+{
+uint8 prev_gate = ctx->port61 & 1u;
+ctx->port61 = (uint8) ((ctx->port61 & 0x30u) | (v & 0x0Fu));
+if (!prev_gate && (v & 1u)) {
+    ALPHA_PIT_CH *c2 = &ctx->ch[2];
+    c2->count = c2->reload ? c2->reload : 0xFFFFu;
+    c2->out = (c2->mode == 0u || c2->mode == 1u) ? 0u : 1u;
+    }
 }
 
 /* ======================================================================

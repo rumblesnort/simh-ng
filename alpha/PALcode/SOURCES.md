@@ -60,11 +60,11 @@ All assembly source files, definitions, simulator hardware models, and tooling u
 
 10. **`[EV4HRM]` — _DECchip 21064 / 21064A Microprocessor Hardware Reference Manual_ & _DEC 3000 300/400/500/600/700/800/900 AXP Models System Programmer's Manual_ (`dec3000`)**
     - DEC Order No. `EC-Q9Z1B-TE` (21064 HRM) / `EK-D3SYS-PM` (DEC 3000 System Programmer's Manual)
-    - Used for: EV4 IPR definitions, KN15AA TURBOchannel slot map, IOASIC CSRs/DMA registers, dual-channel TCDS (NCR 53C94) SCSI routing, SCC (`Z85C30`) serial console, LANCE Ethernet, and SFB/CFB framebuffer registers.
+    - Used for: EV4 IPR definitions, KN15AA TURBOchannel slot map, IOASIC CSRs/DMA registers, 32-byte checksummed DEC Ethernet Station Address ROM (`ESAR`), IOASIC dual-bank GAP16 LANCE burst addressing, dual-channel TCDS (NCR 53C94) SCSI routing, SCC (`Z85C30`) serial console, Am7990 LANCE Ethernet, and `PMAGB-BA` (`SFB`/HX) 2D ASIC (`SIMPLE`/`STIPPLE`/`LINE`/`COPY`, 16 X11 ROPs, `+0x74` VBLANK interrupt enable, `Bt459` RAMDAC) framebuffer registers.
 
 11. **`[CIA]` — _Alpha 21171 / 21172 Core Logic Chip (CIA / ALCOR) Technical Reference Manual_ & _AlphaStation 500/600 Series System Technical Summary_ (`alcor`)**
     - DEC Order No. `EC-QAEMA-TE` / `EK-AS500-TS`
-    - Used for: `KN20AA` 40-bit physical I/O map, CIA CSRs/DMA scatter-gather windows, PCI0/EISA topology, ISP1020 SCSI (`PCI0`), Tulip Ethernet, and legacy ISA console/FDC/PIC/PIT/RTC routing.
+    - Used for: `KN20AA` 40-bit physical I/O map, CIA/CIA-2 CSRs (`cia_cnfg`, `cia_hae_mem`/`cia_hae_io`, 3-region Sparse Mem, 2-region Sparse I/O, EV56 BWX linear PCI windows `0x88..0x8B`), DMA scatter-gather windows, PCI0/EISA topology, ISP1020 SCSI (`PCI0`), Tulip Ethernet, and legacy ISA console/FDC/8259A PIC/8254 PIT (Port `0x61`)/MC146818 RTC routing.
 
 12. **`[EV6HRM]` — _Alpha 21264 / 21264A (EV6/EV67) Microprocessor Hardware Reference Manual_ (`clipper`)**
     - Order No. `DS-0027B-TE` (Compaq Computer Corporation)

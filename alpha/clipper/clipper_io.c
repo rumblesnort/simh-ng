@@ -165,15 +165,15 @@ DEVICE tsunami_dev = {
 
 t_uint64 pyxis_int_mask = 0;
 
-/* OS QUIRK (Linux clipper_map_irq): Linux writes 16 + DRIR_bit into PCI cfg[0x3C];
-   SRM/BSD/Digital UNIX/Tru64 write DRIR_bit (< 16). */
+/* OS QUIRK (Linux clipper_map_irq): Linux writes 16 + DRIR_bit (24..47 for PCI0
+   slots 1..6) into PCI cfg[0x3C], whereas SRM/BSD/Tru64/OpenVMS use direct DRIR
+   bits (4, 8, 12, 16, 20 < 24). Never test (cchip_dim[0] & (1 << cfg3c)) for
+   cfg3c >= 24, or slot 2 (ISP1020, Linux cfg3c=28) collides with slot 6's DRIR
+   bit 28 (CMD646 IDE IRQ #44) when qla1280 re-probes after missing firmware. */
 uint32 pyxis_resolve_pci_irq (uint8 cfg3c, uint32 default_bit)
 {
-if (cfg3c < 48u && (cchip_dim[0] & (1ULL << cfg3c)) != 0) return (uint32) cfg3c;
-if (cfg3c >= 16u && cfg3c < 64u && (cchip_dim[0] & (1ULL << (cfg3c - 16u))) != 0)
-    return (uint32) cfg3c - 16u;
-if (cfg3c >= 16u && cfg3c < 64u) return (uint32) cfg3c - 16u;
-if (cfg3c > 0 && cfg3c < 16u) return (uint32) cfg3c;
+if (cfg3c >= 24u && cfg3c < 64u) return (uint32) cfg3c - 16u;
+if (cfg3c > 0u && cfg3c < 24u) return (uint32) cfg3c;
 return default_bit;
 }
 
@@ -428,14 +428,14 @@ DEVICE rom_dev = {
 static uint8 isp_cfg[256];
 
 static UNIT dka_units[8] = {
-    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_DISABLE, 0xFFFFFFFFu) },
-    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_DISABLE, 0xFFFFFFFFu) },
-    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_DISABLE, 0xFFFFFFFFu) },
-    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_DISABLE, 0xFFFFFFFFu) },
-    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_DISABLE, 0xFFFFFFFFu) },
-    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_DISABLE, 0xFFFFFFFFu) },
-    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_DISABLE, 0xFFFFFFFFu) },
-    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_DISABLE, 0xFFFFFFFFu) }
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_DISABLE, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_DISABLE, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_DISABLE, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_DISABLE, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_DISABLE, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_DISABLE, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_DISABLE, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_DISABLE, 0) }
     };
 static uint32 dka_blk_sz[8] = { 0 };
 
@@ -447,9 +447,8 @@ if (uidx >= 0 && uidx < 8)
     dka_blk_sz[uidx] = 0;
 if (uptr->u3 != 0)
     uptr->flags |= UNIT_RO;
+uptr->capac = 0;
 r = alpha_disk_attach (uptr, cptr, 512u);
-if (r == SCPE_OK && uptr->capac == 0 && uptr->fileref)
-    uptr->capac = (t_addr) (sim_fsize_ex (uptr->fileref) / 512u);
 return r;
 }
 static t_stat dka_detach (UNIT *uptr)
@@ -457,6 +456,7 @@ static t_stat dka_detach (UNIT *uptr)
 int uidx = (int) (uptr - dka_units);
 if (uidx >= 0 && uidx < 8)
     dka_blk_sz[uidx] = 0;
+uptr->capac = 0;
 return alpha_disk_detach (uptr);
 }
 static void clipper_isp_reset_all (void);
@@ -499,7 +499,7 @@ static MTAB dka_mod[] = {
 DEVICE dka_dev = {
     "DKA", dka_units, NULL, dka_mod, 8, 16, 31, 1, 16, 8,
     NULL, NULL, &dka_reset, NULL, &dka_attach, &dka_detach,
-    NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+    NULL, DEV_DISK, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
 
 static t_bool clipper_isp_ext_scsi (const uint8 *iocb, uint32 handle, uint8 tid, uint8 lun,
@@ -626,7 +626,7 @@ if (p == 0x0070u || p == 0x0071u) {
     return rtc_idx;
     }
 if (p >= 0x0040u && p <= 0x0043u) return pit_rd (p);
-if (p == 0x0061u) { pit_port_b ^= 0x10u; return pit_port_b; }
+if (p == 0x0061u) return alpha_pit_port61_rd (&clipper_pit);
 if (p >= 0x03F8u && p <= 0x03FFu) return uart_rd (0u, p & 7u);
 if (p >= 0x02F8u && p <= 0x02FFu) return uart_rd (1u, p & 7u);
 if (p >= 0x0378u && p <= 0x037Au) return (p == 0x0379u) ? 0xDFu : lpt_ctrl;
@@ -661,7 +661,7 @@ if (p == 0x0071u) {
     return;
     }
 if (p >= 0x0040u && p <= 0x0043u) { pit_wr (p, b); return; }
-if (p == 0x0061u) { pit_port_b = (pit_port_b & 0xF0u) | (b & 0x0Fu); return; }
+if (p == 0x0061u) { alpha_pit_port61_wr (&clipper_pit, b); return; }
 if (p >= 0x03F8u && p <= 0x03FFu) { uart_wr (0u, p & 7u, b); return; }
 if (p >= 0x02F8u && p <= 0x02FFu) { uart_wr (1u, p & 7u, b); return; }
 if (p == 0x037Au) { lpt_ctrl = b; return; }
