@@ -77,6 +77,7 @@ typedef struct {
     uint8 scr;
     uint8 dll;
     uint8 dlh;
+    uint8 thr_ip; /* [NS16550A] latched THRE interrupt pending */
     uint8 rx_buf[16];
     uint32 rx_head;
     uint32 rx_tail;
@@ -449,6 +450,19 @@ t_bool magnum_dma_write(uint32 dvma, const uint8 *src, uint32 len)
 }
 
 /* NS16550A read/write [NS16550A] */
+static void uart_update_irq(uint32 idx)
+{
+    uint32 i = idx & 1u;
+    MAGNUM_UART *u = &magnum_uart[i];
+    uint32 bit = (i == 0u) ? MAGNUM_IRQ_COM1 : MAGNUM_IRQ_COM2;
+    t_bool pending = ((u->rx_count > 0 && (u->ier & 0x01u)) ||
+                      (u->thr_ip && (u->ier & 0x02u)));
+    if (pending)
+        magnum_irq_set(bit);
+    else
+        magnum_irq_clr(bit);
+}
+
 static uint32 uart_read(uint32 idx, uint32 reg)
 {
     MAGNUM_UART *u = &magnum_uart[idx & 1u];
@@ -458,8 +472,7 @@ static uint32 uart_read(uint32 idx, uint32 reg)
             return u->dll;
         {
             uint8 ch = uart_rx_pop(u);
-            if (u->rx_count == 0 && idx == 0)
-                magnum_irq_clr(MAGNUM_IRQ_COM1);
+            uart_update_irq(idx);
             return ch;
         }
     case UART_IER:
@@ -469,8 +482,11 @@ static uint32 uart_read(uint32 idx, uint32 reg)
     case UART_IIR:
         if (u->rx_count > 0 && (u->ier & 0x01u))
             return 0xC4u; /* RDA pending */
-        if (u->ier & 0x02u)
+        if (u->thr_ip && (u->ier & 0x02u)) {
+            u->thr_ip = 0; /* [NS16550A] reading IIR clears THRE IP */
+            uart_update_irq(idx);
             return 0xC2u; /* THRE pending */
+        }
         return 0xC1u;     /* No interrupt pending */
     case UART_LCR:
         return u->lcr;
@@ -503,12 +519,21 @@ static void uart_write(uint32 idx, uint32 reg, uint32 val)
         }
         if (idx == 0)
             sim_putchar(b);
+        u->thr_ip = 1; /* [NS16550A] immediate TX completion raises THRE */
+        uart_update_irq(idx);
         break;
     case UART_IER:
-        if (u->lcr & UART_LCR_DLAB)
+        if (u->lcr & UART_LCR_DLAB) {
             u->dlh = b;
-        else
+        } else {
+            uint8 old = u->ier;
             u->ier = b & 0x0Fu;
+            if ((u->ier & 0x02u) && !(old & 0x02u))
+                u->thr_ip = 1;
+            else if (!(u->ier & 0x02u))
+                u->thr_ip = 0;
+            uart_update_irq(idx);
+        }
         break;
     case UART_FCR:
         u->fcr = b;
@@ -516,6 +541,7 @@ static void uart_write(uint32 idx, uint32 reg, uint32 val)
             u->rx_head = 0;
             u->rx_tail = 0;
             u->rx_count = 0;
+            uart_update_irq(idx);
         }
         break;
     case UART_LCR:
@@ -1501,5 +1527,11 @@ void mips_phys_read_debug(t_uint64 pa, uint32 width, t_uint64 *val)
 
 void mips_phys_write_debug(t_uint64 pa, uint32 width, t_uint64 val)
 {
+    t_uint64 p = pa & 0x1FFFFFFFULL;
+    if (p >= MAGNUM_ROM_BASE && (p + width) <= (MAGNUM_ROM_BASE + MAGNUM_ROM_SIZE)) {
+        le_store(magnum_rom, (uint32)(p - MAGNUM_ROM_BASE), width, val);
+        mips_ifetch_invalidate_phys(p, width);
+        return;
+    }
     mips_phys_write(pa, width, val);
 }

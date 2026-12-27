@@ -1361,11 +1361,11 @@ ais_fv:
     li      $t0, ARC_SYSID_BASE
     li      $t1, 0x5350494D         # "MIPS"
     sw      $t1, 0x00($t0)
-    li      $t1, 0x20202020         # "    "
+    li      $t1, 0x47414D20         # " MAG" ([NETBSD-ARC] platform_microsoft_jazz vendor_id="MIPS MAG")
     sw      $t1, 0x04($t0)
-    li      $t1, 0x4E47414D         # "MAGN"
+    li      $t1, 0x4D2B0008         # ProductId[0..3] = MAC 08:00:2B:4D (matches magnum_sonic.c sn_mac)
     sw      $t1, 0x08($t0)
-    li      $t1, 0x20204D55         # "UM  "
+    li      $t1, 0x00004741         # ProductId[4..7] = MAC 41:47:00:00
     sw      $t1, 0x0C($t0)
 
     # Populate MemoryDescriptors (64 MB RAM = 16384 x 4KB pages)
@@ -2065,6 +2065,18 @@ fv_get_env:
     nop
     bnez    $v0, fge_syspart
     nop
+    move    $a0, $s0
+    la      $a1, str_envk_osloadpart
+    jal     arc_streq_ci
+    nop
+    bnez    $v0, fge_osloadpart
+    nop
+    move    $a0, $s0
+    la      $a1, str_envk_osloadfile
+    jal     arc_streq_ci
+    nop
+    bnez    $v0, fge_osloadfile
+    nop
     li      $v0, 0
     b       fge_ret
     nop
@@ -2078,6 +2090,14 @@ fge_conout:
     nop
 fge_syspart:
     la      $v0, str_envv_syspart
+    b       fge_ret
+    nop
+fge_osloadpart:
+    la      $v0, str_envv_osloadpart
+    b       fge_ret
+    nop
+fge_osloadfile:
+    la      $v0, str_envv_osloadfile
 fge_ret:
     lw      $s0, 4($sp)
     lw      $ra, 0($sp)
@@ -3371,6 +3391,8 @@ mbh_cf_lp:
     lw      $t7, 12($t6)            # VirtualAddress
     lw      $t8, 16($t6)            # SizeOfRawData
     lw      $t9, 20($t6)            # PointerToRawData
+    beqz    $t7, mbh_cf_next        # Skip non-allocated sections (e.g. .gnu.attributes)
+    nop
     beqz    $t8, mbh_cf_next
     nop
     beqz    $t9, mbh_cf_next
@@ -3770,12 +3792,20 @@ str_envk_conout:
     .asciiz "CONSOLEOUT"
 str_envk_syspart:
     .asciiz "SYSTEMPARTITION"
+str_envk_osloadpart:
+    .asciiz "OSLOADPARTITION"
+str_envk_osloadfile:
+    .asciiz "OSLOADFILENAME"
 str_envv_conin:
     .asciiz "multi(0)key(0)keyboard(0)"
 str_envv_conout:
     .asciiz "multi(0)video(0)monitor(0)"
 str_envv_syspart:
     .asciiz "scsi(0)disk(0)rdisk(0)partition(1)"
+str_envv_osloadpart:
+    .asciiz "scsi(0)cdrom(4)fdisk(0)"
+str_envv_osloadfile:
+    .asciiz "netbsd"
 
 cmd_help:
     .asciiz "help"
