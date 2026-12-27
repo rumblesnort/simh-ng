@@ -1024,14 +1024,14 @@ static void of_build_tree(void)
         of_cd_ph = of_nodes[cd_n].phandle;
         of_set_str(cd_n, "name", "cdrom");
         of_set_str(cd_n, "device_type", "block");
-        of_set_str(cd_n, "compatible", "sd");
-        of_set_str(cd_n, "class_prop", "atapi");
-        of_set_u32(cd_n, "target", 2u);
-        of_set_u32(cd_n, "lun", 0u);
-        {
-            static const uint32 cd_reg[2] = { 2u, 0u };
-            of_set_u32_arr(cd_n, "reg", cd_reg, 2);
-        }
+        /*
+         * OS QUIRK (Solaris 11 uata): Keep the OFW cdrom node as a generic stub
+         * without compatible="sd", class_prop="atapi", target/lun, or reg.
+         * Otherwise uata sets driver_private to ata_drv_t * (with raw IDENTIFY
+         * data at +0x10) on cdrom@2,0, and when sd@2,0 runs find_sibling() ->
+         * scsi_busctl_ua() -> scsi_ua_get(), it dereferences IDENTIFY bytes
+         * 56..63 ("N     CD" = 0x4e20202020204344) as a string pointer (BAD TRAP).
+         */
 
         net_n = of_add_node(pci_n, "network", "/pci@1f,0/network@c,1");
         of_set_str(net_n, "name", "network");
@@ -1336,14 +1336,14 @@ static void of_build_tree(void)
         of_cd_ph = of_nodes[cd_n].phandle;
         of_set_str(cd_n, "name", "cdrom");
         of_set_str(cd_n, "device_type", "block");
-        of_set_str(cd_n, "compatible", "sd");
-        of_set_str(cd_n, "class_prop", "atapi");
-        of_set_u32(cd_n, "target", 2u);
-        of_set_u32(cd_n, "lun", 0u);
-        {
-            static const uint32 cd_reg[2] = { 2u, 0u };
-            of_set_u32_arr(cd_n, "reg", cd_reg, 2);
-        }
+        /*
+         * OS QUIRK (Solaris 11 uata): Keep the OFW cdrom node as a generic stub
+         * without compatible="sd", class_prop="atapi", target/lun, or reg.
+         * Otherwise uata sets driver_private to ata_drv_t * (with raw IDENTIFY
+         * data at +0x10) on cdrom@2,0, and when sd@2,0 runs find_sibling() ->
+         * scsi_busctl_ua() -> scsi_ua_get(), it dereferences IDENTIFY bytes
+         * 56..63 ("N     CD" = 0x4e20202020204344) as a string pointer (BAD TRAP).
+         */
 
         net_n = of_add_node(simba_b, "network", "/pci@1f,0/pci@1,1/network@1,1");
         of_set_str(net_n, "name", "network");
