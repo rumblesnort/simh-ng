@@ -1235,7 +1235,7 @@ static void r4030_write(uint32 off, uint32 val)
 
 t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
 {
-    if (!magnum_ram)
+    if (!magnum_ram || magnum_ram_size != (t_addr)cpu_unit.capac)
         mips_ram_ptr(NULL);
 
     /* Main RAM */
@@ -1390,7 +1390,7 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
 
 t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
 {
-    if (!magnum_ram)
+    if (!magnum_ram || magnum_ram_size != (t_addr)cpu_unit.capac)
         mips_ram_ptr(NULL);
 
     /* Main RAM */

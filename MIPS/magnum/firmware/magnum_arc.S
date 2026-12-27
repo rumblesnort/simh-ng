@@ -79,7 +79,11 @@
 .equ ARC_FD_TABLE,    0x80001900     # 8 x 24-byte FD slots
 .equ ARC_ISO_STATE,   0x80001A00     # +0: root_lba, +4: root_len, +8: mounted
 .equ ARC_RAW_CD_OFF,  0x80001A20     # +0: current byte offset on raw CD fd 2
-.equ CD_RAW_SIZE,     0x26340000     # 312960 * 2048 bytes (NT 4.0 ISO)
+.equ ARC_RAM_BYTES,   0x80001A28     # Dynamically probed guest RAM size (bytes)
+.equ ARC_STAGE_VA,    0x80001A2C     # Dynamic top-1MB uncached DMA scratch VA
+.equ ARC_LDR_VA,      0x80001A30     # Dynamic 1MB COFF/PE staging VA (top - 2MB)
+.equ ARC_LDR_MAX,     0x00100000     # 1 MB staging window for SETUPLDR/OSLOADER
+.equ HFS_STAGE_MIN,   0x00800000     # 8 MB floor for dynamic HOSTFS staging
 .equ ARC_LINEBUF,     0x80002000
 .equ ARC_PATHBUF,     0x80002100
 .equ ARC_ARGV_BASE,   0x80002200
@@ -92,8 +96,6 @@
 .equ WS_ENV_OSFILE,   0xA00027C0     # 64-byte dynamic OSLOADFILENAME buffer
 .equ WS_HFS_RAW,      0x80100000     # Flat raw binary load address (PA 0x00100000)
 .equ ARC_STACK_TOP,   0x8000FFF0
-.equ ARC_STAGE_BUF,   0xA3F00000     # Uncached DMA scratch buffer (top 1 MB of 64 MB RAM)
-.equ ARC_LDR_BUF,     0x83E00000     # Staging buffer for raw COFF SETUPLDR (1 MB)
 
 # ARC status codes [ARC] §4.1
 .equ ESUCCESS,        0
@@ -204,6 +206,17 @@ prompt_loop:
     nop
 
 exc_trap:
+    beqz    $k1, exc_normal
+    nop
+    # RAM probe Data Bus Error: clear EXL and return to probe_ram_size via $s3
+    move    $k1, $zero
+    mfc0    $k0, $status
+    li      $t8, ~2
+    and     $k0, $k0, $t8
+    mtc0    $k0, $status
+    jr      $s3
+    nop
+exc_normal:
     move    $k0, $ra
     move    $k1, $v0
     la      $a0, str_exc
@@ -393,6 +406,167 @@ srb_ret:
     nop
 
 # ----------------------------------------------------------------------------
+# probe_ram_size(): Dynamically probe RAM via KSEG1 DBE (16 MB .. 256 MB)
+# Stores ARC_RAM_BYTES, ARC_STAGE_VA (top 1 MB UC), ARC_LDR_VA (top - 2 MB).
+# ----------------------------------------------------------------------------
+probe_ram_size:
+    addiu   $sp, $sp, -16
+    sw      $ra, 0($sp)
+    sw      $s3, 4($sp)
+
+    li      $t0, 0x01000000         # Start probing at 16 MB
+    li      $t3, 0x10000000         # Max 256 MB (below 0x1FC00000 ROM)
+    la      $s3, prs_done
+prs_loop:
+    beq     $t0, $t3, prs_done
+    nop
+    li      $t1, 0xA0000000
+    or      $t1, $t1, $t0
+    li      $k1, 1                  # Arm DBE probe handler
+    lw      $t2, 0($t1)
+    move    $k1, $zero
+    li      $t2, 0x00100000         # +1 MB
+    addu    $t0, $t0, $t2
+    b       prs_loop
+    nop
+prs_done:
+    move    $k1, $zero
+    li      $t1, ARC_RAM_BYTES
+    sw      $t0, 0($t1)
+    # ARC_STAGE_VA = 0xA0000000 + (ram_bytes - 0x00100000)
+    li      $t2, 0x00100000
+    subu    $t3, $t0, $t2
+    li      $t4, 0xA0000000
+    or      $t4, $t4, $t3
+    li      $t1, ARC_STAGE_VA
+    sw      $t4, 0($t1)
+    # ARC_LDR_VA = 0x80000000 + (ram_bytes - 0x00200000)
+    li      $t2, 0x00200000
+    subu    $t3, $t0, $t2
+    li      $t4, 0x80000000
+    or      $t4, $t4, $t3
+    li      $t1, ARC_LDR_VA
+    sw      $t4, 0($t1)
+
+    lw      $s3, 4($sp)
+    lw      $ra, 0($sp)
+    addiu   $sp, $sp, 16
+    jr      $ra
+    nop
+
+# ----------------------------------------------------------------------------
+# scsi_read_capacity($a0=target) -> $v0=size_bytes (clamped to 0xFFFFFE00; 0=err)
+# Uses SCSI-2 READ CAPACITY(10) (opcode 0x25) via NCR 53C94 + R4030 DMA ch 0.
+# ----------------------------------------------------------------------------
+scsi_read_capacity:
+    addiu   $sp, $sp, -16
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    move    $s0, $a0
+
+    li      $t0, ASC_BASE
+    li      $t1, 0x01               # Flush FIFO
+    sb      $t1, ASC_CMD($t0)
+    lbu     $t1, ASC_INTR($t0)
+    sb      $s0, ASC_STAT($t0)      # Dest ID
+
+    # 10-byte READ CAPACITY(10) CDB: 0x25, 0..0
+    li      $t1, 0x25
+    sb      $t1, ASC_FIFO($t0)
+    li      $t2, 9
+src_cdb:
+    sb      $zero, ASC_FIFO($t0)
+    addiu   $t2, $t2, -1
+    bnez    $t2, src_cdb
+    nop
+
+    li      $t1, 0x41               # Select without ATN
+    sb      $t1, ASC_CMD($t0)
+    lbu     $t2, ASC_INTR($t0)
+    andi    $t3, $t2, 0x20          # INT_DIS => target missing
+    bnez    $t3, src_err
+    nop
+
+    # Program R4030 DMA ch 0 (8 bytes into ARC_STAGE_VA)
+    li      $t4, ARC_STAGE_VA
+    lw      $t4, 0($t4)
+    li      $t5, 0x1FFFFFFF
+    and     $t5, $t4, $t5
+    li      $t6, DMA0_ADDR
+    sw      $t5, 0($t6)
+    li      $t6, DMA0_COUNT
+    li      $t7, 8
+    sw      $t7, 0($t6)
+    li      $t6, DMA0_ENABLE
+    li      $t7, 0x03               # ENABLE | DEV_TO_MEM
+    sw      $t7, 0($t6)
+
+    li      $t7, 8
+    sb      $t7, ASC_TCLO($t0)
+    sb      $zero, ASC_TCMD($t0)
+    sb      $zero, ASC_TCHI($t0)
+    li      $t7, 0x90               # DMA | Transfer Information
+    sb      $t7, ASC_CMD($t0)
+    lbu     $t2, ASC_INTR($t0)
+
+    li      $t7, 0x11               # Initiator Command Complete
+    sb      $t7, ASC_CMD($t0)
+    lbu     $t2, ASC_INTR($t0)
+    li      $t7, 0x01               # Flush FIFO
+    sb      $t7, ASC_CMD($t0)
+    li      $t7, 0x12               # Message Accepted
+    sb      $t7, ASC_CMD($t0)
+    lbu     $t2, ASC_INTR($t0)
+
+    # Parse big-endian last_lba[0..3] and block_size[4..7]
+    lbu     $t1, 0($t4)
+    sll     $t1, $t1, 24
+    lbu     $t2, 1($t4)
+    sll     $t2, $t2, 16
+    or      $t1, $t1, $t2
+    lbu     $t2, 2($t4)
+    sll     $t2, $t2, 8
+    or      $t1, $t1, $t2
+    lbu     $t2, 3($t4)
+    or      $t1, $t1, $t2
+    addiu   $t1, $t1, 1             # total blocks = last_lba + 1
+    beqz    $t1, src_err
+    nop
+
+    lbu     $t3, 4($t4)
+    sll     $t3, $t3, 24
+    lbu     $t2, 5($t4)
+    sll     $t2, $t2, 16
+    or      $t3, $t3, $t2
+    lbu     $t2, 6($t4)
+    sll     $t2, $t2, 8
+    or      $t3, $t3, $t2
+    lbu     $t2, 7($t4)
+    or      $t3, $t3, $t2
+    beqz    $t3, src_err
+    nop
+
+    multu   $t1, $t3
+    mfhi    $t5
+    bnez    $t5, src_clamp
+    nop
+    mflo    $v0
+    b       src_ret
+    nop
+src_clamp:
+    li      $v0, 0xFFFFFE00         # Clamp >= 4 GB capacity to u32 sector-aligned max
+    b       src_ret
+    nop
+src_err:
+    li      $v0, 0
+src_ret:
+    lw      $s0, 4($sp)
+    lw      $ra, 0($sp)
+    addiu   $sp, $sp, 16
+    jr      $ra
+    nop
+
+# ----------------------------------------------------------------------------
 # ISO-9660 reader helpers (uses CD_SCSI_ID, 2048B sectors = 4 x 512B blocks)
 # ----------------------------------------------------------------------------
 iso_mount:
@@ -402,13 +576,15 @@ iso_mount:
     li      $a0, CD_SCSI_ID
     li      $a1, 64
     li      $a2, 4
-    li      $a3, ARC_STAGE_BUF
+    li      $t0, ARC_STAGE_VA
+    lw      $a3, 0($t0)
     jal     scsi_read_blocks
     nop
     bnez    $v0, im_fail
     nop
     # Verify "CD001" at +1..+5
-    li      $t0, ARC_STAGE_BUF
+    li      $t0, ARC_STAGE_VA
+    lw      $t0, 0($t0)
     lbu     $t1, 1($t0)
     li      $t2, 0x43               # 'C'
     bne     $t1, $t2, im_fail
@@ -541,12 +717,14 @@ ifd_sec:
     li      $a0, CD_SCSI_ID
     sll     $a1, $s0, 2             # lba2k * 4 => lba512
     li      $a2, 4                  # 2048 bytes
-    li      $a3, ARC_STAGE_BUF
+    li      $t0, ARC_STAGE_VA
+    lw      $a3, 0($t0)
     jal     scsi_read_blocks
     nop
     bnez    $v0, ifd_notfound
     nop
-    li      $s3, ARC_STAGE_BUF      # ptr
+    li      $t0, ARC_STAGE_VA
+    lw      $s3, 0($t0)             # ptr
     li      $s4, 0                  # off in sector
 ifd_rec:
     li      $t0, 2048
@@ -726,19 +904,27 @@ cmd_boot_nt:
     jal     arc_puts
     nop
 
-    # Read entire SETUPLDR into ARC_LDR_BUF (sectors512 = (len + 511) >> 9)
+    # Bounds-check SETUPLDR against 1 MB ARC_LDR_VA staging window
+    li      $t0, ARC_LDR_MAX
+    sltu    $t1, $t0, $s1
+    bnez    $t1, bnt_ioerr
+    nop
+
+    # Read entire SETUPLDR into ARC_LDR_VA (sectors512 = (len + 511) >> 9)
     li      $a0, CD_SCSI_ID
     sll     $a1, $s0, 2
     addiu   $a2, $s1, 511
     srl     $a2, $a2, 9
-    li      $a3, ARC_LDR_BUF
+    li      $t0, ARC_LDR_VA
+    lw      $a3, 0($t0)
     jal     scsi_read_blocks
     nop
     bnez    $v0, bnt_ioerr
     nop
 
-    # Parse COFF header at ARC_LDR_BUF
-    li      $s2, ARC_LDR_BUF
+    # Parse COFF header at ARC_LDR_VA
+    li      $t0, ARC_LDR_VA
+    lw      $s2, 0($t0)
     lhu     $t0, 0($s2)             # machine
     li      $t1, 0x0166             # IMAGE_FILE_MACHINE_R4000
     bne     $t0, $t1, bnt_badcoff
@@ -866,12 +1052,14 @@ ffe_sec:
     li      $a0, 0                  # SCSI ID 0 (RZ0)
     move    $a1, $s0
     li      $a2, 1
-    li      $a3, ARC_STAGE_BUF
+    li      $t0, ARC_STAGE_VA
+    lw      $a3, 0($t0)
     jal     scsi_read_blocks
     nop
     bnez    $v0, ffe_none
     nop
-    li      $s3, ARC_STAGE_BUF
+    li      $t0, ARC_STAGE_VA
+    lw      $s3, 0($t0)
     li      $s4, 16                 # 16 dir entries per 512B sector
 ffe_ent:
     beqz    $s4, ffe_nextsec
@@ -969,12 +1157,14 @@ cmd_boot_disk:
     li      $a0, 0
     li      $a1, 0
     li      $a2, 1
-    li      $a3, ARC_STAGE_BUF
+    li      $t0, ARC_STAGE_VA
+    lw      $a3, 0($t0)
     jal     scsi_read_blocks
     nop
     bnez    $v0, bdk_fail
     nop
-    li      $t0, ARC_STAGE_BUF
+    li      $t0, ARC_STAGE_VA
+    lw      $t0, 0($t0)
     lbu     $t1, 0x1FE($t0)
     li      $t2, 0x55
     bne     $t1, $t2, bdk_fail
@@ -1001,12 +1191,14 @@ cmd_boot_disk:
     li      $a0, 0
     move    $a1, $s0
     li      $a2, 1
-    li      $a3, ARC_STAGE_BUF
+    li      $t0, ARC_STAGE_VA
+    lw      $a3, 0($t0)
     jal     scsi_read_blocks
     nop
     bnez    $v0, bdk_fail
     nop
-    li      $t0, ARC_STAGE_BUF
+    li      $t0, ARC_STAGE_VA
+    lw      $t0, 0($t0)
     lbu     $t1, 0x1FE($t0)
     li      $t2, 0x55
     bne     $t1, $t2, bdk_fail
@@ -1052,7 +1244,8 @@ cmd_boot_disk:
     nop
     move    $a2, $t0
 bdk_rdfat:
-    li      $a3, ARC_STAGE_BUF
+    li      $t0, ARC_STAGE_VA
+    lw      $a3, 0($t0)
     lui     $t0, 1                  # +0x10000
     addu    $a3, $a3, $t0
     jal     scsi_read_blocks
@@ -1104,8 +1297,17 @@ bdk_rdfat:
     jal     arc_puts
     nop
 
-    # Follow FAT16 cluster chain into ARC_LDR_BUF
-    li      $s4, ARC_LDR_BUF
+    # Bounds-check OSLOADER.EXE against 1 MB ARC_LDR_VA staging window
+    li      $t0, ARC_LDR_MAX
+    sltu    $t1, $t0, $s3
+    bnez    $t1, bdk_fail
+    nop
+
+    # Follow FAT16 cluster chain into ARC_LDR_VA (bounded to ARC_LDR_MAX)
+    li      $t0, ARC_LDR_VA
+    lw      $s4, 0($t0)
+    li      $t0, ARC_LDR_MAX
+    addu    $s5, $s4, $t0           # staging end limit ($s5 no longer needed)
 bdk_cl_lp:
     li      $t0, 2
     sltu    $t1, $s7, $t0
@@ -1114,6 +1316,11 @@ bdk_cl_lp:
     li      $t0, 0xFFF8
     sltu    $t1, $s7, $t0
     beqz    $t1, bdk_cl_done
+    nop
+    sll     $t0, $s1, 9             # bytes per cluster
+    addu    $t1, $s4, $t0
+    sltu    $t2, $s5, $t1           # would exceed ARC_LDR_VA + ARC_LDR_MAX?
+    bnez    $t2, bdk_fail
     nop
     addiu   $t0, $s7, -2
     multu   $t0, $s1
@@ -1128,8 +1335,9 @@ bdk_cl_lp:
     nop
     sll     $t0, $s1, 9
     addu    $s4, $s4, $t0
-    # Next cluster from FAT1 at ARC_STAGE_BUF + 0x10000
-    li      $t1, ARC_STAGE_BUF
+    # Next cluster from FAT1 at ARC_STAGE_VA + 0x10000
+    li      $t1, ARC_STAGE_VA
+    lw      $t1, 0($t1)
     lui     $t2, 1
     addu    $t1, $t1, $t2
     sll     $t3, $s7, 1
@@ -1139,8 +1347,9 @@ bdk_cl_lp:
     nop
 
 bdk_cl_done:
-    # Load COFF 0x0166 sections from ARC_LDR_BUF
-    li      $s2, ARC_LDR_BUF
+    # Load COFF 0x0166 sections from ARC_LDR_VA
+    li      $t0, ARC_LDR_VA
+    lw      $s2, 0($t0)
     lhu     $t0, 0($s2)
     li      $t1, 0x0166
     bne     $t0, $t1, bdk_fail
@@ -1267,6 +1476,10 @@ ais_clr:
     bnez    $t1, ais_clr
     nop
 
+    # Dynamically probe installed RAM and derive ARC_STAGE_VA / ARC_LDR_VA
+    jal     probe_ram_size
+    nop
+
     # Fill FirmwareVector (37 entries) with logging stub returning EINVAL
     li      $t0, ARC_FV_BASE
     la      $t2, fv_stub_einval
@@ -1370,7 +1583,7 @@ ais_fv:
     li      $t1, 0x00004741         # ProductId[4..7] = MAC 41:47:00:00
     sw      $t1, 0x0C($t0)
 
-    # Populate MemoryDescriptors (64 MB RAM = 16384 x 4KB pages)
+    # Populate MemoryDescriptors dynamically from probed ARC_RAM_BYTES
     # Entry 0: SystemBlock (0x00000000..0x00001000, 1 page, type=1)
     li      $t0, ARC_MEMDESC_VA
     li      $t1, 1                  # MemorySystemBlock
@@ -1400,19 +1613,25 @@ ais_fv:
     sw      $t1, 40($t0)
     li      $t1, 256
     sw      $t1, 44($t0)
-    # Entry 4: Free (0x00700000..0x03E00000, 14080 pages, type=2)
+    # Compute top-of-RAM page bounds from ARC_RAM_BYTES:
+    #   total_pages = ram_bytes >> 12
+    #   fw_top_base = total_pages - 512 (top 2 MB for ARC_LDR_VA + ARC_STAGE_VA)
+    #   free_pages  = fw_top_base - 0x700
+    li      $t2, ARC_RAM_BYTES
+    lw      $t2, 0($t2)
+    srl     $t2, $t2, 12            # total_pages
+    addiu   $t3, $t2, -512          # fw_top_base
+    addiu   $t4, $t3, -0x700        # entry 4 PageCount
+    # Entry 4: Free (0x00700000 .. ram_bytes - 2 MB, type=2)
     li      $t1, 2                  # MemoryFree
     sw      $t1, 48($t0)
     li      $t1, 0x700
     sw      $t1, 52($t0)
-    li      $t1, 14080
-    sw      $t1, 56($t0)
-    # Entry 5: FirmwareTemporary (0x03E00000..0x04000000, 512 pages, type=5)
-    # Covers ARC_LDR_BUF (0x83E00000) and ARC_STAGE_BUF (0xA3F00000)
+    sw      $t4, 56($t0)
+    # Entry 5: FirmwareTemporary (top 2 MB: ARC_LDR_VA + ARC_STAGE_VA, 512 pages, type=5)
     li      $t1, 5                  # MemoryFirmwareTemporary
     sw      $t1, 60($t0)
-    li      $t1, 0x3E00
-    sw      $t1, 64($t0)
+    sw      $t3, 64($t0)
     li      $t1, 512
     sw      $t1, 68($t0)
 
@@ -1770,7 +1989,8 @@ node5_done:
     li      $a0, 0                  # SCSI ID 0
     li      $a1, 0                  # LBA 0
     li      $a2, 1                  # 1 sector
-    li      $a3, ARC_STAGE_BUF
+    li      $t1, ARC_STAGE_VA
+    lw      $a3, 0($t1)
     jal     scsi_read_blocks
     nop
     bnez    $v0, ais_no_rz0
@@ -2342,22 +2562,73 @@ fo_nodev:
     move    $a0, $s3
     li      $a1, 0
     li      $a2, 1
-    li      $a3, ARC_STAGE_BUF
+    li      $t0, ARC_STAGE_VA
+    lw      $a3, 0($t0)
     jal     scsi_read_blocks
     nop
     bnez    $v0, fo_nodev_err
     nop
 
     li      $s5, 0                  # base_lba512 = 0
-    li      $t8, CD_RAW_SIZE        # default size
+    bnez    $s4, fo_mbr_part
+    nop
+    # Whole raw device: for CD-ROM try ISO-9660 PVD Volume Space Size first,
+    # otherwise query exact SCSI capacity via READ CAPACITY(10).
     li      $t9, CD_SCSI_ID
-    beq     $s3, $t9, fo_raw_sz_ok
+    bne     $s3, $t9, fo_rdcap
     nop
-    li      $t8, 0x3E966800         # 2050860 * 512 bytes (RZ26 1 GB)
-    beqz    $s4, fo_raw_sz_ok
+    move    $a0, $s3
+    li      $a1, 64                 # ISO sector 16 => lba512 = 64
+    li      $a2, 4
+    li      $t0, ARC_STAGE_VA
+    lw      $a3, 0($t0)
+    jal     scsi_read_blocks
     nop
-    # Look up MBR partition $s4 (1..4) at ARC_STAGE_BUF + 0x1BE + ($s4-1)*16
-    li      $t0, ARC_STAGE_BUF
+    bnez    $v0, fo_rdcap
+    nop
+    li      $t0, ARC_STAGE_VA
+    lw      $t0, 0($t0)
+    lbu     $t1, 1($t0)
+    li      $t2, 0x43               # 'C'
+    bne     $t1, $t2, fo_rdcap
+    nop
+    lbu     $t1, 2($t0)
+    li      $t2, 0x44               # 'D'
+    bne     $t1, $t2, fo_rdcap
+    nop
+    # ISO-9660 PVD +80..+83: Volume Space Size (LE u32, 2048-byte blocks)
+    lbu     $t8, 80($t0)
+    lbu     $t2, 81($t0)
+    sll     $t2, $t2, 8
+    or      $t8, $t8, $t2
+    lbu     $t2, 82($t0)
+    sll     $t2, $t2, 16
+    or      $t8, $t8, $t2
+    lbu     $t2, 83($t0)
+    sll     $t2, $t2, 24
+    or      $t8, $t8, $t2
+    beqz    $t8, fo_rdcap
+    nop
+    li      $t2, 0x00200000         # >= 4 GB in 2 KB blocks?
+    sltu    $t3, $t8, $t2
+    beqz    $t3, fo_rdcap
+    nop
+    sll     $t8, $t8, 11            # vol_blocks * 2048 bytes
+    b       fo_raw_sz_ok
+    nop
+fo_rdcap:
+    move    $a0, $s3
+    jal     scsi_read_capacity
+    nop
+    beqz    $v0, fo_nodev_err
+    nop
+    move    $t8, $v0
+    b       fo_raw_sz_ok
+    nop
+fo_mbr_part:
+    # Look up MBR partition $s4 (1..4) at ARC_STAGE_VA + 0x1BE + ($s4-1)*16
+    li      $t0, ARC_STAGE_VA
+    lw      $t0, 0($t0)
     lbu     $t1, 0x1FE($t0)
     li      $t2, 0x55
     bne     $t1, $t2, fo_noent
@@ -2626,12 +2897,14 @@ fr_file_loop:
     addu    $a1, $t9, $t8
     lw      $a0, 16($s3)            # scsi_id
     li      $a2, 1                  # 1 sector (512B)
-    li      $a3, ARC_STAGE_BUF
+    li      $t0, ARC_STAGE_VA
+    lw      $a3, 0($t0)
     jal     scsi_read_blocks
     nop
     bnez    $v0, fr_ioerr
     nop
-    li      $t0, ARC_STAGE_BUF
+    li      $t0, ARC_STAGE_VA
+    lw      $t0, 0($t0)
     addu    $t0, $t0, $s5
 fr_copy_blk:
     beq     $s4, $s1, fr_file_done
@@ -3335,6 +3608,9 @@ cmd_boot_host_fn:
     nop
     move    $s1, $v0                # fd
     li      $t0, WS_HFS_REQ
+    lw      $t1, 0x34($t0)          # LE file_size.hi
+    bnez    $t1, mbh_toobig
+    nop
     lw      $s2, 0x30($t0)          # LE file_size.lo
     blez    $s2, mbh_close_err
     nop
@@ -3365,23 +3641,54 @@ cmd_boot_host_fn:
     li      $t2, 0x5A4D             # PE/COFF MZ (NT OSLOADER.EXE)
     beq     $t3, $t2, mbh_kind_pe
     nop
+    # Raw binary: load at WS_HFS_RAW (PA 0x00100000), bounded below top 2 MB
+    li      $t0, ARC_RAM_BYTES
+    lw      $t0, 0($t0)
+    li      $t1, 0x00300000         # 0x00100000 load base + 0x00200000 top reserve
+    sltu    $t2, $t0, $t1
+    bnez    $t2, mbh_toobig
+    nop
+    subu    $t0, $t0, $t1           # max raw bytes
+    sltu    $t2, $t0, $s2
+    bnez    $t2, mbh_toobig
+    nop
     li      $s3, WS_HFS_RAW         # Direct raw load VA (0x80100000)
     li      $s6, 0                  # kind=0 (raw)
     b       mbh_rd_init
     nop
 mbh_kind_elf:
-    li      $s3, ARC_LDR_BUF
     li      $s6, 1                  # kind=1 (ELF32)
-    b       mbh_rd_init
+    b       mbh_dyn_stage
     nop
 mbh_kind_coff:
-    li      $s3, ARC_LDR_BUF
     li      $s6, 2                  # kind=2 (COFF 0x0166)
-    b       mbh_rd_init
+    b       mbh_dyn_stage
     nop
 mbh_kind_pe:
-    li      $s3, ARC_LDR_BUF
     li      $s6, 3                  # kind=3 (PE MZ)
+mbh_dyn_stage:
+    # Dynamic staging below top-1MB ARC_STAGE_VA down to HFS_STAGE_MIN (8 MB):
+    #   aligned_sz = (file_size + 0xFFF) & ~0xFFF
+    #   avail = (ram_bytes - 0x00100000) - HFS_STAGE_MIN
+    #   stage_pa = (ram_bytes - 0x00100000) - aligned_sz
+    li      $t0, ARC_RAM_BYTES
+    lw      $t0, 0($t0)
+    li      $t1, 0x00100000         # preserve top 1 MB ARC_STAGE_VA
+    subu    $t0, $t0, $t1           # top = ram_bytes - 1 MB
+    li      $t1, HFS_STAGE_MIN
+    sltu    $t2, $t0, $t1
+    bnez    $t2, mbh_toobig
+    nop
+    subu    $t3, $t0, $t1           # avail = top - HFS_STAGE_MIN
+    addiu   $t4, $s2, 4095
+    li      $t5, 0xFFFFF000
+    and     $t4, $t4, $t5           # aligned_sz (4 KB)
+    sltu    $t2, $t3, $t4           # aligned_sz > avail?
+    bnez    $t2, mbh_toobig
+    nop
+    subu    $t5, $t0, $t4           # stage_pa = top - aligned_sz
+    li      $t6, 0x80000000
+    or      $s3, $t5, $t6           # KSEG0 stage VA
 mbh_rd_init:
     li      $s4, 0
     li      $t0, 0x1FFFFFFF
@@ -3583,6 +3890,20 @@ mbh_jump_raw:
     move    $s1, $s3
 mbh_jump_entry:
     jalr    $s1
+    nop
+    b       mbh_done
+    nop
+mbh_toobig:
+    jal     mhfs_zero_req
+    nop
+    li      $t0, WS_HFS_REQ
+    li      $t1, 4
+    sw      $t1, 0x00($t0)
+    sw      $s1, 0x08($t0)
+    jal     mhfs_call
+    nop
+    la      $a0, str_hfs_toobig
+    jal     arc_puts
     nop
     b       mbh_done
     nop
@@ -3924,6 +4245,8 @@ str_hfs_unatt:
     .asciiz "?HOSTFS not attached\r\n"
 str_hfs_err:
     .asciiz "?HOSTFS error\r\n"
+str_hfs_toobig:
+    .asciiz "?HOSTFS file too large for RAM\r\n"
 str_hfs_sp2:
     .asciiz "  "
 str_hfs_dir:

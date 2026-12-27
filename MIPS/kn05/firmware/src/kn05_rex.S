@@ -402,7 +402,6 @@ prompt_loop:
     jal     rex_puts
     nop
     li      $a0, WS_LINEBUF
-    li      $a1, 128
     jal     rex_gets
     nop
     li      $a0, WS_LINEBUF
@@ -642,6 +641,7 @@ puts_done:
     jr      $ra
     nop
 
+# [TCFW] Ch. 5: char *rex_gets(char *buf) -- 1-arg REX ABI (fixed 128-byte cap)
 rex_gets:
     addiu   $sp, $sp, -24
     sw      $ra, 0($sp)
@@ -649,7 +649,7 @@ rex_gets:
     sw      $s1, 8($sp)
     sw      $s2, 12($sp)
     move    $s0, $a0            # buf
-    addiu   $s1, $a1, -1        # max
+    li      $s1, 127            # max chars (127 + NUL)
     li      $s2, 0              # len
 gets_lp:
     jal     rex_getchar
@@ -662,6 +662,7 @@ gets_lp:
     beq     $v0, $t0, gets_bs
     li      $t0, 127
     beq     $v0, $t0, gets_bs
+    nop
     bge     $s2, $s1, gets_lp
     nop
     addu    $t0, $s0, $s2
@@ -747,6 +748,11 @@ pf_fmt:
     nop
     lw      $s2, 0($s1)
     addiu   $s1, $s1, 4
+    addiu   $t1, $sp, 32        # after saved $a1/$a2/$a3 (20..28), switch to O32 stack args
+    bne     $s1, $t1, pf_arg_ok
+    nop
+    addiu   $s1, $sp, 64        # 4th+ format args live at caller_sp + 16 = $sp + 48 + 16
+pf_arg_ok:
     li      $t1, 115            # 's'
     beq     $t0, $t1, pf_s
     li      $t1, 120            # 'x'
@@ -1853,8 +1859,64 @@ rex_bootwrite:
     jr      $ra
     nop
 
+# Bounded NUL-terminated copy: db_strncpy_z($a0=dst, $a1=src, $a2=cap_bytes)
+db_strncpy_z:
+    blez    $a2, db_sc_ret
+    nop
+    addiu   $t0, $a2, -1        # max payload bytes
+db_sc_lp:
+    beqz    $t0, db_sc_end
+    nop
+    lbu     $t1, 0($a1)
+    beqz    $t1, db_sc_end
+    nop
+    sb      $t1, 0($a0)
+    addiu   $a0, $a0, 1
+    addiu   $a1, $a1, 1
+    addiu   $t0, $t0, -1
+    b       db_sc_lp
+    nop
+db_sc_end:
+    sb      $zero, 0($a0)
+db_sc_ret:
+    jr      $ra
+    nop
+
+# Bounded NUL-terminated append: db_strncat_z($a0=dst, $a1=src, $a2=cap_bytes)
+db_strncat_z:
+    blez    $a2, db_sa_ret
+    nop
+    addiu   $t0, $a2, -1
+db_sa_seek:
+    beqz    $t0, db_sa_end
+    nop
+    lbu     $t1, 0($a0)
+    beqz    $t1, db_sa_lp
+    nop
+    addiu   $a0, $a0, 1
+    addiu   $t0, $t0, -1
+    b       db_sa_seek
+    nop
+db_sa_lp:
+    beqz    $t0, db_sa_end
+    nop
+    lbu     $t1, 0($a1)
+    beqz    $t1, db_sa_end
+    nop
+    sb      $t1, 0($a0)
+    addiu   $a0, $a0, 1
+    addiu   $a1, $a1, 1
+    addiu   $t0, $t0, -1
+    b       db_sa_lp
+    nop
+db_sa_end:
+    sb      $zero, 0($a0)
+db_sa_ret:
+    jr      $ra
+    nop
+
 do_boot:
-    # Build full command line starting with "boot " in KSEG1 WS_ARG_STRS
+    # Build full command line starting with "boot " in KSEG1 WS_ARG_STRS (bounded to 128 B)
     addiu   $t0, $s0, 4
     lbu     $t1, 0($t0)
     li      $t2, 32
@@ -1862,31 +1924,37 @@ do_boot:
     nop
     li      $a0, WS_ARG_STRS
     la      $a1, cmd_boot_sp
-    jal     rex_strcpy
+    li      $a2, 128
+    jal     db_strncpy_z
     nop
     la      $a0, env_boot_k
     jal     rex_getenv
     nop
+    beqz    $v0, db_save_last
+    nop
     move    $a1, $v0
     li      $a0, WS_ARG_STRS
-    jal     rex_strcat
+    li      $a2, 128
+    jal     db_strncat_z
     nop
     b       db_save_last
     nop
 db_have_arg:
     li      $a0, WS_ARG_STRS
     move    $a1, $s0
-    jal     rex_strcpy
+    li      $a2, 128
+    jal     db_strncpy_z
     nop
 db_save_last:
     li      $a0, WS_LASTBOOT
     li      $a1, WS_ARG_STRS
-    jal     rex_strcpy
+    li      $a2, 128
+    jal     db_strncpy_z
     nop
 db_tok:
     li      $t0, WS_ARG_STRS
-    li      $t1, WS_ARGV        # KSEG1 argv[]
-    li      $t2, 0              # argc
+    li      $t1, WS_ARGV        # KSEG1 argv[] (16 slots = 64 B before WS_ARG_STRS)
+    li      $t2, 0              # argc (capped at 15 + NULL)
 db_tok_lp:
     lbu     $t3, 0($t0)
     beqz    $t3, db_tok_done
@@ -1899,6 +1967,9 @@ db_tok_lp:
     b       db_tok_lp
     nop
 db_arg_start:
+    sltiu   $t4, $t2, 15
+    beqz    $t4, db_tok_done
+    nop
     sw      $t0, 0($t1)
     addiu   $t1, $t1, 4
     addiu   $t2, $t2, 1
@@ -1919,6 +1990,8 @@ db_tok_done:
 
     li      $t1, WS_ARGV
     lw      $a0, 4($t1)         # argv[1] = "3/rz0/vmunix" or "host:<file>"
+    beqz    $a0, db_fail        # NULL-guard empty "boot" command
+    nop
     la      $a1, str_host_pfx
     li      $a2, 5
     jal     rex_strncmp
@@ -2319,9 +2392,10 @@ rr_exec:
 # Interactive Monitor Commands
 # ============================================================================
 rex_execute_cmd:
-    addiu   $sp, $sp, -16
+    addiu   $sp, $sp, -24
     sw      $ra, 0($sp)
     sw      $s0, 4($sp)
+    sw      $s1, 8($sp)
     move    $s0, $a0
     lbu     $t0, 0($s0)
     beqz    $t0, cmd_done
@@ -2436,10 +2510,10 @@ pe_lp:
     la      $a0, str_envfmt
     move    $a1, $s0
     addiu   $a2, $s0, 32
-    sw      $t4, 8($sp)
+    sw      $t4, 16($sp)
     jal     rex_printf
     nop
-    lw      $t4, 8($sp)
+    lw      $t4, 16($sp)
 pe_next:
     addiu   $s0, $s0, 64
     addiu   $t4, $t4, -1
@@ -2509,7 +2583,8 @@ go_jump:
 cmd_done:
     lw      $ra, 0($sp)
     lw      $s0, 4($sp)
-    addiu   $sp, $sp, 16
+    lw      $s1, 8($sp)
+    addiu   $sp, $sp, 24
     jr      $ra
     nop
 
