@@ -93,12 +93,10 @@ typedef struct {
     int      ide_unit;
     t_uint64 part_offset;
     t_uint64 seek_pos;
-    char     path[128];
 } OF_IHANDLE;
 
 static OF_NODE of_nodes[OF_MAX_NODES];
 static uint32  of_nnodes = 0;
-static OF_IHANDLE of_ihandles[OF_MAX_IHANDLES];
 static t_bool  of_initialized = FALSE;
 static t_uint64 of_claim_next = 0x02000000ULL;
 static t_uint64 of_phys_next  = 0x02000000ULL;
@@ -114,12 +112,6 @@ static uint32  of_disk_ph = 0;
 static uint32  of_rd_ph = 0;
 static t_uint64 of_rd_pa = 0;
 static t_uint64 of_rd_size = 0;
-static t_uint64 of_myself = 0;
-static t_uint64 of_kmem64_base = 0;
-static t_uint64 of_kmem64_end = 0;
-static t_uint64 of_kmem64_pagemask = 0;
-static t_uint64 of_kmem64_template = 0;
-static t_uint64 of_callback = 0;
 static uint32  of_unknown_log_cnt = 0;
 
 static t_bool of_trace_enabled(void)
@@ -132,20 +124,13 @@ static t_bool of_trace_enabled(void)
     return cached ? TRUE : FALSE;
 }
 
-#define OF_MAX_MAPS 1024
-typedef struct {
-    t_uint64 va;
-    t_uint64 pa;
-    t_uint64 size;
-    t_uint64 mode;
-    t_bool   valid;
-} OF_MAP;
-
-static OF_MAP of_maps[OF_MAX_MAPS];
+#define OF_MAX_MAPS    1024u
+#define OFW_TREE_MAGIC 0x4F465754u /* "OFWT" */
 
 /*
  * OBP runtime state workspace in PROM scratch SRAM (0x1FFF0070000..0x1FFF007FFFF),
- * shared with SPARC v9 assembler firmware (ultra5_prom.S / ofw_cif.S):
+ * single source of truth shared directly between C and SPARC v9 ASM firmware
+ * (ultra5_prom.S / ofw_cif.S):
  *   +0x000: of_mem_size        (uint64)
  *   +0x008: of_myself          (uint64)
  *   +0x010: of_kmem64_base     (uint64)
@@ -153,10 +138,15 @@ static OF_MAP of_maps[OF_MAX_MAPS];
  *   +0x020: of_kmem64_pagemask (uint64)
  *   +0x028: of_kmem64_template (uint64)
  *   +0x030: of_map_count       (uint32, high-water slot count <= 1024)
+ *   +0x034: board_clock_khz    (uint32, SPARC_MACH_CLOCK_HZ / 1000)
  *   +0x038: of_callback        (uint64)
  *   +0x040: ide_sectors[4]     (uint64 each: total 512-byte sectors per IDE unit)
- *   +0x100: of_ihandles[32]    (16 B each: used, phandle, ide_unit, flags)
- *   +0x400: of_maps[1024]      (32 B each: va, pa, size [0=free], mode)
+ *   +0x060: tree_off           (uint32, U5_PROM_TREE_OFF)
+ *   +0x064: board_id           (uint32, SPARC_MACH_BUS)
+ *   +0x068: board_clock_hz     (uint64, SPARC_MACH_CLOCK_HZ)
+ *   +0x100: of_ihandles[32]    (32 B each: used, phandle, ide_unit, flags,
+ *                               seek_pos, part_offset)
+ *   +0x800: of_maps[1024]      (32 B each: va, pa, size [0=free], mode)
  */
 #define OF_SRAM_MEM_SIZE    (U5_PROM_SCRATCH_OFF + 0x000u)
 #define OF_SRAM_MYSELF      (U5_PROM_SCRATCH_OFF + 0x008u)
@@ -165,70 +155,133 @@ static OF_MAP of_maps[OF_MAX_MAPS];
 #define OF_SRAM_KMEM64_MASK (U5_PROM_SCRATCH_OFF + 0x020u)
 #define OF_SRAM_KMEM64_TMPL (U5_PROM_SCRATCH_OFF + 0x028u)
 #define OF_SRAM_MAP_COUNT   (U5_PROM_SCRATCH_OFF + 0x030u)
+#define OF_SRAM_CLOCK_KHZ   (U5_PROM_SCRATCH_OFF + 0x034u)
 #define OF_SRAM_CALLBACK    (U5_PROM_SCRATCH_OFF + 0x038u)
 #define OF_SRAM_IDE_SECTS   (U5_PROM_SCRATCH_OFF + 0x040u)
+#define OF_SRAM_TREE_OFF    (U5_PROM_SCRATCH_OFF + 0x060u)
+#define OF_SRAM_BOARD_ID    (U5_PROM_SCRATCH_OFF + 0x064u)
+#define OF_SRAM_CLOCK_HZ    (U5_PROM_SCRATCH_OFF + 0x068u)
 #define OF_SRAM_IHANDLES    (U5_PROM_SCRATCH_OFF + 0x100u)
-#define OF_SRAM_MAPS        (U5_PROM_SCRATCH_OFF + 0x400u)
+#define OF_SRAM_IH_STRIDE   32u
+#define OF_SRAM_MAPS        (U5_PROM_SCRATCH_OFF + 0x800u)
+#define OF_SRAM_MAP_STRIDE  32u
 
-static uint32 of_map_hwm = 0;
-
-static void of_sync_header_to_sram(void)
+static void of_sram_refresh_board_header(void)
 {
     uint32 u;
-    ultra5_prom_patch_u64(OF_SRAM_MEM_SIZE,    sparc_mem_size);
-    ultra5_prom_patch_u64(OF_SRAM_MYSELF,      of_myself);
-    ultra5_prom_patch_u64(OF_SRAM_KMEM64_BASE, of_kmem64_base);
-    ultra5_prom_patch_u64(OF_SRAM_KMEM64_END,  of_kmem64_end);
-    ultra5_prom_patch_u64(OF_SRAM_KMEM64_MASK, of_kmem64_pagemask);
-    ultra5_prom_patch_u64(OF_SRAM_KMEM64_TMPL, of_kmem64_template);
-    ultra5_prom_patch_u32(OF_SRAM_MAP_COUNT,   of_map_hwm);
-    ultra5_prom_patch_u64(OF_SRAM_CALLBACK,    of_callback);
+    ultra5_prom_patch_u64(OF_SRAM_MEM_SIZE,  sparc_mem_size);
+    ultra5_prom_patch_u32(OF_SRAM_CLOCK_KHZ, (uint32)(SPARC_MACH_CLOCK_HZ / 1000u));
+    ultra5_prom_patch_u32(OF_SRAM_TREE_OFF,  U5_PROM_TREE_OFF);
+    ultra5_prom_patch_u32(OF_SRAM_BOARD_ID,  (uint32)SPARC_MACH_BUS);
+    ultra5_prom_patch_u64(OF_SRAM_CLOCK_HZ,  (t_uint64)SPARC_MACH_CLOCK_HZ);
     for (u = 0; u < 4u; u++)
         ultra5_prom_patch_u64(OF_SRAM_IDE_SECTS + u * 8u,
                               (t_uint64)ultra5_ide_sector_count((int)u));
 }
 
-static void of_sync_ihandle_to_sram(uint32 idx)
+static t_bool of_sram_ih_read(uint32 idx, OF_IHANDLE *out)
+{
+    uint32 off, used;
+    if (idx >= OF_MAX_IHANDLES)
+        return FALSE;
+    off = OF_SRAM_IHANDLES + idx * OF_SRAM_IH_STRIDE;
+    used = ultra5_prom_read_u32(off + 0u);
+    if (!used)
+        return FALSE;
+    if (out) {
+        out->used        = TRUE;
+        out->phandle     = ultra5_prom_read_u32(off + 4u);
+        out->ide_unit    = (int)(int32)ultra5_prom_read_u32(off + 8u);
+        out->is_ramdisk  = (ultra5_prom_read_u32(off + 12u) & 1u) ? TRUE : FALSE;
+        out->seek_pos    = ultra5_prom_read_u64(off + 16u);
+        out->part_offset = ultra5_prom_read_u64(off + 24u);
+    }
+    return TRUE;
+}
+
+static void of_sram_ih_write(uint32 idx, t_bool used, uint32 phandle, int ide_unit,
+                             t_bool is_ramdisk, t_uint64 seek_pos, t_uint64 part_offset)
 {
     uint32 off;
     if (idx >= OF_MAX_IHANDLES)
         return;
-    off = OF_SRAM_IHANDLES + idx * 16u;
-    ultra5_prom_patch_u32(off + 0u,  of_ihandles[idx].used ? 1u : 0u);
-    ultra5_prom_patch_u32(off + 4u,  of_ihandles[idx].phandle);
-    ultra5_prom_patch_u32(off + 8u,  (uint32)of_ihandles[idx].ide_unit);
-    ultra5_prom_patch_u32(off + 12u, of_ihandles[idx].is_ramdisk ? 1u : 0u);
+    off = OF_SRAM_IHANDLES + idx * OF_SRAM_IH_STRIDE;
+    ultra5_prom_patch_u32(off + 0u,  used ? 1u : 0u);
+    ultra5_prom_patch_u32(off + 4u,  phandle);
+    ultra5_prom_patch_u32(off + 8u,  (uint32)(int32)ide_unit);
+    ultra5_prom_patch_u32(off + 12u, is_ramdisk ? 1u : 0u);
+    ultra5_prom_patch_u64(off + 16u, seek_pos);
+    ultra5_prom_patch_u64(off + 24u, part_offset);
 }
 
-static void of_sync_map_to_sram(uint32 idx)
+static void of_sram_ih_set_seek(uint32 idx, t_uint64 seek_pos)
+{
+    if (idx < OF_MAX_IHANDLES)
+        ultra5_prom_patch_u64(OF_SRAM_IHANDLES + idx * OF_SRAM_IH_STRIDE + 16u, seek_pos);
+}
+
+static void of_sram_ih_clear_dyn(void)
+{
+    if (OF_MAX_IHANDLES > OF_IH_DYN_START)
+        ultra5_prom_write_bytes(OF_SRAM_IHANDLES + OF_IH_DYN_START * OF_SRAM_IH_STRIDE,
+                                NULL, (OF_MAX_IHANDLES - OF_IH_DYN_START) * OF_SRAM_IH_STRIDE);
+}
+
+static uint32 of_sram_map_count(void)
+{
+    uint32 cnt = ultra5_prom_read_u32(OF_SRAM_MAP_COUNT);
+    return (cnt <= OF_MAX_MAPS) ? cnt : OF_MAX_MAPS;
+}
+
+static t_bool of_sram_map_read(uint32 idx, t_uint64 *va, t_uint64 *pa, t_uint64 *size, t_uint64 *mode)
+{
+    uint32 off;
+    t_uint64 sz;
+    if (idx >= OF_MAX_MAPS)
+        return FALSE;
+    off = OF_SRAM_MAPS + idx * OF_SRAM_MAP_STRIDE;
+    sz = ultra5_prom_read_u64(off + 16u);
+    if (sz == 0ULL)
+        return FALSE;
+    if (va)   *va   = ultra5_prom_read_u64(off + 0u);
+    if (pa)   *pa   = ultra5_prom_read_u64(off + 8u);
+    if (size) *size = sz;
+    if (mode) *mode = ultra5_prom_read_u64(off + 24u);
+    return TRUE;
+}
+
+static void of_sram_map_write(uint32 idx, t_uint64 va, t_uint64 pa, t_uint64 size, t_uint64 mode)
 {
     uint32 off;
     if (idx >= OF_MAX_MAPS)
         return;
-    off = OF_SRAM_MAPS + idx * 32u;
-    ultra5_prom_patch_u64(off + 0u,  of_maps[idx].va);
-    ultra5_prom_patch_u64(off + 8u,  of_maps[idx].pa);
-    ultra5_prom_patch_u64(off + 16u, of_maps[idx].valid ? of_maps[idx].size : 0ULL);
-    ultra5_prom_patch_u64(off + 24u, of_maps[idx].mode);
-    if (of_maps[idx].valid && idx + 1u > of_map_hwm) {
-        of_map_hwm = idx + 1u;
-        ultra5_prom_patch_u32(OF_SRAM_MAP_COUNT, of_map_hwm);
-    }
+    off = OF_SRAM_MAPS + idx * OF_SRAM_MAP_STRIDE;
+    ultra5_prom_patch_u64(off + 0u,  va);
+    ultra5_prom_patch_u64(off + 8u,  pa);
+    ultra5_prom_patch_u64(off + 16u, size);
+    ultra5_prom_patch_u64(off + 24u, mode);
+    if (size != 0ULL && idx + 1u > of_sram_map_count())
+        ultra5_prom_patch_u32(OF_SRAM_MAP_COUNT, idx + 1u);
 }
 
-static void of_sync_all_to_sram(void)
+static void of_sram_clear_maps(void)
 {
-    uint32 i;
-    ultra5_prom_zero_scratch();
-    of_map_hwm = 0;
-    for (i = 0; i < OF_MAX_IHANDLES; i++)
-        of_sync_ihandle_to_sram(i);
-    for (i = 0; i < OF_MAX_MAPS; i++) {
-        if (of_maps[i].valid)
-            of_sync_map_to_sram(i);
-    }
-    of_sync_header_to_sram();
+    ultra5_prom_write_bytes(OF_SRAM_MAPS, NULL, OF_MAX_MAPS * OF_SRAM_MAP_STRIDE);
+    ultra5_prom_patch_u32(OF_SRAM_MAP_COUNT, 0u);
 }
+
+static void of_sram_reset_runtime(void)
+{
+    of_sram_clear_maps();
+    ultra5_prom_patch_u64(OF_SRAM_KMEM64_BASE, 0ULL);
+    ultra5_prom_patch_u64(OF_SRAM_KMEM64_END,  0ULL);
+    ultra5_prom_patch_u64(OF_SRAM_KMEM64_MASK, 0ULL);
+    ultra5_prom_patch_u64(OF_SRAM_KMEM64_TMPL, 0ULL);
+    ultra5_prom_patch_u64(OF_SRAM_CALLBACK,    0ULL);
+    of_sram_refresh_board_header();
+}
+
+static void of_serialize_tree_to_prom(void);
 
 typedef struct {
     t_uint64 start;
@@ -367,84 +420,65 @@ static void of_install_tte_range(t_uint64 va, t_uint64 pa, t_uint64 size, t_bool
 
 static void of_map_add(t_uint64 va, t_uint64 pa, t_uint64 size, t_uint64 mode)
 {
-    uint32 i;
+    uint32 i, cnt = of_sram_map_count();
     va &= ~0x1FFFULL;
     pa &= ~0x1FFFULL;
     size = (size + 0x1FFFULL) & ~0x1FFFULL;
     if (size == 0) return;
     if (mode == (t_uint64)-1LL || mode == 0ULL)
-        mode = 0x36ULL; /* CP|CV|P|W [US2I] */
-    for (i = 0; i < OF_MAX_MAPS; i++) {
-        if (of_maps[i].valid && of_maps[i].va == va && of_maps[i].size == size) {
-            of_maps[i].pa = pa;
-            of_maps[i].mode = mode;
-            of_sync_map_to_sram(i);
+        mode = (pa >= sparc_mem_size) ? 0x0EULL : 0x36ULL; /* E|P|W for I/O, CP|CV|P|W for RAM [US2I] */
+    for (i = 0; i < cnt; i++) {
+        t_uint64 mva, msz;
+        if (of_sram_map_read(i, &mva, NULL, &msz, NULL) && mva == va && msz == size) {
+            of_sram_map_write(i, va, pa, size, mode);
             of_install_tte_range(va, pa, size, TRUE, FALSE);
             return;
         }
     }
     for (i = 0; i < OF_MAX_MAPS; i++) {
-        if (!of_maps[i].valid) {
-            of_maps[i].va = va;
-            of_maps[i].pa = pa;
-            of_maps[i].size = size;
-            of_maps[i].mode = mode;
-            of_maps[i].valid = TRUE;
-            of_sync_map_to_sram(i);
+        if (!of_sram_map_read(i, NULL, NULL, NULL, NULL)) {
+            of_sram_map_write(i, va, pa, size, mode);
             of_install_tte_range(va, pa, size, TRUE, FALSE);
             return;
         }
     }
     if (of_trace_enabled())
-        fprintf(stderr, "[OFW] of_map_add FULL (%d entries) va=0x%llx pa=0x%llx sz=0x%llx\n",
+        fprintf(stderr, "[OFW] of_map_add FULL (%u entries) va=0x%llx pa=0x%llx sz=0x%llx\n",
                 OF_MAX_MAPS, (unsigned long long)va, (unsigned long long)pa, (unsigned long long)size);
 }
 
 static void of_map_remove(t_uint64 va, t_uint64 size)
 {
-    uint32 i;
+    uint32 i, cnt = of_sram_map_count();
     t_uint64 off, end;
     va &= ~0x1FFFULL;
     size = (size + 0x1FFFULL) & ~0x1FFFULL;
     if (size == 0) return;
     end = (va + size < va) ? 0xFFFFFFFFFFFFE000ULL : (va + size);
-    for (i = 0; i < OF_MAX_MAPS; i++) {
-        t_uint64 mva, mend;
-        if (!of_maps[i].valid) continue;
-        mva = of_maps[i].va;
-        mend = (mva + of_maps[i].size < mva) ? 0xFFFFFFFFFFFFE000ULL : (mva + of_maps[i].size);
+    for (i = 0; i < cnt; i++) {
+        t_uint64 mva, mpa, msz, mmode, mend;
+        if (!of_sram_map_read(i, &mva, &mpa, &msz, &mmode)) continue;
+        mend = (mva + msz < mva) ? 0xFFFFFFFFFFFFE000ULL : (mva + msz);
         if (mend <= va || mva >= end) continue;
         if (mva >= va && mend <= end) {
-            of_maps[i].valid = FALSE;
-            of_sync_map_to_sram(i);
+            of_sram_map_write(i, mva, mpa, 0ULL, mmode);
         } else if (mva < va && mend > end) {
             t_uint64 right_va = end;
-            t_uint64 right_pa = of_maps[i].pa + (end - mva);
+            t_uint64 right_pa = mpa + (end - mva);
             t_uint64 right_sz = mend - end;
-            t_uint64 mode = of_maps[i].mode;
             uint32 j;
-            of_maps[i].size = va - mva;
-            of_sync_map_to_sram(i);
+            of_sram_map_write(i, mva, mpa, va - mva, mmode);
             for (j = 0; j < OF_MAX_MAPS; j++) {
-                if (!of_maps[j].valid) {
-                    of_maps[j].va = right_va;
-                    of_maps[j].pa = right_pa;
-                    of_maps[j].size = right_sz;
-                    of_maps[j].mode = mode;
-                    of_maps[j].valid = TRUE;
-                    of_sync_map_to_sram(j);
+                if (!of_sram_map_read(j, NULL, NULL, NULL, NULL)) {
+                    of_sram_map_write(j, right_va, right_pa, right_sz, mmode);
                     break;
                 }
             }
         } else if (mva < va) {
-            of_maps[i].size = va - mva;
-            of_sync_map_to_sram(i);
+            of_sram_map_write(i, mva, mpa, va - mva, mmode);
         } else {
             t_uint64 diff = end - mva;
-            of_maps[i].va = end;
-            of_maps[i].pa += diff;
-            of_maps[i].size = mend - end;
-            of_sync_map_to_sram(i);
+            of_sram_map_write(i, end, mpa + diff, mend - end, mmode);
         }
     }
     if (size <= 0x80000ULL) {
@@ -461,63 +495,25 @@ static void of_map_remove(t_uint64 va, t_uint64 size)
 
 static t_bool of_map_lookup(t_uint64 va, t_uint64 *pa, t_uint64 *mode, t_uint64 *sz_bits)
 {
-    uint32 i;
-    for (i = 0; i < OF_MAX_MAPS; i++) {
-        if (of_maps[i].valid && va >= of_maps[i].va && va < of_maps[i].va + of_maps[i].size) {
-            t_uint64 base_pa = of_maps[i].pa + (va - of_maps[i].va);
+    uint32 i, cnt = of_sram_map_count();
+    for (i = 0; i < cnt; i++) {
+        t_uint64 mva, mpa, msz, mmode;
+        if (of_sram_map_read(i, &mva, &mpa, &msz, &mmode) && va >= mva && va < mva + msz) {
+            t_uint64 base_pa = mpa + (va - mva);
             t_uint64 sb = 0ULL;
-            if (of_maps[i].size >= 0x400000ULL && ((of_maps[i].va | of_maps[i].pa) & 0x3FFFFFULL) == 0)
+            if (msz >= 0x400000ULL && ((mva | mpa) & 0x3FFFFFULL) == 0)
                 sb = 3ULL;
-            else if (of_maps[i].size >= 0x80000ULL && ((of_maps[i].va | of_maps[i].pa) & 0x7FFFFULL) == 0)
+            else if (msz >= 0x80000ULL && ((mva | mpa) & 0x7FFFFULL) == 0)
                 sb = 2ULL;
-            else if (of_maps[i].size >= 0x10000ULL && ((of_maps[i].va | of_maps[i].pa) & 0xFFFFULL) == 0)
+            else if (msz >= 0x10000ULL && ((mva | mpa) & 0xFFFFULL) == 0)
                 sb = 1ULL;
             if (pa) *pa = base_pa;
-            if (mode) *mode = of_maps[i].mode;
+            if (mode) *mode = mmode;
             if (sz_bits) *sz_bits = sb;
             return TRUE;
         }
     }
     return FALSE;
-}
-
-static void of_handle_tlb_miss(SPARC_CPU *cpu, t_bool is_immu)
-{
-    t_uint64 tag = is_immu ? cpu->immu.tag_access : cpu->dmmu.tag_access;
-    t_uint64 va = tag & ~0x1FFFULL;
-    t_uint64 pa = 0;
-    /* Solaris 10/11 sun4u installs a kmem64 va>tte-data hook via CIF interpret */
-    if (of_kmem64_end > of_kmem64_base && va >= of_kmem64_base && va < of_kmem64_end) {
-        t_uint64 tte = ((va & of_kmem64_pagemask) - of_kmem64_base) + of_kmem64_template;
-        if (is_immu)
-            sparc_asi_store(cpu, 0, ASI_ITLB_DATA_IN, 8, tte);
-        else
-            sparc_asi_store(cpu, 0, ASI_DTLB_DATA_IN, 8, tte);
-        return;
-    }
-    if (of_map_lookup(va, &pa, NULL, NULL)) {
-        t_uint64 tte = (1ULL << 63) | (pa & 0x000001FFFFFFE000ULL) | 0x06ULL;
-        if (is_immu)
-            sparc_asi_store(cpu, 0, ASI_ITLB_DATA_IN, 8, tte);
-        else
-            sparc_asi_store(cpu, 0, ASI_DTLB_DATA_IN, 8, tte);
-        return;
-    }
-    if (va < sparc_mem_size) {
-        t_uint64 tte = (1ULL << 63) | (va & 0x000001FFFFFFE000ULL) | 0x06ULL;
-        if (is_immu)
-            sparc_asi_store(cpu, 0, ASI_ITLB_DATA_IN, 8, tte);
-        else
-            sparc_asi_store(cpu, 0, ASI_DTLB_DATA_IN, 8, tte);
-        return;
-    }
-    fprintf(stderr, "[OFW] unmapped %s TLB miss va=0x%llx tpc=0x%llx tnpc=0x%llx tl=%u tba=0x%llx o7=0x%llx\n",
-            is_immu ? "IMMU" : "DMMU", (unsigned long long)va,
-            (unsigned long long)(cpu->tl > 0 ? cpu->tpc[cpu->tl] : cpu->pc),
-            (unsigned long long)(cpu->tl > 0 ? cpu->tnpc[cpu->tl] : cpu->npc),
-            cpu->tl, (unsigned long long)cpu->tba,
-            (unsigned long long)sparc_get_reg(cpu, 15));
-    sparc_halt_req = TRUE;
 }
 
 static uint16 le16(const uint8 *p)
@@ -621,7 +617,7 @@ static void of_set_u32_arr(uint32 node_id, const char *name, const uint32 *vals,
     of_set_prop(node_id, name, b, count * 4u);
 }
 
-static uint32  of_dirty_mask = 0;
+static t_uint64 of_dirty_mask = 0;
 
 static void of_build_tree(void)
 {
@@ -632,16 +628,10 @@ static void of_build_tree(void)
     of_rd_ph = 0;
     of_rd_pa = 0;
     of_rd_size = 0;
-    of_myself = 0;
     of_dirty_mask = 0;
     ultra5_prom_patch_u32(0x2024u, 0u);
-    ultra5_prom_patch_u32(0x2028u, 0u);
-    of_kmem64_base = 0;
-    of_kmem64_end = 0;
-    of_kmem64_pagemask = 0;
-    of_kmem64_template = 0;
-    of_callback = 0;
-    memset(of_ihandles, 0, sizeof(of_ihandles));
+    ultra5_prom_patch_u64(0x2028u, 0ULL);
+    ultra5_prom_zero_scratch();
 
     root = of_add_node(0, SPARC_MACH_OFW_NAME, "/");
     of_set_str(root, "name", SPARC_MACH_OFW_NAME);
@@ -1592,12 +1582,19 @@ static void of_build_tree(void)
         }
     }
 
-    of_ihandles[1].used = TRUE; of_ihandles[1].phandle = of_stdout_ph; of_ihandles[1].ide_unit = -1;
-    of_ihandles[2].used = TRUE; of_ihandles[2].phandle = of_stdout_ph; of_ihandles[2].ide_unit = -1;
-    of_ihandles[3].used = TRUE; of_ihandles[3].phandle = of_mem_ph;    of_ihandles[3].ide_unit = -1;
-    of_ihandles[4].used = TRUE; of_ihandles[4].phandle = of_vmem_ph;   of_ihandles[4].ide_unit = -1;
+    of_sram_ih_write(1u, TRUE, of_stdout_ph, -1, FALSE, 0ULL, 0ULL);
+    of_sram_ih_write(2u, TRUE, of_stdout_ph, -1, FALSE, 0ULL, 0ULL);
+    of_sram_ih_write(3u, TRUE, of_mem_ph,    -1, FALSE, 0ULL, 0ULL);
+    of_sram_ih_write(4u, TRUE, of_vmem_ph,   -1, FALSE, 0ULL, 0ULL);
+    of_sram_refresh_board_header();
     of_initialized = TRUE;
-    of_sync_all_to_sram();
+    of_serialize_tree_to_prom();
+}
+
+static void of_ensure_initialized(void)
+{
+    if (!of_initialized || ultra5_prom_read_u32(U5_PROM_TREE_OFF) != OFW_TREE_MAGIC)
+        of_build_tree();
 }
 
 static OF_NODE *of_find_by_phandle(uint32 ph)
@@ -1611,15 +1608,17 @@ static OF_NODE *of_find_by_phandle(uint32 ph)
     return &of_nodes[idx];
 }
 
-static OF_IHANDLE *of_find_ihandle(uint32 ih)
+static t_bool of_find_ihandle(uint32 ih, uint32 *idx_out, OF_IHANDLE *out)
 {
     uint32 idx;
     if (ih < OF_IH_BASE)
-        return NULL;
+        return FALSE;
     idx = ih - OF_IH_BASE;
-    if (idx >= OF_MAX_IHANDLES || !of_ihandles[idx].used)
-        return NULL;
-    return &of_ihandles[idx];
+    if (!of_sram_ih_read(idx, out))
+        return FALSE;
+    if (idx_out)
+        *idx_out = idx;
+    return TRUE;
 }
 
 static OF_NODE *of_find_by_path(const char *path)
@@ -1667,6 +1666,151 @@ static OF_NODE *of_find_by_path(const char *path)
         }
     }
     return NULL;
+}
+
+static uint32 of_tree_append(uint32 *pool_cur, const void *src, uint32 len, uint32 align)
+{
+    uint32 off = *pool_cur;
+    if (align > 1u)
+        off = (off + align - 1u) & ~(align - 1u);
+    if (off > U5_PROM_TREE_SIZE || len > U5_PROM_TREE_SIZE - off)
+        return 0u;
+    ultra5_prom_write_bytes(U5_PROM_TREE_OFF + off, src, len);
+    *pool_cur = off + len;
+    return off;
+}
+
+static void of_serialize_tree_to_prom(void)
+{
+    uint32 nodes_off = 32u;
+    uint32 nodes_bytes = of_nnodes * 32u;
+    uint32 aliases_off = nodes_off + nodes_bytes;
+    uint32 naliases = 0u;
+    uint32 alias_target[OF_MAX_PROPS];
+    const char *alias_name[OF_MAX_PROPS];
+    OF_NODE *al_node;
+    uint32 props_base, prop_cur, pool_cur, i, j;
+
+    /* Clear magic first so incomplete state falls back cleanly to host */
+    ultra5_prom_patch_u32(U5_PROM_TREE_OFF + 0u, 0u);
+
+    al_node = of_find_by_path("/aliases");
+    if (al_node) {
+        for (i = 0; i < al_node->nprops && naliases < OF_MAX_PROPS; i++) {
+            char tpath[128];
+            uint32 cpy;
+            OF_NODE *tgt;
+            if (strcmp(al_node->props[i].name, "name") == 0 || al_node->props[i].len == 0u)
+                continue;
+            cpy = (al_node->props[i].len < sizeof(tpath) - 1u)
+                      ? al_node->props[i].len
+                      : (uint32)(sizeof(tpath) - 1u);
+            memcpy(tpath, al_node->props[i].data, cpy);
+            tpath[cpy] = '\0';
+            tgt = of_find_by_path(tpath);
+            if (tgt) {
+                alias_name[naliases] = al_node->props[i].name;
+                alias_target[naliases] = tgt->phandle;
+                naliases++;
+            }
+        }
+    }
+
+    props_base = aliases_off + naliases * 8u;
+    /* Compute total property entry array bytes (16 B per prop + 16 B sentinel per static node) */
+    prop_cur = props_base;
+    for (i = 0; i < of_nnodes; i++) {
+        const OF_NODE *n = &of_nodes[i];
+        t_bool is_dyn = (n->phandle == of_mem_ph || n->phandle == of_vmem_ph ||
+                         i == of_chosen_id || strcmp(n->path, "/options") == 0);
+        if (!is_dyn && n->nprops > 0u)
+            prop_cur += (n->nprops + 1u) * 16u;
+    }
+    pool_cur = (prop_cur + 3u) & ~3u;
+    if (pool_cur >= U5_PROM_TREE_SIZE)
+        return;
+
+    /* Emit node table and per-node property tables */
+    prop_cur = props_base;
+    for (i = 0; i < of_nnodes; i++) {
+        const OF_NODE *n = &of_nodes[i];
+        uint32 noff = U5_PROM_TREE_OFF + nodes_off + i * 32u;
+        t_bool is_dyn = (n->phandle == of_mem_ph || n->phandle == of_vmem_ph ||
+                         i == of_chosen_id || strcmp(n->path, "/options") == 0);
+        uint32 path_off = of_tree_append(&pool_cur, n->path, (uint32)strlen(n->path) + 1u, 1u);
+        uint32 inst_path_off = path_off;
+        uint32 n_props_off = 0u;
+        uint32 n_nprops = 0u;
+
+        if (path_off == 0u)
+            return;
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS
+        if (n->phandle == of_stdout_ph) {
+            char ibuf[160];
+            snprintf(ibuf, sizeof(ibuf), "%s:a", n->path);
+            inst_path_off = of_tree_append(&pool_cur, ibuf, (uint32)strlen(ibuf) + 1u, 1u);
+            if (inst_path_off == 0u)
+                return;
+        }
+#endif
+        if (!is_dyn && n->nprops > 0u) {
+            n_props_off = prop_cur;
+            n_nprops = n->nprops;
+            for (j = 0; j < n->nprops; j++) {
+                const OF_PROP *p = &n->props[j];
+                uint32 poff = U5_PROM_TREE_OFF + prop_cur;
+                uint32 pname_off = of_tree_append(&pool_cur, p->name, (uint32)strlen(p->name) + 1u, 1u);
+                uint32 pval_off = 0u;
+                if (pname_off == 0u)
+                    return;
+                if (p->len > 0u) {
+                    pval_off = of_tree_append(&pool_cur, p->data, p->len, 4u);
+                    if (pval_off == 0u)
+                        return;
+                }
+                ultra5_prom_patch_u32(poff + 0u,  pname_off);
+                ultra5_prom_patch_u32(poff + 4u,  pval_off);
+                ultra5_prom_patch_u32(poff + 8u,  p->len);
+                ultra5_prom_patch_u32(poff + 12u, 0u);
+                prop_cur += 16u;
+            }
+            /* End-of-property-list sentinel */
+            ultra5_prom_patch_u32(U5_PROM_TREE_OFF + prop_cur + 0u,  0u);
+            ultra5_prom_patch_u32(U5_PROM_TREE_OFF + prop_cur + 4u,  0u);
+            ultra5_prom_patch_u32(U5_PROM_TREE_OFF + prop_cur + 8u,  0u);
+            ultra5_prom_patch_u32(U5_PROM_TREE_OFF + prop_cur + 12u, 0u);
+            prop_cur += 16u;
+        }
+
+        ultra5_prom_patch_u32(noff + 0u,  n->phandle);
+        ultra5_prom_patch_u32(noff + 4u,  n->parent);
+        ultra5_prom_patch_u32(noff + 8u,  n->child);
+        ultra5_prom_patch_u32(noff + 12u, n->peer);
+        ultra5_prom_patch_u32(noff + 16u, inst_path_off);
+        ultra5_prom_patch_u32(noff + 20u, path_off);
+        ultra5_prom_patch_u32(noff + 24u, n_props_off);
+        ultra5_prom_patch_u32(noff + 28u, n_nprops);
+    }
+
+    /* Emit alias table */
+    for (i = 0; i < naliases; i++) {
+        uint32 aoff = U5_PROM_TREE_OFF + aliases_off + i * 8u;
+        uint32 aname_off = of_tree_append(&pool_cur, alias_name[i], (uint32)strlen(alias_name[i]) + 1u, 1u);
+        if (aname_off == 0u)
+            return;
+        ultra5_prom_patch_u32(aoff + 0u, aname_off);
+        ultra5_prom_patch_u32(aoff + 4u, alias_target[i]);
+    }
+
+    /* Publish header & magic last */
+    ultra5_prom_patch_u32(U5_PROM_TREE_OFF + 4u,  of_nnodes);
+    ultra5_prom_patch_u32(U5_PROM_TREE_OFF + 8u,  nodes_off);
+    ultra5_prom_patch_u32(U5_PROM_TREE_OFF + 12u, naliases);
+    ultra5_prom_patch_u32(U5_PROM_TREE_OFF + 16u, aliases_off);
+    ultra5_prom_patch_u32(U5_PROM_TREE_OFF + 20u, nodes_bytes);
+    ultra5_prom_patch_u32(U5_PROM_TREE_OFF + 24u, naliases * 8u);
+    ultra5_prom_patch_u32(U5_PROM_TREE_OFF + 28u, (uint32)SPARC_MACH_BUS);
+    ultra5_prom_patch_u32(U5_PROM_TREE_OFF + 0u,  OFW_TREE_MAGIC);
 }
 
 /* ==================== Sun VTOC & Big-Endian UFS Reader ==================== */
@@ -2413,8 +2557,7 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
     if (elf_sz < 64 || elf[0] != 0x7F || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F' || elf[4] != 2)
         return SCPE_FMT;
 
-    if (OF_MAX_IHANDLES > OF_IH_DYN_START)
-        memset(&of_ihandles[OF_IH_DYN_START], 0, sizeof(of_ihandles[0]) * (OF_MAX_IHANDLES - OF_IH_DYN_START));
+    of_sram_ih_clear_dyn();
 
     entry = be64(elf + 24);
     phoff = be64(elf + 32);
@@ -2440,14 +2583,9 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
 
     /* Reset CPU & install initial TLB mappings */
     cpu_dev.reset(&cpu_dev);
-    memset(of_maps, 0, sizeof(of_maps));
+    of_sram_reset_runtime();
     of_n_phys_used = 0;
     of_n_virt_used = 0;
-    of_kmem64_base = 0;
-    of_kmem64_end = 0;
-    of_kmem64_pagemask = 0;
-    of_kmem64_template = 0;
-    of_callback = 0;
     of_phys_limit = (is_newboot && is_ramdisk_root) ? rd_pa : 0ULL;
 
     if (is_newboot) {
@@ -2516,10 +2654,6 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
                 of_set_str(of_chosen_id, "fstype", fstype);
             of_set_str(of_chosen_id, "archive-fstype",
                        (of_bootfs_type == OF_BOOTFS_ISO) ? "hsfs" : "ufs");
-            of_ihandles[5].used = TRUE;
-            of_ihandles[5].is_ramdisk = is_ramdisk_root;
-            of_ihandles[5].ide_unit = -1;
-            of_ihandles[5].seek_pos = 0;
             if (is_ramdisk_root) {
                 uint32 rd_n = of_add_node(0, "ramdisk-root", "/ramdisk-root");
                 uint32 exist[4] = {
@@ -2527,7 +2661,6 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
                     (uint32)(rd_sz >> 32), (uint32)(rd_sz & 0xFFFFFFFFULL)
                 };
                 of_rd_ph = of_nodes[rd_n].phandle;
-                ultra5_prom_patch_u32(0x2024u, of_rd_ph);
                 of_rd_pa = rd_pa;
                 of_rd_size = rd_sz;
                 of_set_str(rd_n, "name", "ramdisk-root");
@@ -2535,13 +2668,13 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
                 of_set_str(rd_n, "device_type", "block");
                 of_set_u32_arr(rd_n, "existing", exist, 4);
                 of_set_str(of_chosen_id, "bootarchive", "/ramdisk-root");
-                of_ihandles[5].phandle = of_rd_ph;
+                of_sram_ih_write(5u, TRUE, of_rd_ph, -1, TRUE, 0ULL, 0ULL);
+                of_serialize_tree_to_prom();
             } else {
                 of_rd_ph = 0;
-                ultra5_prom_patch_u32(0x2024u, 0u);
                 of_rd_pa = 0;
                 of_rd_size = 0;
-                of_ihandles[5].phandle = of_disk_ph;
+                of_sram_ih_write(5u, TRUE, of_disk_ph, -1, FALSE, 0ULL, 0ULL);
             }
             of_set_u32(of_chosen_id, "bootfs", OF_IH_BOOTFS);
         }
@@ -2550,39 +2683,23 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
         of_virt_next = 0x00800000ULL;
         of_claim_next = 0x00800000ULL;
         of_install_tte_range(0ULL, 0ULL, 0x00800000ULL, TRUE, FALSE);
-        of_maps[0].va = 0ULL; of_maps[0].pa = 0ULL; of_maps[0].size = 0x00800000ULL; of_maps[0].mode = 0x36ULL; of_maps[0].valid = TRUE;
-        of_maps[1].va = 0xF0000000ULL; of_maps[1].pa = U5_PHYS_PROM; of_maps[1].size = 0x00080000ULL; of_maps[1].mode = 0x0EULL; of_maps[1].valid = TRUE;
+        of_sram_map_write(0u, 0ULL, 0ULL, 0x00800000ULL, 0x36ULL);
+        of_sram_map_write(1u, 0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, 0x0EULL);
         of_install_tte_range(0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, TRUE, TRUE);
 #if SPARC_MACH_BUS == SPARC_BUS_SABRE || SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
-        of_maps[2].va = U5_OFW_EEPROM_VA;
-        of_maps[2].pa = U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE;
-        of_maps[2].size = 0x2000ULL;
-        of_maps[2].mode = 0x0EULL; /* E|P|W (uncached I/O) */
-        of_maps[2].valid = TRUE;
+        of_sram_map_write(2u, U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE, 0x2000ULL, 0x0EULL);
         of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE, 0x2000ULL, FALSE, TRUE);
 #elif SPARC_MACH_BUS == SPARC_BUS_SBUS
-        of_maps[2].va = U5_OFW_EEPROM_VA;
-        of_maps[2].pa = U5_PHYS_PCI_MEM + 0xF1200000ULL;
-        of_maps[2].size = 0x2000ULL;
-        of_maps[2].mode = 0x0EULL; /* E|P|W (uncached I/O) */
-        of_maps[2].valid = TRUE;
+        of_sram_map_write(2u, U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + 0xF1200000ULL, 0x2000ULL, 0x0EULL);
         of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + 0xF1200000ULL, 0x2000ULL, FALSE, TRUE);
-        of_maps[3].va = U5_OFW_EEPROM_VA + 0x2000ULL;
-        of_maps[3].pa = U5_PHYS_PCI_MEM + 0xF1900000ULL;
-        of_maps[3].size = 0x2000ULL;
-        of_maps[3].mode = 0x0EULL; /* E|P|W (uncached I/O) */
-        of_maps[3].valid = TRUE;
+        of_sram_map_write(3u, U5_OFW_EEPROM_VA + 0x2000ULL, U5_PHYS_PCI_MEM + 0xF1900000ULL, 0x2000ULL, 0x0EULL);
         of_install_tte_range(U5_OFW_EEPROM_VA + 0x2000ULL, U5_PHYS_PCI_MEM + 0xF1900000ULL, 0x2000ULL, FALSE, TRUE);
-        of_maps[4].va = U5_OFW_EEPROM_VA + 0x4000ULL;
-        of_maps[4].pa = U5_PHYS_SABRE_PBM;
-        of_maps[4].size = 0x6000ULL;
-        of_maps[4].mode = 0x0EULL; /* E|P|W (uncached I/O) */
-        of_maps[4].valid = TRUE;
+        of_sram_map_write(4u, U5_OFW_EEPROM_VA + 0x4000ULL, U5_PHYS_SABRE_PBM, 0x6000ULL, 0x0EULL);
         of_install_tte_range(U5_OFW_EEPROM_VA + 0x4000ULL, U5_PHYS_SABRE_PBM, 0x6000ULL, FALSE, TRUE);
 #endif
     }
 
-    of_sync_all_to_sram();
+    of_sram_refresh_board_header();
 
     sparc_cpu.lsu_ctrl = LSU_IM | LSU_DM;
     sparc_cpu.tba = 0xF0000000ULL;
@@ -2708,8 +2825,7 @@ t_stat ultra5_prom_boot_host(const char *rel_path, t_bool go)
     char clean_path[HOSTFS_MAX_PATH];
     const char *p = rel_path;
 
-    if (!of_initialized)
-        of_build_tree();
+    of_ensure_initialized();
     if (!sparc_hostfs_is_attached()) {
         prom_puts("HOSTFS: not attached\n");
         return SCPE_UNATT;
@@ -2836,20 +2952,10 @@ t_stat ultra5_prom_boot_host(const char *rel_path, t_bool go)
         char bmsg[HOSTFS_MAX_PATH + 96];
         if (mmu_dev.reset != NULL)
             mmu_dev.reset(&mmu_dev);
-        of_map_hwm = 0;
-        memset(of_maps, 0, sizeof(of_maps));
-        of_maps[0].va = 0ULL;
-        of_maps[0].pa = 0ULL;
-        of_maps[0].size = sparc_mem_size;
-        of_maps[0].mode = 0x06ULL;
-        of_maps[0].valid = TRUE;
-        of_maps[1].va = 0xF0000000ULL;
-        of_maps[1].pa = U5_PHYS_PROM;
-        of_maps[1].size = 0x00080000ULL;
-        of_maps[1].mode = 0x0EULL;
-        of_maps[1].valid = TRUE;
-        of_map_hwm = 2;
-        of_sync_all_to_sram();
+        of_sram_clear_maps();
+        of_sram_map_write(0u, 0ULL, 0ULL, sparc_mem_size, 0x06ULL);
+        of_sram_map_write(1u, 0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, 0x0EULL);
+        of_sram_refresh_board_header();
         of_install_tte_range(0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, TRUE, TRUE);
 
         sparc_cpu.lsu_ctrl = LSU_IM | LSU_DM;
@@ -3152,58 +3258,35 @@ t_stat ultra5_prom_boot_device(int ide_unit)
             if (magic == 0x01030107u && a_text > 0u && a_text + a_data <= sizeof(blk) - 32u &&
                 a_entry >= 0x4000u && (t_uint64)a_entry + a_text + a_data + a_bss <= sparc_mem_size) {
                 t_uint64 j;
-                if (OF_MAX_IHANDLES > OF_IH_DYN_START)
-                    memset(&of_ihandles[OF_IH_DYN_START], 0,
-                           sizeof(of_ihandles[0]) * (OF_MAX_IHANDLES - OF_IH_DYN_START));
+                of_sram_ih_clear_dyn();
                 if (sparc_mem && sparc_mem_size > 0)
                     memset(sparc_mem, 0, (size_t)sparc_mem_size);
                 for (j = 0; j < (t_uint64)(a_text + a_data); j++)
                     sparc_phys_write((t_uint64)a_entry + j, 1, blk[32u + j]);
                 cpu_dev.reset(&cpu_dev);
-                memset(of_maps, 0, sizeof(of_maps));
+                of_sram_reset_runtime();
                 of_n_phys_used = 0;
                 of_n_virt_used = 0;
-                of_kmem64_base = 0;
-                of_kmem64_end = 0;
-                of_kmem64_pagemask = 0;
-                of_kmem64_template = 0;
-                of_callback = 0;
                 of_phys_limit = 0ULL;
                 of_phys_next = 0x00800000ULL;
                 of_virt_next = 0x00800000ULL;
                 of_claim_next = 0x00800000ULL;
                 of_install_tte_range(0ULL, 0ULL, 0x00800000ULL, TRUE, FALSE);
-                of_maps[0].va = 0ULL; of_maps[0].pa = 0ULL; of_maps[0].size = 0x00800000ULL; of_maps[0].mode = 0x36ULL; of_maps[0].valid = TRUE;
-                of_maps[1].va = 0xF0000000ULL; of_maps[1].pa = U5_PHYS_PROM; of_maps[1].size = 0x00080000ULL; of_maps[1].mode = 0x0EULL; of_maps[1].valid = TRUE;
+                of_sram_map_write(0u, 0ULL, 0ULL, 0x00800000ULL, 0x36ULL);
+                of_sram_map_write(1u, 0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, 0x0EULL);
                 of_install_tte_range(0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, TRUE, TRUE);
 #if SPARC_MACH_BUS == SPARC_BUS_SABRE || SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
-                of_maps[2].va = U5_OFW_EEPROM_VA;
-                of_maps[2].pa = U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE;
-                of_maps[2].size = 0x2000ULL;
-                of_maps[2].mode = 0x0EULL;
-                of_maps[2].valid = TRUE;
+                of_sram_map_write(2u, U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE, 0x2000ULL, 0x0EULL);
                 of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE, 0x2000ULL, FALSE, TRUE);
 #elif SPARC_MACH_BUS == SPARC_BUS_SBUS
-                of_maps[2].va = U5_OFW_EEPROM_VA;
-                of_maps[2].pa = U5_PHYS_PCI_MEM + 0xF1200000ULL;
-                of_maps[2].size = 0x2000ULL;
-                of_maps[2].mode = 0x0EULL;
-                of_maps[2].valid = TRUE;
+                of_sram_map_write(2u, U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + 0xF1200000ULL, 0x2000ULL, 0x0EULL);
                 of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + 0xF1200000ULL, 0x2000ULL, FALSE, TRUE);
-                of_maps[3].va = U5_OFW_EEPROM_VA + 0x2000ULL;
-                of_maps[3].pa = U5_PHYS_PCI_MEM + 0xF1900000ULL;
-                of_maps[3].size = 0x2000ULL;
-                of_maps[3].mode = 0x0EULL;
-                of_maps[3].valid = TRUE;
+                of_sram_map_write(3u, U5_OFW_EEPROM_VA + 0x2000ULL, U5_PHYS_PCI_MEM + 0xF1900000ULL, 0x2000ULL, 0x0EULL);
                 of_install_tte_range(U5_OFW_EEPROM_VA + 0x2000ULL, U5_PHYS_PCI_MEM + 0xF1900000ULL, 0x2000ULL, FALSE, TRUE);
-                of_maps[4].va = U5_OFW_EEPROM_VA + 0x4000ULL;
-                of_maps[4].pa = U5_PHYS_SABRE_PBM;
-                of_maps[4].size = 0x6000ULL;
-                of_maps[4].mode = 0x0EULL;
-                of_maps[4].valid = TRUE;
+                of_sram_map_write(4u, U5_OFW_EEPROM_VA + 0x4000ULL, U5_PHYS_SABRE_PBM, 0x6000ULL, 0x0EULL);
                 of_install_tte_range(U5_OFW_EEPROM_VA + 0x4000ULL, U5_PHYS_SABRE_PBM, 0x6000ULL, FALSE, TRUE);
 #endif
-                of_sync_all_to_sram();
+                of_sram_refresh_board_header();
                 sparc_cpu.lsu_ctrl = LSU_IM | LSU_DM;
                 sparc_cpu.tba = 0xF0000000ULL;
                 sparc_cpu.pstate = PSTATE_PRIV | PSTATE_PEF;
@@ -3368,11 +3451,12 @@ static uint32 of_build_vmem_available(void)
     r[0].end   = 0x0000080000000000ULL;
     r[1].start = 0xFFFFF80000000000ULL;
     r[1].end   = 0xFFFFFFFFFFFFE000ULL;
-    for (i = 0; i < OF_MAX_MAPS; i++) {
-        t_uint64 s, e;
-        if (!of_maps[i].valid || of_maps[i].size == 0) continue;
-        s = of_maps[i].va;
-        e = (s + of_maps[i].size < s) ? 0xFFFFFFFFFFFFE000ULL : (s + of_maps[i].size);
+    uint32 cnt = of_sram_map_count();
+    for (i = 0; i < cnt; i++) {
+        t_uint64 mva, msz, s, e;
+        if (!of_sram_map_read(i, &mva, NULL, &msz, NULL)) continue;
+        s = mva;
+        e = (s + msz < s) ? 0xFFFFFFFFFFFFE000ULL : (s + msz);
         nr = of_subtract_range(r, nr, 256, s, e);
     }
     for (i = 0; i < of_n_virt_used; i++)
@@ -3382,38 +3466,38 @@ static uint32 of_build_vmem_available(void)
 
 static uint32 of_build_translations(void)
 {
-    uint32 off = 0, i, n = 0;
-    uint32 idxs[OF_MAX_MAPS];
-    for (i = 0; i < OF_MAX_MAPS; i++) {
-        if (of_maps[i].valid)
-            idxs[n++] = i;
+    typedef struct { t_uint64 va, pa, size, mode; } TRANS_ENT;
+    TRANS_ENT ents[OF_MAX_MAPS];
+    uint32 off = 0, i, n = 0, cnt = of_sram_map_count();
+    for (i = 0; i < cnt; i++) {
+        if (of_sram_map_read(i, &ents[n].va, &ents[n].pa, &ents[n].size, &ents[n].mode))
+            n++;
     }
     /* Sort translations by virtual address (IEEE 1275 / OBP convention) */
     for (i = 1; i < n; i++) {
-        uint32 key = idxs[i];
+        TRANS_ENT key = ents[i];
         uint32 j = i;
-        while (j > 0 && of_maps[idxs[j - 1]].va > of_maps[key].va) {
-            idxs[j] = idxs[j - 1];
+        while (j > 0 && ents[j - 1].va > key.va) {
+            ents[j] = ents[j - 1];
             j--;
         }
-        idxs[j] = key;
+        ents[j] = key;
     }
     for (i = 0; i < n && off + 24u <= sizeof(of_trans_buf); i++) {
-        uint32 m = idxs[i];
         t_uint64 sb = 0ULL, tte;
         t_uint64 vals[3];
         int k;
-        if (of_maps[m].size >= 0x400000ULL && ((of_maps[m].va | of_maps[m].pa) & 0x3FFFFFULL) == 0)
+        if (ents[i].size >= 0x400000ULL && ((ents[i].va | ents[i].pa) & 0x3FFFFFULL) == 0)
             sb = 3ULL;
-        else if (of_maps[m].size >= 0x80000ULL && ((of_maps[m].va | of_maps[m].pa) & 0x7FFFFULL) == 0)
+        else if (ents[i].size >= 0x80000ULL && ((ents[i].va | ents[i].pa) & 0x7FFFFULL) == 0)
             sb = 2ULL;
-        else if (of_maps[m].size >= 0x10000ULL && ((of_maps[m].va | of_maps[m].pa) & 0xFFFFULL) == 0)
+        else if (ents[i].size >= 0x10000ULL && ((ents[i].va | ents[i].pa) & 0xFFFFULL) == 0)
             sb = 1ULL;
         tte = (1ULL << 63) | (sb << 61) |
-              (of_maps[m].pa & 0x000001FFFFFFE000ULL) |
-              (of_maps[m].mode & 0x3FFULL);
-        vals[0] = of_maps[m].va;
-        vals[1] = of_maps[m].size;
+              (ents[i].pa & 0x000001FFFFFFE000ULL) |
+              (ents[i].mode & 0x3FFULL);
+        vals[0] = ents[i].va;
+        vals[1] = ents[i].size;
         vals[2] = tte;
         for (k = 0; k < 3; k++) {
             of_trans_buf[off++] = (uint8)(vals[k] >> 56); of_trans_buf[off++] = (uint8)(vals[k] >> 48);
@@ -3460,8 +3544,7 @@ static void handle_cif(SPARC_CPU *cpu)
     uint32 i;
     t_uint64 ret_va;
 
-    if (!of_initialized)
-        of_build_tree();
+    of_ensure_initialized();
 
     if (!sparc_asi_load(cpu, args_va + 0, ASI_P, 8, &svc_ptr) ||
         !sparc_asi_load(cpu, args_va + 8, ASI_P, 8, &nargs) ||
@@ -3525,8 +3608,8 @@ static void handle_cif(SPARC_CPU *cpu)
         OF_NODE *n = of_find_by_phandle((uint32)a[0]);
         sparc_asi_store(cpu, ret_va, ASI_P, 8, n ? n->parent : 0);
     } else if (strcmp(svc, "instance-to-package") == 0) {
-        OF_IHANDLE *ih = of_find_ihandle((uint32)a[0]);
-        t_uint64 ph = ih ? ih->phandle : (t_uint64)-1LL;
+        OF_IHANDLE ih;
+        t_uint64 ph = of_find_ihandle((uint32)a[0], NULL, &ih) ? ih.phandle : (t_uint64)-1LL;
         sparc_asi_store(cpu, ret_va, ASI_P, 8, ph);
         if (of_trace_enabled())
             fprintf(stderr, "[OFW] instance-to-package(0x%llx) -> 0x%llx\n",
@@ -3549,8 +3632,8 @@ static void handle_cif(SPARC_CPU *cpu)
             fprintf(stderr, "[OFW] package-to-path(0x%x) -> '%s' (%lld)\n",
                     (uint32)a[0], n ? n->path : "?", (long long)res);
     } else if (strcmp(svc, "instance-to-path") == 0) {
-        OF_IHANDLE *ih = of_find_ihandle((uint32)a[0]);
-        OF_NODE *n = ih ? of_find_by_phandle(ih->phandle) : NULL;
+        OF_IHANDLE ih;
+        OF_NODE *n = of_find_ihandle((uint32)a[0], NULL, &ih) ? of_find_by_phandle(ih.phandle) : NULL;
         t_int64 res = -1;
         if (n) {
             char pbuf[256];
@@ -3696,20 +3779,17 @@ static void handle_cif(SPARC_CPU *cpu)
             OF_NODE *n = of_find_by_path(path);
             if (n) {
                 for (i = OF_IH_DYN_START; i < OF_MAX_IHANDLES; i++) {
-                    if (!of_ihandles[i].used) {
+                    if (!of_sram_ih_read(i, NULL)) {
                         char *colon = strchr(path, ':');
                         int slice = (colon && colon[1] >= 'a' && colon[1] <= 'h') ? (colon[1] - 'a') : 0;
-                        of_ihandles[i].used = TRUE;
-                        of_ihandles[i].is_ramdisk = (of_rd_ph != 0u && n->phandle == of_rd_ph);
-                        of_ihandles[i].phandle = n->phandle;
-                        of_ihandles[i].ide_unit = of_ihandles[i].is_ramdisk ? -1 :
-                                                  (n->phandle == of_cd_ph && (strstr(path, "cdrom") || strstr(path, "@6,0"))) ? 2 :
-                                                  (n->phandle == of_disk_ph) ? 0 : -1;
-                        of_ihandles[i].seek_pos = 0;
-                        of_ihandles[i].part_offset = 0;
-                        if (of_ihandles[i].ide_unit >= 0)
-                            vtoc_slice_offset(of_ihandles[i].ide_unit, slice, &of_ihandles[i].part_offset);
-                        of_sync_ihandle_to_sram(i);
+                        t_bool is_rd = (of_rd_ph != 0u && n->phandle == of_rd_ph);
+                        int ide_unit = is_rd ? -1 :
+                                       (n->phandle == of_cd_ph && (strstr(path, "cdrom") || strstr(path, "@6,0"))) ? 2 :
+                                       (n->phandle == of_disk_ph) ? 0 : -1;
+                        t_uint64 part_off = 0ULL;
+                        if (ide_unit >= 0)
+                            vtoc_slice_offset(ide_unit, slice, &part_off);
+                        of_sram_ih_write(i, TRUE, n->phandle, ide_unit, is_rd, 0ULL, part_off);
                         ih_ret = OF_IH_BASE + i;
                         break;
                     }
@@ -3720,15 +3800,13 @@ static void handle_cif(SPARC_CPU *cpu)
             fprintf(stderr, "[OFW] open('%s') -> 0x%llx\n", path, (unsigned long long)ih_ret);
         }
     } else if (strcmp(svc, "close") == 0) {
-        OF_IHANDLE *ih = of_find_ihandle((uint32)a[0]);
-        if (ih && (uint32)a[0] >= OF_IH_BASE + OF_IH_DYN_START) {
-            ih->used = FALSE;
-            of_sync_ihandle_to_sram((uint32)a[0] - OF_IH_BASE);
-        }
+        uint32 idx = 0;
+        if (of_find_ihandle((uint32)a[0], &idx, NULL) && idx >= OF_IH_DYN_START)
+            of_sram_ih_write(idx, FALSE, 0u, -1, FALSE, 0ULL, 0ULL);
     } else if (strcmp(svc, "seek") == 0) {
-        OF_IHANDLE *ih = of_find_ihandle((uint32)a[0]);
-        if (ih) {
-            ih->seek_pos = (a[1] << 32) | (a[2] & 0xFFFFFFFFULL);
+        uint32 idx = 0;
+        if (of_find_ihandle((uint32)a[0], &idx, NULL)) {
+            of_sram_ih_set_seek(idx, (a[1] << 32) | (a[2] & 0xFFFFFFFFULL));
             sparc_asi_store(cpu, ret_va, ASI_P, 8, 0);
         } else {
             sparc_asi_store(cpu, ret_va, ASI_P, 8, (t_uint64)-1LL);
@@ -3743,29 +3821,31 @@ static void handle_cif(SPARC_CPU *cpu)
             }
             sparc_asi_store(cpu, ret_va, ASI_P, 8, (t_uint64)res);
         } else {
-            OF_IHANDLE *ih = of_find_ihandle((uint32)a[0]);
+            uint32 idx = 0;
+            OF_IHANDLE ih;
+            t_bool valid = of_find_ihandle((uint32)a[0], &idx, &ih);
             t_int64 res = -1;
-            if (ih && ih->is_ramdisk && sparc_mem != NULL && of_rd_pa + of_rd_size <= sparc_mem_size) {
+            if (valid && ih.is_ramdisk && sparc_mem != NULL && of_rd_pa + of_rd_size <= sparc_mem_size) {
                 uint32 len = (uint32)a[2];
-                if (ih->seek_pos >= of_rd_size) {
+                if (ih.seek_pos >= of_rd_size) {
                     res = 0;
                 } else {
-                    t_uint64 avail = of_rd_size - ih->seek_pos;
+                    t_uint64 avail = of_rd_size - ih.seek_pos;
                     uint32 actual = ((t_uint64)len > avail) ? (uint32)avail : len;
-                    if (!of_copy_to_guest(cpu, a[1], sparc_mem + of_rd_pa + ih->seek_pos, actual))
+                    if (!of_copy_to_guest(cpu, a[1], sparc_mem + of_rd_pa + ih.seek_pos, actual))
                         return;
-                    ih->seek_pos += actual;
+                    of_sram_ih_set_seek(idx, ih.seek_pos + actual);
                     res = (t_int64)actual;
                 }
-            } else if (ih && ih->ide_unit >= 0) {
+            } else if (valid && ih.ide_unit >= 0) {
                 uint32 len = (uint32)a[2];
                 uint8 *tmp = (uint8 *)malloc(len);
-                if (tmp && ufs_read_bytes(ih->ide_unit, ih->part_offset, ih->seek_pos, len, tmp)) {
+                if (tmp && ufs_read_bytes(ih.ide_unit, ih.part_offset, ih.seek_pos, len, tmp)) {
                     if (!of_copy_to_guest(cpu, a[1], tmp, len)) {
                         free(tmp);
                         return;
                     }
-                    ih->seek_pos += len;
+                    of_sram_ih_set_seek(idx, ih.seek_pos + len);
                     res = (t_int64)len;
                 }
                 free(tmp);
@@ -3802,15 +3882,16 @@ static void handle_cif(SPARC_CPU *cpu)
                     (unsigned long long)a[0], (unsigned long long)sz, (unsigned long long)align,
                     (unsigned long long)va, (unsigned long long)pa);
     } else if (strcmp(svc, "set-callback") == 0) {
-        t_uint64 old_cb = of_callback;
-        of_callback = a[0];
-        ultra5_prom_patch_u64(OF_SRAM_CALLBACK, of_callback);
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, old_cb);
+        t_uint64 old_cb = ultra5_prom_read_u64(OF_SRAM_CALLBACK);
+        ultra5_prom_patch_u64(OF_SRAM_CALLBACK, a[0]);
+        if (nrets >= 1)
+            sparc_asi_store(cpu, ret_va, ASI_P, 8, old_cb);
         if (of_trace_enabled())
             fprintf(stderr, "[OFW] set-callback(0x%llx) -> old=0x%llx\n",
                     (unsigned long long)a[0], (unsigned long long)old_cb);
     } else if (strcmp(svc, "milliseconds") == 0) {
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, cpu->tick / ((t_uint64)SPARC_MACH_CLOCK_HZ / 1000ULL));
+        t_uint64 tick_val = cpu->tick & ~(1ULL << 63);
+        sparc_asi_store(cpu, ret_va, ASI_P, 8, tick_val / ((t_uint64)SPARC_MACH_CLOCK_HZ / 1000ULL));
     } else if (strcmp(svc, "SUNW,itlb-load") == 0) {
         if (of_trace_enabled())
             fprintf(stderr, "[OFW] SUNW,itlb-load(idx=0x%llx, tte=0x%llx, va=0x%llx)\n",
@@ -3838,9 +3919,9 @@ static void handle_cif(SPARC_CPU *cpu)
                 tmp[j] = (uint8)b;
             }
             of_set_prop((uint32)(n - of_nodes), pname, tmp, plen);
-            if ((uint32)(n - of_nodes) < 32u) {
-                of_dirty_mask |= (1u << (uint32)(n - of_nodes));
-                ultra5_prom_patch_u32(0x2028u, of_dirty_mask);
+            if ((uint32)(n - of_nodes) < 64u) {
+                of_dirty_mask |= (1ULL << (uint32)(n - of_nodes));
+                ultra5_prom_patch_u64(0x2028u, of_dirty_mask);
             }
             res = (t_int64)plen;
         }
@@ -3889,17 +3970,11 @@ static void handle_cif(SPARC_CPU *cpu)
                 const char *p = strstr(cmd, "h# ");
                 if (p && sscanf(p, "h# %llx constant kmem64-base h# %llx constant kmem64-end h# %llx constant kmem64-pagemask h# %llx constant kmem64-template",
                                 &kbase, &kend, &kmask, &ktmpl) == 4) {
-                    of_kmem64_base = (t_uint64)kbase;
-                    of_kmem64_end = (t_uint64)kend;
-                    of_kmem64_pagemask = (t_uint64)kmask;
-                    of_kmem64_template = (t_uint64)ktmpl;
-                    /* Patch only the 4 kmem64 words so ASM-owned SRAM slots
-                     * (+0x08 of_myself, +0x38 of_callback, +0x30 map_count)
-                     * are not overwritten from stale C shadow globals. */
-                    ultra5_prom_patch_u64(OF_SRAM_KMEM64_BASE, of_kmem64_base);
-                    ultra5_prom_patch_u64(OF_SRAM_KMEM64_END,  of_kmem64_end);
-                    ultra5_prom_patch_u64(OF_SRAM_KMEM64_MASK, of_kmem64_pagemask);
-                    ultra5_prom_patch_u64(OF_SRAM_KMEM64_TMPL, of_kmem64_template);
+                    /* Write directly to scratch SRAM (single source of truth). */
+                    ultra5_prom_patch_u64(OF_SRAM_KMEM64_BASE, (t_uint64)kbase);
+                    ultra5_prom_patch_u64(OF_SRAM_KMEM64_END,  (t_uint64)kend);
+                    ultra5_prom_patch_u64(OF_SRAM_KMEM64_MASK, (t_uint64)kmask);
+                    ultra5_prom_patch_u64(OF_SRAM_KMEM64_TMPL, (t_uint64)ktmpl);
                     if (of_trace_enabled())
                         fprintf(stderr, "[OFW] kmem64 hook installed: [0x%llx..0x%llx) mask=0x%llx tmpl=0x%llx\n",
                                 kbase, kend, kmask, ktmpl);
@@ -3920,26 +3995,21 @@ static void handle_cif(SPARC_CPU *cpu)
                  * BTINFO_BOOTDEV_UNIT; without these, NetBSD fails to match
                  * booted_device and prompts "root device:".
                  */
-                of_myself = ultra5_prom_read_u64(OF_SRAM_MYSELF);
+                t_uint64 myself = ultra5_prom_read_u64(OF_SRAM_MYSELF);
                 if (nrets >= 2)
-                    sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, of_myself);
+                    sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, myself);
             } else if (strcmp(cmd, "to my-self") == 0) {
-                if (nargs >= 2) {
-                    of_myself = a[1];
-                    ultra5_prom_patch_u64(OF_SRAM_MYSELF, of_myself);
-                }
+                if (nargs >= 2)
+                    ultra5_prom_patch_u64(OF_SRAM_MYSELF, a[1]);
             } else if (strcmp(cmd, "depth") == 0) {
                 if (nrets >= 2)
                     sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, 0ULL);
             } else if (strcmp(cmd, "my-unit depth") == 0) {
-                uint32 idx;
+                OF_IHANDLE ih;
+                t_uint64 myself = ultra5_prom_read_u64(OF_SRAM_MYSELF);
                 t_uint64 target = 0ULL, lun = 0ULL;
-                of_myself = ultra5_prom_read_u64(OF_SRAM_MYSELF);
-                idx = (uint32)(of_myself - OF_IH_BASE);
-                if (of_myself >= OF_IH_BASE && idx < OF_MAX_IHANDLES &&
-                    of_ihandles[idx].used && of_ihandles[idx].ide_unit >= 0) {
-                    target = (t_uint64)of_ihandles[idx].ide_unit;
-                }
+                if (of_find_ihandle((uint32)myself, NULL, &ih) && ih.ide_unit >= 0)
+                    target = (t_uint64)ih.ide_unit;
                 if (nrets >= 2) sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, 2ULL);
                 if (nrets >= 3) sparc_asi_store(cpu, ret_va + 16, ASI_P, 8, target);
                 if (nrets >= 4) sparc_asi_store(cpu, ret_va + 24, ASI_P, 8, lun);
@@ -3975,12 +4045,18 @@ static void handle_cif(SPARC_CPU *cpu)
             } else if (strcmp(mname, "translate") == 0) {
                 t_uint64 pa = 0, mode = 0x36ULL, sz_bits = 0ULL;
                 t_bool ok = of_map_lookup(a[2], &pa, &mode, &sz_bits);
-                if (!ok && of_kmem64_end > of_kmem64_base && a[2] >= of_kmem64_base && a[2] < of_kmem64_end) {
-                    t_uint64 tte = ((a[2] & of_kmem64_pagemask) - of_kmem64_base) + of_kmem64_template;
-                    pa = (tte & 0x000001FFFFFFE000ULL) | (a[2] & ~of_kmem64_pagemask);
-                    mode = tte & 0x3FFULL;
-                    sz_bits = (tte >> 61) & 3ULL;
-                    ok = TRUE;
+                if (!ok) {
+                    t_uint64 kbase = ultra5_prom_read_u64(OF_SRAM_KMEM64_BASE);
+                    t_uint64 kend  = ultra5_prom_read_u64(OF_SRAM_KMEM64_END);
+                    if (kend > kbase && a[2] >= kbase && a[2] < kend) {
+                        t_uint64 kmask = ultra5_prom_read_u64(OF_SRAM_KMEM64_MASK);
+                        t_uint64 ktmpl = ultra5_prom_read_u64(OF_SRAM_KMEM64_TMPL);
+                        t_uint64 tte = ((a[2] & kmask) - kbase) + ktmpl;
+                        pa = (tte & 0x000001FFFFFFE000ULL) | (a[2] & ~kmask);
+                        mode = tte & 0x3FFULL;
+                        sz_bits = (tte >> 61) & 3ULL;
+                        ok = TRUE;
+                    }
                 }
                 if (!ok) {
                     t_bool le = FALSE, nf = FALSE;
@@ -4214,8 +4290,7 @@ void sparc_prom_hypercall(SPARC_CPU *cpu, uint32 imm)
 {
     switch (imm) {
     case 0: /* PROM init */
-        if (!of_initialized)
-            of_build_tree();
+        of_ensure_initialized();
         prom_puts("\n" SPARC_MACH_BANNER " Clean-Room Open Firmware\n");
         prom_puts("ok ");
         break;
@@ -4225,12 +4300,21 @@ void sparc_prom_hypercall(SPARC_CPU *cpu, uint32 imm)
     case 2: /* Halt / exit */
         sparc_halt_req = TRUE;
         break;
-    case 3: /* IMMU miss */
-        of_handle_tlb_miss(cpu, TRUE);
+    case 3: /* Unmapped IMMU miss (fatal fallback from ASM ultra5_prom.S) */
+    case 4: /* Unmapped DMMU miss (fatal fallback from ASM ultra5_prom.S) */
+    {
+        t_bool is_immu = (imm == 3u);
+        t_uint64 tag = is_immu ? cpu->immu.tag_access : cpu->dmmu.tag_access;
+        t_uint64 va = tag & ~0x1FFFULL;
+        fprintf(stderr, "[OFW] unmapped %s TLB miss va=0x%llx tpc=0x%llx tnpc=0x%llx tl=%u tba=0x%llx o7=0x%llx\n",
+                is_immu ? "IMMU" : "DMMU", (unsigned long long)va,
+                (unsigned long long)(cpu->tl > 0 ? cpu->tpc[cpu->tl] : cpu->pc),
+                (unsigned long long)(cpu->tl > 0 ? cpu->tnpc[cpu->tl] : cpu->npc),
+                cpu->tl, (unsigned long long)cpu->tba,
+                (unsigned long long)sparc_get_reg(cpu, 15));
+        sparc_halt_req = TRUE;
         break;
-    case 4: /* DMMU miss */
-        of_handle_tlb_miss(cpu, FALSE);
-        break;
+    }
     default:
         break;
     }

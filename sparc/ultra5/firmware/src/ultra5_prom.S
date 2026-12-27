@@ -1,6 +1,11 @@
-! ultra5_prom.S: Clean-room Sun Ultra 5 (sun4u) Reset & Open Firmware PROM stub
+! ultra5_prom.S: Clean-room sun4u Reset, Trap Table & Open Firmware PROM
 ! Copyright (c) 2026, Richard Fogle
 ! SPDX-License-Identifier: BSD-3-Clause
+!
+! Clean-Room Sources Cited:
+!   [SPARCV9]  The SPARC Architecture Manual, Version 9 (SPARC International)
+!   [US2I]     UltraSPARC-IIi User's Manual (Sun Microsystems, Part No. 805-0087-01)
+!   [IEEE1275] IEEE Std 1275-1994 Standard for Boot Firmware
 
     .org 0x1FFF0000000
     ! Vector 0x00: reserved
@@ -33,7 +38,9 @@ halt_loop:
     ba      halt_loop
     nop
 
-    ! Vector 0x24: clean_window (0x24 * 32 = 0x480)
+    ! Vector 0x24: clean_window (0x24 * 32 = 0x480) [SPARCV9 §7.5.2.3]
+    ! Zeroes both %l0..%l7 and %o0..%o7 of the newly exposed window while
+    ! keeping %i0..%i7 intact (caller's %o0..%o7); uses %g1 under PSTATE.AG=1.
     .org 0x1FFF0000480
 clean_win_vec:
     clr     %l0
@@ -44,9 +51,17 @@ clean_win_vec:
     clr     %l5
     clr     %l6
     clr     %l7
-    rdpr    %cleanwin, %o0
-    add     %o0, 1, %o0
-    wrpr    %o0, 0, %cleanwin
+    clr     %o0
+    clr     %o1
+    clr     %o2
+    clr     %o3
+    clr     %o4
+    clr     %o5
+    clr     %o6
+    clr     %o7
+    rdpr    %cleanwin, %g1
+    add     %g1, 1, %g1
+    wrpr    %g1, 0, %cleanwin
     retry
 
     ! Vector 0x64: fast_instruction_access_MMU_miss (0x64 * 32 = 0xC80)
@@ -98,17 +113,17 @@ clean_win_vec:
 cif_entry:
     ba,a    cif_dispatch
 
-    ! Machine runtime flags at fixed offsets 0x2020..0x202B
-    !   0x2020 cif_sabre_flag : set to 1 by rom_reset on Ultra 5 Sabre
-    !   0x2024 cif_ramdisk_ph : dynamic /ramdisk-root phandle (peer of /pci@1f,0)
-    !   0x2028 cif_dirty_mask : bitmask of node IDs mutated by setprop
+    ! Machine runtime flags at fixed offsets 0x2020..0x202F
+    !   0x2020 cif_asm_enable : set to 1 by rom_reset on all 6 sun4u boards
+    !   0x2024 cif_reserved_0 : reserved (0)
+    !   0x2028 cif_dirty_mask : 64-bit bitmask of node IDs mutated by setprop
     .org 0x1FFF0002020
-cif_sabre_flag:
+cif_asm_enable:
     .word   0
-cif_ramdisk_ph:
+cif_reserved_0:
     .word   0
 cif_dirty_mask:
-    .word   0
+    .xword  0
 
     ! Fixed Tier 1 HostFS SPARC v9 vector table (PA 0x1FFF0002030 / VA 0xF0002030)
     .org 0x1FFF0002030
@@ -134,7 +149,7 @@ cif_dirty_mask:
     !   +0x020 : of_kmem64_pagemask (uint64)
     !   +0x028 : of_kmem64_template (uint64)
     !   +0x030 : of_map_count       (uint32)
-    !   +0x400 : of_maps[1024]      (32 B each: va, pa, size [0=free], mode)
+    !   +0x800 : of_maps[1024]      (32 B each: va, pa, size [0=free], mode)
     ! Falls through to hcall 3/4 only on a truly unmapped fatal miss.
     .org 0x1FFF0002100
 immu_miss_common:
@@ -186,7 +201,7 @@ tlb_chk_maps:
     brz     %g4, tlb_chk_ram
     nop
     sllx    %g4, 5, %g4                 ! count * 32
-    add     %g1, 0x400, %g3             ! %g3 = &of_maps[0] PA
+    add     %g1, 0x800, %g3             ! %g3 = &of_maps[0] PA (OF_SRAM_MAPS)
     add     %g3, %g4, %g4               ! %g4 = end PA
 tlb_map_loop:
     mov     16, %g5
@@ -203,8 +218,11 @@ tlb_map_loop:
     nop
     mov     8, %g6
     ldxa    [%g3 + %g6] 0x14, %g6       ! %g6 = entry.pa
-    ba      tlb_build_tte
     add     %g6, %g5, %g5               ! %g5 = pa = entry.pa + (va - entry.va)
+    mov     24, %g6
+    ldxa    [%g3 + %g6] 0x14, %g4       ! %g4 = entry.mode
+    ba      tlb_build_tte
+    and     %g4, 0x3BF, %g4             ! honor E/CP/CV/P/W/G, strip L (bit 6)
 tlb_map_next:
     add     %g3, 32, %g3
     cmp     %g3, %g4
@@ -217,16 +235,17 @@ tlb_chk_ram:
     cmp     %g2, %g4
     bgeu    %xcc, tlb_unmapped
     mov     %g2, %g5                    ! %g5 = pa = va
+    mov     0x06, %g4                   ! default P|W for identity RAM
 
-    ! Build 8 KB TTE: V=1 (bit 63) | (pa & 0x000001FFFFFFE000) | P|W (0x06)
+    ! Build 8 KB TTE: V=1 (bit 63) | (pa & 0x000001FFFFFFE000) | (mode & 0x3BF)
 tlb_build_tte:
     sllx    %g5, 23, %g6                ! clear bits [63:41]
     srlx    %g6, 36, %g6                ! clear bits [12:0]
     sllx    %g6, 13, %g6
-    mov     1, %g4
-    sllx    %g4, 63, %g4
+    mov     1, %g3
+    sllx    %g3, 63, %g3
+    or      %g6, %g3, %g6
     or      %g6, %g4, %g6
-    or      %g6, 0x06, %g6
 
 tlb_install_tte:
     brz     %g7, tlb_install_dmmu
@@ -246,11 +265,11 @@ tlb_unmapped_d:
     hcall   4
     retry
 
-    ! TL>1 Vector 0x64: fast_instruction_access_MMU_miss (0x4000 + 0xC80 = 0x4C80)
+    ! TL>0 Vector 0x64: fast_instruction_access_MMU_miss (0x4000 + 0xC80 = 0x4C80)
     .org 0x1FFF0004C80
     ba,a    immu_miss_common
 
-    ! TL>1 Vector 0x68: fast_data_access_MMU_miss (0x4000 + 0xD00 = 0x4D00)
+    ! TL>0 Vector 0x68: fast_data_access_MMU_miss (0x4000 + 0xD00 = 0x4D00)
     .org 0x1FFF0004D00
     ba,a    dmmu_miss_common
 
@@ -340,8 +359,46 @@ fill_32:
     restored
     retry
 
-    ! Clean-room IEEE 1275 Open Firmware code & static device tree (past trap table)
+    ! TL>0 Vectors 0x80..0x9F: spill_0_normal .. spill_7_normal (0x5000..0x53E0)
+    ! Guarded by sparc_asm.py .org overlap check so spill/fill helpers above never collide.
     .org 0x1FFF0005000
+    ba,a    spill_common
+    .org 0x1FFF0005080
+    ba,a    spill_common
+    .org 0x1FFF0005100
+    ba,a    spill_common
+    .org 0x1FFF0005180
+    ba,a    spill_common
+    .org 0x1FFF0005200
+    ba,a    spill_common
+    .org 0x1FFF0005280
+    ba,a    spill_common
+    .org 0x1FFF0005300
+    ba,a    spill_common
+    .org 0x1FFF0005380
+    ba,a    spill_common
+
+    ! TL>0 Vectors 0xC0..0xDF: fill_0_normal .. fill_7_normal (0x5800..0x5BE0)
+    .org 0x1FFF0005800
+    ba,a    fill_common
+    .org 0x1FFF0005880
+    ba,a    fill_common
+    .org 0x1FFF0005900
+    ba,a    fill_common
+    .org 0x1FFF0005980
+    ba,a    fill_common
+    .org 0x1FFF0005A00
+    ba,a    fill_common
+    .org 0x1FFF0005A80
+    ba,a    fill_common
+    .org 0x1FFF0005B00
+    ba,a    fill_common
+    .org 0x1FFF0005B80
+    ba,a    fill_common
+
+    ! Clean-room IEEE 1275 Open Firmware code (strictly past the full 32 KB
+    ! SPARC v9 TL=0 + TL>0 trap table 0x0000..0x7FFF [SPARCV9 §7.5]).
+    ! Runtime per-board OFW device tree table is populated at 0x1FFF0050000.
+    .org 0x1FFF0008000
     .include "ofw_cif.S"
-    .include "ofw_tree.S"
     .include "ofw_hostfs.S"

@@ -52,6 +52,8 @@
 #define U5_PHYS_PCI_MEM_END 0x1FFFFFFFFFFULL
 #define U5_PHYS_PROM        0x1FFF0000000ULL
 #define U5_PROM_SIZE        (512u * 1024u)
+#define U5_PROM_TREE_OFF    0x50000u  /* 128 KB: runtime-serialized board OFW device tree (RO to guest) */
+#define U5_PROM_TREE_SIZE   0x20000u
 #define U5_PROM_SCRATCH_OFF 0x70000u  /* Top 64 KB: writable OBP runtime scratch SRAM */
 #define U5_PHYS_PROM_END    (U5_PHYS_PROM + U5_PROM_SIZE - 1ULL)
 
@@ -118,7 +120,9 @@ uint32 ultra5_ide_sector_count(int unit);
 void ultra5_prom_init_ram(void);
 void ultra5_prom_patch_u32(uint32 off, uint32 val);
 void ultra5_prom_patch_u64(uint32 off, t_uint64 val);
+uint32 ultra5_prom_read_u32(uint32 off);
 t_uint64 ultra5_prom_read_u64(uint32 off);
+void ultra5_prom_write_bytes(uint32 off, const void *src, uint32 len);
 void ultra5_prom_zero_scratch(void);
 t_stat ultra5_prom_boot_device(int ide_unit);
 

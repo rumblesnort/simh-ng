@@ -642,6 +642,64 @@ after_dfs:
     nop
     ldx     [%l1 + 48], %o2
     xor     %l4, %o2, %l4
+    ! B3: nextprop(root, "no-such-prop", buf) -> must return -1
+    set     s_nextprop, %o1
+    stx     %o1, [%l1 + 0]
+    mov     3, %o1
+    stx     %o1, [%l1 + 8]
+    mov     1, %o1
+    stx     %o1, [%l1 + 16]
+    set     0xF0000000, %o1
+    stx     %o1, [%l1 + 24]
+    set     s_nosuch, %o1
+    stx     %o1, [%l1 + 32]
+    stx     %l3, [%l1 + 40]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 48], %o2
+    xor     %l4, %o2, %l4
+    ! B6: instance-to-package with sign-extended 64-bit ihandle (0xFFFFFFFFE0000001)
+    set     s_inst2pkg, %o1
+    stx     %o1, [%l1 + 0]
+    mov     1, %o1
+    stx     %o1, [%l1 + 8]
+    stx     %o1, [%l1 + 16]
+    set     0xE0000001, %o1
+    sra     %o1, 0, %o1
+    stx     %o1, [%l1 + 24]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 32], %o2
+    xor     %l4, %o2, %l4
+    ! instance-to-path(stdout=0xE0000001) -> checks SBus :a suffix parity too
+    set     s_inst2path, %o1
+    stx     %o1, [%l1 + 0]
+    mov     3, %o1
+    stx     %o1, [%l1 + 8]
+    mov     1, %o1
+    stx     %o1, [%l1 + 16]
+    set     0xE0000001, %o1
+    stx     %o1, [%l1 + 24]
+    stx     %l3, [%l1 + 32]
+    mov     64, %o1
+    stx     %o1, [%l1 + 40]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 48], %i4
+    xor     %l4, %i4, %l4
+    clr     %o3
+hash_i2p:
+    ldub    [%l3 + %o3], %o5
+    xor     %l4, %o5, %l4
+    set     0x01000193, %o1
+    mulx    %l4, %o1, %l4
+    add     %o3, 1, %o3
+    cmp     %o3, %i4
+    blu     hash_i2p
+    nop
     ! SUNW,set-trap-table + verify %tba
     set     s_settt, %o1
     stx     %o1, [%l1 + 0]
@@ -672,6 +730,8 @@ s_testm:      .asciz "test-method"
 s_symlook:    .asciz "set-symbol-lookup"
 s_canon:      .asciz "canon"
 s_settt:      .asciz "SUNW,set-trap-table"
+s_inst2pkg:   .asciz "instance-to-package"
+s_inst2path:  .asciz "instance-to-path"
 s_nosuch:     .asciz "no-such-prop"
 s_model:      .asciz "model"
 s_pci:        .asciz "/pci@1f,0"
@@ -680,7 +740,7 @@ s_pci:        .asciz "/pci@1f,0"
         pbin = os.path.join(td, "ofw_parity.bin")
         with open(pbin, "wb") as f:
             f.write(sparc_asm.assemble(ofw_parity_src.splitlines(), 0x400000))
-        def run_ofw_parity(no_asm):
+        def run_ofw_parity(simh_exe, no_asm):
             env = os.environ.copy()
             if no_asm:
                 env["SPARC_NO_ASM_OFW"] = "1"
@@ -688,7 +748,7 @@ s_pci:        .asciz "/pci@1f,0"
                 env.pop("SPARC_NO_ASM_OFW", None)
                 env.pop("SPARC_OFW_TRACE", None)
             proc = subprocess.run(
-                [args.simh],
+                [simh_exe],
                 input="\n".join([
                     f"attach rom {args.prom_bin}",
                     "reset all",
@@ -707,25 +767,25 @@ s_pci:        .asciz "/pci@1f,0"
             )
             assert proc.returncode == 0, f"ofw_parity rc={proc.returncode} err={proc.stderr}"
             return {r: parse_reg(proc.stdout, r) for r in ("G1", "G2", "G3", "G4", "G5", "G6", "G7")}
-        r_asm = run_ofw_parity(False)
-        r_c = run_ofw_parity(True)
+        r_asm = run_ofw_parity(args.simh, False)
+        r_c = run_ofw_parity(args.simh, True)
         assert r_asm == r_c, f"C-vs-ASM OFW parity mismatch: ASM={r_asm} C={r_c}"
         assert r_asm["G2"] == 22, f"Expected 22 nodes, got {r_asm['G2']}"
         assert r_asm["G4"] == 0x11223344 and r_asm["G5"] == 0x55667788
         assert r_asm["G6"] == 0x99AABBCC and r_asm["G7"] == 0xDDEEFF01
         print(f"[PASS] cif_asm_ofw_parity ({r_asm['G2']} nodes, {r_asm['G3']} props, hash={r_asm['G1']:#x})")
 
-    # 8. Multi-machine profile checks (ultra1, ultra1e, ultra2, ultra5, blade100, blade150)
-    bin_dir = os.path.dirname(args.simh)
-    machines = [
-        ("ultra1",   "Sun Ultra 1 (sun4u)",   0x10, "501-3082", "S/N 735F1001"),
-        ("ultra1e",  "Sun Ultra 1E (sun4u)",  0x10, "501-2486", "S/N 742F101E"),
-        ("ultra2",   "Sun Ultra 2 (sun4u)",   0x11, "501-3132", "S/N 812F2002"),
-        ("ultra5",   "Sun Ultra 5 (sun4u)",   0x12, "375-0066", "S/N 928H5005"),
-        ("blade100", "Sun Blade 100 (sun4u)", 0x13, "375-3061", "S/N 0145B100"),
-        ("blade150", "Sun Blade 150 (sun4u)", 0x13, "375-3084", "S/N 0238B150"),
-    ]
-    ver_src = """
+        # 8. Multi-machine profile + all-6-board ASM-vs-C OFW parity checks
+        bin_dir = os.path.dirname(args.simh)
+        machines = [
+            ("ultra1",   "Sun Ultra 1 (sun4u)",   0x10, "501-3082", "S/N 735F1001"),
+            ("ultra1e",  "Sun Ultra 1E (sun4u)",  0x10, "501-2486", "S/N 742F101E"),
+            ("ultra2",   "Sun Ultra 2 (sun4u)",   0x11, "501-3132", "S/N 812F2002"),
+            ("ultra5",   "Sun Ultra 5 (sun4u)",   0x12, "375-0066", "S/N 928H5005"),
+            ("blade100", "Sun Blade 100 (sun4u)", 0x13, "375-3061", "S/N 0145B100"),
+            ("blade150", "Sun Blade 150 (sun4u)", 0x13, "375-3084", "S/N 0238B150"),
+        ]
+        ver_src = """
     .org 0x1FFF0000020
     wrpr    %g0, 0x14, %pstate
     rdpr    %ver, %g1
@@ -733,24 +793,31 @@ s_pci:        .asciz "/pci@1f,0"
     and     %g1, 0xFF, %g1
     hcall   2
 """
-    for exe, banner, expected_impl, pn, sn in machines:
-        m_bin = os.path.join(bin_dir, exe)
-        if not os.path.exists(m_bin):
-            continue
-        rc, out, err = run_simh(m_bin, [
-            "show devices",
-            f"attach rom {args.prom_bin}",
-            "reset all",
-            "run",
-            "quit",
-        ])
-        assert rc == 0 and f"{banner} Clean-Room Open Firmware" in out, f"{exe} banner failed:\n{out}"
-        assert pn in out and sn in out, f"{exe} missing {pn}/{sn} in show devices:\n{out}"
-        def check_ver(name, rc, out, err, exp=expected_impl):
-            assert rc == 0
-            assert parse_reg(out, "G1") == exp, f"{name} impl={parse_reg(out, 'G1'):#x} != {exp:#x}"
-            print(f"[PASS] {name}")
-        run_asm_test(m_bin, f"machine_{exe}", ver_src, check_ver)
+        for exe, banner, expected_impl, pn, sn in machines:
+            m_bin = os.path.join(bin_dir, exe)
+            if not os.path.exists(m_bin):
+                continue
+            rc, out, err = run_simh(m_bin, [
+                "show devices",
+                f"attach rom {args.prom_bin}",
+                "reset all",
+                "run",
+                "quit",
+            ])
+            assert rc == 0 and f"{banner} Clean-Room Open Firmware" in out, f"{exe} banner failed:\n{out}"
+            assert pn in out and sn in out, f"{exe} missing {pn}/{sn} in show devices:\n{out}"
+            def check_ver(name, rc, out, err, exp=expected_impl):
+                assert rc == 0
+                assert parse_reg(out, "G1") == exp, f"{name} impl={parse_reg(out, 'G1'):#x} != {exp:#x}"
+                print(f"[PASS] {name}")
+            run_asm_test(m_bin, f"machine_{exe}", ver_src, check_ver)
+            if exe != "ultra5":
+                m_asm = run_ofw_parity(m_bin, False)
+                m_c = run_ofw_parity(m_bin, True)
+                assert m_asm == m_c, f"{exe} C-vs-ASM OFW parity mismatch: ASM={m_asm} C={m_c}"
+                assert m_asm["G4"] == 0x11223344 and m_asm["G5"] == 0x55667788
+                assert m_asm["G6"] == 0x99AABBCC and m_asm["G7"] == 0xDDEEFF01
+                print(f"[PASS] cif_asm_ofw_parity_{exe} ({m_asm['G2']} nodes, {m_asm['G3']} props, hash={m_asm['G1']:#x})")
 
     print("All SPARC / sun4u tests PASSED.")
 

@@ -117,6 +117,16 @@ void ultra5_prom_patch_u64(uint32 off, t_uint64 val)
     ultra5_prom_patch_u32(off + 4u, (uint32)(val & 0xFFFFFFFFULL));
 }
 
+uint32 ultra5_prom_read_u32(uint32 off)
+{
+    if (off + 4u > U5_PROM_SIZE)
+        return 0;
+    return ((uint32)prom_buf[off + 0u] << 24) |
+           ((uint32)prom_buf[off + 1u] << 16) |
+           ((uint32)prom_buf[off + 2u] << 8)  |
+           ((uint32)prom_buf[off + 3u]);
+}
+
 t_uint64 ultra5_prom_read_u64(uint32 off)
 {
     t_uint64 v = 0;
@@ -126,6 +136,16 @@ t_uint64 ultra5_prom_read_u64(uint32 off)
     for (i = 0; i < 8u; i++)
         v = (v << 8) | prom_buf[off + i];
     return v;
+}
+
+void ultra5_prom_write_bytes(uint32 off, const void *src, uint32 len)
+{
+    if (len == 0 || off > U5_PROM_SIZE || len > U5_PROM_SIZE - off)
+        return;
+    if (src)
+        memcpy(prom_buf + off, src, len);
+    else
+        memset(prom_buf + off, 0, len);
 }
 
 void ultra5_prom_zero_scratch(void)
@@ -181,11 +201,11 @@ static t_stat rom_reset(DEVICE *dptr)
         sim_printf("ROM: WARNING: could not locate ultra5_prom.bin (checked CWD and executable-relative path)\n");
         st = SCPE_OPENERR;
     }
-#if SPARC_MACH_BUS == SPARC_BUS_SABRE
     /*
-     * Enable native SPARC v9 assembler Sabre device tree & CIF dispatcher
-     * (offset 0x2020), unless explicitly bypassed for host C tracing or
-     * C-vs-assembler parity verification (SPARC_NO_ASM_OFW / SPARC_OFW_TRACE).
+     * Enable native SPARC v9 assembler OFW device tree & CIF dispatcher
+     * across all 6 sun4u boards (offset 0x2020), unless explicitly bypassed
+     * for host C tracing or C-vs-assembler parity verification
+     * (SPARC_NO_ASM_OFW / SPARC_OFW_TRACE).
      */
     if (st == SCPE_OK) {
         const char *no_asm = getenv("SPARC_NO_ASM_OFW");
@@ -193,13 +213,14 @@ static t_stat rom_reset(DEVICE *dptr)
         uint32 enable = ((no_asm && no_asm[0] && no_asm[0] != '0') ||
                          (trace  && trace[0]  && trace[0]  != '0')) ? 0u : 1u;
         ultra5_prom_patch_u32(0x2020u, enable);
-        ultra5_prom_patch_u32(0x2024u, 0u); /* cif_ramdisk_ph */
-        ultra5_prom_patch_u32(0x2028u, 0u); /* cif_dirty_mask */
-    }
-#endif
-    if (st == SCPE_OK) {
+        ultra5_prom_patch_u32(0x2024u, 0u);
+        ultra5_prom_patch_u64(0x2028u, 0ULL); /* cif_dirty_mask (64-bit) */
         ultra5_prom_zero_scratch();
         ultra5_prom_patch_u64(U5_PROM_SCRATCH_OFF + 0x00u, sparc_mem_size);
+        ultra5_prom_patch_u32(U5_PROM_SCRATCH_OFF + 0x34u, (uint32)(SPARC_MACH_CLOCK_HZ / 1000u));
+        ultra5_prom_patch_u32(U5_PROM_SCRATCH_OFF + 0x60u, U5_PROM_TREE_OFF);
+        ultra5_prom_patch_u32(U5_PROM_SCRATCH_OFF + 0x64u, (uint32)SPARC_MACH_BUS);
+        ultra5_prom_patch_u64(U5_PROM_SCRATCH_OFF + 0x68u, (t_uint64)SPARC_MACH_CLOCK_HZ);
     }
     return st;
 }
