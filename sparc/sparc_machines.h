@@ -147,7 +147,7 @@
 #define SPARC_MACH_BANNER       "Sun Blade 150 (sun4u)"
 #define SPARC_MACH_OFW_NAME     "SUNW,Sun-Blade-100"
 #define SPARC_MACH_OFW_MODEL    "SUNW,375-3084"
-#define SPARC_MACH_CPU_NAME     "SUNW,UltraSPARC-IIi"
+#define SPARC_MACH_CPU_NAME     "SUNW,UltraSPARC-IIe"
 #define SPARC_MACH_BOARD_PN     "375-3084"
 #define SPARC_MACH_SERIAL       "S/N 0238B150"
 #define SPARC_MACH_VER          US2E_VER_VAL
@@ -157,7 +157,7 @@
 #define SPARC_MACH_HAS_HME      0
 #define SPARC_MACH_HAS_ERI      1
 #define SPARC_MACH_IDPROM_MAC5  0x15u
-#define SPARC_MACH_CPU_DESC     "Sun Blade 150 (Grover+, P/N 375-3084, S/N 0238B150) UltraSPARC-IIi @ 650 MHz, 64-bit SPARC v9"
+#define SPARC_MACH_CPU_DESC     "Sun Blade 150 (Grover+, P/N 375-3084, S/N 0238B150) UltraSPARC-IIe @ 650 MHz, 64-bit SPARC v9"
 #define SPARC_MACH_BUS_DESC     "Sun Hummingbird (108e:a001) PCI Host Bridge & ALi M1535D+ (10b9:1533)"
 #define SPARC_MACH_EBUS_DESC    "Sun RIO EBus3 Bridge (108e:1100, PCI 0:12.0)"
 #define SPARC_MACH_RTC_DESC     "ST M48T59 P/N 525-1430 IDPROM & MC146818 RTC (MAC 08:00:20:AA:55:15, HostID 80AA5515)"

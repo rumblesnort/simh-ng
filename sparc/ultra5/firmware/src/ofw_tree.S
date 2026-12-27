@@ -106,7 +106,7 @@ ofw_nodes_table:
     ! id 16: /pci@1f,0/pci@1,1/ide@3/cdrom
     .word 0xF0000010, 0xF000000E, 0x00000000, 0x00000000
     .word s_cdrom_name - ofw_tree_base, s_cdrom_path - ofw_tree_base
-    .word props_cdrom - ofw_tree_base, 2
+    .word props_cdrom - ofw_tree_base, 7
     ! id 17: /pci@1f,0/pci@1,1/network@1,1 (SUNW,hme)
     .word 0xF0000011, 0xF0000009, 0x00000000, 0xF0000012
     .word s_net_name - ofw_tree_base, s_net_path - ofw_tree_base
@@ -333,6 +333,11 @@ props_disk:
 props_cdrom:
     .word pn_name - ofw_tree_base,            s_cdrom_name - ofw_tree_base,      s_cdrom_name_end - s_cdrom_name, 0
     .word pn_device_type - ofw_tree_base,     v_block - ofw_tree_base,           v_block_end - v_block, 0
+    .word pn_compatible - ofw_tree_base,      v_sd - ofw_tree_base,              v_sd_end - v_sd, 0
+    .word pn_class_prop - ofw_tree_base,      v_atapi - ofw_tree_base,           v_atapi_end - v_atapi, 0
+    .word pn_target - ofw_tree_base,          v_u32_2 - ofw_tree_base,           4, 0
+    .word pn_lun - ofw_tree_base,             v_u32_0 - ofw_tree_base,           4, 0
+    .word pn_reg - ofw_tree_base,             v_cd_reg - ofw_tree_base,          8, 0
     .word 0
 
 ! id 17: /pci@1f,0/pci@1,1/network@1,1 (15 properties)
