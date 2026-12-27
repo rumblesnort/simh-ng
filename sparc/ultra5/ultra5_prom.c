@@ -3655,16 +3655,22 @@ static void handle_cif(SPARC_CPU *cpu)
     } else if (strcmp(svc, "nextprop") == 0) {
         OF_NODE *n = of_find_by_phandle((uint32)a[0]);
         char prev[32];
-        t_int64 res = 0;
+        t_int64 res = -1;
         prev[0] = '\0';
         if (n && (a[1] == 0 || read_guest_str(a[1], prev, sizeof(prev)))) {
             const char *next_name = NULL;
-            if (prev[0] == '\0' && n->nprops > 0) {
-                next_name = n->props[0].name;
+            if (prev[0] == '\0') {
+                if (n->nprops > 0)
+                    next_name = n->props[0].name;
+                else
+                    res = 0;
             } else {
-                for (i = 0; i + 1 < n->nprops; i++) {
+                for (i = 0; i < n->nprops; i++) {
                     if (strcmp(n->props[i].name, prev) == 0) {
-                        next_name = n->props[i + 1].name;
+                        if (i + 1 < n->nprops)
+                            next_name = n->props[i + 1].name;
+                        else
+                            res = 0;
                         break;
                     }
                 }
@@ -3887,7 +3893,13 @@ static void handle_cif(SPARC_CPU *cpu)
                     of_kmem64_end = (t_uint64)kend;
                     of_kmem64_pagemask = (t_uint64)kmask;
                     of_kmem64_template = (t_uint64)ktmpl;
-                    of_sync_header_to_sram();
+                    /* Patch only the 4 kmem64 words so ASM-owned SRAM slots
+                     * (+0x08 of_myself, +0x38 of_callback, +0x30 map_count)
+                     * are not overwritten from stale C shadow globals. */
+                    ultra5_prom_patch_u64(OF_SRAM_KMEM64_BASE, of_kmem64_base);
+                    ultra5_prom_patch_u64(OF_SRAM_KMEM64_END,  of_kmem64_end);
+                    ultra5_prom_patch_u64(OF_SRAM_KMEM64_MASK, of_kmem64_pagemask);
+                    ultra5_prom_patch_u64(OF_SRAM_KMEM64_TMPL, of_kmem64_template);
                     if (of_trace_enabled())
                         fprintf(stderr, "[OFW] kmem64 hook installed: [0x%llx..0x%llx) mask=0x%llx tmpl=0x%llx\n",
                                 kbase, kend, kmask, ktmpl);

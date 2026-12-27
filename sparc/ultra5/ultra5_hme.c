@@ -344,10 +344,15 @@ static void hme_process_tx(void)
                 /* Handled locally by clean-room HOSTFS NFSv2 responder on 10.0.2.2 */
             } else if (hme.attached) {
                 ETH_PACK pkt;
-                memset(&pkt, 0, sizeof(pkt));
-                memcpy(pkt.msg, pkt_buf, pkt_len);
-                pkt.len = pkt_len;
-                eth_write(&hme.eth, &pkt, NULL);
+                if (pkt_len <= sizeof(pkt.msg)) {
+                    memset(&pkt, 0, sizeof(pkt));
+                    memcpy(pkt.msg, pkt_buf, pkt_len);
+                    pkt.len = pkt_len;
+                    eth_write(&hme.eth, &pkt, NULL);
+                } else if (hme_trace()) {
+                    fprintf(stderr, "[HME] TX drop oversized frame len=%u (max=%u)\n",
+                            pkt_len, (unsigned)sizeof(pkt.msg));
+                }
             }
             hme.glob_status |= HME_STAT_TXALL | HME_STAT_HOSTTOTX | HME_STAT_SENTFRAME;
             hme_update_irq();

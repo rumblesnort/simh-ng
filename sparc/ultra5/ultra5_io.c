@@ -1512,7 +1512,7 @@ static struct {
 } ide_ch;
 
 static uint8 *ide_buf_mem[2] = { NULL, NULL };
-static uint8 ide_dma_buf[65536];
+/* DMA buffers are allocated per-channel in ide_buf_mem[] (IDE_DATA_MAX). */
 
 static t_stat ide_reset(DEVICE *dptr);
 static t_stat ide_attach(UNIT *uptr, CONST char *cptr);
@@ -1920,7 +1920,7 @@ static void ide_atapi_exec(int ch)
             : ((pkt[0] == 0x28u)
                 ? (((uint32)pkt[7] << 8) | pkt[8])
                 : (((uint32)pkt[6] << 24) | ((uint32)pkt[7] << 16) | ((uint32)pkt[8] << 8) | pkt[9]));
-        if (cnt * 2048u > IDE_DATA_MAX) {
+        if (cnt > IDE_DATA_MAX / 2048u) {
             if (u5_io_trace())
                 fprintf(stderr, "[IO] ATAPI ch=%d read cnt=%u clamped to %u\n",
                         ch, cnt, IDE_DATA_MAX / 2048u);
@@ -1997,7 +1997,6 @@ static void ide_bmdma_run_job(int ch, int unit, t_uint64 lba, t_bool to_mem,
 {
     uint32 prd_off = 0;
 
-    (void)ide_dma_buf;
 
     if (is_atapi) {
         uint32 copied = 0;
@@ -2339,7 +2338,7 @@ static void ide_exec_cmd(int ch, uint8 cmd)
                        ((t_uint64)ide_ch.lba2[ch] << 16) |
                        ((t_uint64)ide_ch.lba1[ch] << 8) | ide_ch.lba0[ch];
         uint32 cnt = ide_ch.nsect[ch] ? ide_ch.nsect[ch] : 256u;
-        if (cnt * 512u > IDE_DATA_MAX) cnt = IDE_DATA_MAX / 512u;
+        if (cnt > IDE_DATA_MAX / 512u) cnt = IDE_DATA_MAX / 512u;
         if (ultra5_ide_read_sectors(unit, lba, cnt, ide_ch.buf[ch])) {
             ide_ch.buf_pos[ch] = 0;
             ide_ch.buf_len[ch] = cnt * 512u;
@@ -2357,7 +2356,7 @@ static void ide_exec_cmd(int ch, uint8 cmd)
                        ((t_uint64)ide_ch.lba2[ch] << 16) |
                        ((t_uint64)ide_ch.lba1[ch] << 8) | ide_ch.lba0[ch];
         uint32 cnt = ide_ch.nsect[ch] ? ide_ch.nsect[ch] : 256u;
-        if (cnt * 512u > IDE_DATA_MAX) cnt = IDE_DATA_MAX / 512u;
+        if (cnt > IDE_DATA_MAX / 512u) cnt = IDE_DATA_MAX / 512u;
         ide_ch.pio_write[ch] = TRUE;
         ide_ch.write_lba[ch] = lba;
         ide_ch.write_cnt[ch] = cnt;
