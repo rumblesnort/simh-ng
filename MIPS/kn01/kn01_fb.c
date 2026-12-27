@@ -51,6 +51,8 @@ static void pm_quit_callback(void)
 #endif
 
 extern void mips_lk201_poll_video(void);
+extern void mips_lk201_paste_text(const char *text);
+extern void mips_lk201_paste_tick(void);
 
 #define KN01_VRAM_SIZE  (1024u * 1024u) /* 1 MB */
 #define KN01_FB_W       1024u
@@ -81,6 +83,8 @@ static t_stat pm_show_mode(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat pm_set_display(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat pm_show_display(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat pm_set_capture(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat pm_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat pm_set_type(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
 static UNIT pm_unit = { UDATA(&pm_svc, 0, 0), 16667 };
 
@@ -108,6 +112,8 @@ static MTAB pm_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, NULL, "HEADLESS", &pm_set_display, NULL, NULL, "Use headless framebuffer" },
     { MTAB_XTD | MTAB_VDV, 1, NULL, "CAPTURE",  &pm_set_capture, NULL, NULL, "Capture mouse/keyboard in SDL2 window" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOCAPTURE",&pm_set_capture, NULL, NULL, "Do not capture mouse/keyboard" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, NULL, "SCREENSHOT", &pm_set_screenshot, NULL, NULL, "Save framebuffer to PPM file" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, NULL, "TYPE", &pm_set_type, NULL, NULL, "Inject LK201 keystrokes (<cr> for Enter)" },
     { 0 }
 };
 
@@ -274,6 +280,9 @@ static t_stat pm_svc(UNIT *uptr)
 {
     if (!(fb_dev.flags & DEV_DIS)) {
         mips_lk201_poll_video();
+#ifndef USE_SIM_VIDEO
+        mips_lk201_paste_tick();
+#endif
 #ifdef USE_SIM_VIDEO
         pm_handle_close_req();
         if (pm_vid_open && pm_vram != NULL) {
@@ -386,6 +395,76 @@ static t_stat pm_set_capture(UNIT *uptr, int32 val, CONST char *cptr, void *desc
     (void)uptr; (void)cptr; (void)desc;
     pm_capture_en = (val != 0);
     return pm_reset(&fb_dev);
+}
+
+static t_stat pm_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    FILE *fp;
+    uint32 y, x;
+    uint32 nz_pixels = 0;
+    uint8 row[KN01_FB_W * 3u];
+    (void)uptr; (void)val; (void)desc;
+    if (cptr == NULL || *cptr == '\0')
+        return SCPE_ARG;
+    if (pm_vram == NULL)
+        return SCPE_UNATT;
+    fp = fopen(cptr, "wb");
+    if (fp == NULL)
+        return SCPE_OPENERR;
+    fprintf(fp, "P6\n%u %u\n255\n", KN01_FB_W, KN01_FB_H);
+    for (y = 0; y < KN01_FB_H; y++) {
+        if (pm_color) {
+            const uint8 *src = &pm_vram[y * KN01_FB_W];
+            for (x = 0; x < KN01_FB_W; x++) {
+                uint8 idx = src[x];
+                uint32 rgb = pm_cmap[idx & pm_dac_mask];
+                if (idx != 0u)
+                    nz_pixels++;
+                row[x * 3u + 0u] = (uint8)((rgb >> 16) & 0xFFu);
+                row[x * 3u + 1u] = (uint8)((rgb >> 8) & 0xFFu);
+                row[x * 3u + 2u] = (uint8)(rgb & 0xFFu);
+            }
+        } else {
+            const uint8 *src = &pm_vram[y * 256u];
+            for (x = 0; x < KN01_FB_W; x++) {
+                uint8 bit = (src[x >> 3] >> (x & 7u)) & 1u;
+                uint8 v = bit ? 0xFFu : 0x00u;
+                if (bit != 0u)
+                    nz_pixels++;
+                row[x * 3u + 0u] = v;
+                row[x * 3u + 1u] = v;
+                row[x * 3u + 2u] = v;
+            }
+        }
+        fwrite(row, 1, sizeof(row), fp);
+    }
+    fclose(fp);
+    sim_printf("%%PM0: screenshot saved (%s, %s, nz_pixels=%u, vram_writes=%u)\n",
+               cptr, pm_color ? "COLOR" : "MONO", nz_pixels, pm_vram_writes);
+    return SCPE_OK;
+}
+
+static t_stat pm_set_type(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    char buf[512];
+    size_t i = 0, o = 0;
+    (void)uptr; (void)val; (void)desc;
+    if (cptr == NULL || *cptr == '\0')
+        return SCPE_ARG;
+    while (cptr[i] != '\0' && o + 1 < sizeof(buf)) {
+        if (strncmp(&cptr[i], "<cr>", 4) == 0 || strncmp(&cptr[i], "<CR>", 4) == 0) {
+            buf[o++] = '\r';
+            i += 4;
+        } else if (strncmp(&cptr[i], "<sp>", 4) == 0 || strncmp(&cptr[i], "<SP>", 4) == 0) {
+            buf[o++] = ' ';
+            i += 4;
+        } else {
+            buf[o++] = cptr[i++];
+        }
+    }
+    buf[o] = '\0';
+    mips_lk201_paste_text(buf);
+    return SCPE_OK;
 }
 
 static t_stat pm_show_display(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
