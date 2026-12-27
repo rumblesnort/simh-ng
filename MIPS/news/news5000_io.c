@@ -187,22 +187,21 @@ static void ram_be_store32(uint32 ram_off, uint32 val)
 
 static void news5000_build_tables(void)
 {
-    /* Static APbus ROM Device Table (_sip, apdev[0..4], apctl[0..4], strings,
-       and apcall_stub) now lives in MIPS/news/firmware/news5000_rom.S at
-       0xBFC20000. Only patch the dynamic host RAM size field in _sip+0x28. */
-    /* [NEWSOS421] _sip+0x2C = reserved top-of-RAM (64 KB), _sip+0x30 = avail mem */
+    /* Static APbus ROM Device Table (_sip, apdev[0..8], apctl[0..8], strings,
+       and apcall_stub) lives in MIPS/news/firmware/news5000_rom.S at
+       0xBFC20000. _sip+0x2C (0x00010000) is static in ROM, and apdev[4].next
+       (0x1FC20758) is gated dynamically on read so SET XA ENABLE/DISABLE works
+       regardless of LOAD -R order. Only patch the dynamic host RAM size fields
+       at _sip+0x28 (memsize) and _sip+0x30 (avail memsize). */
     rom_be_store32(0x20028u, (uint32)news5000_ram_size);
-    rom_be_store32(0x2002Cu, 0x00010000u);
     rom_be_store32(0x20030u, (news5000_ram_size > 0x00010000u)
                                  ? (uint32)(news5000_ram_size - 0x00010000u)
                                  : (uint32)news5000_ram_size);
-    /* Expose apdev[5..7] (xa, kb, ms) only when XA is enabled so headless
-     * NEWS-OS 4.2.1R boots stay on serial console without hitting fbprobe(). */
-    rom_be_store32(0x20758u, news5000_xa_enabled() ? 0xBFC20800u : 0u);
 
     /* NetBSD/newsmips bootinfo at PA 0x00000200.
-       Kept in C because direct kernel boots ("LOAD <elf>; GO") jump straight
-       to the ELF entry point and bypass reset_entry in news5000_rom.S. */
+       Also initialized by news5000_rom.S reset_entry; kept here as well
+       because direct kernel boots ("LOAD <elf>; GO") jump straight to the
+       ELF entry point and bypass reset_entry. */
     ram_be_store32(0x200u, 12u);         /* BTINFO_MAGIC len */
     ram_be_store32(0x204u, 1u);          /* BTINFO_MAGIC */
     ram_be_store32(0x208u, 0xB007BABEu);

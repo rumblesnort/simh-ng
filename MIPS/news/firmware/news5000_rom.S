@@ -71,6 +71,11 @@ reset_entry:
     mtc0    $zero, $cause
     li      $sp, 0x8000FFF0
 
+    # Initialize NetBSD/newsmips bootinfo table at PA 0x00000200 (KSEG1 0xA0000200)
+    # [NETBSD-NEWS] BTINFO_MAGIC(1), BTINFO_BOOTARG(3), BTINFO_SYSTYPE(5)
+    jal     init_btinfo
+    nop
+
     la      $a0, str_banner
     jal     prom_puts
     nop
@@ -209,6 +214,18 @@ prom_exec:
     beqz    $v0, do_halt
     nop
     move    $a0, $s0
+    la      $a1, cmd_help
+    jal     prom_strcmp
+    nop
+    beqz    $v0, do_help
+    nop
+    move    $a0, $s0
+    la      $a1, cmd_info
+    jal     prom_strcmp
+    nop
+    beqz    $v0, do_info
+    nop
+    move    $a0, $s0
     la      $a1, cmd_go
     li      $a2, 3
     jal     prom_strncmp
@@ -247,6 +264,71 @@ do_halt:
     li      $t1, HALT_VAL
     sw      $t1, 0($t0)
     b       pe_done
+    nop
+
+do_help:
+    la      $a0, str_help
+    jal     prom_puts
+    nop
+    b       pe_done
+    nop
+
+do_info:
+    la      $a0, str_info_mem
+    jal     prom_puts
+    nop
+    li      $t0, 0xBFC20028
+    lw      $a0, 0($t0)
+    srl     $a0, $a0, 20            # bytes -> MB
+    jal     prom_put_uint
+    nop
+    la      $a0, str_info_mb
+    jal     prom_puts
+    nop
+    li      $t0, 0xBFC20758
+    lw      $t1, 0($t0)
+    beqz    $t1, di_noxa
+    nop
+    la      $a0, str_info_xa_on
+    b       di_xa_pr
+    nop
+di_noxa:
+    la      $a0, str_info_xa_off
+di_xa_pr:
+    jal     prom_puts
+    nop
+    b       pe_done
+    nop
+
+init_btinfo:
+    li      $t0, 0xA0000200
+    li      $t1, 12
+    sw      $t1, 0x00($t0)          # BTINFO_MAGIC len
+    li      $t1, 1
+    sw      $t1, 0x04($t0)          # BTINFO_MAGIC
+    li      $t1, 0xB007BABE
+    sw      $t1, 0x08($t0)
+    li      $t1, 24
+    sw      $t1, 0x0C($t0)          # BTINFO_BOOTARG len
+    li      $t1, 3
+    sw      $t1, 0x10($t0)          # BTINFO_BOOTARG
+    sw      $zero, 0x14($t0)        # howto
+    li      $t1, 0xBFC20420
+    sw      $t1, 0x18($t0)          # bootdev ("scsi(0,0,0)")
+    li      $t2, 0xBFC20028
+    lw      $t1, 0($t2)
+    sw      $t1, 0x1C($t0)          # memsize from _sip+0x28
+    li      $t1, 0xBFC20000
+    sw      $t1, 0x20($t0)          # sip
+    li      $t1, 12
+    sw      $t1, 0x24($t0)          # BTINFO_SYSTYPE len
+    li      $t1, 5
+    sw      $t1, 0x28($t0)          # BTINFO_SYSTYPE
+    li      $t1, 2
+    sw      $t1, 0x2C($t0)          # NEWS5000
+    sw      $zero, 0x30($t0)        # terminator
+    sw      $zero, 0x34($t0)
+    jr      $ra
     nop
 
 do_go:
@@ -694,10 +776,17 @@ str_banner:  .asciiz "\nNEWS-5000 Clean-Room PROM V1.0\n"
 str_prompt:  .asciiz "NEWS> "
 str_unknown: .asciiz "?Unknown command\n"
 cmd_halt:    .asciiz "halt"
+cmd_help:    .asciiz "help"
+cmd_info:    .asciiz "info"
 cmd_go:      .asciiz "go "
 cmd_ls_host: .asciiz "ls host:"
 cmd_boot_host: .asciiz "boot host:"
 cmd_bo_host: .asciiz "bo host:"
+str_help:    .asciiz "Commands: help, info, halt, go <hex>, ls host:[path], boot host:<file>\n"
+str_info_mem: .asciiz "NEWS-5000 RAM: "
+str_info_mb:  .asciiz " MB\n"
+str_info_xa_on:  .asciiz "Console/FB: XA enabled\n"
+str_info_xa_off: .asciiz "Console/FB: serial (XA disabled)\n"
 str_hfs_unatt: .asciiz "?HOSTFS not attached\n"
 str_hfs_err:   .asciiz "?HOSTFS error\n"
 str_hfs_sp2:   .asciiz "  "
