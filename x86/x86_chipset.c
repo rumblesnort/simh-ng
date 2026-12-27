@@ -2168,6 +2168,7 @@ static void lapic_try_route_irq (uint32 irq)
         return; /* masked in I/O APIC */
     }
     uint8 vec = (uint8)(lo & 0xFFu);
+    uint32 dmode = (lo >> 8) & 7u; /* [82093AA] §3.2.4: 0=Fixed, 1=LowestPri */
     t_bool logical = (lo & (1u << 11)) != 0u;
     uint32 dst_id = ioapic_redir[irq * 2u + 1u] >> 24;
     t_bool targets[X86_MAX_CPUS];
@@ -2179,8 +2180,34 @@ static void lapic_try_route_irq (uint32 irq)
     }
     if (!any && !logical)
         targets[0] = TRUE;
-    sim_debug (IDE_DBG_APIC, &ide_dev, "IOAPIC irq=%u -> vec=%02X dst=%02X (%s) svr=%08X\n",
-               irq, vec, (unsigned)dst_id, logical ? "log" : "phys", lapic_svr[0]);
+    if (dmode == 1u && x86_sys.ncpus > 1u) {
+        /* [82093AA] §3.2.4 / [INTEL-SDM] Vol. 3A §10.6.2: Lowest-Priority
+         * delivery routes an interrupt to a single matching processor (lowest
+         * TPR, round-robin tie-break). Broadcasting to every CPU causes dual
+         * KiInterruptDispatch spinlock contention under NT 4.0 HALMPS. */
+        static uint32 lp_rr = 0u;
+        uint32 best = 0u;
+        uint32 best_tpr = 0xFFFFFFFFu;
+        t_bool found = FALSE;
+        for (uint32 i = 0; i < x86_sys.ncpus; i++) {
+            uint32 c = (lp_rr + i) % x86_sys.ncpus;
+            if (!targets[c])
+                continue;
+            uint32 tpr = lapic_tpr[c] & 0xFFu;
+            if (!found || tpr < best_tpr) {
+                best = c;
+                best_tpr = tpr;
+                found = TRUE;
+            }
+        }
+        for (uint32 c = 0; c < x86_sys.ncpus; c++)
+            targets[c] = (found && c == best);
+        if (found)
+            lp_rr = (best + 1u) % x86_sys.ncpus;
+    }
+    sim_debug (IDE_DBG_APIC, &ide_dev, "IOAPIC irq=%u -> vec=%02X dm=%u dst=%02X (%s) t=%u%u svr=%08X\n",
+               irq, vec, dmode, (unsigned)dst_id, logical ? "log" : "phys",
+               targets[0] ? 1u : 0u, (x86_sys.ncpus > 1u && targets[1]) ? 1u : 0u, lapic_svr[0]);
     pthread_mutex_unlock (&x86_apic_lock);
     if (vec < 0x10u)
         return;
