@@ -80,6 +80,9 @@
 .equ REX_WS,         0xA0001000
 .equ WS_RAM_BYTES,   0xA0001000
 .equ WS_BOOT_TGT,    0xA0001004
+.equ WS_ENVP,        0xA0001010   # NULL-terminated legacy PMAX envp[]
+.equ WS_PMAX_LBA,    0xA0001014   # byte offset for legacy PMAX lseek/read
+.equ WS_BITMAP,      0xA0002000   # Legacy PMAX memory bitmap (up to 4096B = 128MB)
 .equ WS_LINEBUF,     0xA0001100
 .equ WS_ARGV,        0xA0001200
 .equ WS_ARG_STRS,    0xA0001240
@@ -101,9 +104,76 @@ _reset:
     j       reset_entry
     nop
 
+# Legacy DECstation 3100/5100 (PMAX/KN01/KN230) PROM jump table
+# [NETBSD] dec_prom.h: DEC_PROM_FUNC_ADDR(n) = 0xBFC00000 + n * 8
+.org 0xBFC00008
+    j       rex_stub_neg1       # 1: EXEC
+    nop
+.org 0xBFC00010
+    j       pmax_restart        # 2: RESTART
+    nop
+.org 0xBFC00018
+    j       pmax_restart        # 3: REINIT
+    nop
+.org 0xBFC00020
+    j       pmax_reboot         # 4: REBOOT
+    nop
+.org 0xBFC00028
+    j       pmax_restart        # 5: AUTOBOOT
+    nop
+.org 0xBFC00030
+    j       pmax_open           # 6: OPEN(name, flags)
+    nop
+.org 0xBFC00038
+    j       pmax_read           # 7: READ(fd, buf, count)
+    nop
+.org 0xBFC00040
+    j       rex_stub_neg1       # 8: WRITE
+    nop
+.org 0xBFC00048
+    j       rex_stub_neg1       # 9: IOCTL
+    nop
+.org 0xBFC00050
+    j       rex_stub_zero       # 10: CLOSE
+    nop
+.org 0xBFC00058
+    j       pmax_lseek          # 11: LSEEK(fd, off, whence)
+    nop
+.org 0xBFC00060
+    j       rex_getchar         # 12: GETCHAR
+    nop
+.org 0xBFC00068
+    j       rex_putchar         # 13: PUTCHAR
+    nop
+.org 0xBFC00070
+    j       rex_putchar         # 14: SHOWCHAR
+    nop
+.org 0xBFC00078
+    j       rex_gets            # 15: GETS
+    nop
+.org 0xBFC00080
+    j       rex_puts            # 16: PUTS
+    nop
+.org 0xBFC00088
+    j       rex_printf          # 17: PRINTF
+    nop
+.org 0xBFC000E0
+    j       rex_stub_zero       # 28: FLUSHCACHE
+    nop
+.org 0xBFC000E8
+    j       rex_stub_zero       # 29: CLEARCACHE
+    nop
+
 .org 0xBFC00100
 _vec_r3k_utlb:
     j       exc_handler
+    nop
+
+.org 0xBFC00108
+    j       rex_getenv          # 33: GETENV2(name)
+    nop
+.org 0xBFC00110
+    j       rex_setenv          # 34: SETENV2(name, val)
     nop
 
 .org 0xBFC00180
@@ -258,6 +328,50 @@ probe_done:
     jal     rex_setenv
     nop
 skip_baud_env:
+
+    # Legacy PMAX (KN01/KN230) PROM env defaults for ULTRIX V4.5
+    li      $t0, DMA_MODE_SII
+    beqz    $t0, skip_pmax_env
+    nop
+    la      $a0, env_boot_k
+    la      $a1, env_boot_pmax_v
+    jal     rex_setenv
+    nop
+    li      $a0, WS_ARG_STRS
+    li      $a1, SYSID_VAL
+    jal     fmt_hex0x_str
+    nop
+    la      $a0, env_systype_k
+    li      $a1, WS_ARG_STRS
+    jal     rex_setenv
+    nop
+    # Build contiguous memory bitmap (1 bit per 4 KB page) at WS_BITMAP
+    li      $a0, WS_BITMAP
+    li      $a1, 0xFF
+    li      $t0, WS_RAM_BYTES
+    lw      $a2, 0($t0)
+    srl     $a2, $a2, 15        # ram_bytes / (4096 * 8) bytes
+    jal     rex_memset
+    nop
+    li      $a0, WS_ARG_STRS
+    li      $a1, WS_BITMAP
+    jal     fmt_hex0x_str
+    nop
+    la      $a0, env_bitmap_k
+    li      $a1, WS_ARG_STRS
+    jal     rex_setenv
+    nop
+    li      $a0, WS_ARG_STRS
+    li      $t0, WS_RAM_BYTES
+    lw      $a1, 0($t0)
+    srl     $a1, $a1, 12        # number of 4 KB pages
+    jal     fmt_dec_str
+    nop
+    la      $a0, env_bitmaplen_k
+    li      $a1, WS_ARG_STRS
+    jal     rex_setenv
+    nop
+skip_pmax_env:
 
     li      $t0, HAS_CCA
     beqz    $t0, skip_cca_env
@@ -1831,6 +1945,33 @@ db_tok_done:
     li      $t3, 0xA0001008
     lw      $a0, 0($t3)     # argc
     li      $a1, WS_ARGV        # KSEG1 argv
+    li      $t0, DMA_MODE_SII
+    beqz    $t0, db_handoff_rex
+    nop
+    lw      $t1, 4($a1)         # argv[1]
+    beqz    $t1, db_handoff_rex
+    nop
+    lbu     $t2, 0($t1)         # 'r'
+    li      $t3, 114
+    bne     $t2, $t3, db_handoff_rex
+    nop
+    lbu     $t2, 1($t1)         # 'z'
+    li      $t3, 122
+    bne     $t2, $t3, db_handoff_rex
+    nop
+    lbu     $t2, 2($t1)         # '('
+    li      $t3, 40
+    bne     $t2, $t3, db_handoff_rex
+    nop
+    # Legacy PMAX PROM handoff for rz(c,u,p) on KN01/KN230 (no DEC_REX_MAGIC)
+    li      $a2, WS_ENVP
+    sw      $zero, 0($a2)
+    li      $a3, 0
+    jalr    $s1
+    nop
+    b       cmd_done
+    nop
+db_handoff_rex:
     li      $a2, DEC_REX_MAGIC
     la      $a3, rex_callvec
     jalr    $s1
@@ -1851,6 +1992,201 @@ rex_stub_zero:
 
 rex_stub_neg1:
     li      $v0, -1
+    jr      $ra
+    nop
+
+# ============================================================================
+# Legacy PMAX (KN01/KN230) PROM jump-table handlers (0xBFC00000 + n * 8)
+# ============================================================================
+fmt_hex0x_str:
+    li      $t0, 48             # '0'
+    sb      $t0, 0($a0)
+    li      $t0, 120            # 'x'
+    sb      $t0, 1($a0)
+    addiu   $t0, $a0, 2
+    li      $t1, 28
+fh_lp:
+    srlv    $t2, $a1, $t1
+    andi    $t2, $t2, 0x0F
+    sltiu   $t3, $t2, 10
+    bnez    $t3, fh_dig
+    nop
+    addiu   $t2, $t2, 87        # 'a' - 10
+    b       fh_st
+    nop
+fh_dig:
+    addiu   $t2, $t2, 48        # '0'
+fh_st:
+    sb      $t2, 0($t0)
+    addiu   $t0, $t0, 1
+    addiu   $t1, $t1, -4
+    bgez    $t1, fh_lp
+    nop
+    sb      $zero, 0($t0)
+    jr      $ra
+    nop
+
+fmt_dec_str:
+    addiu   $sp, $sp, -32
+    addiu   $t0, $sp, 31
+    sb      $zero, 0($t0)
+    li      $t1, 10
+    move    $t2, $a1
+fd_lp:
+    divu    $t2, $t1
+    mflo    $t2
+    mfhi    $t3
+    addiu   $t3, $t3, 48
+    addiu   $t0, $t0, -1
+    sb      $t3, 0($t0)
+    bnez    $t2, fd_lp
+    nop
+fd_cp:
+    lbu     $t3, 0($t0)
+    sb      $t3, 0($a0)
+    addiu   $t0, $t0, 1
+    addiu   $a0, $a0, 1
+    bnez    $t3, fd_cp
+    nop
+    addiu   $sp, $sp, 32
+    jr      $ra
+    nop
+
+# pmax_restart
+pmax_restart:
+    li      $t0, 0x30400000
+    mtc0    $t0, $status
+    li      $sp, 0x8000FFF0
+    b       prompt_loop
+    nop
+
+pmax_reboot:
+    li      $a0, 0x62           # 'b'
+    b       rex_rex
+    nop
+
+# pmax_open(devstr, flags) -> fd (1) or -1
+pmax_open:
+    addiu   $sp, $sp, -16
+    sw      $ra, 0($sp)
+    jal     rex_bootinit
+    nop
+    bltz    $v0, pm_open_fail
+    nop
+    li      $t0, WS_PMAX_LBA
+    sw      $zero, 0($t0)
+    li      $v0, 1
+    b       pm_open_done
+    nop
+pm_open_fail:
+    li      $v0, -1
+pm_open_done:
+    lw      $ra, 0($sp)
+    addiu   $sp, $sp, 16
+    jr      $ra
+    nop
+
+# pmax_lseek(fd, offset, whence) -> new byte offset
+pmax_lseek:
+    li      $t0, WS_PMAX_LBA
+    lw      $t1, 0($t0)
+    beqz    $a2, pm_lseek_set   # SEEK_SET = 0
+    nop
+    li      $t2, 1
+    beq     $a2, $t2, pm_lseek_cur
+    nop
+    move    $v0, $t1
+    jr      $ra
+    nop
+pm_lseek_cur:
+    addu    $a1, $t1, $a1
+pm_lseek_set:
+    sw      $a1, 0($t0)
+    move    $v0, $a1
+    jr      $ra
+    nop
+
+# pmax_read(fd, buf, count) -> bytes read or -1
+pmax_read:
+    addiu   $sp, $sp, -32
+    sw      $ra, 0($sp)
+    sw      $s0, 4($sp)
+    sw      $s1, 8($sp)
+    sw      $s2, 12($sp)
+    sw      $s3, 16($sp)
+    move    $s1, $a1            # dst buf
+    move    $s2, $a2            # remaining
+    li      $s3, 0              # total read
+    li      $t0, WS_PMAX_LBA
+    lw      $s0, 0($t0)         # byte offset
+pm_rd_lp:
+    blez    $s2, pm_rd_done
+    nop
+    andi    $t1, $s0, 511
+    beqz    $t1, pm_rd_aligned
+    nop
+    # Unaligned start: read 1 sector into WS_BOOTBLK and copy tail
+    srl     $a0, $s0, 9
+    li      $a1, WS_BOOTBLK
+    li      $a2, 512
+    jal     rex_bootread
+    nop
+    bltz    $v0, pm_rd_err
+    nop
+    andi    $t1, $s0, 511
+    li      $t2, 512
+    subu    $t2, $t2, $t1       # bytes left in sector
+    ble     $t2, $s2, pm_rd_hc
+    nop
+    move    $t2, $s2
+pm_rd_hc:
+    li      $t3, WS_BOOTBLK
+    addu    $t3, $t3, $t1
+    li      $t4, 0
+pm_rd_cp:
+    beq     $t4, $t2, pm_rd_cpd
+    nop
+    addu    $t5, $t3, $t4
+    lbu     $t6, 0($t5)
+    addu    $t5, $s1, $t4
+    sb      $t6, 0($t5)
+    addiu   $t4, $t4, 1
+    b       pm_rd_cp
+    nop
+pm_rd_cpd:
+    addu    $s0, $s0, $t2
+    addu    $s1, $s1, $t2
+    subu    $s2, $s2, $t2
+    addu    $s3, $s3, $t2
+    b       pm_rd_lp
+    nop
+pm_rd_aligned:
+    srl     $a0, $s0, 9
+    move    $a1, $s1
+    move    $a2, $s2
+    jal     rex_bootread
+    nop
+    bltz    $v0, pm_rd_err
+    nop
+    addu    $s0, $s0, $v0
+    addu    $s1, $s1, $v0
+    subu    $s2, $s2, $v0
+    addu    $s3, $s3, $v0
+pm_rd_done:
+    li      $t0, WS_PMAX_LBA
+    sw      $s0, 0($t0)
+    move    $v0, $s3
+    b       pm_rd_ret
+    nop
+pm_rd_err:
+    li      $v0, -1
+pm_rd_ret:
+    lw      $ra, 0($sp)
+    lw      $s0, 4($sp)
+    lw      $s1, 8($sp)
+    lw      $s2, 12($sp)
+    lw      $s3, 16($sp)
+    addiu   $sp, $sp, 32
     jr      $ra
     nop
 
@@ -2507,6 +2843,10 @@ str_booterr:  .asciiz "?Boot failed\n"
 str_reboot:   .asciiz "\nRebooting...\n"
 env_boot_k:   .asciiz "boot"
 env_boot_v:   .asciiz "3/rz0/vmunix -a"
+env_boot_pmax_v: .asciiz "rz(0,0,0)vmunix"
+env_systype_k:   .asciiz "systype"
+env_bitmap_k:    .asciiz "bitmap"
+env_bitmaplen_k: .asciiz "bitmaplen"
 env_cons_k:   .asciiz "console"
 env_cons_v:   .asciiz "s"
 env_oscons_k: .asciiz "osconsole"
