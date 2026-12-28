@@ -420,10 +420,14 @@ static void nfsd_fh_alloc_locked (const char *rel, uint8 fh[NFSD_FH_SIZE])
 static void nfsd_fh_invalidate_rel_locked (const char *rel)
 {
     uint32 i;
+    size_t len;
     if (rel[0] == '\0')
         return;
+    len = strlen (rel);
     for (i = 1u; i < NFSD_MAX_FH; i++) {
-        if (nfsd_state.fhs[i].in_use && strcmp (nfsd_state.fhs[i].rel, rel) == 0) {
+        if (nfsd_state.fhs[i].in_use &&
+            strncmp (nfsd_state.fhs[i].rel, rel, len) == 0 &&
+            (nfsd_state.fhs[i].rel[len] == '\0' || nfsd_state.fhs[i].rel[len] == '/')) {
             nfsd_state.fhs[i].in_use = FALSE;
             nfsd_state.fhs[i].id = 0u;
             nfsd_state.fhs[i].rel[0] = '\0';
@@ -467,6 +471,11 @@ static t_bool nfsd_valid_name (const char *name)
     if (strchr (name, '/') != NULL)
         return FALSE;
     return TRUE;
+}
+
+static t_bool nfsd_is_dot_or_dotdot (const char *name)
+{
+    return strcmp (name, ".") == 0 || strcmp (name, "..") == 0;
 }
 
 /* Build full host path for a relative path, strictly verifying realpath() containment */
@@ -951,6 +960,7 @@ static uint32 nfsd_dispatch_nfs_locked (uint32 vers, uint32 proc, NFSD_XDR_IN *i
         (void) uid; (void) gid; (void) at_sec; (void) at_usec; (void) mt_sec; (void) mt_usec;
         nfsd_out_u32 (out, NFSD_RPC_SUCCESS);
         if (ro) { nfsd_out_u32 (out, NFSERR_ROFS); return 1u; }
+        if (nfsd_is_dot_or_dotdot (name)) { nfsd_out_u32 (out, NFSERR_EXIST); return 1u; }
         if (!nfsd_fh_lookup_locked (fh, rel, sizeof (rel))) { nfsd_out_u32 (out, NFSERR_STALE); return 1u; }
         status = nfsd_child_rel (rel, name, rel2, sizeof (rel2));
         if (status == NFS_OK)
@@ -991,6 +1001,7 @@ static uint32 nfsd_dispatch_nfs_locked (uint32 vers, uint32 proc, NFSD_XDR_IN *i
         }
         nfsd_out_u32 (out, NFSD_RPC_SUCCESS);
         if (ro) { nfsd_out_u32 (out, NFSERR_ROFS); return 1u; }
+        if (nfsd_is_dot_or_dotdot (name)) { nfsd_out_u32 (out, NFSERR_ACCES); return 1u; }
         if (!nfsd_fh_lookup_locked (fh, rel, sizeof (rel))) { nfsd_out_u32 (out, NFSERR_STALE); return 1u; }
         status = nfsd_child_rel (rel, name, rel2, sizeof (rel2));
         if (status == NFS_OK)
@@ -1010,6 +1021,10 @@ static uint32 nfsd_dispatch_nfs_locked (uint32 vers, uint32 proc, NFSD_XDR_IN *i
         }
         nfsd_out_u32 (out, NFSD_RPC_SUCCESS);
         if (ro) { nfsd_out_u32 (out, NFSERR_ROFS); return 1u; }
+        if (nfsd_is_dot_or_dotdot (name) || nfsd_is_dot_or_dotdot (name2)) {
+            nfsd_out_u32 (out, NFSERR_ACCES);
+            return 1u;
+        }
         if (!nfsd_fh_lookup_locked (fh, rel, sizeof (rel)) ||
             !nfsd_fh_lookup_locked (fh2, rel2, sizeof (rel2))) {
             nfsd_out_u32 (out, NFSERR_STALE);
@@ -1038,6 +1053,7 @@ static uint32 nfsd_dispatch_nfs_locked (uint32 vers, uint32 proc, NFSD_XDR_IN *i
         }
         nfsd_out_u32 (out, NFSD_RPC_SUCCESS);
         if (ro) { nfsd_out_u32 (out, NFSERR_ROFS); return 1u; }
+        if (nfsd_is_dot_or_dotdot (name2)) { nfsd_out_u32 (out, NFSERR_ACCES); return 1u; }
         if (!nfsd_fh_lookup_locked (fh, rel, sizeof (rel)) ||
             !nfsd_fh_lookup_locked (fh2, rel2, sizeof (rel2))) {
             nfsd_out_u32 (out, NFSERR_STALE);
@@ -1047,6 +1063,12 @@ static uint32 nfsd_dispatch_nfs_locked (uint32 vers, uint32 proc, NFSD_XDR_IN *i
             char dst_rel[ALPHA_HOSTFS_MAX_PATH];
             status = nfsd_child_rel (rel2, name2, dst_rel, sizeof (dst_rel));
             if (status == NFS_OK) status = nfsd_resolve_existing_locked (rel, abs_p, sizeof (abs_p), FALSE);
+            if (status == NFS_OK) {
+                if (lstat (abs_p, &st) != 0)
+                    status = nfsd_errno_to_nfs (errno);
+                else if (S_ISLNK (st.st_mode) || S_ISDIR (st.st_mode))
+                    status = NFSERR_ACCES;
+            }
             if (status == NFS_OK) status = nfsd_resolve_existing_locked (dst_rel, abs_p2, sizeof (abs_p2), FALSE);
             if (status == NFS_OK && link (abs_p, abs_p2) != 0)
                 status = nfsd_errno_to_nfs (errno);
@@ -1069,6 +1091,7 @@ static uint32 nfsd_dispatch_nfs_locked (uint32 vers, uint32 proc, NFSD_XDR_IN *i
         (void) at_sec; (void) at_usec; (void) mt_sec; (void) mt_usec;
         nfsd_out_u32 (out, NFSD_RPC_SUCCESS);
         if (ro) { nfsd_out_u32 (out, NFSERR_ROFS); return 1u; }
+        if (nfsd_is_dot_or_dotdot (name)) { nfsd_out_u32 (out, NFSERR_ACCES); return 1u; }
         if (!nfsd_fh_lookup_locked (fh, rel, sizeof (rel))) { nfsd_out_u32 (out, NFSERR_STALE); return 1u; }
         status = nfsd_child_rel (rel, name, rel2, sizeof (rel2));
         if (status == NFS_OK)
@@ -1092,6 +1115,7 @@ static uint32 nfsd_dispatch_nfs_locked (uint32 vers, uint32 proc, NFSD_XDR_IN *i
         (void) at_sec; (void) at_usec; (void) mt_sec; (void) mt_usec;
         nfsd_out_u32 (out, NFSD_RPC_SUCCESS);
         if (ro) { nfsd_out_u32 (out, NFSERR_ROFS); return 1u; }
+        if (nfsd_is_dot_or_dotdot (name)) { nfsd_out_u32 (out, NFSERR_EXIST); return 1u; }
         if (!nfsd_fh_lookup_locked (fh, rel, sizeof (rel))) { nfsd_out_u32 (out, NFSERR_STALE); return 1u; }
         status = nfsd_child_rel (rel, name, rel2, sizeof (rel2));
         if (status == NFS_OK)
@@ -1117,6 +1141,7 @@ static uint32 nfsd_dispatch_nfs_locked (uint32 vers, uint32 proc, NFSD_XDR_IN *i
         }
         nfsd_out_u32 (out, NFSD_RPC_SUCCESS);
         if (ro) { nfsd_out_u32 (out, NFSERR_ROFS); return 1u; }
+        if (nfsd_is_dot_or_dotdot (name)) { nfsd_out_u32 (out, NFSERR_ACCES); return 1u; }
         if (!nfsd_fh_lookup_locked (fh, rel, sizeof (rel))) { nfsd_out_u32 (out, NFSERR_STALE); return 1u; }
         status = nfsd_child_rel (rel, name, rel2, sizeof (rel2));
         if (status == NFS_OK)
