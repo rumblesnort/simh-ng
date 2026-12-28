@@ -56,6 +56,8 @@ t_uint64 ev5_palsave[PALSHAD_SIZE] = { 0 };             /* PAL save main */
 t_uint64 ev5_paltemp[PALTEMP_SIZE] = { 0 };             /* PAL temps */
 t_uint64 ev5_palbase = 0;                               /* PALcode base */
 t_uint64 ev5_excaddr = 0;                               /* exception address */
+uint32 ev5_exc_sum = 0;                                 /* latched EXC_SUM */
+t_uint64 ev5_exc_mask = 0;                              /* latched EXC_MASK */
 t_uint64 ev5_isr = 0;                                   /* intr summary */
 t_uint64 ev5_icsr = 0;                                  /* IBox control */
 t_uint64 ev5_itb_pte = 0;                               /* ITLB pte */
@@ -399,6 +401,8 @@ return ev5_palent (PC, PALO_INTR);
 
 t_stat pal_proc_trap (uint32 summ)
 {
+ev5_exc_sum = summ;
+ev5_exc_mask = trap_mask;
 return ev5_palent (PC, PALO_TRAP);
 }
 
@@ -501,8 +505,14 @@ if ((pal_type != PAL_NT) && (fnc == 0x3E) && sim_idle_enab && !pal_eval_intr (1)
     alpha_smp_idle_wait (alpha_smp_cur_vcpu (), 1000u);
     sim_interval = 0;
     }
-if ((pal_type != PAL_NT) && (fnc == 0x09) && ((R[16] == 0x43) || (R[25] == 0x43434200ULL)) && srm_try_ccb ())
-    return SCPE_OK;
+if ((pal_type != PAL_NT) && (fnc == 0x09) && ((R[16] == 0x43) || (R[25] == 0x43434200ULL))) {
+    t_bool ccb_ok;
+    if (alpha_ncpus > 1u) pthread_mutex_lock (&alpha_io_lock);
+    ccb_ok = srm_try_ccb ();
+    if (alpha_ncpus > 1u) pthread_mutex_unlock (&alpha_io_lock);
+    if (ccb_ok)
+        return SCPE_OK;
+    }
 return ev5_palent (PC, PALO_CALLPR + off);
 }
 
@@ -731,11 +741,11 @@ switch (fnc) {
         break;
 
     case EXC_SUMM:
-        res = trap_summ & TRAP_SUMM_RW;
+        res = ev5_exc_sum & TRAP_SUMM_RW;
         break;
 
     case EXC_MASK:
-        res = trap_mask;
+        res = ev5_exc_mask;
         break;
 
     case PAL_BASE:
@@ -902,6 +912,8 @@ switch (fnc) {
         break;
 
     case EXC_SUMM:
+        ev5_exc_sum = 0;
+        ev5_exc_mask = 0;
         trap_summ = 0;
         trap_mask = 0;
         break;

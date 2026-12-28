@@ -675,16 +675,18 @@ if (ch < 0 || ch > 7 || !buf || nbytes == 0u || !M)
     return 0u;
 c = (uint32) ch;
 if (c >= 4u) {
-    /* 16-bit DMA channel (Ch 4..7): word address & word count [8237A] */
+    /* 16-bit DMA channel (Ch 4..7): route through CIA/SG DMA with direct RAM fallback */
     uint32 words = nbytes >> 1;
     for (i = 0; i < words; i++) {
         uint32 pa = dma8237_ch_addr (c);
-        if (ADDR_IS_MEM (pa + 1u)) {
-            buf[i * 2u]      = (uint8) ReadPB (pa);
-            buf[i * 2u + 1u] = (uint8) ReadPB (pa + 1u);
-            }
-        else {
-            buf[i * 2u] = buf[i * 2u + 1u] = 0u;
+        if (!cia_dma_rd (pa, &buf[i * 2u], 2u)) {
+            if (ADDR_IS_MEM (pa + 1u)) {
+                buf[i * 2u]      = (uint8) ReadPB (pa);
+                buf[i * 2u + 1u] = (uint8) ReadPB (pa + 1u);
+                }
+            else {
+                buf[i * 2u] = buf[i * 2u + 1u] = 0u;
+                }
             }
         dma8237.addr[c] = (uint16) (dma8237.addr[c] + 1u);
         if (dma8237.count[c] == 0u) {
@@ -706,7 +708,8 @@ if (c >= 4u) {
     }
 for (i = 0; i < nbytes; i++) {
     uint32 pa = dma8237_ch_addr (c);
-    buf[i] = ADDR_IS_MEM (pa) ? (uint8) ReadPB (pa) : 0u;
+    if (!cia_dma_rd (pa, &buf[i], 1u))
+        buf[i] = ADDR_IS_MEM (pa) ? (uint8) ReadPB (pa) : 0u;
     dma8237.addr[c] = (uint16) (dma8237.addr[c] + 1u);
     if (dma8237.count[c] == 0u) {
         if (tc) *tc = TRUE;
@@ -737,7 +740,7 @@ if (c >= 4u) {
     uint32 words = nbytes >> 1;
     for (i = 0; i < words; i++) {
         uint32 pa = dma8237_ch_addr (c);
-        if (ADDR_IS_MEM (pa + 1u)) {
+        if (!cia_dma_wr (pa, &buf[i * 2u], 2u) && ADDR_IS_MEM (pa + 1u)) {
             WritePB (pa, buf[i * 2u]);
             WritePB (pa + 1u, buf[i * 2u + 1u]);
             }
@@ -760,7 +763,7 @@ if (c >= 4u) {
     }
 for (i = 0; i < nbytes; i++) {
     uint32 pa = dma8237_ch_addr (c);
-    if (ADDR_IS_MEM (pa))
+    if (!cia_dma_wr (pa, &buf[i], 1u) && ADDR_IS_MEM (pa))
         WritePB (pa, buf[i]);
     dma8237.addr[c] = (uint16) (dma8237.addr[c] + 1u);
     if (dma8237.count[c] == 0u) {
@@ -1320,6 +1323,7 @@ typedef struct {
     uint8  pio_buf[65536];
     uint32 pio_pos;
     uint32 pio_len;
+    uint32 pio_drq_end;
     t_uint64 cur_lba;
     uint32 secs_left;
     t_bool is_lba48;
@@ -2013,11 +2017,16 @@ if (use_dma) {
     return;
     }
 
-/* ATAPI PIO Data-In */
+/* ATAPI PIO Data-In: cap each DRQ block to <= 0xF800 (31 x 2KB sectors)
+   so 32-sector (65536B) reads never wrap 16-bit lba1/lba2 to 0x0000. */
 ch->pio_pos = 0;
 ch->pio_len = total;
-ch->lba1 = (uint8) (total & 0xFFu);
-ch->lba2 = (uint8) ((total >> 8) & 0xFFu);
+{
+    uint32 chunk = (total > 0xF800u) ? 0xF800u : total;
+    ch->pio_drq_end = chunk;
+    ch->lba1 = (uint8) (chunk & 0xFFu);
+    ch->lba2 = (uint8) ((chunk >> 8) & 0xFFu);
+}
 ch->seccnt = 0x02u;                                     /* C/D=0, I/O=1 (Host reads data) */
 ch->phase = IDE_PHASE_ATAPI_DATA_IN;
 ch->status = 0x58u;                                     /* DRDY | DSC | DRQ */
@@ -2213,17 +2222,31 @@ if (!ide_decode_port (p, &c, &reg, &is_bm))
             uint8 b = (ch->pio_pos < ch->pio_len) ? ch->pio_buf[ch->pio_pos++] : 0u;
             v |= ((uint32) b) << (k * 8u);
             }
-        if (ch->pio_pos >= ch->pio_len) {
+        if (ch->phase == IDE_PHASE_ATAPI_DATA_IN) {
+            if (ch->pio_pos >= ch->pio_drq_end) {
+                if (ch->pio_pos < ch->pio_len) {
+                    uint32 rem = ch->pio_len - ch->pio_pos;
+                    uint32 chunk = (rem > 0xF800u) ? 0xF800u : rem;
+                    ch->pio_drq_end = ch->pio_pos + chunk;
+                    ch->lba1 = (uint8) (chunk & 0xFFu);
+                    ch->lba2 = (uint8) ((chunk >> 8) & 0xFFu);
+                    ch->seccnt = 0x02u;
+                    ch->status = 0x58u;
+                    ide_raise_irq (c);
+                    }
+                else {
+                    ch->seccnt = 0x03u;
+                    ch->phase = IDE_PHASE_IDLE;
+                    ch->status = 0x50u;
+                    ide_raise_irq (c);
+                    }
+                }
+            }
+        else if (ch->pio_pos >= ch->pio_len) {
             if (ch->phase == IDE_PHASE_PIO_IN && ch->secs_left > 1u) {
                 ch->secs_left--;
                 ch->cur_lba++;
                 ide_pio_start_sector (ch, u, FALSE);
-                ide_raise_irq (c);
-                }
-            else if (ch->phase == IDE_PHASE_ATAPI_DATA_IN) {
-                ch->seccnt = 0x03u;
-                ch->phase = IDE_PHASE_IDLE;
-                ch->status = 0x50u;
                 ide_raise_irq (c);
                 }
             else {
@@ -4047,6 +4070,14 @@ int32 saved_sw;
 t_stat st;
 if (!uptr || !dptr)
     return SCPE_NXDEV;
+if (alpha_ncpus > 1u) {
+    pthread_mutex_unlock (&alpha_io_lock);
+    alpha_aio_drain ();
+    pthread_mutex_lock (&alpha_io_lock);
+    }
+else {
+    alpha_aio_drain ();
+    }
 saved_sw = sim_switches;
 sim_switches = ro ? SWMASK ('R') : 0;
 st = attach_unit (uptr, path);
@@ -4060,6 +4091,14 @@ UNIT *uptr = NULL;
 DEVICE *dptr = find_unit (unit_name, &uptr);
 if (!uptr || !dptr)
     return SCPE_NXDEV;
+if (alpha_ncpus > 1u) {
+    pthread_mutex_unlock (&alpha_io_lock);
+    alpha_aio_drain ();
+    pthread_mutex_lock (&alpha_io_lock);
+    }
+else {
+    alpha_aio_drain ();
+    }
 return detach_unit (uptr);
 }
 

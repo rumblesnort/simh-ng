@@ -76,8 +76,10 @@
 #define FMZERO          0x8000000000000000              /* minus zero (fp) */
 #define FPINF           0x7FF0000000000000              /* plus infinity (fp) */
 #define FMINF           0xFFF0000000000000              /* minus infinity (fp) */
-#define FPMAX           0x7FEFFFFFFFFFFFFF              /* plus MAX (fp) */
-#define FMMAX           0xFFEFFFFFFFFFFFFF              /* minus MAX (fp) */
+#define FPMAX           0x7FEFFFFFFFFFFFFF              /* plus MAX (T) */
+#define FMMAX           0xFFEFFFFFFFFFFFFF              /* minus MAX (T) */
+#define FSMAX           0x47EFFFFFE0000000              /* plus MAX (S in reg fmt) */
+#define FMSMAX          0xC7EFFFFFE0000000              /* minus MAX (S in reg fmt) */
 #define IPMAX           0x7FFFFFFFFFFFFFFF              /* plus MAX (int) */
 #define IMMAX           0x8000000000000000              /* minus MAX (int) */
 
@@ -343,6 +345,7 @@ else {
     sticky = 0;                                         /* no rounding */
     }
 rndm = I_GETFRND (ir);                                  /* get round mode */
+if (rndm == I_FRND_D) rndm = FPCR_GETFRND (fpcr);       /* dynamic? use FPCR */
 if (((rndm == I_FRND_N) && (sticky & Q_SIGN)) ||        /* nearest? */
     ((rndm == I_FRND_P) && !a.sign && sticky) ||        /* +inf and +? */
     ((rndm == I_FRND_M) && a.sign && sticky)) {         /* -inf and -? */
@@ -352,7 +355,7 @@ if (((rndm == I_FRND_N) && (sticky & Q_SIGN)) ||        /* nearest? */
         a.frac = a.frac & ~1;
     }
 if (a.frac > (a.sign? IMMAX: IPMAX)) ovf = 1;           /* overflow? */
-if (ovf) ieee_trap (TRAP_IOV, ir & I_FTRP_V, 0, 0);     /* overflow trap */
+if (ovf) ieee_trap (TRAP_IOV, ir & I_FTRP_V, 0, ir);    /* overflow trap */
 if (ovf || sticky)                                      /* ovflo or round? */
     ieee_trap (TRAP_INE, Q_SUI (ir), FPCR_INED, ir);
 return (a.sign? NEG_Q (a.frac): a.frac);
@@ -533,6 +536,7 @@ t_uint64 ieee_sqrt (uint32 ir, uint32 dp)
 {
 t_uint64 op;
 uint32 ftpb;
+int32 orig_exp;
 UFP b;
 
 op = FR[I_GETRB (ir)];                                  /* get F[rb] */
@@ -544,8 +548,9 @@ if (b.sign) {                                           /* minus? */
     ieee_trap (TRAP_INV, 1, FPCR_INVD, ir);             /* signal inv op */
     return CQNAN;
     }
-b.exp = ((b.exp - T_BIAS) >> 1) + T_BIAS - 1;           /* result exponent */
-b.frac = fsqrt64 (b.frac, b.exp);                       /* result fraction */
+orig_exp = b.exp;                                       /* preserve exp parity */
+b.exp = (orig_exp + T_BIAS) >> 1;                       /* result exponent */
+b.frac = fsqrt64 (b.frac, orig_exp);                    /* normalized + sticky */
 return ieee_rpack (&b, ir, dp);                         /* round and pack */
 }
 
@@ -562,6 +567,7 @@ if (r->exp == 0) {                                      /* exponent = 0? */
         r->frac = 0;                                    /* clear fraction */
         return UFT_ZERO;
         }
+    r->exp = 1;                                         /* IEEE denorm bias is 1-BIAS */
     r->frac = r->frac << FPR_GUARD;                     /* guard fraction */
     ieee_norm (r);                                      /* normalize dnorm */
     ieee_trap (TRAP_INV, 1, FPCR_INVD, ir);             /* signal inv op */
@@ -667,7 +673,9 @@ if (r->exp > expmax[dp]) {                              /* ovflo? */
     ieee_trap (TRAP_INE, Q_SUI (ir), FPCR_INED, ir);    /* set inexact */
     if (rndadd)                                         /* did we round? */
         return (r->sign? FMINF: FPINF);                 /* return infinity */
-    return (r->sign? FMMAX: FPMAX);                     /* no, return max */
+    if (dp == DT_S)
+        return (r->sign? FMSMAX: FSMAX);                /* S-format max */
+    return (r->sign? FMMAX: FPMAX);                     /* T-format max */
     }
 if (r->exp <= expmin[dp]) {                             /* underflow? */
     ieee_trap (TRAP_UNF, ir & I_FTRP_U,                 /* set underflow trap */
@@ -677,9 +685,9 @@ if (r->exp <= expmin[dp]) {                             /* underflow? */
     }
 res = (((t_uint64) r->sign) << FPR_V_SIGN) |            /* form result */
     (((t_uint64) r->exp) << FPR_V_EXP) |
-    ((r->frac >> FPR_GUARD) & FPR_FRAC);
+    ((r->frac >> FPR_GUARD) & ((dp == DT_S) ? (FPR_FRAC & ~0x1FFFFFFFULL) : FPR_FRAC));
 if ((rndm == I_FRND_N) && (rndbits == stdrnd[dp]))      /* nearest and halfway? */
-    res = res & ~1;                                     /* clear lo bit */
+    res = res & ~((dp == DT_S) ? (1ULL << S_V_FRAC) : 1ULL); /* tie to even */
 return res;
 }
 
@@ -724,7 +732,7 @@ if ((zsig & 0x1FF) <= 5) {                              /* close to even? */
         }
     if ((remh | reml) != 0 ) sticky = 1;                /* not exact? */
     }
-return zsig;
+return ((zsig << 1) | sticky) & M64;                    /* normalize bit 63 + sticky */
 }
 
 /* Estimate 32b SQRT

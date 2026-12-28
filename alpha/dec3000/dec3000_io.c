@@ -205,11 +205,19 @@ static UNIT tti_units[5] = {
     { UDATA (&scc_tx_svc, 0, 0), 2000 }
     };
 
+/* IOASIC DMA pointer packs PA<28:2> in <31:5> and PA<33:29> in <4:0> [KN15AA]. */
+static inline t_uint64 ioasic_dma_ptr_to_pa (uint32 ptr)
+{
+return ((((t_uint64) (ptr & ~0x1Fu)) >> 3) |
+        (((t_uint64) (ptr & 0x1Fu)) << 29)) & PA_MASK;
+}
+
 static void ioasic_drain_comm_tx (uint32 *ptr_reg, uint32 ssr_bit, uint32 sir_bit, t_bool is_cons)
 {
+uint32 iter;
 if (!(ioasic_ssr & ssr_bit)) return;
-while (1) {
-    t_uint64 pa = ((t_uint64) (*ptr_reg >> 3)) & PA_MASK;
+for (iter = 0; iter < 1024u; iter++) {
+    t_uint64 pa = ioasic_dma_ptr_to_pa (*ptr_reg);
     uint32 word;
     uint8 ch;
     if (!ADDR_IS_MEM (pa)) break;
@@ -217,7 +225,7 @@ while (1) {
     ch = (uint8) ((word >> 8) & 0xFFu);
     if (is_cons && ch != 0u) sim_putchar (ch);
     *ptr_reg += 4u << 3;
-    if ((*ptr_reg & 0x7FFFu) == 0u) break;
+    if ((*ptr_reg & 0x7FE0u) == 0u) break;              /* 4KB half-page boundary, preserving PA<33:29> */
     }
 ioasic_ssr &= ~ssr_bit;
 ioasic_sir |= sir_bit;
@@ -373,7 +381,7 @@ ch &= 0x7F;
  * active (DU 4.0E runs its serial console on COMM2 while keeping COMM1 REN set).
  */
 if ((ioasic_ssr & 0x10000000u) && (comm2_xdma_ptr != 0u || comm1_xdma_ptr == 0u)) {
-    t_uint64 pa = ((t_uint64) (comm2_rdma_ptr >> 3)) & PA_MASK;
+    t_uint64 pa = ioasic_dma_ptr_to_pa (comm2_rdma_ptr);
     if (ADDR_IS_MEM (pa)) {
         uint32 shift = (uint32) ((pa & 4u) * 8u);
         t_uint64 word = ((t_uint64) ((uint32) ch << 8)) << shift;
@@ -392,7 +400,7 @@ if ((ioasic_ssr & 0x10000000u) && (comm2_xdma_ptr != 0u || comm1_xdma_ptr == 0u)
  */
 if ((ioasic_ssr & 0x40000000u) &&                       /* SSR_COMM1_REN */
     !((scc_ch[3].wr[1] & 0x10u) && (ioasic_simr & 0x00000080u))) {
-    t_uint64 pa = ((t_uint64) (comm1_rdma_ptr >> 3)) & PA_MASK;
+    t_uint64 pa = ioasic_dma_ptr_to_pa (comm1_rdma_ptr);
     if (ADDR_IS_MEM (pa)) {
         uint32 shift = (uint32) ((pa & 4u) * 8u);
         t_uint64 word = ((t_uint64) ((uint32) ch << 8)) << shift;
@@ -1294,9 +1302,9 @@ sim_activate_after (uptr, 16667);
 if (!cfb_enabled) return SCPE_OK;
 /*
  * NOTE: kn15aa_imr is active-low (bit 0 == 0 enables TC slot 0). Keep VBLANK
- * IRQ gated off here until OpenVMS 7.3 SYS$GYCDRIVER's exact VBLANK ack offset
- * is confirmed: asserting cfb_irq on (kn15aa_imr & 1) == 0 triggers an
- * uncleared IPL=0x15 interrupt storm at 0xFFFFFFFF8046D6B8 during site startup.
+ * IRQ gated off here: even with 0x080000..0x0BFFFF, 0x100074 (ENABLE_INTR),
+ * and 0x180000..0x1BFFFF wired to clear cfb_irq, OpenVMS 7.3 SYS$GYCDRIVER
+ * still hits an uncleared IPL=0x15 storm during site-specific startup.
  */
 if (0 && !cfb_irq && (sfb_regs[0x1Du] & 1u) != 0u && (kn15aa_imr & 0x001u) == 0u) {
     cfb_irq = TRUE;
@@ -2410,8 +2418,9 @@ if (cfb_enabled && pa >= CFB_DENSE_BASE && pa < CFB_DENSE_END) {
         return TRUE;
         }
     if (off >= 0x1C0000u && off < 0x1C0010u) { bt459_wr ((off >> 2) & 3u, (uint8) dat); return TRUE; }
+    if (off >= 0x180000u && off < 0x1C0000u) { cfb_irq = FALSE; kn15aa_eval_irq (); return TRUE; }
     if (off >= 0x100000u && off < 0x180000u) { cfb_sfb_reg_wr ((off >> 2) & 63u, (uint32) dat); return TRUE; }
-    if (off == 0x080000u) { cfb_irq = FALSE; kn15aa_eval_irq (); return TRUE; }
+    if (off >= 0x080000u && off < 0x0C0000u) { cfb_irq = FALSE; kn15aa_eval_irq (); return TRUE; }
     return TRUE;
     }
 if (cfb_enabled && pa >= CFB_SPARSE_BASE && pa < CFB_SPARSE_END) {
@@ -2423,8 +2432,9 @@ if (cfb_enabled && pa >= CFB_SPARSE_BASE && pa < CFB_SPARSE_END) {
         return TRUE;
         }
     if (off >= 0x1C0000u && off < 0x1C0010u) { bt459_wr ((off >> 2) & 3u, (uint8) dat); return TRUE; }
+    if (off >= 0x180000u && off < 0x1C0000u) { cfb_irq = FALSE; kn15aa_eval_irq (); return TRUE; }
     if (off >= 0x100000u && off < 0x180000u) { cfb_sfb_reg_wr ((off >> 2) & 63u, (uint32) dat); return TRUE; }
-    if (off == 0x080000u) { cfb_irq = FALSE; kn15aa_eval_irq (); return TRUE; }
+    if (off >= 0x080000u && off < 0x0C0000u) { cfb_irq = FALSE; kn15aa_eval_irq (); return TRUE; }
     return TRUE;
     }
 if (pa >= TCDS_SPARSE_BASE && pa < TCDS_SPARSE_END) {

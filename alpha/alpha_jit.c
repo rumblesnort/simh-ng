@@ -270,28 +270,9 @@ return (atomic_load_explicit (&jit_code_bitmap[p >> 6], memory_order_relaxed) &
         (1ULL << (p & 63u))) != 0ULL;
 }
 
-void alpha_jit_invalidate_phys_local (t_uint64 pa, t_uint64 len)
+static void jit_inval_state_range (ALPHA_JIT_STATE *st, t_uint64 p0, t_uint64 p1)
 {
-ALPHA_JIT_STATE *st = jit_cur_state ();
-t_uint64 end, p0, p1, p;
-t_bool hit = FALSE;
-if (st == NULL || len == 0)
-    return;
-end = pa + len - 1ULL;
-p0 = pa >> ALPHA_PAGE_SHIFT;
-p1 = end >> ALPHA_PAGE_SHIFT;
-if (p0 >= JIT_BITMAP_PAGES)
-    return;
-if (p1 >= JIT_BITMAP_PAGES)
-    p1 = JIT_BITMAP_PAGES - 1ULL;
-for (p = p0; p <= p1; p++) {
-    if (atomic_load_explicit (&jit_code_bitmap[p >> 6], memory_order_relaxed) &
-        (1ULL << (p & 63u))) {
-        hit = TRUE;
-        break;
-        }
-    }
-if (!hit)
+if (st == NULL)
     return;
 st->stat_invals++;
 for (uint32 s = 0; s < ALPHA_JIT_CACHE_SETS; s++) {
@@ -312,6 +293,42 @@ for (uint32 i = 0; i < st->chain_count; i++) {
             st->chain_sites[i].valid = 0u;
         }
     }
+}
+
+void alpha_jit_clear_bitmap_phys (t_uint64 pa, t_uint64 len)
+{
+t_uint64 end, p0, p1, p;
+if (len == 0)
+    return;
+end = pa + len - 1ULL;
+p0 = pa >> ALPHA_PAGE_SHIFT;
+p1 = end >> ALPHA_PAGE_SHIFT;
+if (p0 >= JIT_BITMAP_PAGES)
+    return;
+if (p1 >= JIT_BITMAP_PAGES)
+    p1 = JIT_BITMAP_PAGES - 1ULL;
+for (p = p0; p <= p1; p++) {
+    t_uint64 mask = ~(1ULL << (p & 63u));
+    atomic_fetch_and_explicit (&jit_code_bitmap[p >> 6], mask, memory_order_release);
+    }
+}
+
+/* Unconditional local invalidation used when draining cross-vCPU SMC rings
+   (never gated on jit_code_bitmap, which the sender clears after broadcast). */
+void alpha_jit_invalidate_phys_local (t_uint64 pa, t_uint64 len)
+{
+ALPHA_JIT_STATE *st = (alpha_cur_vcpu != NULL) ? (ALPHA_JIT_STATE *) alpha_cur_vcpu->jit_state : NULL;
+t_uint64 end, p0, p1;
+if (st == NULL || len == 0)
+    return;
+end = pa + len - 1ULL;
+p0 = pa >> ALPHA_PAGE_SHIFT;
+p1 = end >> ALPHA_PAGE_SHIFT;
+if (p0 >= JIT_BITMAP_PAGES)
+    return;
+if (p1 >= JIT_BITMAP_PAGES)
+    p1 = JIT_BITMAP_PAGES - 1ULL;
+jit_inval_state_range (st, p0, p1);
 }
 
 void alpha_jit_invalidate_phys (t_uint64 pa, t_uint64 len)
@@ -336,13 +353,21 @@ for (p = p0; p <= p1; p++) {
     }
 if (!hit)
     return;
-alpha_jit_invalidate_phys_local (pa, len);
+if (alpha_cur_vcpu != NULL) {
+    jit_inval_state_range (jit_cur_state (), p0, p1);
+    /* Broadcast to remote vCPUs BEFORE clearing jit_code_bitmap so remote
+       vCPUs see the invalidation even if another thread inspects the bitmap. */
+    if (alpha_ncpus > 1u)
+        alpha_smp_broadcast_phys_inval (pa, len, alpha_cur_vcpu->cpu_id);
+    }
+else {
+    /* Non-vCPU thread (async I/O worker): broadcast to ALL vCPUs incl. CPU 0. */
+    alpha_smp_broadcast_phys_inval (pa, len, ALPHA_MAX_CPUS);
+    }
 for (p = p0; p <= p1; p++) {
     t_uint64 mask = ~(1ULL << (p & 63u));
     atomic_fetch_and_explicit (&jit_code_bitmap[p >> 6], mask, memory_order_release);
     }
-if (alpha_ncpus > 1u)
-    alpha_smp_broadcast_phys_inval (pa, len, alpha_smp_cur_vcpu ()->cpu_id);
 }
 
 static uint32 *jit_lookup_chain_entry (ALPHA_JIT_STATE *st, t_uint64 target_pc,
@@ -720,7 +745,7 @@ switch (op) {
 }
 
 static void emit_mem_op (JIT_CTX *j, uint32 ir, t_uint64 pc, uint32 executed,
-                         uint32 kseg_spage)
+                         uint32 kseg_spage, uint32 smp_active)
 {
 uint32 op = I_GETOP (ir);
 uint32 ra = I_GETRA (ir);
@@ -942,6 +967,15 @@ if (is_store) {
     else if (width == 2u) emit32 (j, 0x79000000u | (x_hp << 5) | src);
     else if (width == 4u) emit32 (j, 0xB9000000u | (x_hp << 5) | src);
     else                  emit32 (j, 0xF9000000u | (x_hp << 5) | src);
+    if (smp_active) {
+        /* SMP LL/SC coherency: pair with seq_cst valid=1 in alpha_smp_ld*_l.
+           Fast path checks atomic valid == 0 without acquiring alpha_llsc_lock. */
+        emit32 (j, 0xD5033BBFu); /* dmb ish */
+        emit_mov_imm64 (j, A64_X14, (t_uint64) (uintptr_t) &alpha_llsc_lock.valid);
+        emit32 (j, 0xB9400000u | (A64_X14 << 5) | A64_X13); /* ldr w13, [x14] */
+        emit32 (j, 0x34000040u | A64_X13);                  /* cbz w13, +2 */
+        emit32 (j, 0x889FFC00u | (A64_X14 << 5) | A64_XZR); /* stlr wzr, [x14] */
+        }
     if (is_sc) {
         emit_str32_off (j, A64_XZR, A64_X19, (uint32) offsetof (ALPHA_JIT_CTX, lock_flag));
         if (ra != 31u) {
@@ -1247,10 +1281,16 @@ while (count < ALPHA_JIT_MAX_INSNS && off <= (ALPHA_PAGE_SIZE - 4u)) {
         iop == OP_STQ_U || iop == OP_STL_C || iop == OP_STQ_C)
         bflags |= ALPHA_JIT_FLG_HAS_STORE;
     insns[count++] = ir;
-    gpr_uses[I_GETRA (ir)]++;
-    gpr_uses[I_GETRB (ir)]++;
-    if (iop == OP_IALU || iop == OP_ILOG || iop == OP_ISHFT)
+    if (iop != OP_MISC)
+        gpr_uses[I_GETRA (ir)]++;
+    if (iop == OP_IALU || iop == OP_ILOG || iop == OP_ISHFT || iop == OP_IMUL) {
+        if ((ir & I_ILIT) == 0u)
+            gpr_uses[I_GETRB (ir)]++;
         gpr_uses[I_GETRC (ir)]++;
+        }
+    else if (iop != OP_MISC) {
+        gpr_uses[I_GETRB (ir)]++;
+        }
     off += 4u;
     }
 (void) has_mem;
@@ -1305,7 +1345,7 @@ for (uint32 i = 0; i < body; i++) {
     uint32 ir = insns[i];
     t_bool mem = FALSE;
     is_supported_insn (ir, ctx->arch_mask, ctx->smp_active, &mem);
-    if (mem) emit_mem_op (&j, ir, start_pc + (t_uint64) i * 4ULL, i, ctx->kseg_spage);
+    if (mem) emit_mem_op (&j, ir, start_pc + (t_uint64) i * 4ULL, i, ctx->kseg_spage, ctx->smp_active);
     else     emit_alu_op (&j, ir, ctx->smp_active);
     }
 
@@ -1502,6 +1542,8 @@ for (w = 0; w < ALPHA_JIT_CACHE_WAYS; w++) {
             }
             return 0u;
             }
+        if (cand->hits == 0xFFFFu)
+            return 0u;
         if (cand->hits < ALPHA_JIT_HOT_THRESH) {
             cand->hits++;
             return 0u;
@@ -1536,10 +1578,17 @@ if (slot == NULL) {
     return 0u;
     }
 
-slot->ppage = ppage;
 slot->fn = compile_block (st, ctx, pc, mode_ctx, hpage, ppage, &slot->block_flags);
+/* Re-populate slot metadata in case compile_block() triggered an arena reset,
+   and refresh ctx->utlb_gen after any cold 0->1 bitmap alpha_utlb_flush_d(). */
+slot->start_pc = pc;
+slot->vpage = vpage;
+slot->ppage = ppage;
+slot->mode_ctx = mode_ctx;
+slot->gen = st->gen;
 if (slot->fn != NULL) {
     int32 start_budget = ctx->budget;
+    ctx->utlb_gen = alpha_utlb_dgen;
     slot->fn (ctx);
     {
         int32 ran = start_budget - ctx->budget;
@@ -1552,7 +1601,7 @@ if (slot->fn != NULL) {
     }
     return 0u;
     }
-slot->hits = 0u;
+slot->hits = 0xFFFFu;
 return 0u;
 }
 

@@ -59,8 +59,8 @@ for (w = 0; w < 4u; w++) {
                 }
             return FALSE;
             }
-        /* Direct-mapped window: T_BASE<31:2> << 18 supplies PA<39:20> */
-        *phys_addr = ((((t_uint64) (tba & 0xFFFFFFFCu)) << 18) |
+        /* Direct-mapped window: T_BASE<31:18> << 2 supplies PA<33:20> [CIAHRM] */
+        *phys_addr = ((((t_uint64) (tba & 0xFFFC0000u)) << 2) |
                       ((t_uint64) (pci_addr & wmask))) & PA_MASK;
         return TRUE;
         }

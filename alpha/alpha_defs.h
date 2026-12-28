@@ -535,6 +535,16 @@ void alpha_utlb_inval_i_va (t_uint64 va, uint32 gh_mask);
 void alpha_utlb_inval_d_va (t_uint64 va, uint32 gh_mask);
 uint32 ReadI_slow (t_uint64 va);
 
+/* Canonical 43-bit sign-extension of a 30-bit VPN (VA<42:13>) to a full 64-bit
+   page base matching ALPHA_UTLB_ENTRY.vpn_tag (required for upper-half KSEG/kernel VAs). */
+static inline t_uint64 alpha_vpn_to_va (uint32 vpn)
+{
+t_uint64 va = ((t_uint64) vpn) << ALPHA_PAGE_SHIFT;
+if (va & (1ULL << 42))
+    va |= 0xFFFFF80000000000ULL;
+return va;
+}
+
 #include "alpha_jit.h"
 #include "alpha_smp.h"
 
@@ -551,6 +561,14 @@ static inline void alpha_ifetch_invalidate_phys (t_uint64 pa, t_uint64 len)
 {
 if (len == 0)
     return;
+if (alpha_cur_vcpu == NULL) {
+    /* Non-vCPU thread (e.g., async I/O worker): never mutate CPU 0's local
+       ifetch_page or jit_state unlocked; broadcast to ALL vCPUs (incl. CPU 0). */
+    alpha_smp_clear_llsc_pa (pa, len);
+    alpha_smp_broadcast_phys_inval (pa, len, ALPHA_MAX_CPUS);
+    alpha_jit_clear_bitmap_phys (pa, len);
+    return;
+    }
 if (alpha_ifetch_page.valid) {
     t_uint64 p0 = pa & ~ALPHA_PAGE_MASK;
     t_uint64 p1 = (pa + len - 1ULL) & ~ALPHA_PAGE_MASK;

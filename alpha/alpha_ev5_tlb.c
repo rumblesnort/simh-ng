@@ -234,7 +234,7 @@ if (flags & TLB_CI) {
     for (i = 0; i < ITLB_SIZE; i++) {
         if ((itlb_asn == itlb[i].asn) && (itlb[i].tag != INV_TAG) &&
             (((vpn ^ itlb[i].tag) & ~((uint32) itlb[i].gh_mask)) == 0)) {
-            alpha_utlb_inval_i_va (((t_uint64) itlb[i].tag) << ALPHA_PAGE_SHIFT, itlb[i].gh_mask);
+            alpha_utlb_inval_i_va (alpha_vpn_to_va (itlb[i].tag), itlb[i].gh_mask);
             tlb_inval (&itlb[i]);
             changed = TRUE;
             }
@@ -247,7 +247,7 @@ if (flags & TLB_CD) {
     for (i = 0; i < DTLB_SIZE; i++) {
         if ((dtlb_asn == dtlb[i].asn) && (dtlb[i].tag != INV_TAG) &&
             (((vpn ^ dtlb[i].tag) & ~((uint32) dtlb[i].gh_mask)) == 0)) {
-            alpha_utlb_inval_d_va (((t_uint64) dtlb[i].tag) << ALPHA_PAGE_SHIFT, dtlb[i].gh_mask);
+            alpha_utlb_inval_d_va (alpha_vpn_to_va (dtlb[i].tag), dtlb[i].gh_mask);
             tlb_inval (&dtlb[i]);
             changed = TRUE;
             }
@@ -346,7 +346,7 @@ TLBENT *tlbp;
 
 for (i = 0; i < ITLB_SIZE; i++) {
     if ((itlb_asn == itlb[i].asn) && (itlb[i].tag == vpn)) {
-        alpha_utlb_inval_i_va (((t_uint64) itlb[i].tag) << ALPHA_PAGE_SHIFT, itlb[i].gh_mask);
+        alpha_utlb_inval_i_va (alpha_vpn_to_va (itlb[i].tag), itlb[i].gh_mask);
         tlb_inval (&itlb[i]);
         }
     }
@@ -360,7 +360,7 @@ for (i = 0; i < ITLB_SIZE; i++) {
     }
 tlbp = &itlb[vic];
 if (!found_inv) {
-    alpha_utlb_inval_i_va (((t_uint64) tlbp->tag) << ALPHA_PAGE_SHIFT, tlbp->gh_mask);
+    alpha_utlb_inval_i_va (alpha_vpn_to_va (tlbp->tag), tlbp->gh_mask);
     itlb_nlu = itlb_nlu + 1;
     if (itlb_nlu >= ITLB_SIZE) itlb_nlu = 0;
     }
@@ -370,6 +370,7 @@ tlbp->pfn = ((uint32) (l3pte >> PTE_V_PFN)) & M32;
 tlbp->asn = itlb_asn;
 gh = PTE_GETGH (tlbp->pte);
 tlbp->gh_mask = (1u << (3 * gh)) - 1;
+alpha_utlb_inval_i_va (alpha_vpn_to_va (vpn), tlbp->gh_mask);
 tlb_inval (&i_mini_tlb);
 return tlbp;
 }
@@ -382,7 +383,7 @@ TLBENT *tlbp;
 
 for (i = 0; i < DTLB_SIZE; i++) {
     if ((dtlb_asn == dtlb[i].asn) && (dtlb[i].tag == vpn)) {
-        alpha_utlb_inval_d_va (((t_uint64) dtlb[i].tag) << ALPHA_PAGE_SHIFT, dtlb[i].gh_mask);
+        alpha_utlb_inval_d_va (alpha_vpn_to_va (dtlb[i].tag), dtlb[i].gh_mask);
         tlb_inval (&dtlb[i]);
         }
     }
@@ -396,7 +397,7 @@ for (i = 0; i < DTLB_SIZE; i++) {
     }
 tlbp = &dtlb[vic];
 if (!found_inv) {
-    alpha_utlb_inval_d_va (((t_uint64) tlbp->tag) << ALPHA_PAGE_SHIFT, tlbp->gh_mask);
+    alpha_utlb_inval_d_va (alpha_vpn_to_va (tlbp->tag), tlbp->gh_mask);
     dtlb_nlu = dtlb_nlu + 1;
     if (dtlb_nlu >= DTLB_SIZE) dtlb_nlu = 0;
     }
@@ -406,6 +407,7 @@ tlbp->pfn = ((uint32) (l3pte >> PTE_V_PFN)) & M32;
 tlbp->asn = dtlb_asn;
 gh = PTE_GETGH (tlbp->pte);
 tlbp->gh_mask = (1u << (3 * gh)) - 1;
+alpha_utlb_inval_d_va (alpha_vpn_to_va (vpn), tlbp->gh_mask);
 tlb_inval (&d_mini_tlb);
 return tlbp;
 }

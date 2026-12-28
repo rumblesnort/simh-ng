@@ -72,7 +72,7 @@ uint32 i;
 
 alpha_smp_init ();
 pthread_mutex_lock (&alpha_llsc_lock.lock);
-alpha_llsc_lock.valid = 0u;
+atomic_store_explicit (&alpha_llsc_lock.valid, 0u, memory_order_release);
 pthread_mutex_unlock (&alpha_llsc_lock.lock);
 
 for (i = 0; i < ALPHA_MAX_CPUS; i++) {
@@ -96,7 +96,7 @@ void alpha_smp_broadcast_phys_inval (t_uint64 pa, t_uint64 len, uint32 sender_cp
 {
 uint32 i;
 
-if (alpha_ncpus <= 1u || len == 0u)
+if ((alpha_ncpus <= 1u && sender_cpu < ALPHA_MAX_CPUS) || len == 0u)
     return;
 
 pthread_mutex_lock (&alpha_tlb_ipi_lock);
@@ -138,18 +138,41 @@ for (i = 0; i < alpha_ncpus && i < ALPHA_MAX_CPUS; i++) {
 void alpha_smp_drain_pending (ALPHA_VCPU *vcpu)
 {
 uint32 sd, ovf, cnt;
+t_bool is_bsp;
 
 if (vcpu == NULL)
     return;
+is_bsp = (vcpu->cpu_id == 0u);
 
 sd = atomic_load_explicit (&vcpu->tlb_shootdown_flags, memory_order_acquire);
 if (sd != 0u) {
     sd = atomic_exchange_explicit (&vcpu->tlb_shootdown_flags, 0u,
                                    memory_order_acq_rel);
-    if (sd & ALPHA_SHOOTDOWN_I)
-        alpha_utlb_flush_i ();
-    if (sd & ALPHA_SHOOTDOWN_D)
-        alpha_utlb_flush_d ();
+    if (is_bsp) {
+        if (sd & ALPHA_SHOOTDOWN_I)
+            alpha_utlb_flush_i ();
+        if (sd & ALPHA_SHOOTDOWN_D)
+            alpha_utlb_flush_d ();
+        }
+    else {
+        /* Secondary vCPUs own their private uTLB/ifetch_page; never race on CPU 0 globals. */
+        if (sd & ALPHA_SHOOTDOWN_I) {
+            vcpu->utlb_igen++;
+            if (vcpu->utlb_igen == 0u) {
+                vcpu->utlb_igen = 1u;
+                memset (vcpu->utlb_ifetch, 0, sizeof (vcpu->utlb_ifetch));
+                }
+            vcpu->ifetch_page.valid = 0u;
+            }
+        if (sd & ALPHA_SHOOTDOWN_D) {
+            vcpu->utlb_dgen++;
+            if (vcpu->utlb_dgen == 0u) {
+                vcpu->utlb_dgen = 1u;
+                memset (vcpu->utlb_read, 0, sizeof (vcpu->utlb_read));
+                memset (vcpu->utlb_write, 0, sizeof (vcpu->utlb_write));
+                }
+            }
+        }
     }
 
 ovf = atomic_load_explicit (&vcpu->inval_overflow, memory_order_acquire);
@@ -177,11 +200,34 @@ if (ovf != 0u || cnt != 0u) {
 
     if (ovf) {
         alpha_jit_invalidate_all ();
-        alpha_utlb_flush ();
+        if (is_bsp)
+            alpha_utlb_flush ();
+        else {
+            vcpu->utlb_igen++;
+            if (vcpu->utlb_igen == 0u) {
+                vcpu->utlb_igen = 1u;
+                memset (vcpu->utlb_ifetch, 0, sizeof (vcpu->utlb_ifetch));
+                }
+            vcpu->utlb_dgen++;
+            if (vcpu->utlb_dgen == 0u) {
+                vcpu->utlb_dgen = 1u;
+                memset (vcpu->utlb_read, 0, sizeof (vcpu->utlb_read));
+                memset (vcpu->utlb_write, 0, sizeof (vcpu->utlb_write));
+                }
+            vcpu->ifetch_page.valid = 0u;
+            }
         }
     else {
-        for (i = 0; i < n; i++)
+        ALPHA_IFETCH_PAGE *ifp = is_bsp ? &alpha_ifetch_page : &vcpu->ifetch_page;
+        for (i = 0; i < n; i++) {
+            if (ifp->valid && local[i].len > 0u) {
+                t_uint64 p0 = local[i].pa & ~ALPHA_PAGE_MASK;
+                t_uint64 p1 = (local[i].pa + local[i].len - 1ULL) & ~ALPHA_PAGE_MASK;
+                if (ifp->ppage_base >= p0 && ifp->ppage_base <= p1)
+                    ifp->valid = 0u;
+                }
             alpha_jit_invalidate_phys_local (local[i].pa, local[i].len);
+            }
         }
     }
 }
@@ -208,10 +254,12 @@ if (!ADDR_IS_MEM (pa))
 {
     uint32 v;
     pthread_mutex_lock (&alpha_llsc_lock.lock);
-    memcpy (&v, (const uint8 *) M + pa, 4u);
-    alpha_llsc_lock.valid = 1u;
     alpha_llsc_lock.owner_cpu = cpu_id;
     alpha_llsc_lock.phys_line = pa & ~63ULL;
+    /* Publish valid=1 with seq_cst BEFORE loading RAM so a concurrent JIT store
+       (STR + DMB ISH + LDR valid) cannot miss this reservation. */
+    atomic_store_explicit (&alpha_llsc_lock.valid, 1u, memory_order_seq_cst);
+    memcpy (&v, (const uint8 *) M + pa, 4u);
     pthread_mutex_unlock (&alpha_llsc_lock.lock);
     res = (t_uint64) v;
 }
@@ -227,10 +275,10 @@ pa = smp_translate_d (va, cm_racc);
 if (!ADDR_IS_MEM (pa))
     return ReadPQ (pa);
 pthread_mutex_lock (&alpha_llsc_lock.lock);
-res = M[pa >> 3];
-alpha_llsc_lock.valid = 1u;
 alpha_llsc_lock.owner_cpu = cpu_id;
 alpha_llsc_lock.phys_line = pa & ~63ULL;
+atomic_store_explicit (&alpha_llsc_lock.valid, 1u, memory_order_seq_cst);
+res = M[pa >> 3];
 pthread_mutex_unlock (&alpha_llsc_lock.lock);
 return res;
 }
@@ -247,22 +295,23 @@ line = pa & ~63ULL;
 if (!ADDR_IS_MEM (pa)) {
     pthread_mutex_lock (&alpha_llsc_lock.lock);
     if (alpha_llsc_lock.owner_cpu == cpu_id)
-        alpha_llsc_lock.valid = 0u;
+        atomic_store_explicit (&alpha_llsc_lock.valid, 0u, memory_order_release);
     pthread_mutex_unlock (&alpha_llsc_lock.lock);
     return 0ULL;
     }
 
 pthread_mutex_lock (&alpha_llsc_lock.lock);
-if (alpha_llsc_lock.valid &&
+if (atomic_load_explicit (&alpha_llsc_lock.valid, memory_order_acquire) &&
     alpha_llsc_lock.owner_cpu == cpu_id &&
     alpha_llsc_lock.phys_line == line) {
     uint32 v = (uint32) (val & M32);
     memcpy ((uint8 *) M + pa, &v, 4u);
-    alpha_llsc_lock.valid = 0u;
+    atomic_store_explicit (&alpha_llsc_lock.valid, 0u, memory_order_release);
     ok = TRUE;
     }
-else if (alpha_llsc_lock.valid && alpha_llsc_lock.owner_cpu == cpu_id) {
-    alpha_llsc_lock.valid = 0u;
+else if (atomic_load_explicit (&alpha_llsc_lock.valid, memory_order_relaxed) &&
+         alpha_llsc_lock.owner_cpu == cpu_id) {
+    atomic_store_explicit (&alpha_llsc_lock.valid, 0u, memory_order_release);
     }
 pthread_mutex_unlock (&alpha_llsc_lock.lock);
 if (ok)
@@ -282,21 +331,22 @@ line = pa & ~63ULL;
 if (!ADDR_IS_MEM (pa)) {
     pthread_mutex_lock (&alpha_llsc_lock.lock);
     if (alpha_llsc_lock.owner_cpu == cpu_id)
-        alpha_llsc_lock.valid = 0u;
+        atomic_store_explicit (&alpha_llsc_lock.valid, 0u, memory_order_release);
     pthread_mutex_unlock (&alpha_llsc_lock.lock);
     return 0ULL;
     }
 
 pthread_mutex_lock (&alpha_llsc_lock.lock);
-if (alpha_llsc_lock.valid &&
+if (atomic_load_explicit (&alpha_llsc_lock.valid, memory_order_acquire) &&
     alpha_llsc_lock.owner_cpu == cpu_id &&
     alpha_llsc_lock.phys_line == line) {
     M[pa >> 3] = val;
-    alpha_llsc_lock.valid = 0u;
+    atomic_store_explicit (&alpha_llsc_lock.valid, 0u, memory_order_release);
     ok = TRUE;
     }
-else if (alpha_llsc_lock.valid && alpha_llsc_lock.owner_cpu == cpu_id) {
-    alpha_llsc_lock.valid = 0u;
+else if (atomic_load_explicit (&alpha_llsc_lock.valid, memory_order_relaxed) &&
+         alpha_llsc_lock.owner_cpu == cpu_id) {
+    atomic_store_explicit (&alpha_llsc_lock.valid, 0u, memory_order_release);
     }
 pthread_mutex_unlock (&alpha_llsc_lock.lock);
 if (ok)
@@ -510,16 +560,14 @@ if (!alpha_aio_started) {
 
 t_bool alpha_aio_submit (alpha_aio_fn fn, void *arg)
 {
-if (!alpha_aio_enab || fn == NULL) {
-    if (fn != NULL)
-        fn (arg);
-    return TRUE;
-    }
+if (!alpha_aio_enab || fn == NULL)
+    return FALSE;
 pthread_mutex_lock (&alpha_aio_mtx);
 alpha_aio_ensure_started ();
 if (!alpha_aio_started || alpha_aio_count >= ALPHA_AIO_QUEUE_MAX) {
     pthread_mutex_unlock (&alpha_aio_mtx);
-    fn (arg);
+    /* Caller handles synchronous fallback while preserving its own lock discipline
+       (avoids re-locking non-recursive alpha_io_lock when queue is full). */
     return FALSE;
     }
 alpha_aio_q[alpha_aio_head].fn = fn;

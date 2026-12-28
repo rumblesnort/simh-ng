@@ -98,7 +98,7 @@ typedef struct ALPHA_VCPU {
 
 typedef struct {
     _Alignas(64) pthread_mutex_t lock;
-    uint32   valid;
+    _Atomic uint32 valid;
     uint32   owner_cpu;
     t_uint64 phys_line;
 } ALPHA_LLSC_LOCK;
@@ -130,14 +130,15 @@ t_uint64 alpha_smp_stq_c (t_uint64 va, t_uint64 val, uint32 cpu_id);
 /* Invalidate any pending reservation matching PA range (for DMA/MMIO/stores) */
 static inline void alpha_smp_clear_llsc_pa (t_uint64 pa, t_uint64 len)
 {
-    if (alpha_ncpus <= 1u || len == 0u)
+    if (alpha_ncpus <= 1u || len == 0u ||
+        atomic_load_explicit (&alpha_llsc_lock.valid, memory_order_acquire) == 0u)
         return;
     pthread_mutex_lock (&alpha_llsc_lock.lock);
-    if (alpha_llsc_lock.valid) {
+    if (atomic_load_explicit (&alpha_llsc_lock.valid, memory_order_relaxed)) {
         t_uint64 p0 = pa & ~63ULL;
         t_uint64 p1 = (pa + len - 1ULL) & ~63ULL;
         if (alpha_llsc_lock.phys_line >= p0 && alpha_llsc_lock.phys_line <= p1)
-            alpha_llsc_lock.valid = 0u;
+            atomic_store_explicit (&alpha_llsc_lock.valid, 0u, memory_order_release);
     }
     pthread_mutex_unlock (&alpha_llsc_lock.lock);
 }

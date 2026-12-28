@@ -197,9 +197,11 @@ UFP a, b;
 
 if (vax_unpack (s1, &a, ir)) return +1;                 /* unpack, rsv? */
 if (vax_unpack (s2, &b, ir)) return +1;                 /* unpack, rsv? */
-if (s1 == s2) return 0;                                 /* equal? */
+if (a.exp == 0 && b.exp == 0) return 0;                 /* both zero? */
 if (a.sign != b.sign) return (a.sign? -1: +1);          /* opp signs? */
-return (((s1 < s2) ^ a.sign)? -1: +1);                  /* like signs */
+if (a.exp != b.exp) return ((a.sign ^ (a.exp < b.exp))? -1: +1);
+if (a.frac != b.frac) return ((a.sign ^ (a.frac < b.frac))? -1: +1);
+return 0;
 }
 
 /* VAX integer to floating convert */
@@ -338,6 +340,7 @@ return vax_rpack (&a, ir, dp);                          /* round and pack */
 t_uint64 vax_sqrt (uint32 ir, uint32 dp)
 {
 t_uint64 op;
+int32 orig_exp;
 UFP b;
 
 op = FR[I_GETRB (ir)];                                  /* get F[rb] */
@@ -347,8 +350,9 @@ if (b.sign) {                                           /* minus? */
     arith_trap (TRAP_INV, ir);                          /* invalid operand */
     return 0;
     }
-b.exp = ((b.exp + 1 - G_BIAS) >> 1) + G_BIAS;           /* result exponent */
-b.frac = fsqrt64 (b.frac, b.exp);                       /* result fraction */
+orig_exp = b.exp;                                       /* preserve exp parity */
+b.exp = (orig_exp + G_BIAS + 1) >> 1;                   /* result exponent */
+b.frac = fsqrt64 (b.frac, orig_exp);                    /* normalized + sticky */
 return vax_rpack (&b, ir, dp);                          /* round and pack */
 }
 
@@ -360,9 +364,13 @@ r->sign = FPR_GETSIGN (op);                             /* get sign */
 r->exp = FPR_GETEXP (op);                               /* get exponent */
 r->frac = FPR_GETFRAC (op);                             /* get fraction */
 if (r->exp == 0) {                                      /* exp = 0? */
-    if (op != 0) arith_trap (TRAP_INV, ir);             /* rsvd op? */
-    r->frac = r->sign = 0;
-    return TRUE;
+    if (r->sign != 0) {                                 /* rsvd op (sign=1)? */
+        arith_trap (TRAP_INV, ir);
+        r->frac = r->sign = 0;
+        return TRUE;
+        }
+    r->frac = 0;                                        /* true/dirty zero */
+    return FALSE;
     }
 r->frac = (r->frac | FPR_HB) << FPR_GUARD;              /* ins hidden bit, guard */
 return FALSE;
@@ -374,9 +382,13 @@ r->sign = FDR_GETSIGN (op);                             /* get sign */
 r->exp = FDR_GETEXP (op);                               /* get exponent */
 r->frac = FDR_GETFRAC (op);                             /* get fraction */
 if (r->exp == 0) {                                      /* exp = 0? */
-    if (op != 0) arith_trap (TRAP_INV, ir);             /* rsvd op? */
-    r->frac = r->sign = 0;
-    return TRUE;
+    if (r->sign != 0) {                                 /* rsvd op (sign=1)? */
+        arith_trap (TRAP_INV, ir);
+        r->frac = r->sign = 0;
+        return TRUE;
+        }
+    r->frac = 0;                                        /* true/dirty zero */
+    return FALSE;
     }
 r->exp = r->exp + G_BIAS - D_BIAS;                      /* change to G bias */
 r->frac = (r->frac | FDR_HB) << FDR_GUARD;              /* ins hidden bit, guard */
@@ -436,7 +448,7 @@ if (r->exp <= expmin[dp]) {                             /* underflow? */
     }
 return (((t_uint64) r->sign) << FPR_V_SIGN) |
     (((t_uint64) r->exp) << FPR_V_EXP) |
-    ((r->frac >> FPR_GUARD) & FPR_FRAC);
+    ((r->frac >> FPR_GUARD) & ((dp == DT_F) ? (FPR_FRAC & ~0x1FFFFFFFULL) : FPR_FRAC));
 }
 
 t_uint64 vax_rpack_d (UFP *r, uint32 ir)

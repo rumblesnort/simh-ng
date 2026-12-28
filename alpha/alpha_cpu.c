@@ -643,11 +643,16 @@ while (reason == 0) {
         break;
         }
 
-    if (alpha_ncpus > 1u)
+    if (alpha_ncpus > 1u ||
+        atomic_load_explicit (&cur_vcpu->inval_count, memory_order_relaxed) != 0u ||
+        atomic_load_explicit (&cur_vcpu->inval_overflow, memory_order_relaxed) != 0u)
         alpha_smp_drain_pending (cur_vcpu);
 
     if (sim_interval <= 0) {                            /* chk clock queue */
-        if ((reason = sim_process_event ())) break;
+        if (alpha_ncpus > 1u) pthread_mutex_lock (&alpha_io_lock);
+        reason = sim_process_event ();
+        if (alpha_ncpus > 1u) pthread_mutex_unlock (&alpha_io_lock);
+        if (reason) break;
         intr_summ = pal_eval_intr (1);                  /* eval interrupts */
         alpha_irq_dirty = 0u;
         }
@@ -676,8 +681,14 @@ while (reason == 0) {
         }
     if (((PC == 0x100C8820ULL) || (PC == 0xFFFFFFFF800C8820ULL)) &&
         ((R[16] == 0x22) || (R[16] == 0x21) || (R[16] == 0x23) || (R[16] == 0x20) ||
-         (R[16] == 0x02)) && srm_try_ccb ())
-        continue;
+         (R[16] == 0x02))) {
+        t_bool ccb_ok;
+        if (alpha_ncpus > 1u) pthread_mutex_lock (&alpha_io_lock);
+        ccb_ok = srm_try_ccb ();
+        if (alpha_ncpus > 1u) pthread_mutex_unlock (&alpha_io_lock);
+        if (ccb_ok)
+            continue;
+        }
 
 #if ALPHA_HAS_ARM64_JIT
     if (alpha_jit_enab && !pal_mode && dmapen && !tracing && !sim_brk_summ &&
@@ -1566,7 +1577,7 @@ while (reason == 0) {
         case 0x14:                                      /* ITOFF */
             if (ir & (I_FRND|I_FTRP)) ABORT (EXC_RSVI);
             t32 = ((uint32) R[ra]) & M32;
-            res = op_ldf (SWAP_VAXF (t32));
+            res = op_ldf (t32);
             break;
 
         case 0x24:                                      /* ITOFT */
@@ -1979,7 +1990,7 @@ while (reason == 0) {
         case 0x78:                                      /* FTOIS */
             if (!(arch_mask & AMASK_FIX)) ABORT (EXC_RSVI);
             if (fpen == 0) ABORT (EXC_FPDIS);           /* flt point disabled? */
-            res = op_sts (FR[ra]);
+            res = SEXT_L_Q (op_sts (FR[ra]));
             break;
 
         default:
@@ -2186,11 +2197,15 @@ return quo;                                             /* return quotient */
 
 void arith_trap (uint32 mask, uint32 ir)
 {
+uint32 op = I_GETOP (ir);
 uint32 rc = I_GETRC (ir);
+t_bool is_fp = (op == OP_VAX || op == OP_IEEE || op == OP_IFLT || op == OP_FP);
 
 trap_summ = trap_summ | mask;
-if (ir & I_FTRP_S) trap_summ = trap_summ | TRAP_SWC;
-if ((mask & TRAP_IOV) == 0) rc = rc + 32;
+if (is_fp && (ir & I_FTRP_S))
+    trap_summ = trap_summ | TRAP_SWC;
+if (is_fp)
+    rc = rc + 32u;
 trap_mask = trap_mask | ((t_uint64) 1u << rc);
 return;
 }

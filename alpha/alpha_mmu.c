@@ -103,10 +103,13 @@ alpha_utlb_flush_d ();
    (1/8/64 entries); falls back to generation bump for GH=3 (512 pages / 4 MB). */
 void alpha_utlb_inval_i_va (t_uint64 va, uint32 gh_mask)
 {
-t_uint64 base = (va >> ALPHA_PAGE_SHIFT) & ~((t_uint64) gh_mask);
+t_uint64 base;
 uint32 count = gh_mask + 1u;
 uint32 k;
 
+if ((va & 0xFFFFF80000000000ULL) == 0ULL && (va & (1ULL << 42)) != 0ULL)
+    va |= 0xFFFFF80000000000ULL;
+base = (va >> ALPHA_PAGE_SHIFT) & ~((t_uint64) gh_mask);
 if (count >= 512u || count >= ALPHA_UTLB_SIZE) {
     alpha_utlb_flush_i ();
     return;
@@ -123,10 +126,13 @@ for (k = 0; k < count; k++) {
 
 void alpha_utlb_inval_d_va (t_uint64 va, uint32 gh_mask)
 {
-t_uint64 base = (va >> ALPHA_PAGE_SHIFT) & ~((t_uint64) gh_mask);
+t_uint64 base;
 uint32 count = gh_mask + 1u;
 uint32 k;
 
+if ((va & 0xFFFFF80000000000ULL) == 0ULL && (va & (1ULL << 42)) != 0ULL)
+    va |= 0xFFFFF80000000000ULL;
+base = (va >> ALPHA_PAGE_SHIFT) & ~((t_uint64) gh_mask);
 if (count >= 512u || count >= ALPHA_UTLB_SIZE) {
     alpha_utlb_flush_d ();
     return;

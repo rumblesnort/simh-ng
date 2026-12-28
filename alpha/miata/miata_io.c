@@ -1324,8 +1324,8 @@ for (w = 0; w < 4; w++) {
         return TRUE;
         }
     else {
-        /* Direct-mapped DMA window: T_BASE<31:2> supplies PA<39:20> */
-        t_uint64 tbase_pa = ((t_uint64) (cia_tbase[w] & 0xFFFFFFFCu)) << 18;
+        /* Direct-mapped DMA window: T_BASE<31:18> << 2 supplies PA<33:20> [CIAHRM] */
+        t_uint64 tbase_pa = ((t_uint64) (cia_tbase[w] & 0xFFFC0000u)) << 2;
         t_uint64 win_off = pci_addr & (wmask | 0x000FFFFFu);
         *phys_addr = (tbase_pa | win_off) & PA_MASK;
         return TRUE;
@@ -1364,14 +1364,15 @@ uint32 v32 = 0, port, slot, func, reg, bus, slnt, shift;
 
 *val = 0;
 
-/* 1. Sparse PCI Memory Space (0x80_0000_0000 - 0x83_7FFF_FFFF) */
+/* 1. Sparse PCI Memory Space (0x80_0000_0000 - 0x85_7FFF_FFFF) [CIAHRM] */
 if ((pa >= CIA_SPARSE_MEM0_BASE) && (pa < CIA_SPARSE_MEM2_END)) {
-    uint32 maddr = ((uint32) ((pa >> 5) & 0x07FFFFFFu));
+    uint32 maddr;
     if (pa < CIA_SPARSE_MEM0_END)
-        maddr = (maddr & 0x07FFFFFFu) | (cia_hae_mem & 0xF8000000u);
+        maddr = ((uint32) ((pa >> 5) & 0x1FFFFFFFu)) | (cia_hae_mem & 0xE0000000u);
     else if (pa < CIA_SPARSE_MEM1_END)
-        maddr = (maddr & 0x03FFFFFFu) | ((cia_hae_mem << 16) & 0xFC000000u);
-    else maddr = (maddr & 0x01FFFFFFu) | ((cia_hae_mem << 24) & 0xFE000000u);
+        maddr = ((uint32) ((pa >> 5) & 0x07FFFFFFu)) | ((cia_hae_mem << 16) & 0xF8000000u);
+    else
+        maddr = ((uint32) ((pa >> 5) & 0x03FFFFFFu)) | ((cia_hae_mem << 24) & 0xFC000000u);
     slnt = cia_sparse_lnt (pa);
     shift = (maddr & 3) * 8;
     v32 = pci_mem_rd (maddr, slnt);
@@ -1379,10 +1380,10 @@ if ((pa >= CIA_SPARSE_MEM0_BASE) && (pa < CIA_SPARSE_MEM2_END)) {
     return TRUE;
     }
 
-/* 2. Sparse PCI/ISA I/O Space (0x85_8000_0000 - 0x85_FFFF_FFFF) */
+/* 2. Sparse PCI/ISA I/O Space (0x85_8000_0000 - 0x85_FFFF_FFFF) [CIAHRM] */
 if ((pa >= CIA_SPARSE_IO_A_BASE) && (pa < CIA_SPARSE_IO_B_END)) {
     port = (uint32) ((pa >> 5) & 0x01FFFFFFu);
-    if (pa < CIA_SPARSE_IO_A_END)
+    if (pa >= CIA_SPARSE_IO_A_END)
         port = port | (cia_hae_io & 0xFE000000u);
     slnt = cia_sparse_lnt (pa);
     shift = (port & 3) * 8;
@@ -1522,7 +1523,15 @@ if ((pa >= PYXIS_INT_BASE) && (pa < PYXIS_INT_END)) {
 
 /* 11. EV56 BWX Linear PCI Spaces (0x88_0000_0000 - 0x8B_FFFF_FFFF) */
 if ((pa >= CIA_BWX_MEM_BASE) && (pa < CIA_BWX_MEM_END)) {
-    *val = pci_mem_rd ((uint32) (pa & M32), lnt);
+    uint32 paddr = (uint32) (pa & M32);
+    if (lnt == L_QUAD) {
+        t_uint64 lo = (t_uint64) pci_mem_rd (paddr, L_LONG);
+        t_uint64 hi = (t_uint64) pci_mem_rd (paddr + 4u, L_LONG);
+        *val = lo | (hi << 32);
+        }
+    else {
+        *val = pci_mem_rd (paddr, lnt);
+        }
     return TRUE;
     }
 if ((pa >= CIA_BWX_IO_BASE) && (pa < CIA_BWX_IO_END)) {
@@ -1555,31 +1564,30 @@ t_bool cia_wr (t_uint64 pa, t_uint64 val, uint32 lnt)
 uint32 off = ((uint32) pa) & 0xFFFF;
 uint32 v32 = (uint32) (val & M32), port, slot, func, reg, bus, slnt, shift;
 
-/* 1. Sparse PCI Memory Space */
+/* 1. Sparse PCI Memory Space (0x80_0000_0000 - 0x85_7FFF_FFFF) [CIAHRM] */
 if ((pa >= CIA_SPARSE_MEM0_BASE) && (pa < CIA_SPARSE_MEM2_END)) {
-    uint32 maddr = ((uint32) ((pa >> 5) & 0x07FFFFFFu));
+    uint32 maddr;
     if (pa < CIA_SPARSE_MEM0_END)
-        maddr = (maddr & 0x07FFFFFFu) | (cia_hae_mem & 0xF8000000u);
+        maddr = ((uint32) ((pa >> 5) & 0x1FFFFFFFu)) | (cia_hae_mem & 0xE0000000u);
     else if (pa < CIA_SPARSE_MEM1_END)
-        maddr = (maddr & 0x03FFFFFFu) | ((cia_hae_mem << 16) & 0xFC000000u);
-    else maddr = (maddr & 0x01FFFFFFu) | ((cia_hae_mem << 24) & 0xFE000000u);
+        maddr = ((uint32) ((pa >> 5) & 0x07FFFFFFu)) | ((cia_hae_mem << 16) & 0xF8000000u);
+    else
+        maddr = ((uint32) ((pa >> 5) & 0x03FFFFFFu)) | ((cia_hae_mem << 24) & 0xFC000000u);
     slnt = cia_sparse_lnt (pa);
     shift = (maddr & 3) * 8;
     v32 = (uint32) ((val >> shift) & M32);
-    if ((v32 == 0) && (val != 0)) v32 = (uint32) (val & M32);
     pci_mem_wr (maddr, v32, slnt);
     return TRUE;
     }
 
-/* 2. Sparse PCI/ISA I/O Space */
+/* 2. Sparse PCI/ISA I/O Space (0x85_8000_0000 - 0x85_FFFF_FFFF) [CIAHRM] */
 if ((pa >= CIA_SPARSE_IO_A_BASE) && (pa < CIA_SPARSE_IO_B_END)) {
     port = (uint32) ((pa >> 5) & 0x01FFFFFFu);
-    if (pa < CIA_SPARSE_IO_A_END)
+    if (pa >= CIA_SPARSE_IO_A_END)
         port = port | (cia_hae_io & 0xFE000000u);
     slnt = cia_sparse_lnt (pa);
     shift = (port & 3) * 8;
     v32 = (uint32) ((val >> shift) & M32);
-    if ((v32 == 0) && (val != 0)) v32 = (uint32) (val & M32);
     pci_io_wr (port, v32, slnt);
     return TRUE;
     }
@@ -1728,7 +1736,14 @@ if ((pa >= PYXIS_INT_BASE) && (pa < PYXIS_INT_END)) {
 
 /* 10. EV56 BWX Linear PCI Spaces */
 if ((pa >= CIA_BWX_MEM_BASE) && (pa < CIA_BWX_MEM_END)) {
-    pci_mem_wr ((uint32) (pa & M32), v32, lnt);
+    uint32 paddr = (uint32) (pa & M32);
+    if (lnt == L_QUAD) {
+        pci_mem_wr (paddr, (uint32) (val & M32), L_LONG);
+        pci_mem_wr (paddr + 4u, (uint32) ((val >> 32) & M32), L_LONG);
+        }
+    else {
+        pci_mem_wr (paddr, v32, lnt);
+        }
     return TRUE;
     }
 if ((pa >= CIA_BWX_IO_BASE) && (pa < CIA_BWX_IO_END)) {

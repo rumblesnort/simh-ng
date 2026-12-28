@@ -34,6 +34,7 @@ uint32 ev6_dtb_tag1 = 0;
 uint32 ev6_dtb_altmode = 0;
 uint32 ev6_mm_stat = 0;
 uint32 ev6_exc_sum = 0;
+t_uint64 ev6_exc_mask = 0;
 uint32 ev6_sirr = 0;
 uint32 ev6_hw_int = 0;                                  /* bit 20=dev, bit 22=clk, etc. */
 uint32 ev6_mchk = 0;
@@ -189,7 +190,7 @@ switch (ipr) {
         break;
         }
     case EV6_EXC_SUM:    val = ev6_exc_sum; break;
-    case EV6_EXC_MASK:   val = trap_mask; break;
+    case EV6_EXC_MASK:   val = ev6_exc_mask; break;
     case EV6_PAL_BASE:   val = ev6_palbase; break;
     case EV6_I_CTL:      val = ev6_i_ctl; break;
     case EV6_DTB_ASN0:   val = ((t_uint64) dtlb_asn) << 39; break;
@@ -240,7 +241,7 @@ switch (ipr) {
         ev6_ipl = ev5_ipl = ev6_ipl_from_ier (ev6_ier);
         break;
     case EV6_SIRR:       ev6_sirr = (uint32) ((val >> 14) & 0x7FFF); break;
-    case EV6_EXC_SUM:    ev6_exc_sum = 0; break;
+    case EV6_EXC_SUM:    ev6_exc_sum = 0; ev6_exc_mask = 0; break;
     case EV6_HW_INT_CLR: ev6_hw_int &= ~(uint32) ((val >> 9) & 0x00F00000u); break;
     case EV6_PAL_BASE:   ev6_palbase = val & EV6_PA_MASK; break;
     case EV6_I_CTL: {
@@ -495,6 +496,7 @@ switch (type) {
 t_stat pal_proc_trap (uint32 type)
 {
 ev6_exc_sum = type;
+ev6_exc_mask = trap_mask;
 return ev6_palent (PC, PALO_TRAP);
 }
 
@@ -536,7 +538,14 @@ if ((fnc == 0x3Eu) && sim_idle_enab && !pal_eval_intr (1)) {
     alpha_smp_idle_wait (alpha_smp_cur_vcpu (), 1000u);
     sim_interval = 0;
     }
-if ((fnc == 0x09u) && srm_try_ccb ()) return SCPE_OK;
+if (fnc == 0x09u) {
+    t_bool ccb_ok;
+    if (alpha_ncpus > 1u) pthread_mutex_lock (&alpha_io_lock);
+    ccb_ok = srm_try_ccb ();
+    if (alpha_ncpus > 1u) pthread_mutex_unlock (&alpha_io_lock);
+    if (ccb_ok)
+        return SCPE_OK;
+    }
 if ((fnc & 0xFFu) < 0x80u) {
     if (itlb_cm != MODE_K && !pal_mode) return ev6_palent (PC - 4, PALO_RSVI);
     return ev6_palent (PC, PALO_CALLPR + ((fnc & 0x3Fu) << 6));

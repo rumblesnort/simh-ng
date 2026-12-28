@@ -61,9 +61,8 @@ if (act)
     alpha_smp_wake_all_idle ();
 }
 
-void alpha_isp_reset (ALPHA_ISP_CTX *ctx)
+static void alpha_isp_reset_nodrain (ALPHA_ISP_CTX *ctx)
 {
-alpha_aio_drain ();
 ctx->cfg0 = 0;
 ctx->cfg1 = 0;
 ctx->icr = 0;
@@ -82,14 +81,21 @@ ctx->req_len = 0;
 ctx->rsp_len = 0;
 ctx->req_in = ctx->req_out = 0;
 ctx->rsp_in = ctx->rsp_out = 0;
-ctx->asserted_irq = 64u;
 ctx->fw_loaded = FALSE;
 memset (ctx->sense, 0, sizeof (ctx->sense));
 if (ctx->dka_blk_sz) {
     uint32 n = ctx->num_units ? ctx->num_units : ALPHA_ISP_MAX_TARGETS;
     memset (ctx->dka_blk_sz, 0, n * sizeof (uint32));
     }
+/* Deassert any previously asserted PCI IRQ before resetting asserted_irq sentinel. */
 alpha_isp_eval_irq (ctx);
+ctx->asserted_irq = 64u;
+}
+
+void alpha_isp_reset (ALPHA_ISP_CTX *ctx)
+{
+alpha_aio_drain ();
+alpha_isp_reset_nodrain (ctx);
 }
 
 static void isp_push_rsp (ALPHA_ISP_CTX *ctx, uint32 handle, uint32 scsi_st,
@@ -722,8 +728,19 @@ switch (off) {
     case 0x04u: ctx->cfg0 = val; break;
     case 0x06u: ctx->cfg1 = val; break;
     case 0x08u:
-        if (val & 0x0001u)
-            alpha_isp_reset (ctx);
+        if (val & 0x0001u) {
+            /* Release alpha_io_lock across alpha_aio_drain() so the AIO worker
+               cannot AB-BA deadlock waiting for alpha_io_lock. */
+            if (alpha_ncpus > 1u) {
+                pthread_mutex_unlock (&alpha_io_lock);
+                alpha_aio_drain ();
+                pthread_mutex_lock (&alpha_io_lock);
+                }
+            else {
+                alpha_aio_drain ();
+                }
+            alpha_isp_reset_nodrain (ctx);
+            }
         else {
             ctx->icr = val;
             alpha_isp_eval_irq (ctx);
@@ -738,8 +755,10 @@ switch (off) {
     case 0x78u:
         if (ctx->req_len > 0u && val < ctx->req_len) {
             ctx->req_in = val;
-            if (alpha_ncpus > 1u && alpha_aio_enab)
-                alpha_aio_submit (isp_run_req_queue_async, ctx);
+            if (alpha_ncpus > 1u && alpha_aio_enab) {
+                if (!alpha_aio_submit (isp_run_req_queue_async, ctx))
+                    isp_run_req_queue (ctx);
+                }
             else
                 isp_run_req_queue (ctx);
             }
