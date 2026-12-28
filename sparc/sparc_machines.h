@@ -44,6 +44,14 @@
 #define SPARC_BUS_SABRE         2
 #define SPARC_BUS_HUMMINGBIRD   3
 
+/* Machine profile IDs (exposed to clean-room ASM PROM via OF_SRAM_BOARD_FLAGS) */
+#define SPARC_MACH_ID_ULTRA1    0u
+#define SPARC_MACH_ID_ULTRA1E   1u
+#define SPARC_MACH_ID_ULTRA2    2u
+#define SPARC_MACH_ID_ULTRA5    3u
+#define SPARC_MACH_ID_BLADE100  4u
+#define SPARC_MACH_ID_BLADE150  5u
+
 /* UltraSPARC VER register values: Mfg=0x17 (Sun), MaxTL=5, MaxWin=7 */
 #define US1_VER_VAL     ((0x0017ULL << 48) | (0x0010ULL << 32) | (0x22ULL << 24) | (5ULL << 8) | 7ULL)
 #define US2_VER_VAL     ((0x0017ULL << 48) | (0x0011ULL << 32) | (0x20ULL << 24) | (5ULL << 8) | 7ULL)
@@ -51,6 +59,7 @@
 #define US2E_VER_VAL    ((0x0017ULL << 48) | (0x0013ULL << 32) | (0x14ULL << 24) | (5ULL << 8) | 7ULL)
 
 #if defined(SPARC_MACH_ULTRA1)
+#define SPARC_MACH_ID           SPARC_MACH_ID_ULTRA1
 #define SPARC_MACH_SIM_NAME     "ULTRA1"
 #define SPARC_MACH_BANNER       "Sun Ultra 1 (sun4u)"
 #define SPARC_MACH_OFW_NAME     "SUNW,Ultra-1"
@@ -74,6 +83,7 @@
 #define SPARC_MACH_NET_DESC     "AMD Am7990 LANCE 10Mb Ethernet (sbus@1f,0/ledma@e,8400010/le@e,8c00000)"
 
 #elif defined(SPARC_MACH_ULTRA1E)
+#define SPARC_MACH_ID           SPARC_MACH_ID_ULTRA1E
 #define SPARC_MACH_SIM_NAME     "ULTRA1E"
 #define SPARC_MACH_BANNER       "Sun Ultra 1E (sun4u)"
 #define SPARC_MACH_OFW_NAME     "SUNW,Ultra-1"
@@ -97,6 +107,7 @@
 #define SPARC_MACH_NET_DESC     "Sun Happy Meal Ethernet STP2002QFP SUNW,hme 10/100 (sbus@1f,0/SUNW,hme@e,8c00000)"
 
 #elif defined(SPARC_MACH_ULTRA2)
+#define SPARC_MACH_ID           SPARC_MACH_ID_ULTRA2
 #define SPARC_MACH_SIM_NAME     "ULTRA2"
 #define SPARC_MACH_BANNER       "Sun Ultra 2 (sun4u)"
 #define SPARC_MACH_OFW_NAME     "SUNW,Ultra-2"
@@ -120,6 +131,7 @@
 #define SPARC_MACH_NET_DESC     "Sun Happy Meal Ethernet STP2002QFP SUNW,hme 10/100 (sbus@1f,0/SUNW,hme@e,8c00000)"
 
 #elif defined(SPARC_MACH_BLADE100)
+#define SPARC_MACH_ID           SPARC_MACH_ID_BLADE100
 #define SPARC_MACH_SIM_NAME     "BLADE100"
 #define SPARC_MACH_BANNER       "Sun Blade 100 (sun4u)"
 #define SPARC_MACH_OFW_NAME     "SUNW,Sun-Blade-100"
@@ -143,6 +155,7 @@
 #define SPARC_MACH_NET_DESC     "Sun RIO ERI 10/100 Ethernet (108e:1101, SUNW,eri, PCI 0:12.1)"
 
 #elif defined(SPARC_MACH_BLADE150)
+#define SPARC_MACH_ID           SPARC_MACH_ID_BLADE150
 #define SPARC_MACH_SIM_NAME     "BLADE150"
 #define SPARC_MACH_BANNER       "Sun Blade 150 (sun4u)"
 #define SPARC_MACH_OFW_NAME     "SUNW,Sun-Blade-100"
@@ -166,6 +179,7 @@
 #define SPARC_MACH_NET_DESC     "Sun RIO ERI 10/100 Ethernet (108e:1101, SUNW,eri, PCI 0:12.1)"
 
 #else /* SPARC_MACH_ULTRA5 (default) */
+#define SPARC_MACH_ID           SPARC_MACH_ID_ULTRA5
 #define SPARC_MACH_SIM_NAME     "ULTRA5"
 #define SPARC_MACH_BANNER       "Sun Ultra 5 (sun4u)"
 #define SPARC_MACH_OFW_NAME     "SUNW,Ultra-5_10"

@@ -125,7 +125,14 @@ static t_stat rom_attach(UNIT *uptr, CONST char *cptr)
     t_stat st = attach_unit(uptr, cptr);
     if (st != SCPE_OK)
         return st;
-    return rom_load_file(uptr->filename);
+    st = rom_load_file(uptr->filename);
+    if (st == SCPE_OK) {
+        ultra5_prom_patch_u32(0x2020u, 1u);
+        ultra5_prom_patch_u32(0x2024u, 0u);
+        ultra5_prom_patch_u64(0x2028u, 0ULL);
+        ultra5_prom_init_tree();
+    }
+    return st;
 }
 
 void ultra5_prom_patch_u32(uint32 off, uint32 val)
@@ -239,14 +246,7 @@ static t_stat rom_reset(DEVICE *dptr)
         ultra5_prom_patch_u32(0x2020u, 1u);
         ultra5_prom_patch_u32(0x2024u, 0u);
         ultra5_prom_patch_u64(0x2028u, 0ULL);
-        ultra5_prom_zero_scratch();
-        ultra5_prom_patch_u64(U5_PROM_SCRATCH_OFF + 0x00u, sparc_mem_size);
-        ultra5_prom_patch_u32(U5_PROM_SCRATCH_OFF + 0x34u, (uint32)(SPARC_MACH_CLOCK_HZ / 1000u));
-        ultra5_prom_patch_u32(U5_PROM_SCRATCH_OFF + 0x60u, U5_PROM_TREE_OFF);
-        ultra5_prom_patch_u32(U5_PROM_SCRATCH_OFF + 0x64u, (uint32)SPARC_MACH_BUS);
-        ultra5_prom_patch_u64(U5_PROM_SCRATCH_OFF + 0x68u, (t_uint64)SPARC_MACH_CLOCK_HZ);
-        ultra5_prom_patch_u64(U5_PROM_SCRATCH_OFF + 0x500u, 0x02000000ULL);
-        ultra5_prom_patch_u64(U5_PROM_SCRATCH_OFF + 0x508u, 0x02000000ULL);
+        ultra5_prom_init_tree();
     }
     return st;
 }
@@ -1602,6 +1602,7 @@ static t_stat ide_attach(UNIT *uptr, CONST char *cptr)
         off_t sz = ftello(uptr->fileref);
         uptr->capac = (sz > 0) ? (uint32)(sz / 512) : 0u;
         fseeko(uptr->fileref, 0, SEEK_SET);
+        ultra5_prom_refresh_sram();
     }
     return st;
 }

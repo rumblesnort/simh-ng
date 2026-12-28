@@ -32,7 +32,8 @@ por_entry:
     sethi   %hi(0x1FFF0000), %g1
     sllx    %g1, 12, %g1
     wrpr    %g1, 0, %tba
-    hcall   0                       ! PROM init + banner + "ok "
+    call    prom_por_banner         ! Pure-ASM UART startup banner + "ok "
+    nop
 halt_loop:
     hcall   2                       ! Request SIMH stop
     ba      halt_loop
@@ -139,6 +140,11 @@ cif_dirty_mask:
     nop
     ba,a    hostfs_readdir
     nop
+
+    ! Fixed PROM boot entry trampoline (PA 0x1FFF0002080)
+    .org 0x1FFF0002080
+prom_boot_entry:
+    ba,a    ofw_boot_entry
 
     ! ==================== Native SPARC v9 IMMU / DMMU TLB Miss Handlers ====================
     ! Runs with PSTATE.MG = 1 (dedicated MMU globals %g1..%g7) and PRIV = 1.
@@ -468,3 +474,5 @@ fill_32:
     .org 0x1FFF0008000
     .include "ofw_cif.S"
     .include "ofw_hostfs.S"
+    .include "ofw_blk.S"
+    .include "ofw_boot.S"

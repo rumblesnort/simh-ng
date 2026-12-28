@@ -399,10 +399,11 @@ def test_elf64_boot_and_dir_host(simh, prom_bin, env, label):
         g5 = parse_reg(out, "G5")
         assert g5 == 0xCAFEBABE, f"[{label}] ELF64 G5 mismatch: 0x{g5:x}"
 
-        # Test dir host: and boot host:tiny.elf via OFW CIF interpret
+        # Test dir host: and boot host:tiny.elf via standard OFW CIF entry (PA 0x1FFF0002000)
         cif_prog = asm_bytes([
             ".org 0x5000",
             "    wrpr %g0, 0x14, %pstate",
+            "    setx 0x1FFF0002000, %g1, %l0",
             "    set 0x6000, %o0",
             "    set 0x6100, %g1",
             "    stx %g1, [%o0 + 0]",   # "interpret"
@@ -412,11 +413,13 @@ def test_elf64_boot_and_dir_host(simh, prom_bin, env, label):
             "    stx %g1, [%o0 + 16]",  # nrets = 1
             "    set 0x6120, %g1",
             "    stx %g1, [%o0 + 24]",  # "dir host:"
-            "    hcall 1",
+            "    jmpl [%l0 + 0], %o7",
+            "    nop",
             "    set 0x6000, %o0",
             "    set 0x6140, %g1",
             "    stx %g1, [%o0 + 24]",  # "boot host:tiny.elf"
-            "    hcall 1",
+            "    jmpl [%l0 + 0], %o7",
+            "    nop",
             "    hcall 2",
         ], 0x5000)
         cif_path = os.path.join(tmp, "cif_test.bin")

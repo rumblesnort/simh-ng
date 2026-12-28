@@ -217,7 +217,22 @@ cif_do_parent:
 ! Fully native in SPARC v9 ASM: resolves aliases, exact paths, :slice suffixes,
 ! trailing '/', and @unit fallbacks; returns -1 when not found (zero C fallback).
 cif_do_finddev:
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o5
+    mov     0x538, %g1
+    stxa    %o7, [%o5 + %g1] 0x14
     ldx     [%o0 + 24], %o1          ! %o1 = guest path ptr
+    call    cif_finddev_core
+    nop
+    stx     %o3, [%o0 + 32]
+    setx    OFW_SRAM_PA, %g1, %o5
+    mov     0x538, %g1
+    ldxa    [%o5 + %g1] 0x14, %o7
+    retl
+    clr     %o0
+
+! cif_finddev_core(%o1 = guest path ptr, %o4 = cif_pc_ref) -> %o3 = phandle or -1
+! Pure leaf: preserves %o0 and %o7 (zero calls). Uses SRAM +0x550, +0x558, +0xC800..+0xC87F.
+cif_finddev_core:
     brz     %o1, cif_fd_notfound
     nop
     ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o2
@@ -342,10 +357,8 @@ cif_fd_find_at:
     stba    %g0, [%o2 + %o3] 0x14    ! truncate at '@'
     ba,a    cif_fd_scan_nodes
 cif_fd_found:
-    lduw    [%o2 + 0], %o3           ! node->phandle
-    stx     %o3, [%o0 + 32]
     retl
-    clr     %o0
+    lduw    [%o2 + 0], %o3           ! node->phandle
 
 cif_fd_alias_try:
     ! Scan serialized board alias table (aliases_off, aliases_bytes, 8 B each)
@@ -414,15 +427,11 @@ cif_al_cut:
     stba    %g0, [%o2 + %o5] 0x14
     ba,a    cif_al_scan
 cif_al_found:
+    retl
     lduw    [%o2 + 4], %o3           ! target_phandle
-    stx     %o3, [%o0 + 32]
-    retl
-    clr     %o0
 cif_fd_notfound:
-    mov     -1, %o3
-    stx     %o3, [%o0 + 32]
     retl
-    clr     %o0
+    mov     -1, %o3
 
 ! ==================== package-to-path(phandle, buf, buflen) ====================
 cif_do_pkg2path:
@@ -1451,7 +1460,7 @@ cif_in_tbl_start:
     add     %o4, %o5, %o2
 cif_in_loop:
     lduw    [%o2 + 0], %o5           ! cmd_name_off (rel to cif_pc_ref; 0 = end)
-    brz     %o5, cif_fallback
+    brz     %o5, cif_in_host_check
     nop
     add     %o4, %o5, %o5
     mov     %o1, %o3
@@ -1474,6 +1483,124 @@ cif_in_hit:
     lduw    [%o2 + 4], %o5           ! handler_off (rel to cif_pc_ref)
     jmpl    [%o4 + %o5], %g0
     nop
+
+! Pure-ASM interpret handler for HostFS commands ("dir host:", "ls host:",
+! "load host:", "boot host:") and unrecognized Forth strings (returns catch=0).
+cif_in_host_check:
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o5
+    mov     0x538, %g1
+    stxa    %o7, [%o5 + %g1] 0x14
+    ! Check "dir host:" (9 chars)
+    ldx     [%o0 + 24], %o1
+    set     s_fw_dir_host - cif_pc_ref, %o2
+    add     %o4, %o2, %o2
+    call    cif_prefix_match
+    mov     9, %o3
+    brnz    %o1, cif_in_do_dir9
+    nop
+    ! Check "ls host:" (8 chars)
+    ldx     [%o0 + 24], %o1
+    set     s_fw_ls_host - cif_pc_ref, %o2
+    add     %o4, %o2, %o2
+    call    cif_prefix_match
+    mov     8, %o3
+    brnz    %o1, cif_in_do_dir8
+    nop
+    ! Check "boot host:" (10 chars)
+    ldx     [%o0 + 24], %o1
+    set     s_fw_boot_host - cif_pc_ref, %o2
+    add     %o4, %o2, %o2
+    call    cif_prefix_match
+    mov     10, %o3
+    brnz    %o1, cif_in_do_boot
+    nop
+    ! Check "load host:" (10 chars)
+    ldx     [%o0 + 24], %o1
+    set     s_fw_load_host - cif_pc_ref, %o2
+    add     %o4, %o2, %o2
+    call    cif_prefix_match
+    mov     10, %o3
+    brnz    %o1, cif_in_do_load
+    nop
+    ! Unknown interpret string -> return catch = 0 (if nrets >= 1)
+    clr     %o1
+    ba,a    cif_in_host_ret
+
+cif_in_do_dir9:
+    ldx     [%o0 + 24], %o1
+    call    ofw_hostfs_dir_asm
+    add     %o1, 9, %o1
+    ba      cif_in_host_ret
+    clr     %o1
+
+cif_in_do_dir8:
+    ldx     [%o0 + 24], %o1
+    call    ofw_hostfs_dir_asm
+    add     %o1, 8, %o1
+    ba      cif_in_host_ret
+    clr     %o1
+
+cif_in_do_boot:
+    ldx     [%o0 + 24], %o1
+    add     %o1, 10, %o1
+    clr     %o2                      ! path_is_pa = 0 (guest VA)
+    call    ofw_hostfs_boot_asm
+    mov     1, %o3                   ! go = 1 (transfers control on success)
+    ! Only reached on error -> catch = -1
+    ba      cif_in_host_ret
+    mov     -1, %o1
+
+cif_in_do_load:
+    ldx     [%o0 + 24], %o1
+    add     %o1, 10, %o1
+    clr     %o2                      ! path_is_pa = 0 (guest VA)
+    call    ofw_hostfs_boot_asm
+    clr     %o3                      ! go = 0 (load only)
+    brnz    %o1, 1f
+    nop
+    ba      cif_in_host_ret
+    mov     -1, %o1
+1:
+    clr     %o1
+
+cif_in_host_ret:
+    ! %o1 = catch value (0 or -1)
+    ldx     [%o0 + 16], %o3          ! nrets
+    cmp     %o3, 1
+    bl      %xcc, 2f
+    nop
+    ldx     [%o0 + 8], %o2           ! nargs
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    stx     %o1, [%o0 + %o2]
+2:
+    setx    OFW_SRAM_PA, %g1, %o5
+    mov     0x538, %g1
+    ldxa    [%o5 + %g1] 0x14, %o7
+    retl
+    clr     %o0
+
+! cif_prefix_match(%o1=guest_va, %o2=rom_str, %o3=len) -> %o1=1 if match else 0
+! Pure leaf: preserves %o0, %o4, %o7.
+cif_prefix_match:
+1:
+    brz     %o3, 2f
+    nop
+    ldub    [%o1], %g1
+    ldub    [%o2], %o5
+    cmp     %g1, %o5
+    bne     %xcc, cif_prefix_match_bad
+    nop
+    add     %o1, 1, %o1
+    add     %o2, 1, %o2
+    ba      1b
+    sub     %o3, 1, %o3
+2:
+    retl
+    mov     1, %o1
+cif_prefix_match_bad:
+    retl
+    clr     %o1
 
 cif_interp_myself:
     ldx     [%o0 + 8], %o2
@@ -4017,6 +4144,429 @@ sdis_yes:
     retl
     mov     1, %o1
 
+! ==================== Pure-ASM CIF write / read / open ====================
+
+! write(ih, addr, len) -> actual
+! Drives board UART directly via physical bypass ASI 0x15 (SAB82532 Ch A XFIFO
+! on Sabre/Hummingbird; Z8530 Ch A Data on SBus). Pure leaf, zero stack traffic.
+cif_do_write:
+    ldx     [%o0 + 32], %o1          ! a[1] = buf VA
+    ldx     [%o0 + 40], %o2          ! a[2] = len
+    srl     %o2, 0, %o2
+    brz     %o2, cif_wr_store
+    nop
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o5
+    mov     0x64, %g1
+    lduwa   [%o5 + %g1] 0x14, %g1    ! board_id
+    cmp     %g1, 1
+    be      %xcc, 1f
+    nop
+    setx    0x1FFF1400000, %g1, %o5  ! SAB82532 Ch A XFIFO
+    ba,a    2f
+1:
+    setx    0x1FFF1100006, %g1, %o5  ! Z8530 Ch A Data
+2:
+    clr     %o3
+3:
+    ldub    [%o1 + %o3], %g1
+    stba    %g1, [%o5 + %g0] 0x15
+    add     %o3, 1, %o3
+    cmp     %o3, %o2
+    blu     %xcc, 3b
+    nop
+cif_wr_store:
+    ldx     [%o0 + 16], %o3          ! nrets
+    cmp     %o3, 1
+    bl      %xcc, 4f
+    nop
+    ldx     [%o0 + 8], %o2           ! nargs
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    ldx     [%o0 + 40], %o1          ! a[2] = len
+    stx     %o1, [%o0 + %o2]
+4:
+    retl
+    clr     %o0
+
+! read(ih, addr, len) -> actual (-2 for stdin empty, -1 on error)
+! Handles OF_IH_STDIN (polled UART), guest-RAM ramdisk, and polled block devices
+! via ofw_blk_read_bytes (PCI0646 IDE/ATAPI & SBus ESP/FAS).
+cif_do_read:
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o5
+    mov     0x538, %g1
+    stxa    %o7, [%o5 + %g1] 0x14
+    ldx     [%o0 + 24], %o1          ! a[0] = ih
+    srl     %o1, 0, %o1
+    set     0xE0000001, %g1          ! OF_IH_STDIN
+    srl     %g1, 0, %g1
+    cmp     %o1, %g1
+    bne     %xcc, cif_rd_ih
+    nop
+    call    ofw_uart_getc
+    nop
+    brlz    %o1, cif_rd_ret          ! -2 = no char available
+    nop
+    ldx     [%o0 + 32], %o2          ! a[1] = dst VA
+    stb     %o1, [%o2]
+    ba      cif_rd_ret
+    mov     1, %o1
+
+cif_rd_ih:
+    set     OFW_IH_BASE, %g1
+    srl     %g1, 0, %g1
+    sub     %o1, %g1, %o1            ! idx = ih - OF_IH_BASE
+    cmp     %o1, 32
+    bgeu    %xcc, cif_rd_err
+    nop
+    sllx    %o1, 5, %o1              ! idx * 32
+    add     %o1, 0x100, %o1
+    add     %o5, %o1, %o3            ! %o3 = &of_ihandles[idx] PA
+    lduwa   [%o3 + %g0] 0x14, %g1    ! used
+    brz     %g1, cif_rd_err
+    nop
+    ! Check flags (+12) bit 0 = is_ramdisk
+    mov     12, %g1
+    lduwa   [%o3 + %g1] 0x14, %g1
+    andcc   %g1, 1, %g0
+    bne     %xcc, cif_rd_ramdisk
+    nop
+    ! Check ide_unit (+8, signed int32)
+    mov     8, %g1
+    ldswa   [%o3 + %g1] 0x14, %o1    ! ide_unit (0 or 2)
+    brlz    %o1, cif_rd_err
+    nop
+    ! Save ih_entry_pa (+0x560), seek_pos (+0x568), len (+0x570)
+    mov     0x560, %g1
+    stxa    %o3, [%o5 + %g1] 0x14
+    mov     16, %g1
+    ldxa    [%o3 + %g1] 0x14, %o2    ! seek_pos
+    mov     0x568, %g1
+    stxa    %o2, [%o5 + %g1] 0x14
+    mov     24, %g1
+    ldxa    [%o3 + %g1] 0x14, %o4    ! part_offset
+    add     %o2, %o4, %o2            ! abs_off = part_offset + seek_pos
+    ldx     [%o0 + 40], %o3          ! a[2] = len
+    srl     %o3, 0, %o3
+    mov     0x570, %g1
+    stxa    %o3, [%o5 + %g1] 0x14
+    ldx     [%o0 + 32], %o4          ! a[1] = dst VA
+    call    ofw_blk_read_bytes
+    clr     %o5                      ! dst_is_pa = 0 (guest VA)
+    brz     %o1, cif_rd_err
+    nop
+    setx    OFW_SRAM_PA, %g1, %o5
+    mov     0x560, %g1
+    ldxa    [%o5 + %g1] 0x14, %o3    ! ih_entry_pa
+    mov     0x568, %g1
+    ldxa    [%o5 + %g1] 0x14, %o2    ! old seek_pos
+    mov     0x570, %g1
+    ldxa    [%o5 + %g1] 0x14, %o1    ! len
+    add     %o2, %o1, %o2
+    mov     16, %g1
+    ba      cif_rd_ret
+    stxa    %o2, [%o3 + %g1] 0x14    ! seek_pos += len
+
+cif_rd_ramdisk:
+    ! %o3 = ih_entry_pa, %o5 = OFW_SRAM_PA
+    mov     0x618, %g1
+    ldxa    [%o5 + %g1] 0x14, %o4    ! rd_size
+    mov     16, %g1
+    ldxa    [%o3 + %g1] 0x14, %o2    ! seek_pos
+    cmp     %o2, %o4
+    bgeu    %xcc, cif_rd_zero
+    nop
+    sub     %o4, %o2, %o4            ! avail = rd_size - seek_pos
+    ldx     [%o0 + 40], %o1          ! req len
+    srl     %o1, 0, %o1
+    cmp     %o1, %o4
+    bleu    %xcc, 1f
+    nop
+    mov     %o4, %o1                 ! actual = min(len, avail)
+1:
+    ! Advance seek_pos before copying
+    add     %o2, %o1, %o4
+    mov     16, %g1
+    stxa    %o4, [%o3 + %g1] 0x14
+    ! Save actual (%o1) in SRAM +0x570; compute src_pa = rd_pa + old_seek_pos
+    mov     0x570, %g1
+    stxa    %o1, [%o5 + %g1] 0x14
+    mov     0x610, %g1
+    ldxa    [%o5 + %g1] 0x14, %o4    ! rd_pa
+    add     %o4, %o2, %o4            ! %o4 = src_pa
+    ldx     [%o0 + 32], %o2          ! %o2 = dst VA
+    clr     %o3                      ! offset = 0
+    ! 8-byte aligned fast copy from PA (ASI 0x14) to guest VA
+    or      %o4, %o2, %g1
+    andcc   %g1, 7, %g0
+    bne     %xcc, 3f
+    nop
+    andn    %o1, 7, %o5
+    brz     %o5, 3f
+    nop
+2:
+    ldxa    [%o4 + %o3] 0x14, %g1
+    stx     %g1, [%o2 + %o3]
+    add     %o3, 8, %o3
+    cmp     %o3, %o5
+    blu     %xcc, 2b
+    nop
+3:
+    cmp     %o3, %o1
+    bgeu    %xcc, cif_rd_ret
+    nop
+    lduba   [%o4 + %o3] 0x14, %g1
+    stb     %g1, [%o2 + %o3]
+    ba      3b
+    add     %o3, 1, %o3
+
+cif_rd_zero:
+    ba      cif_rd_ret
+    clr     %o1
+
+cif_rd_err:
+    mov     -1, %o1
+
+cif_rd_ret:
+    ! %o1 = result (int64)
+    ldx     [%o0 + 16], %o3          ! nrets
+    cmp     %o3, 1
+    bl      %xcc, 1f
+    nop
+    ldx     [%o0 + 8], %o2           ! nargs
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    stx     %o1, [%o0 + %o2]
+1:
+    setx    OFW_SRAM_PA, %g1, %o5
+    mov     0x538, %g1
+    ldxa    [%o5 + %g1] 0x14, %o7
+    retl
+    clr     %o0
+
+! open(path) -> ihandle (0 on failure)
+! Reuses cif_finddev_core, parses ':a'..':h' slice + VTOC offset via
+! ofw_vtoc_slice_offset, and allocates a dynamic slot (6..31) in OF_SRAM_IHANDLES.
+cif_do_open:
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o5
+    mov     0x538, %g1
+    stxa    %o7, [%o5 + %g1] 0x14
+    mov     0x548, %g1
+    stxa    %o4, [%o5 + %g1] 0x14
+    ldx     [%o0 + 24], %o1          ! a[0] = guest path ptr
+    brz     %o1, cif_open_zero
+    nop
+    ! 1. Scan original guest path for ':a'..':h' slice (default 0) and "cdrom"/"@6,0" hint
+    mov     0x560, %g1
+    stxa    %g0, [%o5 + %g1] 0x14    ! slice = 0
+    mov     0x568, %g1
+    stxa    %g0, [%o5 + %g1] 0x14    ! is_cd_hint = 0
+    mov     %o1, %o2
+cif_open_scan:
+    ldub    [%o2], %g1
+    brz     %g1, cif_open_lookup
+    nop
+    ! Check ':' for slice ':a'..':h'
+    cmp     %g1, 0x3A                ! ':'
+    bne     %xcc, 1f
+    nop
+    ldub    [%o2 + 1], %o3
+    cmp     %o3, 0x61                ! 'a'
+    blu     %xcc, 1f
+    nop
+    cmp     %o3, 0x68                ! 'h'
+    bgu     %xcc, 1f
+    nop
+    sub     %o3, 0x61, %o3
+    mov     0x560, %g1
+    stxa    %o3, [%o5 + %g1] 0x14    ! slice = ch - 'a'
+    ba      cif_open_scan_next
+    nop
+1:
+    ! Check "cdrom"
+    cmp     %g1, 0x63                ! 'c'
+    bne     %xcc, 2f
+    nop
+    ldub    [%o2 + 1], %o3
+    cmp     %o3, 0x64                ! 'd'
+    bne     %xcc, 2f
+    nop
+    ldub    [%o2 + 2], %o3
+    cmp     %o3, 0x72                ! 'r'
+    bne     %xcc, 2f
+    nop
+    ldub    [%o2 + 3], %o3
+    cmp     %o3, 0x6F                ! 'o'
+    bne     %xcc, 2f
+    nop
+    ldub    [%o2 + 4], %o3
+    cmp     %o3, 0x6D                ! 'm'
+    bne     %xcc, 2f
+    nop
+    mov     1, %o3
+    mov     0x568, %g1
+    stxa    %o3, [%o5 + %g1] 0x14    ! is_cd_hint = 1
+    ba      cif_open_scan_next
+    nop
+2:
+    ! Check "@6,0"
+    cmp     %g1, 0x40                ! '@'
+    bne     %xcc, cif_open_scan_next
+    nop
+    ldub    [%o2 + 1], %o3
+    cmp     %o3, 0x36                ! '6'
+    bne     %xcc, cif_open_scan_next
+    nop
+    ldub    [%o2 + 2], %o3
+    cmp     %o3, 0x2C                ! ','
+    bne     %xcc, cif_open_scan_next
+    nop
+    ldub    [%o2 + 3], %o3
+    cmp     %o3, 0x30                ! '0'
+    bne     %xcc, cif_open_scan_next
+    nop
+    mov     1, %o3
+    mov     0x568, %g1
+    stxa    %o3, [%o5 + %g1] 0x14    ! is_cd_hint = 1
+cif_open_scan_next:
+    ba      cif_open_scan
+    add     %o2, 1, %o2
+
+cif_open_lookup:
+    ! 2. Resolve path to phandle via cif_finddev_core
+    call    cif_finddev_core
+    nop
+    cmp     %o3, -1
+    be      %xcc, cif_open_zero
+    nop
+    ! 3. Allocate free dynamic slot i in 6..31 of OF_SRAM_IHANDLES
+    setx    OFW_SRAM_PA, %g1, %o5
+    mov     0x578, %g1
+    stxa    %o3, [%o5 + %g1] 0x14    ! save phandle
+    mov     6, %o2                   ! i = OF_IH_DYN_START
+cif_open_slot_loop:
+    sllx    %o2, 5, %o4
+    add     %o4, 0x100, %o4
+    lduwa   [%o5 + %o4] 0x14, %g1    ! used
+    brz     %g1, cif_open_slot_found
+    nop
+    add     %o2, 1, %o2
+    cmp     %o2, 32
+    blu     %xcc, cif_open_slot_loop
+    nop
+    ba,a    cif_open_zero
+
+cif_open_slot_found:
+    mov     0x570, %g1
+    stxa    %o2, [%o5 + %g1] 0x14    ! save slot idx (6..31)
+    ! 4. Classify phandle: ramdisk vs cdrom (unit 2) vs disk (unit 0) vs non-block (-1)
+    mov     0x60C, %g1
+    lduwa   [%o5 + %g1] 0x14, %o1    ! rd_ph
+    brz     %o1, cif_open_chk_cd
+    nop
+    cmp     %o3, %o1
+    bne     %xcc, cif_open_chk_cd
+    nop
+    mov     1, %o1                   ! is_rd = 1
+    mov     -1, %o4                  ! ide_unit = -1
+    ba,a    cif_open_have_dev
+
+cif_open_chk_cd:
+    clr     %o1                      ! is_rd = 0
+    mov     0x608, %g1
+    lduwa   [%o5 + %g1] 0x14, %o2    ! cd_ph
+    cmp     %o3, %o2
+    bne     %xcc, cif_open_chk_disk
+    nop
+    mov     0x604, %g1
+    lduwa   [%o5 + %g1] 0x14, %g1    ! disk_ph
+    cmp     %o2, %g1
+    bne     %xcc, cif_open_is_cd     ! distinct cd_ph (Sabre/Hummingbird)
+    nop
+    mov     0x568, %g1
+    ldxa    [%o5 + %g1] 0x14, %g1    ! is_cd_hint (SBus shared sd node)
+    brz     %g1, cif_open_chk_disk
+    nop
+cif_open_is_cd:
+    ba      cif_open_have_dev
+    mov     2, %o4                   ! ide_unit = 2 (CD-ROM)
+
+cif_open_chk_disk:
+    mov     0x604, %g1
+    lduwa   [%o5 + %g1] 0x14, %o2    ! disk_ph
+    cmp     %o3, %o2
+    bne     %xcc, cif_open_nonblk
+    nop
+    ba      cif_open_have_dev
+    clr     %o4                      ! ide_unit = 0 (HDD)
+
+cif_open_nonblk:
+    mov     -1, %o4                  ! ide_unit = -1
+
+cif_open_have_dev:
+    mov     0x580, %g1
+    stxa    %o1, [%o5 + %g1] 0x14    ! save is_rd
+    mov     0x588, %g1
+    stxa    %o4, [%o5 + %g1] 0x14    ! save ide_unit
+    clr     %o2                      ! default part_off = 0
+    brlz    %o4, cif_open_commit
+    nop
+    ! 5. Parse Sun VTOC slice offset via polled ASM block driver
+    mov     %o4, %o1                 ! unit (0 or 2)
+    mov     0x560, %g1
+    call    ofw_vtoc_slice_offset
+    ldxa    [%o5 + %g1] 0x14, %o2    ! slice (0..7)
+    ! If ofw_vtoc_slice_offset failed (%o1 == 0), %o2 is already 0
+
+cif_open_commit:
+    ! %o2 = part_off
+    setx    OFW_SRAM_PA, %g1, %o5
+    mov     0x570, %g1
+    ldxa    [%o5 + %g1] 0x14, %o4    ! slot idx
+    sllx    %o4, 5, %o3
+    add     %o3, 0x100, %o3
+    add     %o5, %o3, %o3            ! %o3 = &of_ihandles[slot] PA
+    mov     1, %g1
+    stwa    %g1, [%o3 + %g0] 0x14    ! used = 1
+    mov     0x578, %g1
+    ldxa    [%o5 + %g1] 0x14, %o1    ! phandle
+    mov     4, %g1
+    stwa    %o1, [%o3 + %g1] 0x14
+    mov     0x588, %g1
+    ldxa    [%o5 + %g1] 0x14, %o1    ! ide_unit
+    mov     8, %g1
+    stwa    %o1, [%o3 + %g1] 0x14
+    mov     0x580, %g1
+    ldxa    [%o5 + %g1] 0x14, %o1    ! is_rd
+    mov     12, %g1
+    stwa    %o1, [%o3 + %g1] 0x14
+    mov     16, %g1
+    stxa    %g0, [%o3 + %g1] 0x14    ! seek_pos = 0
+    mov     24, %g1
+    stxa    %o2, [%o3 + %g1] 0x14    ! part_off
+    ! Return OF_IH_BASE + slot
+    set     OFW_IH_BASE, %o1
+    srl     %o1, 0, %o1
+    ba      cif_open_ret
+    add     %o1, %o4, %o1
+
+cif_open_zero:
+    clr     %o1
+cif_open_ret:
+    ldx     [%o0 + 16], %o3          ! nrets
+    cmp     %o3, 1
+    bl      %xcc, 1f
+    nop
+    ldx     [%o0 + 8], %o2
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    stx     %o1, [%o0 + %o2]
+1:
+    setx    OFW_SRAM_PA, %g1, %o5
+    mov     0x538, %g1
+    ldxa    [%o5 + %g1] 0x14, %o7
+    retl
+    clr     %o0
+
 cif_fallback:
     hcall   1
     retl
@@ -4051,7 +4601,10 @@ cif_svc_table:
     .word s_svc_interpret - cif_pc_ref,   cif_do_interpret - cif_pc_ref,    1, 0
     .word s_svc_call_method - cif_pc_ref, cif_do_call_method - cif_pc_ref,  2, 0
     .word s_svc_set_cb - cif_pc_ref,      cif_do_set_callback - cif_pc_ref, 1, 0
+    .word s_svc_open - cif_pc_ref,        cif_do_open - cif_pc_ref,         1, 0
     .word s_svc_close - cif_pc_ref,       cif_do_close - cif_pc_ref,        1, 0
+    .word s_svc_read - cif_pc_ref,        cif_do_read - cif_pc_ref,         3, 0
+    .word s_svc_write - cif_pc_ref,       cif_do_write - cif_pc_ref,        3, 0
     .word s_svc_seek - cif_pc_ref,        cif_do_seek - cif_pc_ref,         3, 1
     .word 0, 0, 0, 0
 
@@ -4106,7 +4659,10 @@ s_svc_inst2path:   .asciz "instance-to-path"
 s_svc_interpret:   .asciz "interpret"
 s_svc_call_method: .asciz "call-method"
 s_svc_set_cb:      .asciz "set-callback"
+s_svc_open:        .asciz "open"
 s_svc_close:       .asciz "close"
+s_svc_read:        .asciz "read"
+s_svc_write:       .asciz "write"
 s_svc_seek:        .asciz "seek"
 
 s_k64_kw0:         .asciz "constant kmem64-base"
@@ -4118,6 +4674,10 @@ s_fw_myself:       .asciz "my-self"
 s_fw_to_myself:    .asciz "to my-self"
 s_fw_depth:        .asciz "depth"
 s_fw_my_unit_dep:  .asciz "my-unit depth"
+s_fw_dir_host:     .asciz "dir host:"
+s_fw_ls_host:      .asciz "ls host:"
+s_fw_boot_host:    .asciz "boot host:"
+s_fw_load_host:    .asciz "load host:"
 s_cm_block_size:   .asciz "block-size"
 s_cm_nblocks:      .asciz "#blocks"
 s_cm_nblocks64:    .asciz "#blocks64"
