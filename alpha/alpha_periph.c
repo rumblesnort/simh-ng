@@ -4029,7 +4029,33 @@ static uint32 vga_vid_w = 640u;
 static uint32 vga_vid_h = 480u;
 static uint32 vga_vram_writes = 0u;
 static t_bool vga_dirty[1024];
+static t_bool vga_any_dirty = TRUE;
 static t_bool vga_cmap_dirty = TRUE;
+
+static inline void vga_mark_dirty_row (uint32 y)
+{
+if (y < 1024u) {
+    vga_dirty[y] = TRUE;
+    vga_any_dirty = TRUE;
+    }
+}
+
+static inline void vga_mark_dirty_all (void)
+{
+memset (vga_dirty, 1, sizeof (vga_dirty));
+vga_any_dirty = TRUE;
+}
+
+static inline void vga_mark_text_cursor_row (uint16 pos)
+{
+uint32 row = pos / 80u;
+uint32 gy;
+for (gy = 0; gy < 16u; gy++) {
+    uint32 y = row * 16u + gy;
+    if (y < 400u)
+        vga_mark_dirty_row (y);
+    }
+}
 static t_bool vga_lfb_written = FALSE;
 static t_bool tga_active = FALSE;
 static uint32 vga_asserted_irq = 64u;
@@ -4374,8 +4400,7 @@ for (p = 0; p < 4u; p++) {
     }
 stride = (vga_crtc[0x13] != 0u)? ((uint32) vga_crtc[0x13] * 2u): 80u;
 y = a / stride;
-if (y < 1024u)
-    vga_dirty[y] = TRUE;
+vga_mark_dirty_row (y);
 }
 
 /* Bt485 RAMDAC state for DEC PBXGA-AA (21030 TGA) */
@@ -4480,7 +4505,10 @@ if (vb == 0u && (vga_mmio_regs[0x64u >> 2] & 0x80000000u) != 0u)
 return (vb < 0x100000u)? vb: 0u;
 }
 
-static void tga_write_px (uint32 foff, uint8 src, uint8 pm, uint8 rop, uint32 w, uint32 h)
+/* PERF [Portable C: macOS ARM64, Linux ARM64, Linux x86_64]: Hoisted TGA
+   pixel writer + span dirty marker (avoids per-pixel stride/vbase calls and
+   divisions inside FILL/STIPPLE/COPY/COPY64/DMA loops). */
+static inline void tga_write_px_raw (uint32 foff, uint8 src, uint8 pm, uint8 rop)
 {
 if (foff >= 0x200000u)
     return;
@@ -4490,16 +4518,37 @@ if (foff >= 0x200000u)
     if (pm != 0xFFu)
         out = (out & pm) | (dst & (uint8) (~pm));
     vga_fb[0x200000u + foff] = out;
-    if (w > 0u) {
-        uint32 stride = vga_pbxga_stride ();
-        uint32 vb = vga_pbxga_vbase ();
-        if (foff >= vb) {
-            uint32 y = (foff - vb) / stride;
-            if (y < h && y < 1024u)
-                vga_dirty[y] = TRUE;
-            }
-        }
 }
+}
+
+static inline void tga_mark_span_dirty (uint32 foff_start, uint32 len,
+                                        uint32 h, uint32 stride, uint32 vb)
+{
+uint32 foff_end, y0, y1, y;
+if (len == 0u || stride == 0u)
+    return;
+foff_end = foff_start + len - 1u;
+if (foff_end < vb)
+    return;
+y0 = (foff_start > vb) ? ((foff_start - vb) / stride) : 0u;
+y1 = (foff_end - vb) / stride;
+if (y1 >= h) y1 = (h > 0u) ? (h - 1u) : 0u;
+if (y1 >= 1024u) y1 = 1023u;
+for (y = y0; y <= y1; y++)
+    vga_dirty[y] = TRUE;
+if (y0 <= y1)
+    vga_any_dirty = TRUE;
+}
+
+static inline void tga_write_px_fast (uint32 foff, uint8 src, uint8 pm, uint8 rop,
+                                      uint32 h, uint32 stride, uint32 vb)
+{
+tga_write_px_raw (foff, src, pm, rop);
+if (foff >= vb && stride > 0u) {
+    uint32 y = (foff - vb) / stride;
+    if (y < h && y < 1024u)
+        vga_mark_dirty_row (y);
+    }
 }
 
 static uint8 tga_block_px (uint32 foff)
@@ -4511,7 +4560,7 @@ static void vga_get_dims (uint32 *w_out, uint32 *h_out);
 
 static void tga_draw_line (uint32 mask16)
 {
-uint32 w, h, cnt, i;
+uint32 w, h, cnt, i, stride, vb;
 int32 a1 = (int16) (tga_bres1 >> 16);
 int32 e1 = (int32) (tga_bres1 & 0xFFFFu);
 int32 a2 = (int16) (tga_bres2 >> 16);
@@ -4520,6 +4569,8 @@ uint8 rop = (uint8) (tga_rop & 0x0Fu);
 uint8 pm = (uint8) (tga_planemask & 0xFFu);
 t_bool opaque = ((tga_mode & 0x0Fu) == 0x02u);
 vga_get_dims (&w, &h);
+stride = vga_pbxga_stride ();
+vb = vga_pbxga_vbase ();
 cnt = (tga_bres_rem > 16u)? 16u: tga_bres_rem;
 if (cnt == 0u)
     return;
@@ -4528,9 +4579,9 @@ for (i = 0; i < cnt; i++) {
     uint32 pmo = (tga_pmask_oneshot >> (i & 31u)) & 1u;
     if (pmo) {
         if ((mask16 >> (i & 15u)) & 1u)
-            tga_write_px (tga_address, (uint8) (tga_fore & 0xFFu), pm, rop, w, h);
+            tga_write_px_fast (tga_address, (uint8) (tga_fore & 0xFFu), pm, rop, h, stride, vb);
         else if (opaque)
-            tga_write_px (tga_address, (uint8) (tga_back & 0xFFu), pm, rop, w, h);
+            tga_write_px_fast (tga_address, (uint8) (tga_back & 0xFFu), pm, rop, h, stride, vb);
         }
     if (tga_bres_err < 0) {
         tga_bres_err += e1;
@@ -4804,8 +4855,8 @@ switch (reg & 0x0Fu) {
         int32 r, cur_sz = (tga_bt485_cmd[3] & 0x04u)? 64: 32;
         for (r = 0; r < cur_sz; r++) {
             int32 ry = vga_cur_y + r;
-            if (ry >= 0 && ry < (int32) (sizeof (vga_dirty) / sizeof (vga_dirty[0])))
-                vga_dirty[ry] = TRUE;
+            if (ry >= 0)
+                vga_mark_dirty_row ((uint32) ry);
             }
         }
         break;
@@ -4830,8 +4881,8 @@ switch (reg & 0x0Fu) {
                                         (((tga_bt485_cmd[3] & 0x03u) + 1u) & 0x03u));
         for (r = 0; r < cur_sz; r++) {
             int32 ry = vga_cur_y + r;
-            if (ry >= 0 && ry < (int32) (sizeof (vga_dirty) / sizeof (vga_dirty[0])))
-                vga_dirty[ry] = TRUE;
+            if (ry >= 0)
+                vga_mark_dirty_row ((uint32) ry);
             }
         break;
         }
@@ -4882,7 +4933,7 @@ vga_status_flip = 0;
 vga_lfb_written = FALSE;
 tga_active = FALSE;
 vga_vram_writes = 0u;
-memset (vga_dirty, 1, sizeof (vga_dirty));
+vga_mark_dirty_all ();
 vga_cmap_dirty = TRUE;
 #ifdef ALPHA_CLIPPER
 pyxis_set_pci_irq (vga_cfg[0x3C], 12u, &vga_asserted_irq, FALSE);
@@ -5269,7 +5320,7 @@ if (alpha_vga_enabled ()) {
             vga_vid_h = h;
             vga_cmap_dirty = TRUE;
             vga_lut_valid = FALSE;
-            memset (vga_dirty, 1, sizeof (vga_dirty));
+            vga_mark_dirty_all ();
             vid_register_quit_callback (vga_quit_callback);
             vga_install_macos_menu ();
             if (!vga_capture_en) {
@@ -5311,9 +5362,9 @@ if (alpha_vga_enabled ()) {
             int32 r;
             for (r = 0; r < cur_sz; r++) {
                 if (vga_prev_cur_en && vga_prev_cur_y + r >= 0 && vga_prev_cur_y + r < (int32) h)
-                    vga_dirty[vga_prev_cur_y + r] = TRUE;
+                    vga_mark_dirty_row ((uint32) (vga_prev_cur_y + r));
                 if (cur_en && vga_cur_y + r >= 0 && vga_cur_y + r < (int32) h)
-                    vga_dirty[vga_cur_y + r] = TRUE;
+                    vga_mark_dirty_row ((uint32) (vga_cur_y + r));
                 }
             vga_prev_cur_x = vga_cur_x;
             vga_prev_cur_y = vga_cur_y;
@@ -5321,6 +5372,7 @@ if (alpha_vga_enabled ()) {
             if (!vga_capture_en && cur_en)
                 vid_set_cursor_position (vga_cur_x, vga_cur_y);
             }
+        if (vga_any_dirty || vga_cmap_dirty) {
         for (y = 0; y < h; y++) {
             if (vga_dirty[y] || vga_cmap_dirty) {
                 uint32 x;
@@ -5414,9 +5466,11 @@ if (vga_is_pbxga_active ()) {
             }
         if (span > 0u)
             vid_draw (0, (int32) (h - span), (int32) w, (int32) span, &vga_scan_buf[(h - span) * w]);
+        vga_any_dirty = FALSE;
         vga_cmap_dirty = FALSE;
         if (any)
             vid_refresh ();
+        }
         }
 #endif
     if (vga_model_idx == VGA_MODEL_PBXGA && (vga_mmio_regs[0x7Cu >> 2] & 0x10000u)) {
@@ -5643,15 +5697,24 @@ else if (p == 0x3CFu) {
     vga_gr[gidx] = b;
     if (gidx == 6u && ((prev ^ b) & 1u)) {
         vga_cmap_dirty = TRUE;
-        memset (vga_dirty, 1, sizeof (vga_dirty));
+        vga_mark_dirty_all ();
         }
     }
 else if (p == 0x3D5u || p == 0x3B5u) {
     uint8 idx = vga_regs[p - 1u - 0x3B0u] & 0x3Fu;
+    uint16 old_cur = (uint16) (((uint16) vga_crtc[0x0E] << 8) | vga_crtc[0x0F]);
     if (idx < 0x2Du || idx > 0x30u) vga_crtc[idx] = b;  /* Keep S3 ChipID RO */
-    if (idx == 0x0Au || idx == 0x0Bu || idx == 0x0Cu || idx == 0x0Du ||
-        idx == 0x0Eu || idx == 0x0Fu || idx == 0x13u)
-        vga_cmap_dirty = TRUE;
+    if (idx == 0x0Au || idx == 0x0Bu || idx == 0x0Eu || idx == 0x0Fu) {
+        /* PERF: Cursor writes dirty only old + new text rows, never rebuilding
+           the 532-entry RGB LUT or redrawing the entire screen. */
+        uint16 new_cur = (uint16) (((uint16) vga_crtc[0x0E] << 8) | vga_crtc[0x0F]);
+        vga_mark_text_cursor_row (old_cur);
+        if (new_cur != old_cur)
+            vga_mark_text_cursor_row (new_cur);
+        }
+    else if (idx == 0x0Cu || idx == 0x0Du || idx == 0x13u) {
+        vga_mark_dirty_all ();
+        }
     }
 else if (p == 0x3C7u) vga_dac_rd_idx = (uint16) (b * 3u);
 else if (p == 0x3C8u) vga_dac_wr_idx = (uint16) (b * 3u);
@@ -5795,7 +5858,7 @@ if (addr >= 0xA0000u && addr < 0xB0000u &&
     vga_seq[4] &= (uint8) (~0x08u);
     vga_crtc[0x13] = 40u;
     vga_cmap_dirty = TRUE;
-    memset (vga_dirty, 1, sizeof (vga_dirty));
+    vga_mark_dirty_all ();
     }
 if (addr >= 0xA0000u && addr < 0xB0000u && vga_is_planar ()) {
     uint32 v = vga_planar_rd_byte (off);
@@ -5835,7 +5898,7 @@ if (vga_model_idx == VGA_MODEL_PBXGA) {
         if (!tga_active) {
             tga_active = TRUE;
             vga_cmap_dirty = TRUE;
-            memset (vga_dirty, 1, sizeof (vga_dirty));
+            vga_mark_dirty_all ();
             }
         if (r == 0x00C0u) {
             tga_epsr_reg = (uint8) ((val >> 1) & 0x0Fu);
@@ -5929,12 +5992,15 @@ if (vga_model_idx == VGA_MODEL_PBXGA) {
                     memcpy (tga_copy_buf, &vga_fb[0x200000u + boff], 64u);
                 }
             else {
-                uint32 w, h, i;
+                uint32 w, h, i, stride, vb;
                 uint8 pm = (uint8) (tga_planemask & 0xFFu);
                 uint8 rop = (uint8) (tga_rop & 0x0Fu);
                 vga_get_dims (&w, &h);
+                stride = vga_pbxga_stride ();
+                vb = vga_pbxga_vbase ();
                 for (i = 0; i < 64u; i++)
-                    tga_write_px (boff + i, tga_copy_shifted_byte (i, 64u), pm, rop, w, h);
+                    tga_write_px_raw (boff + i, tga_copy_shifted_byte (i, 64u), pm, rop);
+                tga_mark_span_dirty (boff, 64u, h, stride, vb);
                 if (tga_pixelshift >= 0)
                     memcpy (tga_copy_res, &tga_copy_buf[56], 8u);
                 else
@@ -5946,17 +6012,19 @@ if (vga_model_idx == VGA_MODEL_PBXGA) {
     return;
     }
 if (vga_model_idx == VGA_MODEL_PBXGA && off >= 0x200000u) {
-    uint32 w, h, foff = off - 0x200000u;
+    uint32 w, h, stride, vb, foff = off - 0x200000u;
     uint32 mode = tga_mode & 0x7Fu;
     uint8 pm = (uint8) (tga_planemask & 0xFFu);
     uint8 rop = (uint8) (tga_rop & 0x0Fu);
     if (!tga_active) {
         tga_active = TRUE;
         vga_cmap_dirty = TRUE;
-        memset (vga_dirty, 1, sizeof (vga_dirty));
+        vga_mark_dirty_all ();
         }
     vga_vram_writes++;
     vga_get_dims (&w, &h);
+    stride = vga_pbxga_stride ();
+    vb = vga_pbxga_vbase ();
     if (mode != 0x00u)
         tga_record_log (mode, foff, val,
                         (mode == 0x07u)? (((uint32) tga_copy_phase << 16) | ((uint32) tga_pixelshift & 0xFFFFu)): tga_block_color[0]);
@@ -5968,8 +6036,9 @@ if (vga_model_idx == VGA_MODEL_PBXGA && off >= 0x200000u) {
             tga_pmask_oneshot = tga_pmask_persist;
         for (i = 0; i < nb; i++) {
             if ((pmo >> i) & 1u)
-                tga_write_px (foff + i, (uint8) ((val >> (i * 8u)) & 0xFFu), pm, rop, w, h);
+                tga_write_px_raw (foff + i, (uint8) ((val >> (i * 8u)) & 0xFFu), pm, rop);
             }
+        tga_mark_span_dirty (foff, nb, h, stride, vb);
         }
     else if (mode == 0x01u || mode == 0x05u || mode == 0x0Du) { /* STIPPLE */
         uint32 base = foff & ~3u;
@@ -5979,13 +6048,14 @@ if (vga_model_idx == VGA_MODEL_PBXGA && off >= 0x200000u) {
         for (i = 0; i < 32u; i++) {
             if (mode == 0x0Du) {
                 if ((bits >> i) & 1u)
-                    tga_write_px (base + i, tga_block_px (base + i), 0xFFu, 3u, w, h);
+                    tga_write_px_raw (base + i, tga_block_px (base + i), 0xFFu, 3u);
                 }
             else if ((bits >> i) & 1u)
-                tga_write_px (base + i, (uint8) (tga_fore & 0xFFu), pm, rop, w, h);
+                tga_write_px_raw (base + i, (uint8) (tga_fore & 0xFFu), pm, rop);
             else if (mode == 0x01u)
-                tga_write_px (base + i, (uint8) (tga_back & 0xFFu), pm, rop, w, h);
+                tga_write_px_raw (base + i, (uint8) (tga_back & 0xFFu), pm, rop);
             }
+        tga_mark_span_dirty (base, 32u, h, stride, vb);
         }
     else if (mode == 0x21u || mode == 0x25u || mode == 0x2Du) { /* FILL */
         uint32 count = (val & 0x7FFu) + 1u;
@@ -5994,12 +6064,13 @@ if (vga_model_idx == VGA_MODEL_PBXGA && off >= 0x200000u) {
         tga_pmask_oneshot = tga_pmask_persist;
         for (i = 0; i < count; i++) {
             if (mode == 0x2Du)
-                tga_write_px (start + i, tga_block_px (start + i), 0xFFu, 3u, w, h);
+                tga_write_px_raw (start + i, tga_block_px (start + i), 0xFFu, 3u);
             else if ((tga_data >> (i & 31u)) & 1u)
-                tga_write_px (start + i, (uint8) (tga_fore & 0xFFu), pm, rop, w, h);
+                tga_write_px_raw (start + i, (uint8) (tga_fore & 0xFFu), pm, rop);
             else if (mode == 0x21u)
-                tga_write_px (start + i, (uint8) (tga_back & 0xFFu), pm, rop, w, h);
+                tga_write_px_raw (start + i, (uint8) (tga_back & 0xFFu), pm, rop);
             }
+        tga_mark_span_dirty (start, count, h, stride, vb);
         }
     else if (mode == 0x07u) { /* COPY */
         if (tga_copy_phase == 0u) {
@@ -6022,8 +6093,9 @@ if (vga_model_idx == VGA_MODEL_PBXGA && off >= 0x200000u) {
                (tga_copy_res), shared with COPY64 (0x160..0x17C). */
             for (i = 0; i < 32u; i++) {
                 if ((mask >> i) & 1u)
-                    tga_write_px (dbase + i, tga_copy_shifted_byte (i, 32u), pm, rop, w, h);
+                    tga_write_px_raw (dbase + i, tga_copy_shifted_byte (i, 32u), pm, rop);
                 }
+            tga_mark_span_dirty (dbase, 32u, h, stride, vb);
             if (tga_pixelshift >= 0)
                 memcpy (tga_copy_res, &tga_copy_buf[24], 8u);
             else
@@ -6038,7 +6110,8 @@ if (vga_model_idx == VGA_MODEL_PBXGA && off >= 0x200000u) {
         if (len > sizeof (tmp)) len = sizeof (tmp);
         cia_dma_rd (tga_dma_base, tmp, len);
         for (i = 0; i < len; i++)
-            tga_write_px (foff + i, tmp[i], pm, rop, w, h);
+            tga_write_px_raw (foff + i, tmp[i], pm, rop);
+        tga_mark_span_dirty (foff, len, h, stride, vb);
         tga_dma_base += len;
         }
     else if (mode == 0x02u || mode == 0x06u || mode == 0x42u || mode == 0x46u) {
@@ -6061,7 +6134,7 @@ if (addr >= 0xA0000u && addr < 0xB0000u &&
     vga_seq[4] &= (uint8) (~0x08u);
     vga_crtc[0x13] = 40u;
     vga_cmap_dirty = TRUE;
-    memset (vga_dirty, 1, sizeof (vga_dirty));
+    vga_mark_dirty_all ();
     }
 if (addr >= 0xA0000u && addr < 0xB0000u && vga_is_planar ()) {
     vga_planar_wr_byte (off, (uint8) (val & 0xFFu));
@@ -6085,7 +6158,7 @@ if (addr >= 0xB8000u && addr < 0xC0000u && (vga_gr[6] & 1u) == 0u) {
     uint32 gy;
     for (gy = 0; gy < 16u; gy++) {
         uint32 y = row * 16u + gy;
-        if (y < 400u) vga_dirty[y] = TRUE;
+        if (y < 400u) vga_mark_dirty_row (y);
         }
     }
 else {
@@ -6094,8 +6167,8 @@ else {
         vga_lfb_written = TRUE;
     vga_get_dims (&w, &h);
     y = off / w;
-    if (y < h && y < 1024u) vga_dirty[y] = TRUE;
-    if ((off + 3u) / w != y && (y + 1u) < h && (y + 1u) < 1024u)
-        vga_dirty[y + 1u] = TRUE;
+    if (y < h) vga_mark_dirty_row (y);
+    if ((off + 3u) / w != y && (y + 1u) < h)
+        vga_mark_dirty_row (y + 1u);
     }
 }

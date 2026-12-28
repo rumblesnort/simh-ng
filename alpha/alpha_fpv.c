@@ -397,27 +397,40 @@ return FALSE;
 
 /* VAX normalize */
 
+/* PERF [GCC/Clang 64-bit: macOS ARM64, Linux ARM64, Linux x86_64]: Use
+   __builtin_clzll for O(1) VAX fraction normalization, matching ieee_norm(). */
 void vax_norm (UFP *r)
 {
-int32 i;
-static t_uint64 normmask[5] = {
-    0xc000000000000000, 0xf000000000000000, 0xff00000000000000,
-    0xffff000000000000, 0xffffffff00000000
-    };
-static int32 normtab[6] = { 1, 2, 4, 8, 16, 32 };
-
 r->frac = r->frac & M64;
 if (r->frac == 0) {                                     /* if fraction = 0 */
     r->sign = r->exp = 0;                               /* result is 0 */
     return;
     }
-while ((r->frac & UF_NM) == 0) {                        /* normalized? */
-    for (i = 0; i < 5; i++) {                           /* find first 1 */
-        if (r->frac & normmask[i]) break;
+#if ALPHA_HAS_BIT_BUILTINS
+{
+    int lz = __builtin_clzll (r->frac);
+    if (lz > 0) {
+        r->frac = (r->frac << lz) & M64;
+        r->exp = r->exp - lz;
         }
-    r->frac = r->frac << normtab[i];                    /* shift frac */
-    r->exp = r->exp - normtab[i];                       /* decr exp */
-    }
+}
+#else
+{
+    int32 i;
+    static t_uint64 normmask[5] = {
+        0xc000000000000000, 0xf000000000000000, 0xff00000000000000,
+        0xffff000000000000, 0xffffffff00000000
+        };
+    static int32 normtab[6] = { 1, 2, 4, 8, 16, 32 };
+    while ((r->frac & UF_NM) == 0) {                    /* normalized? */
+        for (i = 0; i < 5; i++) {                       /* find first 1 */
+            if (r->frac & normmask[i]) break;
+            }
+        r->frac = r->frac << normtab[i];                /* shift frac */
+        r->exp = r->exp - normtab[i];                   /* decr exp */
+        }
+}
+#endif
 return;
 }
 

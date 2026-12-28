@@ -1160,20 +1160,42 @@ else if (ccb_op == 0x13u) {                             /* CCB_READ */
             R[0] = 0x8000000000000000ULL;
             }
         else {
-            uint8 *tmp = (uint8 *) calloc (bytes, 1u);
-            uint32 rd = 0;
+            uint8 ccb_buf[8192];
+            uint32 done = 0u, total_rd = 0u;
+            t_bool ok = TRUE;
             t_uint64 buf_pa = ccb_va_to_pa (buf_va);
             sim_debug (TSUNAMI_DBG_CCB, &tsunami_dev,
                        "  ccb_read tid=%u lbn=%u bytes=%u va=0x%llX -> pa=0x%llX\n",
                        tid, lbn, bytes, (unsigned long long) buf_va, (unsigned long long) buf_pa);
-            if (tmp && alpha_disk_read_bytes (u, (t_offset) lbn * 512u, tmp, bytes, &rd) == SCPE_OK) {
-                uint32 k;
-                if (rd > bytes) rd = bytes;
-                for (k = 0; k < bytes; k++) WritePB (ccb_va_to_pa (buf_va + k), tmp[k]);
-                R[0] = rd;
+            while (done < bytes) {
+                uint32 chunk = ((bytes - done) > sizeof (ccb_buf)) ? (uint32) sizeof (ccb_buf) : (bytes - done);
+                uint32 rd = 0u, pos = 0u;
+                if (alpha_disk_read_bytes (u, (t_offset) ((t_uint64) lbn * 512ULL + done), ccb_buf, chunk, &rd) != SCPE_OK) {
+                    ok = FALSE;
+                    break;
+                    }
+                if (rd > chunk) rd = chunk;
+                if (rd < chunk) memset (ccb_buf + rd, 0, chunk - rd);
+                total_rd += rd;
+                while (pos < chunk) {
+                    t_uint64 va = buf_va + done + pos;
+                    t_uint64 pa = ccb_va_to_pa (va);
+                    uint32 p_rem = 0x2000u - (uint32) (va & 0x1FFFu);
+                    uint32 seg = ((chunk - pos) < p_rem) ? (chunk - pos) : p_rem;
+                    if (ADDR_IS_MEM (pa) && ((t_uint64) seg <= (MEMSIZE - pa))) {
+#if ALPHA_HOST_LITTLE_ENDIAN
+                        memcpy ((uint8 *) M + pa, ccb_buf + pos, seg);
+                        alpha_ifetch_invalidate_phys (pa, (t_uint64) seg);
+#else
+                        uint32 k;
+                        for (k = 0; k < seg; k++) WritePB (pa + k, ccb_buf[pos + k]);
+#endif
+                        }
+                    pos += seg;
+                    }
+                done += chunk;
                 }
-            else R[0] = 0x8000000000000000ULL;
-            free (tmp);
+            R[0] = ok ? (t_uint64) total_rd : 0x8000000000000000ULL;
             }
         }
     else R[0] = 0x8000000000000000ULL;
@@ -1185,19 +1207,36 @@ else if (ccb_op == 0x14u) {                             /* CCB_WRITE */
     uint32 boot_tid = (uint32) (ReadPB (0x700F8ULL) & 7u);
     uint32 tid = (R[17] >= 1u && R[17] <= 8u) ? (uint32) (R[17] - 1u) : boot_tid;
     UNIT *u = &dka_units[tid];
-    if ((u->flags & UNIT_ATT) && !(u->flags & UNIT_RO)) {
-        uint8 *tmp = (uint8 *) malloc (bytes);
-        uint32 wr = 0;
-        if (tmp) {
-            uint32 k;
-            for (k = 0; k < bytes; k++) tmp[k] = ReadPB (ccb_va_to_pa (buf_va + k));
-            if (alpha_disk_write_bytes (u, (t_offset) lbn * 512u, tmp, bytes, &wr) == SCPE_OK)
-                R[0] = bytes;
-            else
-                R[0] = 0x8000000000000000ULL;
-            free (tmp);
+    if ((u->flags & UNIT_ATT) && !(u->flags & UNIT_RO) && bytes > 0u && bytes <= (16u * 1024u * 1024u)) {
+        uint8 ccb_buf[8192];
+        uint32 done = 0u;
+        t_bool ok = TRUE;
+        while (done < bytes) {
+            uint32 chunk = ((bytes - done) > sizeof (ccb_buf)) ? (uint32) sizeof (ccb_buf) : (bytes - done);
+            uint32 wr = 0u, pos = 0u;
+            while (pos < chunk) {
+                t_uint64 va = buf_va + done + pos;
+                t_uint64 pa = ccb_va_to_pa (va);
+                uint32 p_rem = 0x2000u - (uint32) (va & 0x1FFFu);
+                uint32 seg = ((chunk - pos) < p_rem) ? (chunk - pos) : p_rem;
+                if (ADDR_IS_MEM (pa) && ((t_uint64) seg <= (MEMSIZE - pa))) {
+#if ALPHA_HOST_LITTLE_ENDIAN
+                    memcpy (ccb_buf + pos, (const uint8 *) M + pa, seg);
+#else
+                    uint32 k;
+                    for (k = 0; k < seg; k++) ccb_buf[pos + k] = (uint8) ReadPB (pa + k);
+#endif
+                    }
+                else memset (ccb_buf + pos, 0, seg);
+                pos += seg;
+                }
+            if (alpha_disk_write_bytes (u, (t_offset) ((t_uint64) lbn * 512ULL + done), ccb_buf, chunk, &wr) != SCPE_OK) {
+                ok = FALSE;
+                break;
+                }
+            done += chunk;
             }
-        else R[0] = 0x8000000000000000ULL;
+        R[0] = ok ? (t_uint64) bytes : 0x8000000000000000ULL;
         }
     else R[0] = 0x8000000000000000ULL;
     }

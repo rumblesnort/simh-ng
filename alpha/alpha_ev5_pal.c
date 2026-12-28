@@ -489,6 +489,28 @@ switch (abval) {
 return SCPE_OK;
 }
 
+/* Backing host pointer for CALL_PAL RDUNIQUE/WRUNIQUE (0x9E/0x9F) JIT inlining.
+   Returns NULL unless the active resident PALcode layout is recognized. */
+t_uint64 *alpha_pal_unique_ptr (t_uint64 **aux_out)
+{
+if (aux_out)
+    *aux_out = NULL;
+if (pal_type == PAL_NT)
+    return &ev5_paltemp[2];                             /* PT_NT_TEB (0x142) */
+if (ev5_palbase == 0x00014000ULL) {                     /* Resident OSF/1 PALcode */
+    t_uint64 pcbb = ev5_paltemp[10];                    /* PT_PCBB (0x14A) */
+    if (pcbb != 0ULL && ((pcbb & 7ULL) == 0ULL) && ADDR_IS_MEM (pcbb + 0x20ULL)) {
+        if (aux_out)
+            *aux_out = &ev5_paltemp[15];                /* PT_UNIQUE (0x14F) */
+        return (t_uint64 *) ((uint8 *) M + pcbb + 0x20ULL);
+        }
+    return &ev5_paltemp[15];
+    }
+if (ev5_palbase == 0x0001C000ULL)                       /* Resident OpenVMS PALcode */
+    return &ev5_paltemp[15];                            /* PT_UNIQUE (0x14F) */
+return NULL;
+}
+
 /* EV5 call PAL - reached from instruction decoder -
    compute offset from function code - dispatch to PALcode */
 
@@ -580,7 +602,7 @@ if (!pal_mode && (ev5_icsr & ICSR_SDE)) {               /* entering PALmode? */
     }
 if (!pal_mode) {
     pal_mode = 1;                                       /* in PAL mode */
-    alpha_utlb_flush ();
+    alpha_ifetch_page.valid = 0u;
     }
 return SCPE_OK;
 }
@@ -672,7 +694,7 @@ if (pal_mode && !new_pal && (ev5_icsr & ICSR_SDE)) {    /* leaving PAL mode? */
     }
 if (pal_mode != new_pal) {
     pal_mode = new_pal;
-    alpha_utlb_flush ();
+    alpha_ifetch_page.valid = 0u;
     }
 return SCPE_OK;
 }

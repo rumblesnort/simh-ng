@@ -547,18 +547,66 @@ uint32 base_host = (baddr & ~7u) << 1;
 return lance_dma_base () + (t_uint64) (base_host + ((sub & ~15u) << 1) + (sub & 15u));
 }
 
-static uint8 lance_data_rdb (uint32 baddr, uint32 i)
+/* PERF [Little-Endian 64-bit: ARM64 + Linux x86_64]: Bulk 16-byte GAP16 burst
+   memcpy for DEC 3000 LANCE TX/RX with page-level SMC invalidation. */
+static void lance_data_read_buf (uint32 baddr, uint8 *dst, uint32 len)
 {
-t_uint64 pa = lance_dma_to_pa (lance_data_dma_addr (baddr, i));
-if (!ADDR_IS_MEM (pa)) return 0u;
-return (uint8) ((M[pa >> 3] >> ((pa & 7u) * 8u)) & 0xFFu);
+uint32 pos = 0u;
+while (pos < len) {
+    uint32 sub = (baddr & 7u) + pos;
+    uint32 burst_rem = 16u - (sub & 15u);
+    t_uint64 dma_addr = lance_data_dma_addr (baddr, pos);
+    uint32 page_rem = 0x2000u - (uint32) (dma_addr & 0x1FFFu);
+    uint32 seg = len - pos;
+    t_uint64 pa;
+    if (seg > burst_rem) seg = burst_rem;
+    if (seg > page_rem)  seg = page_rem;
+    pa = lance_dma_to_pa (dma_addr);
+    if (ADDR_IS_MEM (pa) && ((t_uint64) seg <= (MEMSIZE - pa))) {
+#if ALPHA_HOST_LITTLE_ENDIAN
+        memcpy (dst + pos, (const uint8 *) M + pa, seg);
+#else
+        uint32 k;
+        for (k = 0; k < seg; k++)
+            dst[pos + k] = (uint8) ReadPB (pa + k);
+#endif
+        }
+    else {
+        memset (dst + pos, 0, seg);
+        }
+    pos += seg;
+    }
 }
 
-static void lance_data_wrb (uint32 baddr, uint32 i, uint8 val)
+static void lance_data_write_buf (uint32 baddr, const uint8 *src, uint32 len)
 {
-t_uint64 pa = lance_dma_to_pa (lance_data_dma_addr (baddr, i));
-if (!ADDR_IS_MEM (pa)) return;
-WritePB (pa, val);
+uint32 pos = 0u;
+t_uint64 last_page = ~0ULL;
+while (pos < len) {
+    uint32 sub = (baddr & 7u) + pos;
+    uint32 burst_rem = 16u - (sub & 15u);
+    t_uint64 dma_addr = lance_data_dma_addr (baddr, pos);
+    uint32 page_rem = 0x2000u - (uint32) (dma_addr & 0x1FFFu);
+    uint32 seg = len - pos;
+    t_uint64 pa;
+    if (seg > burst_rem) seg = burst_rem;
+    if (seg > page_rem)  seg = page_rem;
+    pa = lance_dma_to_pa (dma_addr);
+    if (ADDR_IS_MEM (pa) && ((t_uint64) seg <= (MEMSIZE - pa))) {
+#if ALPHA_HOST_LITTLE_ENDIAN
+        memcpy ((uint8 *) M + pa, src + pos, seg);
+#else
+        uint32 k;
+        for (k = 0; k < seg; k++)
+            WritePB (pa + k, src[pos + k]);
+#endif
+        if ((pa & ~ALPHA_PAGE_MASK) != last_page) {
+            last_page = pa & ~ALPHA_PAGE_MASK;
+            alpha_ifetch_invalidate_phys (last_page, ALPHA_PAGE_SIZE);
+            }
+        }
+    pos += seg;
+    }
 }
 
 static uint8 lance_rdb (uint32 laddr)
@@ -654,7 +702,7 @@ for (guard = 0; guard < lance_tlen; guard++) {
     uint16 tmd0 = lance_rd16 (da);
     uint16 tmd1 = lance_rd16 (da + 2u);
     uint16 tmd2 = lance_rd16 (da + 4u);
-    uint32 baddr, blen, i, low12;
+    uint32 baddr, blen, low12;
     if (!(tmd1 & 0x8000u)) break;                       /* not owned by LANCE */
     if (tmd1 & 0x0200u) {                               /* STP: start new frame */
         memset (&tx_pkt, 0, sizeof (tx_pkt));
@@ -663,8 +711,15 @@ for (guard = 0; guard < lance_tlen; guard++) {
     baddr = (uint32) tmd0 | (((uint32) (tmd1 & 0xFFu)) << 16);
     low12 = (uint32) (tmd2 & 0x0FFFu);
     blen = (low12 == 0u) ? 4096u : (4096u - low12);
-    for (i = 0; i < blen && tx_flen < sizeof (tx_pkt.msg); i++)
-        tx_pkt.msg[tx_flen++] = lance_data_rdb (baddr, i);
+    {
+        uint32 copy_len = blen;
+        if (copy_len > (uint32) sizeof (tx_pkt.msg) - tx_flen)
+            copy_len = (uint32) sizeof (tx_pkt.msg) - tx_flen;
+        if (copy_len > 0u) {
+            lance_data_read_buf (baddr, &tx_pkt.msg[tx_flen], copy_len);
+            tx_flen += copy_len;
+            }
+    }
     if (ln_attached && (tmd1 & 0x0100u)) {              /* ENP */
         tx_pkt.len = (tx_flen < ETH_MIN_PACKET) ? ETH_MIN_PACKET : tx_flen;
         sim_debug (DEC3000_DBG_IOASIC, &dec3000_dev,
@@ -685,7 +740,7 @@ lance_eval_irq ();
 
 static void lance_deliver_rx (const ETH_PACK *pkt)
 {
-uint32 da, rmd0, rmd1, rmd2, baddr, bsize, low12, rlen, i;
+uint32 da, rmd0, rmd1, rmd2, baddr, bsize, low12, rlen;
 if (!(lance_csr[0] & LANCE_CSR0_RXON) || lance_rlen == 0u) return;
 da = lance_rdra + (lance_rx_idx * 8u);
 rmd0 = lance_rd16 (da);
@@ -707,7 +762,7 @@ if (bsize < rlen) {
     lance_eval_irq ();
     return;
     }
-for (i = 0; i < rlen; i++) lance_data_wrb (baddr, i, pkt->msg[i]);
+lance_data_write_buf (baddr, pkt->msg, rlen);
 sim_debug (DEC3000_DBG_IOASIC, &dec3000_dev,
            "LANCE RX idx=%u baddr=0x%06X rmd1=0x%04X len=%u et=0x%02X%02X\n",
            lance_rx_idx, baddr, rmd1, rlen, pkt->msg[12], pkt->msg[13]);
@@ -2634,12 +2689,24 @@ switch (func) {
         uint8 tmp[8192];
         uint32 done = 0;
         while (done < cnt) {
-            uint32 chunk = cnt - done, got = 0, j;
+            uint32 chunk = cnt - done, got = 0, pos = 0;
             if (chunk > sizeof (tmp)) chunk = sizeof (tmp);
             alpha_disk_read_bytes (&dka_units[unit], lba * 512 + done, tmp, chunk, &got);
-            for (j = 0; j < got; j++) {
-                t_uint64 pa = ccb_va_to_pa (buf_va + done + j);
-                if (ADDR_IS_MEM (pa)) WritePB (pa, tmp[j]);
+            while (pos < got) {
+                t_uint64 va = buf_va + done + pos;
+                t_uint64 pa = ccb_va_to_pa (va);
+                uint32 p_rem = 0x2000u - (uint32) (va & 0x1FFFu);
+                uint32 seg = ((got - pos) < p_rem) ? (got - pos) : p_rem;
+                if (ADDR_IS_MEM (pa) && ((t_uint64) seg <= (MEMSIZE - pa))) {
+#if ALPHA_HOST_LITTLE_ENDIAN
+                    memcpy ((uint8 *) M + pa, tmp + pos, seg);
+                    alpha_ifetch_invalidate_phys (pa, (t_uint64) seg);
+#else
+                    uint32 j;
+                    for (j = 0; j < seg; j++) WritePB (pa + j, tmp[pos + j]);
+#endif
+                    }
+                pos += seg;
                 }
             done += got;
             if (got < chunk) break;

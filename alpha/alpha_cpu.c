@@ -695,11 +695,18 @@ while (reason == 0) {
         alpha_ifetch_page.valid && (alpha_ifetch_page.gen == alpha_utlb_igen) &&
         ((PC & ~ALPHA_PAGE_MASK) == alpha_ifetch_page.vpage_base) &&
         (sim_interval > (int32) ALPHA_JIT_MAX_INSNS)) {
+        extern t_uint64 *alpha_pal_unique_ptr (t_uint64 **aux_out);
         ALPHA_JIT_CTX jctx;
         uint32 jn;
         uint32 kseg_sp = (dtlb_cm == MODE_K) ? (dtlb_spage & 7u) : 0u;
-        uint16 mode_ctx = (uint16) ((itlb_cm & 3u) | ((dtlb_cm & 3u) << 2) | (kseg_sp << 4));
+        t_uint64 *uniq_aux = NULL;
+        t_uint64 *uniq_ptr = alpha_pal_unique_ptr (&uniq_aux);
+        uint16 mode_ctx = (uint16) ((itlb_cm & 3u) | ((dtlb_cm & 3u) << 2) | (kseg_sp << 4) |
+                                    ((fpen ? 1u : 0u) << 7) | ((uniq_ptr != NULL ? 1u : 0u) << 8));
         jctx.r = R;
+        jctx.fr = FR;
+        jctx.unique_ptr = uniq_ptr;
+        jctx.unique_aux_ptr = uniq_aux;
         jctx.pc = PC;
         jctx.ram_size_bytes = (t_uint64) MEMSIZE;
         jctx.arch_mask = arch_mask;
@@ -2004,27 +2011,27 @@ while (reason == 0) {
 
     case OP_PAL19:
         reason = pal_19 (ir);
-        intr_summ = pal_eval_intr (1);                  /* eval interrupts */
+        intr_summ = pal_mode ? 0u : pal_eval_intr (1);
         break;
 
     case OP_PAL1B:
         reason = pal_1b (ir);
-        intr_summ = pal_eval_intr (1);                  /* eval interrupts */
+        intr_summ = pal_mode ? 0u : pal_eval_intr (1);
         break;
 
     case OP_PAL1D:
         reason = pal_1d (ir);
-        intr_summ = pal_eval_intr (1);                  /* eval interrupts */
+        intr_summ = pal_mode ? 0u : pal_eval_intr (1);
         break;
 
     case OP_PAL1E:
         reason = pal_1e (ir);
-        intr_summ = pal_eval_intr (1);                  /* eval interrupts */
+        intr_summ = pal_mode ? 0u : pal_eval_intr (1);
         break;
 
     case OP_PAL1F:
         reason = pal_1f (ir);
-        intr_summ = pal_eval_intr (1);                  /* eval interrupts */
+        intr_summ = pal_mode ? 0u : pal_eval_intr (1);
         break;
 
     case OP_PAL:                                        /* PAL code */
@@ -2032,7 +2039,7 @@ while (reason == 0) {
         if ((fnc & 0x40) || (fnc >= 0xC0))              /* out of range? */
             ABORT (EXC_RSVI);
         reason = pal_proc_inst (fnc);                   /* processed externally */
-        intr_summ = pal_eval_intr (1);                  /* eval interrupts */
+        intr_summ = pal_mode ? 0u : pal_eval_intr (1);
         break;
 
     default:
@@ -2096,7 +2103,7 @@ while (reason == 0) {
         reason = pal_proc_trap (trap_summ);             /* process trap */
         trap_summ = 0;                                  /* clear trap reg */
         trap_mask = 0;
-        intr_summ = pal_eval_intr (1);                  /* eval interrupts */
+        intr_summ = pal_mode ? 0u : pal_eval_intr (1);
         }
     }                                                   /* end while */
 }
@@ -2174,7 +2181,25 @@ return rlo;
 
 /* 64b / 64b unsigned fraction divide */
 
+/* PERF [GCC/Clang 64-bit: macOS ARM64, Linux ARM64, Linux x86_64]: Replace
+   55-iteration restoring division loop with native unsigned __int128 division. */
 t_uint64 ufdiv64 (t_uint64 dvd, t_uint64 dvr, uint32 prec, uint32 *sticky)
+{
+#if ALPHA_HAS_INT128
+__extension__ typedef unsigned __int128 alpha_uint128_t;
+if (dvd == 0ULL) {
+    if (sticky) *sticky = 0u;
+    return 0ULL;
+    }
+if (prec > 0u && prec <= 64u && (dvd < (1ULL << 63))) {
+    alpha_uint128_t num = ((alpha_uint128_t) dvd) << (prec - 1u);
+    alpha_uint128_t den = (alpha_uint128_t) dvr;
+    t_uint64 quo = (t_uint64) (num / den);
+    t_uint64 rem = (t_uint64) (num % den);
+    if (sticky) *sticky = (rem != 0ULL) ? 1u : 0u;
+    return (quo << (UF_V_NM - prec + 1u)) & M64;
+    }
+#endif
 {
 t_uint64 quo;
 uint32 i;
@@ -2191,6 +2216,7 @@ for (i = 0; (i < prec) && dvd; i++) {                   /* divide loop */
 quo = quo << (UF_V_NM - i + 1);                         /* shift quo */
 if (sticky) *sticky = (dvd? 1: 0);                      /* set sticky bit */
 return quo;                                             /* return quotient */
+}
 }
 
 /* Set arithmetic trap */

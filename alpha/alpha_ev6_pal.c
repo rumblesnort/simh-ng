@@ -411,7 +411,7 @@ PC = target & ~3ULL;
 if ((target & 1ULL) == 0) {
     pal_mode = 0;
     dmapen = 1;
-    alpha_utlb_flush ();
+    alpha_ifetch_page.valid = 0u;
     if (ev6_sde_enabled ()) {
         PAL_USE_MAIN;
         }
@@ -436,7 +436,7 @@ if (off == PALO_ITBM)
 if (!pal_mode) {
     pal_mode = 1;
     dmapen = 0;
-    alpha_utlb_flush ();
+    alpha_ifetch_page.valid = 0u;
     if (ev6_sde_enabled ()) {
         PAL_USE_SHADOW;
         }
@@ -527,6 +527,28 @@ t_stat pal_proc_intr (uint32 type)
 {
 (void) type;
 return ev6_palent (PC, PALO_INTR);
+}
+
+/* Backing host pointer for CALL_PAL RDUNIQUE/WRUNIQUE (0x9E/0x9F) JIT inlining. */
+t_uint64 *alpha_pal_unique_ptr (t_uint64 **aux_out)
+{
+if (aux_out)
+    *aux_out = NULL;
+/* EV6 OSF/1 PALcode (PA 0x20000): PCB_UNIQUE($23) at ev6_palshad[7] + 0x20 */
+if (ev6_palbase == 0x20000ULL && ev6_palshad[7] != 0ULL &&
+    ((ev6_palshad[7] & 7ULL) == 0ULL) &&
+    ADDR_IS_MEM (ev6_palshad[7] + 0x20ULL) &&
+    ADDR_IS_MEM (ev6_palbase + 0x3780ULL) &&
+    M[(ev6_palbase + 0x3780ULL) >> 3] != 0ULL) {
+    return (t_uint64 *) ((uint8 *) M + ev6_palshad[7] + 0x20ULL);
+    }
+/* EV6 OpenVMS PALcode (PA 0x28000): VMS_SCR_OFF (0x1000) + VMS_SCR_UNIQUE (0x58) */
+if (ev6_palbase == 0x28000ULL && ADDR_IS_MEM (ev6_palbase + 0x1058ULL) &&
+    ADDR_IS_MEM (ev6_palbase + 0x3780ULL) &&
+    M[(ev6_palbase + 0x3780ULL) >> 3] != 0ULL) {
+    return (t_uint64 *) ((uint8 *) M + ev6_palbase + 0x1058ULL);
+    }
+return NULL;
 }
 
 extern t_bool srm_try_ccb (void);

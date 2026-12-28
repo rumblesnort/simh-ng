@@ -46,6 +46,9 @@
 
 typedef struct {
     t_uint64 *r;
+    t_uint64 *fr;
+    t_uint64 *unique_ptr;
+    t_uint64 *unique_aux_ptr;
     t_uint64 pc;
     t_uint64 ram_size_bytes;
     uint32   arch_mask;
