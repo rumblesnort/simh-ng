@@ -210,7 +210,7 @@ def run_sim(sim_path: str, nojit: bool, insns: list, init_r: dict, init_f: dict,
     out = proc.stdout + proc.stderr
     vals = {}
     for ex in examine:
-        m = re.search(rf"^{re.escape(ex.upper())}:\s*([0-9A-Fa-f]+)", out, re.MULTILINE)
+        m = re.search(rf"^(?:sim>\s*)*{re.escape(ex.upper())}:\s*([0-9A-Fa-f]+)", out, re.MULTILINE)
         if not m:
             raise AssertionError(f"Missing {ex} in SIMH output:\n{out}")
         vals[ex.lower()] = int(m.group(1), 16)
