@@ -772,7 +772,7 @@ sn_eq:
     jr      $ra
     nop
 
-str_banner:  .asciiz "\nNEWS-5000 Clean-Room PROM V1.0\n"
+str_banner:  .asciiz "\nsimh-ng MIPS NEWS-5000 Clean-Room ROM Firmware V1.0\n"
 str_prompt:  .asciiz "NEWS> "
 str_unknown: .asciiz "?Unknown command\n"
 cmd_halt:    .asciiz "halt"

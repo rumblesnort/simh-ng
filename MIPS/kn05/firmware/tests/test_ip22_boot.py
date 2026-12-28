@@ -140,7 +140,7 @@ def test_arcs_and_ip2xboot():
                         break
         safe_close_proc(proc, master)
     out = buf.decode("latin1", "replace")
-    assert "SGI IP22/IP24 Clean-Room ARCS PROM" in out, f"ARCS banner missing:\n{out}"
+    assert "simh-ng MIPS IP22/IP24 Clean-Room ARCS Firmware" in out, f"ARCS banner missing:\n{out}"
     assert "NetBSD/sgimips 11.1 Bootstrap" in out, f"ip2xboot banner missing:\n{out}"
     assert "wdsc0 at hpc0 offset 0x44000" in out, f"wdsc0 missing:\n{out}"
     assert "scsibus0 at wdsc0" in out and "cd0 at scsibus0" in out, f"cd0 missing:\n{out}"
@@ -188,7 +188,7 @@ def test_ng1_device():
         safe_close_proc(proc, master)
     out = buf.decode("latin1", "replace")
     assert "NG1" in out and "HEADLESS" in out, f"SHOW NG1 missing:\n{out}"
-    assert "SGI IP22/IP24 Clean-Room ARCS PROM" in out, f"ARCS banner missing:\n{out}"
+    assert "simh-ng MIPS IP22/IP24 Clean-Room ARCS Firmware" in out, f"ARCS banner missing:\n{out}"
     print("[PASS] IP22 NG1 device (SET NG1 ENABLE/HEADLESS + ARCS hinv) verified")
 
 

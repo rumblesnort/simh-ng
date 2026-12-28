@@ -128,7 +128,7 @@ def run_rom_test():
         if not read_until(b"NEWS> ", 5.0):
             raise AssertionError(f"[news5000-rom] Timed out waiting for NEWS>:\n{buf.decode('latin1', 'replace')}")
         out = buf.decode("latin1", errors="replace")
-        if "NEWS-5000 Clean-Room PROM" not in out:
+        if "simh-ng MIPS NEWS-5000 Clean-Room ROM Firmware" not in out:
             raise AssertionError(f"[news5000-rom] Missing PROM banner:\n{out}")
         print("[news5000-rom] Clean-room PROM banner + NEWS> PASSED!")
     finally:

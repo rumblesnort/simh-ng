@@ -1009,7 +1009,7 @@ fv_ret_zero:
     nop
 
 str_banner:
-    .asciiz "\r\nSGI IP22/IP24 Clean-Room ARCS PROM\r\nCopyright (c) 2026 Richard Fogle (BSD-3-Clause)\r\n\r\n"
+    .asciiz "\r\nsimh-ng MIPS IP22/IP24 Clean-Room ARCS Firmware\r\n\r\n"
 str_prompt:
     .asciiz ">> "
 str_sysid:

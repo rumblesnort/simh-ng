@@ -2924,8 +2924,8 @@ tcinfo_data:
     .word 1     # parity
     .word 0     # reserved
 
-str_banner:   .asciiz "\nKN05-AA Clean-Room REX Firmware V1.0\nDECsystem 5900/260 (R4400SC, %d MB RAM)\n"
-str_banner_kn5800: .asciiz "\nKN5800 Clean-Room REX Firmware V1.0\nDECsystem 5800 Series (KN58A R3000, %d MB RAM)\n"
+str_banner:   .asciiz "\nsimh-ng MIPS KN05 Clean-Room REX Firmware V1.0\nDECsystem 5900/260 (R4400SC, %d MB RAM)\n"
+str_banner_kn5800: .asciiz "\nsimh-ng MIPS KN5800 Clean-Room REX Firmware V1.0\nDECsystem 5800 Series (KN58A R3000, %d MB RAM)\n"
 str_prompt:   .asciiz ">> "
 str_exc:      .asciiz "\n?EXC cause=0x%x epc=0x%x badva=0x%x\n"
 str_cnfg:     .asciiz "KN05-AA  DECsystem 5900/260  R4400SC  %d MB\n"

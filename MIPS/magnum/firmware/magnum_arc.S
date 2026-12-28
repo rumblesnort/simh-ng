@@ -3943,7 +3943,7 @@ mbh_done:
 # Read-only strings
 # ----------------------------------------------------------------------------
 str_banner:
-    .asciiz "\r\nsimh-ng Clean-Room Magnum R4000 ARC 1.2 Firmware v0.2 (Little-Endian)\r\n"
+    .asciiz "\r\nsimh-ng MIPS Magnum R4000 Clean-Room ARC 1.2 Firmware v0.2 (Little-Endian)\r\n"
 str_rev:
     .asciiz "R4030 Revision: 0x"
 str_spb_ok:
