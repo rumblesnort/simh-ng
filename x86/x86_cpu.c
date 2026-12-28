@@ -2510,8 +2510,12 @@ static void x86_exception (X86_CPU_CTX *ctx, uint8 vec, uint32 err_code, t_bool 
     if (was_in_step) {
         ctx->eip = ctx->step_eip;
         ctx->er[REG_SP] = ctx->step_esp;
-        ctx->eflags = ctx->step_eflags;
+        /* Only restore step_eflags for interpreted instructions; JIT blocks execute
+         * multiple instructions and update EFLAGS (e.g. STI) before a #PF. */
+        if (ctx->step_eflags_valid)
+            ctx->eflags = ctx->step_eflags;
     }
+    ctx->step_eflags_valid = FALSE;
     if (cpu_dev.dctrl && !is_v86 (ctx) && x86_cpl (ctx) == 3u) {
         uint32 m = (vec == 14u) ? DBG_CPU_PF : DBG_CPU_EXC;
         if (cpu_dev.dctrl & m)
@@ -3362,6 +3366,7 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
     ctx->step_eip = ctx->eip;
     ctx->step_esp = ctx->er[REG_SP];
     ctx->step_eflags = ctx->eflags;
+    ctx->step_eflags_valid = TRUE;
     ctx->seg_ovr = -1;
     ctx->rep = 0;
     ctx->op32 = ctx->segc[SEG_CS].db32;
@@ -4968,6 +4973,7 @@ static void *x86_ap_thread_fn (void *arg)
         }
 
         if (x86_jit_enabled && !had_shadow) {
+            ap->step_eflags_valid = FALSE;
             ap->in_step = TRUE;
             uint32 jn = x86_jit_try_exec (ap);
             ap->in_step = FALSE;
@@ -5129,6 +5135,7 @@ t_stat sim_instr (void)
         }
 
         if (!sim_brk_summ && x86_jit_enabled && !had_shadow) {
+            ctx->step_eflags_valid = FALSE;
             ctx->in_step = TRUE;
             uint32 jn = x86_jit_try_exec (ctx);
             ctx->in_step = FALSE;

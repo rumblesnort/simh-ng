@@ -208,6 +208,7 @@ typedef struct x86_cpu_ctx {
     uint32 step_eip;        /* EIP at start of current insn (for #PF/#GP recovery) */
     uint32 step_esp;        /* ESP at start of current insn (for #PF/#GP recovery) */
     uint32 step_eflags;     /* EFLAGS at start of current insn (for #PF/#GP recovery) */
+    t_bool step_eflags_valid; /* TRUE only during interpreted x86_step(), FALSE in JIT */
     uint32 intr_depth;      /* Nested exception/IRQ delivery depth (for #DF / triple-fault) */
     X86_TLB_ENTRY *tlb_rd;  /* Per-CPU 4096-entry read TLB (direct RAM pages) */
     X86_TLB_ENTRY *tlb_wr;  /* Per-CPU 4096-entry write TLB (non-code RAM pages) */
