@@ -49,6 +49,7 @@ typedef struct {
     t_bool        attached;
     t_bool        read_only;
     t_bool        trace;
+    MIPS_HOSTFS_OS os_hint;
     char          root[PATH_MAX];
     size_t        root_len;
     uint32        req_pa_lo;
@@ -100,6 +101,82 @@ t_bool mips_hostfs_get_root_copy(char *buf, size_t sz, t_bool *ro_out)
     }
     HFS_UNLOCK();
     return ok;
+}
+
+static MIPS_HOSTFS_OS hfs_default_os(void)
+{
+#if defined(MIPS_MACH_IP22)
+    return MIPS_HOSTFS_OS_IRIX;
+#elif defined(MIPS_MACH_NEWS5000)
+    return MIPS_HOSTFS_OS_NEWSOS;
+#elif defined(MIPS_MACH_MAGNUM)
+    return MIPS_HOSTFS_OS_WINNT;
+#else
+    return MIPS_HOSTFS_OS_ULTRIX;
+#endif
+}
+
+MIPS_HOSTFS_OS mips_hostfs_get_os_hint(void)
+{
+    MIPS_HOSTFS_OS os;
+    HFS_LOCK();
+    os = hfs.os_hint;
+    HFS_UNLOCK();
+    return os;
+}
+
+MIPS_HOSTFS_OS mips_hostfs_get_os_effective(void)
+{
+    MIPS_HOSTFS_OS os = mips_hostfs_get_os_hint();
+    return (os == MIPS_HOSTFS_OS_AUTO) ? hfs_default_os() : os;
+}
+
+void mips_hostfs_set_os_hint(MIPS_HOSTFS_OS os)
+{
+    HFS_LOCK();
+    hfs.os_hint = os;
+    HFS_UNLOCK();
+}
+
+const char *mips_hostfs_os_name(MIPS_HOSTFS_OS os)
+{
+    switch (os) {
+    case MIPS_HOSTFS_OS_IRIX:   return "IRIX";
+    case MIPS_HOSTFS_OS_ULTRIX: return "ULTRIX";
+    case MIPS_HOSTFS_OS_NEWSOS: return "NEWSOS";
+    case MIPS_HOSTFS_OS_NETBSD: return "NETBSD";
+    case MIPS_HOSTFS_OS_WINNT:  return "WINNT";
+    case MIPS_HOSTFS_OS_AUTO:
+    default:                    return "AUTO";
+    }
+}
+
+const char *mips_hostfs_mount_cmd(MIPS_HOSTFS_OS os)
+{
+    if (os == MIPS_HOSTFS_OS_AUTO)
+        os = hfs_default_os();
+    switch (os) {
+    case MIPS_HOSTFS_OS_IRIX:   return "mount -o vers=2 10.0.2.2:/hostfs /mnt";
+    case MIPS_HOSTFS_OS_NETBSD: return "mount -t nfs -o -2,udp 10.0.2.2:/hostfs /mnt";
+    case MIPS_HOSTFS_OS_ULTRIX: return "mount -t nfs 10.0.2.2:/hostfs /mnt";
+    case MIPS_HOSTFS_OS_NEWSOS: return "mount -t nfs 10.0.2.2:/hostfs /mnt";
+    case MIPS_HOSTFS_OS_WINNT:  return "";
+    default:                    return "mount -t nfs 10.0.2.2:/hostfs /mnt";
+    }
+}
+
+static t_bool hfs_streq_nocase(const char *a, const char *b)
+{
+    unsigned char ca, cb;
+    while (*a && *b) {
+        ca = (unsigned char)*a++;
+        cb = (unsigned char)*b++;
+        if (ca >= 'a' && ca <= 'z') ca = (unsigned char)(ca - 'a' + 'A');
+        if (cb >= 'a' && cb <= 'z') cb = (unsigned char)(cb - 'a' + 'A');
+        if (ca != cb)
+            return FALSE;
+    }
+    return (*a == '\0' && *b == '\0');
 }
 
 /* =========================================================================
@@ -917,9 +994,47 @@ static t_stat hostfs_set_trace(UNIT *uptr, int32 val, CONST char *cptr, void *de
     return SCPE_OK;
 }
 
+static t_stat hostfs_set_os(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    MIPS_HOSTFS_OS os;
+    (void)uptr;
+    (void)val;
+    (void)desc;
+
+    if (!cptr || !*cptr)
+        return SCPE_ARG;
+    if (hfs_streq_nocase(cptr, "AUTO"))        os = MIPS_HOSTFS_OS_AUTO;
+    else if (hfs_streq_nocase(cptr, "IRIX"))   os = MIPS_HOSTFS_OS_IRIX;
+    else if (hfs_streq_nocase(cptr, "ULTRIX")) os = MIPS_HOSTFS_OS_ULTRIX;
+    else if (hfs_streq_nocase(cptr, "NEWSOS")) os = MIPS_HOSTFS_OS_NEWSOS;
+    else if (hfs_streq_nocase(cptr, "NETBSD")) os = MIPS_HOSTFS_OS_NETBSD;
+    else if (hfs_streq_nocase(cptr, "WINNT"))  os = MIPS_HOSTFS_OS_WINNT;
+    else return SCPE_ARG;
+
+    mips_hostfs_set_os_hint(os);
+    return SCPE_OK;
+}
+
+static t_stat hostfs_show_os(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    MIPS_HOSTFS_OS hint = mips_hostfs_get_os_hint();
+    MIPS_HOSTFS_OS eff  = (hint == MIPS_HOSTFS_OS_AUTO) ? hfs_default_os() : hint;
+    (void)uptr;
+    (void)val;
+    (void)desc;
+
+    if (hint == MIPS_HOSTFS_OS_AUTO)
+        fprintf(st, "os=AUTO(%s)", mips_hostfs_os_name(eff));
+    else
+        fprintf(st, "os=%s", mips_hostfs_os_name(hint));
+    return SCPE_OK;
+}
+
 static t_stat hostfs_show_state(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
     uint32 i, open_cnt = 0;
+    MIPS_HOSTFS_OS hint = mips_hostfs_get_os_hint();
+    MIPS_HOSTFS_OS eff  = (hint == MIPS_HOSTFS_OS_AUTO) ? hfs_default_os() : hint;
     (void)uptr;
     (void)val;
     (void)desc;
@@ -928,7 +1043,7 @@ static t_stat hostfs_show_state(FILE *st, UNIT *uptr, int32 val, CONST void *des
         if (hfs.slots[i].in_use)
             open_cnt++;
     }
-    fprintf(st, "HOSTFS: %s root='%s' mode=%s endian=%s open=%u reqs=%llu rd=%lluB wr=%lluB\n",
+    fprintf(st, "HOSTFS: %s root='%s' mode=%s endian=%s open=%u reqs=%llu rd=%lluB wr=%lluB os=%s",
             hfs.attached ? "attached" : "detached",
             hfs.attached ? hfs.root : "",
             hfs.read_only ? "RO" : "RW",
@@ -940,7 +1055,11 @@ static t_stat hostfs_show_state(FILE *st, UNIT *uptr, int32 val, CONST void *des
             open_cnt,
             (unsigned long long)hfs.req_count,
             (unsigned long long)hfs.bytes_read,
-            (unsigned long long)hfs.bytes_written);
+            (unsigned long long)hfs.bytes_written,
+            mips_hostfs_os_name(hint));
+    if (hint == MIPS_HOSTFS_OS_AUTO)
+        fprintf(st, "(%s)", mips_hostfs_os_name(eff));
+    fprintf(st, "\n");
     return SCPE_OK;
 }
 
@@ -959,6 +1078,7 @@ static MTAB hostfs_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, NULL, "RW",      &hostfs_set_ro,    NULL, NULL, "Set read-write mode" },
     { MTAB_XTD | MTAB_VDV, 1, NULL, "TRACE",   &hostfs_set_trace, NULL, NULL, "Enable stderr trace" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOTRACE", &hostfs_set_trace, NULL, NULL, "Disable stderr trace" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, "OS", "OS", &hostfs_set_os, &hostfs_show_os, NULL, "Set guest OS mount hint (AUTO|IRIX|ULTRIX|NEWSOS|NETBSD|WINNT)" },
     { MTAB_XTD | MTAB_VDV, 0, "STATE", NULL,   NULL, &hostfs_show_state, NULL, "Show HostFS state" },
     { 0 }
 };

@@ -69,10 +69,25 @@
 #define HOSTFS_MAX_FDS          32u
 #define HOSTFS_MAX_RELPATH      1024u
 
+/* Guest OS hint tokens for HostFS mount command popup [HT-001] */
+typedef enum {
+    MIPS_HOSTFS_OS_AUTO = 0,
+    MIPS_HOSTFS_OS_IRIX,
+    MIPS_HOSTFS_OS_ULTRIX,
+    MIPS_HOSTFS_OS_NEWSOS,
+    MIPS_HOSTFS_OS_NETBSD,
+    MIPS_HOSTFS_OS_WINNT
+} MIPS_HOSTFS_OS;
+
 extern DEVICE hostfs_dev;
 
-uint32 mips_hostfs_read(uint32 off);
-void   mips_hostfs_write(uint32 off, uint32 val);
-t_bool mips_hostfs_get_root_copy(char *buf, size_t sz, t_bool *ro_out);
+uint32         mips_hostfs_read(uint32 off);
+void           mips_hostfs_write(uint32 off, uint32 val);
+t_bool         mips_hostfs_get_root_copy(char *buf, size_t sz, t_bool *ro_out);
+MIPS_HOSTFS_OS mips_hostfs_get_os_hint(void);
+MIPS_HOSTFS_OS mips_hostfs_get_os_effective(void);
+void           mips_hostfs_set_os_hint(MIPS_HOSTFS_OS os);
+const char    *mips_hostfs_os_name(MIPS_HOSTFS_OS os);
+const char    *mips_hostfs_mount_cmd(MIPS_HOSTFS_OS os);
 
 #endif /* _MIPS_HOSTFS_H_ */

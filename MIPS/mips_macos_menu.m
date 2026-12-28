@@ -12,6 +12,7 @@
 #if defined(__APPLE__) && defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
 
 #import <AppKit/AppKit.h>
+#include "mips_hostfs.h"
 #include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -68,6 +69,116 @@ int mips_macos_menu_pop (MipsMenuAction *act, char *path_out, size_t path_sz)
     return found;
 }
 
+@interface MipsHostFSMountHelper : NSObject
+@property (nonatomic, assign) NSTextField *cmdField;
+- (void)onOSChanged:(NSPopUpButton *)sender;
+@end
+
+@implementation MipsHostFSMountHelper
+@synthesize cmdField = _cmdField;
+- (void)onOSChanged:(NSPopUpButton *)sender
+{
+    if (_cmdField && sender) {
+        MIPS_HOSTFS_OS os = (MIPS_HOSTFS_OS)[sender selectedTag];
+        const char *cmd = mips_hostfs_mount_cmd (os);
+        _cmdField.stringValue = [NSString stringWithUTF8String:(cmd ? cmd : "")];
+    }
+}
+@end
+
+static void show_hostfs_mount_popup (NSString *attachedPath)
+{
+    @autoreleasepool {
+        [NSApp activateIgnoringOtherApps:YES];
+
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"HostFS Mount Command";
+
+        if (attachedPath && [attachedPath length] > 0) {
+            alert.informativeText = [NSString stringWithFormat:
+                @"Attached folder: %@\nRun this command inside the guest OS to mount HostFS:",
+                attachedPath];
+        } else {
+            char root_buf[PATH_MAX];
+            t_bool ro = FALSE;
+            if (mips_hostfs_get_root_copy (root_buf, sizeof (root_buf), &ro)) {
+                alert.informativeText = [NSString stringWithFormat:
+                    @"Attached folder: %s%s\nRun this command inside the guest OS to mount HostFS:",
+                    root_buf, ro ? " (read-only)" : ""];
+            } else {
+                alert.informativeText = @"HostFS is exported over SLiRP UDP NFSv2 (10.0.2.2:/hostfs).";
+            }
+        }
+
+        NSView *acc = [[NSView alloc] initWithFrame:NSMakeRect (0, 0, 520, 68)];
+
+        NSTextField *osLabel = [[NSTextField alloc] initWithFrame:NSMakeRect (0, 40, 72, 20)];
+        osLabel.stringValue = @"Guest OS:";
+        osLabel.editable = NO;
+        osLabel.selectable = NO;
+        osLabel.bezeled = NO;
+        osLabel.drawsBackground = NO;
+        osLabel.font = [NSFont systemFontOfSize:13];
+        [acc addSubview:osLabel];
+
+        NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect (76, 36, 160, 26)
+                                                          pullsDown:NO];
+        const struct {
+            const char *title;
+            MIPS_HOSTFS_OS os;
+        } items[] = {
+            { "IRIX",    MIPS_HOSTFS_OS_IRIX   },
+            { "ULTRIX",  MIPS_HOSTFS_OS_ULTRIX },
+            { "NEWS-OS", MIPS_HOSTFS_OS_NEWSOS },
+            { "NetBSD",  MIPS_HOSTFS_OS_NETBSD }
+        };
+        for (size_t i = 0; i < sizeof (items) / sizeof (items[0]); i++) {
+            [popup addItemWithTitle:[NSString stringWithUTF8String:items[i].title]];
+            [[popup lastItem] setTag:(NSInteger)items[i].os];
+        }
+
+        MIPS_HOSTFS_OS eff = mips_hostfs_get_os_effective ();
+        if (eff == MIPS_HOSTFS_OS_WINNT || eff == MIPS_HOSTFS_OS_AUTO)
+            eff = MIPS_HOSTFS_OS_IRIX;
+        [popup selectItemWithTag:(NSInteger)eff];
+        [acc addSubview:popup];
+
+        NSTextField *cmdField = [[NSTextField alloc] initWithFrame:NSMakeRect (0, 6, 520, 24)];
+        cmdField.editable = NO;
+        cmdField.selectable = YES;
+        cmdField.bezeled = YES;
+        cmdField.drawsBackground = YES;
+        cmdField.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
+        cmdField.stringValue = [NSString stringWithUTF8String:mips_hostfs_mount_cmd (eff)];
+        [acc addSubview:cmdField];
+
+        MipsHostFSMountHelper *helper = [[MipsHostFSMountHelper alloc] init];
+        helper.cmdField = cmdField;
+        popup.target = helper;
+        popup.action = @selector(onOSChanged:);
+
+        alert.accessoryView = acc;
+        [alert addButtonWithTitle:@"Copy"];
+        [alert addButtonWithTitle:@"Exit"];
+
+        NSModalResponse resp = [alert runModal];
+        if (resp == NSAlertFirstButtonReturn) {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            [pb setString:cmdField.stringValue forType:NSPasteboardTypeString];
+        }
+
+        popup.target = nil;
+        popup.action = nil;
+        [helper release];
+        [cmdField release];
+        [popup release];
+        [osLabel release];
+        [acc release];
+        [alert release];
+    }
+}
+
 @interface MipsMenuTarget : NSObject
 - (void)onSendCAD:(id)sender;
 - (void)onSendCtrlEsc:(id)sender;
@@ -75,6 +186,7 @@ int mips_macos_menu_pop (MipsMenuAction *act, char *path_out, size_t path_sz)
 - (void)onMountCD:(id)sender;
 - (void)onEjectCD:(id)sender;
 - (void)onSetHostFS:(id)sender;
+- (void)onShowHostFSMount:(id)sender;
 - (void)onDetachHostFS:(id)sender;
 - (void)onScreenshot:(id)sender;
 - (void)onBreak:(id)sender;
@@ -135,9 +247,18 @@ int mips_macos_menu_pop (MipsMenuAction *act, char *path_out, size_t path_sz)
     panel.allowsMultipleSelection = NO;
     if ([panel runModal] == NSModalResponseOK && panel.URL) {
         const char *p = panel.URL.path.fileSystemRepresentation;
-        if (p)
+        if (p) {
             menu_enqueue (MIPS_MENU_SET_HOSTFS, p);
+            if (mips_hostfs_get_os_effective () != MIPS_HOSTFS_OS_WINNT)
+                show_hostfs_mount_popup ([NSString stringWithUTF8String:p]);
+        }
     }
+}
+
+- (void)onShowHostFSMount:(id)sender
+{
+    (void)sender;
+    show_hostfs_mount_popup (nil);
 }
 
 - (void)onDetachHostFS:(id)sender
@@ -237,6 +358,7 @@ static void install_on_main_thread (MipsMenuConfig cfg)
             [mediaMenu addItem:[NSMenuItem separatorItem]];
         if (cfg.has_hostfs) {
             [mediaMenu addItem:make_item (@"Choose HostFS Folder (host:)...", @selector(onSetHostFS:), @"", 0)];
+            [mediaMenu addItem:make_item (@"Show HostFS Mount Command...", @selector(onShowHostFSMount:), @"", 0)];
             [mediaMenu addItem:make_item (@"Detach HostFS (host:)", @selector(onDetachHostFS:), @"", 0)];
         }
         mediaTop.submenu = mediaMenu;
