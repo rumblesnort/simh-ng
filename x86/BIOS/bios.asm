@@ -726,7 +726,7 @@ int76_hdd:
 
 ; BIOS messages
 msg_reset:
-	db "x86 embedded BIOS R3", 13, 10, "github.com/b-dmitry1/BIOS", 13, 10, 0
+	db "simh-ng x86 Clean-Room BIOS", 13, 10, "Dual Pentium Pro 200 (440FX / PIIX3)", 13, 10, 0
 
 msg_ok:
 	db "OK", 13, 10, 0

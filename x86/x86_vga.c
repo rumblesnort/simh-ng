@@ -2269,7 +2269,7 @@ t_stat x86_vga_open_window (DEVICE *dptr)
     /* SIM_VID_INPUTCAPTURED is required by sim_video.c so vid_cursor_visible is set
      * and left-click captures relative mouse motion for PS/2 mouse reporting. */
     vid_register_quit_callback (vga_quit_callback);
-    t_stat r = vid_open (dptr, "SIMH-NG Dual Pentium Pro 200 SVGA", w, h,
+    t_stat r = vid_open (dptr, "simh-ng Dual Pentium Pro 200 SVGA", w, h,
                          SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED);
     if (r == SCPE_OK) {
         vga_vid_open = TRUE;
