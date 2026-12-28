@@ -144,6 +144,7 @@ static t_bool of_trace_enabled(void)
  *   +0x060: tree_off           (uint32, U5_PROM_TREE_OFF)
  *   +0x064: board_id           (uint32, SPARC_MACH_BUS)
  *   +0x068: board_clock_hz     (uint64, SPARC_MACH_CLOCK_HZ)
+ *   +0x080: asm_scratch[16]    (128 B leaf ASM parser workspace)
  *   +0x100: of_ihandles[32]    (32 B each: used, phandle, ide_unit, flags,
  *                               seek_pos, part_offset)
  *   +0x800: of_maps[1024]      (32 B each: va, pa, size [0=free], mode)
@@ -418,6 +419,8 @@ static void of_install_tte_range(t_uint64 va, t_uint64 pa, t_uint64 size, t_bool
     }
 }
 
+static void of_map_remove(t_uint64 va, t_uint64 size);
+
 static void of_map_add(t_uint64 va, t_uint64 pa, t_uint64 size, t_uint64 mode)
 {
     uint32 i, cnt = of_sram_map_count();
@@ -427,13 +430,30 @@ static void of_map_add(t_uint64 va, t_uint64 pa, t_uint64 size, t_uint64 mode)
     if (size == 0) return;
     if (mode == (t_uint64)-1LL || mode == 0ULL)
         mode = (pa >= sparc_mem_size) ? 0x0EULL : 0x36ULL; /* E|P|W for I/O, CP|CV|P|W for RAM [US2I] */
-    for (i = 0; i < cnt; i++) {
-        t_uint64 mva, msz;
-        if (of_sram_map_read(i, &mva, NULL, &msz, NULL) && mva == va && msz == size) {
-            of_sram_map_write(i, va, pa, size, mode);
-            of_install_tte_range(va, pa, size, TRUE, FALSE);
-            return;
+    /* Exact match: update in place. Identical superset (e.g. 4 MB nucleus): keep intact. */
+    {
+        t_bool has_conflict = FALSE;
+        t_uint64 end = (va + size < va) ? 0xFFFFFFFFFFFFE000ULL : (va + size);
+        for (i = 0; i < cnt; i++) {
+            t_uint64 mva, mpa, msz, mmode, mend;
+            if (!of_sram_map_read(i, &mva, &mpa, &msz, &mmode))
+                continue;
+            if (mva == va && msz == size) {
+                of_sram_map_write(i, va, pa, size, mode);
+                of_install_tte_range(va, pa, size, TRUE, FALSE);
+                return;
+            }
+            mend = (mva + msz < mva) ? 0xFFFFFFFFFFFFE000ULL : (mva + msz);
+            if (mend <= va || mva >= end)
+                continue;
+            if (mva <= va && mend >= end && mpa + (va - mva) == pa && mmode == mode) {
+                of_install_tte_range(va, pa, size, TRUE, FALSE);
+                return;
+            }
+            has_conflict = TRUE;
         }
+        if (has_conflict)
+            of_map_remove(va, size);
     }
     for (i = 0; i < OF_MAX_MAPS; i++) {
         if (!of_sram_map_read(i, NULL, NULL, NULL, NULL)) {
@@ -1680,6 +1700,16 @@ static uint32 of_tree_append(uint32 *pool_cur, const void *src, uint32 len, uint
     return off;
 }
 
+static uint32 of_fnv1a_32(const char *s)
+{
+    uint32 h = 0x811c9dc5u;
+    while (*s) {
+        h ^= (uint32)(uint8)(*s++);
+        h *= 0x01000193u;
+    }
+    return h;
+}
+
 static void of_serialize_tree_to_prom(void)
 {
     uint32 nodes_off = 32u;
@@ -1771,7 +1801,7 @@ static void of_serialize_tree_to_prom(void)
                 ultra5_prom_patch_u32(poff + 0u,  pname_off);
                 ultra5_prom_patch_u32(poff + 4u,  pval_off);
                 ultra5_prom_patch_u32(poff + 8u,  p->len);
-                ultra5_prom_patch_u32(poff + 12u, 0u);
+                ultra5_prom_patch_u32(poff + 12u, of_fnv1a_32(p->name)); /* O4 */
                 prop_cur += 16u;
             }
             /* End-of-property-list sentinel */
@@ -3799,18 +3829,6 @@ static void handle_cif(SPARC_CPU *cpu)
         if (of_trace_enabled())
             fprintf(stderr, "[OFW] open('%s') -> 0x%llx\n", path, (unsigned long long)ih_ret);
         }
-    } else if (strcmp(svc, "close") == 0) {
-        uint32 idx = 0;
-        if (of_find_ihandle((uint32)a[0], &idx, NULL) && idx >= OF_IH_DYN_START)
-            of_sram_ih_write(idx, FALSE, 0u, -1, FALSE, 0ULL, 0ULL);
-    } else if (strcmp(svc, "seek") == 0) {
-        uint32 idx = 0;
-        if (of_find_ihandle((uint32)a[0], &idx, NULL)) {
-            of_sram_ih_set_seek(idx, (a[1] << 32) | (a[2] & 0xFFFFFFFFULL));
-            sparc_asi_store(cpu, ret_va, ASI_P, 8, 0);
-        } else {
-            sparc_asi_store(cpu, ret_va, ASI_P, 8, (t_uint64)-1LL);
-        }
     } else if (strcmp(svc, "read") == 0) {
         if ((uint32)a[0] == OF_IH_STDIN) {
             int32 ch = sim_poll_kbd();
@@ -3958,28 +3976,7 @@ static void handle_cif(SPARC_CPU *cpu)
             if (of_trace_enabled())
                 fprintf(stderr, "[OFW] interpret('%s', nargs=%llu, nrets=%llu, a1=0x%llx)\n",
                         cmd, (unsigned long long)nargs, (unsigned long long)nrets, (unsigned long long)a[1]);
-            /*
-             * OS QUIRK (Solaris 10/11 sun4u): kmem64_init() uses OFW CIF interpret to install
-             * a Forth va>tte-data hook mapping [kmem64-base, kmem64-end) via kmem64-pagemask
-             * and kmem64-template before the kernel takes over the trap table. Without parsing
-             * these constants, PROM DMMU miss handling fails on the first kmem64 access.
-             */
-            if (strstr(cmd, "kmem64-base") && strstr(cmd, "kmem64-end") &&
-                strstr(cmd, "kmem64-pagemask") && strstr(cmd, "kmem64-template")) {
-                unsigned long long kbase = 0, kend = 0, kmask = 0, ktmpl = 0;
-                const char *p = strstr(cmd, "h# ");
-                if (p && sscanf(p, "h# %llx constant kmem64-base h# %llx constant kmem64-end h# %llx constant kmem64-pagemask h# %llx constant kmem64-template",
-                                &kbase, &kend, &kmask, &ktmpl) == 4) {
-                    /* Write directly to scratch SRAM (single source of truth). */
-                    ultra5_prom_patch_u64(OF_SRAM_KMEM64_BASE, (t_uint64)kbase);
-                    ultra5_prom_patch_u64(OF_SRAM_KMEM64_END,  (t_uint64)kend);
-                    ultra5_prom_patch_u64(OF_SRAM_KMEM64_MASK, (t_uint64)kmask);
-                    ultra5_prom_patch_u64(OF_SRAM_KMEM64_TMPL, (t_uint64)ktmpl);
-                    if (of_trace_enabled())
-                        fprintf(stderr, "[OFW] kmem64 hook installed: [0x%llx..0x%llx) mask=0x%llx tmpl=0x%llx\n",
-                                kbase, kend, kmask, ktmpl);
-                }
-            } else if (strncmp(cmd, "dir host:", 9) == 0 || strncmp(cmd, "ls host:", 8) == 0) {
+            if (strncmp(cmd, "dir host:", 9) == 0 || strncmp(cmd, "ls host:", 8) == 0) {
                 const char *sub = (cmd[0] == 'd') ? (cmd + 9) : (cmd + 8);
                 t_stat rst = sparc_hostfs_list_dir(sub, hfs_emit_line);
                 if (rst != SCPE_OK)
@@ -4070,16 +4067,6 @@ static void handle_cif(SPARC_CPU *cpu)
                     sparc_asi_store(cpu, ret_va + 24, ASI_P, 8, pa >> 32);
                     sparc_asi_store(cpu, ret_va + 32, ASI_P, 8, pa & 0xFFFFFFFFULL);
                 }
-            } else if (strcmp(mname, "map") == 0) {
-                /* IEEE 1275 reversed stack: mode(a[2]), size(a[3]), virt(a[4]), phys_hi(a[5]), phys_lo(a[6]) */
-                t_uint64 mode = a[2];
-                t_uint64 sz = a[3];
-                t_uint64 va = a[4] & ~0x1FFFULL;
-                t_uint64 pa = ((t_uint64)a[5] << 32) | (a[6] & 0xFFFFFFFFULL);
-                of_map_add(va, pa, sz, mode);
-            } else if (strcmp(mname, "unmap") == 0) {
-                /* IEEE 1275 reversed stack: size(a[2]), virt(a[3]) */
-                of_map_remove(a[3], a[2]);
             } else if (strcmp(mname, "claim") == 0) {
                 if ((uint32)a[1] == OF_IH_MEMORY) {
                     t_uint64 align = a[2], pa = 0;

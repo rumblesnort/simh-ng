@@ -1072,24 +1072,8 @@ static t_stat m64_set_snapshot(UNIT *uptr, int32 val, CONST char *cptr, void *de
     if (fp == NULL)
         return SCPE_OPENERR;
     fprintf(fp, "P6\n%u %u\n255\n", m64.width, m64.height);
-    for (y = 0; y < m64.height; y++) {
-        uint32 stride = (m64.pitch >= m64.width) ? m64.pitch : m64.width;
-        uint32 row = m64.base_off + y * stride;
-        for (x = 0; x < m64.width; x++) {
-            uint32 vidx = row + x;
-            uint8 idx = (vidx < M64_VRAM_SIZE) ? m64.vram[vidx] : 0u;
-            if (idx != 0u)
-                nz++;
-            if (m64.fb_rgb != NULL) {
-                m64.fb_rgb[y * m64.width + x] =
-                    ((uint32)m64.palette[idx][0] << 16) |
-                    ((uint32)m64.palette[idx][1] << 8) |
-                    (uint32)m64.palette[idx][2];
-            }
-        }
-    }
     if (m64.fb_rgb != NULL) {
-        m64_composite_cursor(m64.fb_rgb, m64.width, m64.height);
+        m64_render_fb(&nz);
         for (y = 0; y < m64.height; y++) {
             uint8 line[M64_MAX_W * 3u];
             for (x = 0; x < m64.width; x++) {

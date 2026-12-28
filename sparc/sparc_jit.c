@@ -2391,6 +2391,17 @@ uint32 sparc_jit_exec(SPARC_CPU *cpu, int32 max_budget)
                                             &direct_exit_off, &direct_target, &direct_patched);
             if (fn == NULL)
                 return 0u;
+            /*
+             * compile_block() may trigger sparc_jit_invalidate_all() on arena
+             * exhaustion, zeroing the slot and bumping st->gen. Re-populate
+             * the slot identity before publishing s->entry.
+             */
+            s->start_pc = pc;
+            s->vpage = cur_vpage;
+            s->ppage = ppage;
+            s->tag = SPARC_JIT_PACK_TAG(st->gen, win_key, ctx_key);
+            if (s->hits < SPARC_JIT_HOT_THRESH)
+                s->hits = SPARC_JIT_HOT_THRESH;
             s->entry = fn;
             s->chain_entry = chain_entry;
             s->code_bytes = code_bytes;

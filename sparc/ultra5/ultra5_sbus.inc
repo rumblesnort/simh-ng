@@ -68,7 +68,7 @@ void sbus_zs_update_irq(void)
     t_bool rx_ie = ((sbus_zs.wr[1][1] & 0x18u) != 0) || !sbus_zs.ch1_wr1_written;
     t_bool tx_ie = ((sbus_zs.wr[1][1] & 0x02u) != 0) || !sbus_zs.ch1_wr1_written;
     t_bool level = mie && ((rx_ie && se_rx_cnt > 0u) || (tx_ie && sbus_zs.tx_irq_pend));
-    if (getenv("SPARC_ZS_TRACE") && strcmp(getenv("SPARC_ZS_TRACE"), "2") != 0)
+    if (u5_tr_zs && u5_tr_zs != 2)
         fprintf(stderr, "[ZS] IRQ mie=%d rx_ie=%d tx_ie=%d tx_p=%d -> lvl=%d imr=0x%llx icr=0x%llx pstate=0x%x pil=%u irx=0x%llx\n",
                 (int)mie, (int)rx_ie, (int)tx_ie, (int)sbus_zs.tx_irq_pend, (int)level,
                 (unsigned long long)sabre.imr[SBUS_INO_ZS], (unsigned long long)sabre.icr[SBUS_INO_ZS],
@@ -147,7 +147,7 @@ static uint8 sbus_zs_read(uint32 off)
             res = 0x00u;
             break;
         }
-        if (getenv("SPARC_ZS_TRACE") && (zs_rd_cnt < 60u || strcmp(getenv("SPARC_ZS_TRACE"), "2") == 0)) {
+        if (u5_tr_zs && (zs_rd_cnt < 60u || u5_tr_zs == 2)) {
             zs_rd_cnt++;
             fprintf(stderr, "[ZS] RD ch=%u r=%u -> 0x%02x pc=0x%llx\n",
                     ch, reg, res, (unsigned long long)sparc_cpu.pc);
@@ -162,7 +162,7 @@ static void sbus_zs_write(uint32 off, uint8 val)
     t_bool is_data = (off & 2u) != 0u;
 
     if (is_data) {
-        if (getenv("SPARC_ZS_TRACE"))
+        if (u5_tr_zs)
             fprintf(stderr, "[ZS] TX ch=%u '0x%02x' wr1_1=0x%02x wr1_9=0x%02x pc=0x%llx\n",
                     ch, val, sbus_zs.wr[ch][1], sbus_zs.wr[ch][9], (unsigned long long)sparc_cpu.pc);
         if (ch == 1u) {
@@ -177,7 +177,7 @@ static void sbus_zs_write(uint32 off, uint8 val)
         uint8 cmd = (uint8)(val & 0x38u);
         static uint32 zs_w0_cnt = 0u;
         sbus_zs.wr[ch][0] = val;
-        if (getenv("SPARC_ZS_TRACE") && zs_w0_cnt < 60u && (val & 0x38u)) {
+        if (u5_tr_zs && zs_w0_cnt < 60u && (val & 0x38u)) {
             zs_w0_cnt++;
             fprintf(stderr, "[ZS] WR0 ch=%u val=0x%02x\n", ch, val);
         }
@@ -196,7 +196,7 @@ static void sbus_zs_write(uint32 off, uint8 val)
         uint8 old = sbus_zs.wr[ch][reg];
         sbus_zs.reg_ptr[ch] = 0u;
         sbus_zs.wr[ch][reg] = val;
-        if (getenv("SPARC_ZS_TRACE"))
+        if (u5_tr_zs)
             fprintf(stderr, "[ZS] WR ch=%u r=%u val=0x%02x\n", ch, reg, val);
         if (reg == 2u || reg == 9u) {
             /* [Z8530] WR2 (vector) and WR9 (master interrupt/reset) are shared across A/B */
@@ -551,11 +551,11 @@ static void sbus_esp_exec_cdb(uint8 target, const uint8 *cdb, uint32 cdb_len)
             cnt = ((uint32)cdb[7] << 8) | cdb[8];
         }
         bytes = cnt * blk_sz;
-        if (getenv("SPARC_ESP_TRACE"))
+        if (u5_tr_esp)
             fprintf(stderr, "[ESP] READ tgt=%u is_cd=%d lba=0x%llx cnt=%u bytes=%u cap=%u\n",
                     target, (int)is_cd, (unsigned long long)lba, cnt, bytes, sbus_esp.data_cap);
         if (cnt == 0u || !sbus_esp_ensure_buf(bytes)) {
-            if (getenv("SPARC_ESP_TRACE"))
+            if (u5_tr_esp)
                 fprintf(stderr, "[ESP] READ OOB/ZERO!\n");
             sbus_esp_finish_cmd(0x00u);
             return;
@@ -564,7 +564,7 @@ static void sbus_esp_exec_cdb(uint8 target, const uint8 *cdb, uint32 cdb_len)
             t_uint64 lba512 = is_cd ? (lba * 4ULL) : lba;
             uint32 cnt512 = is_cd ? (cnt * 4u) : cnt;
             if (!ultra5_ide_read_sectors(unit, lba512, cnt512, sbus_esp.data_buf)) {
-                if (getenv("SPARC_ESP_TRACE"))
+                if (u5_tr_esp)
                     fprintf(stderr, "[ESP] READ FAIL lba512=0x%llx cnt512=%u\n",
                             (unsigned long long)lba512, cnt512);
                 sbus_esp_set_sense(target, 0x03u, 0x11u, 0x00u);
@@ -721,7 +721,7 @@ static void sbus_esp_run_pending_dma(void)
         if (n > 0u) {
             dok = ultra5_dma_copy_from_guest(sbus_esp.dma_addr, cdb, n);
             (void)ultra5_iommu_translate(sbus_esp.dma_addr, &dpa);
-            if (getenv("SPARC_ESP_TRACE")) {
+            if (u5_tr_esp) {
                 fprintf(stderr, "[ESP] SEL-DMA addr=0x%08x pa=0x%llx ok=%d n=%u iommu=0x%llx tsb=0x%llx raw=[%02x %02x %02x %02x %02x %02x %02x]\n",
                         sbus_esp.dma_addr, (unsigned long long)dpa, (int)dok, n,
                         (unsigned long long)sabre.iommu_ctrl, (unsigned long long)sabre.tsb_base,
@@ -743,7 +743,7 @@ static void sbus_esp_run_pending_dma(void)
         /* [FAS366] SELECT_WITH_ATN reports Function Complete alongside Bus Service */
         if (sbus_esp.step == 0x04u && (sbus_esp.intr & ESP_INT_BSERV))
             sbus_esp.intr |= ESP_INT_FCMP;
-        if (getenv("SPARC_ESP_TRACE")) {
+        if (u5_tr_esp) {
             fprintf(stderr, "[ESP] SEL cmd=0x%02x dma=1 tgt=%u len=%u cdb=[%02x %02x %02x %02x %02x %02x] stat=0x%02x intr=0x%02x\n",
                     sbus_esp.pending_cmd, target, cdb_len,
                     cdb[0], cdb[1], cdb[2], cdb[3], cdb[4], cdb[5],
@@ -779,7 +779,7 @@ static void sbus_esp_exec_cmd(uint8 cmd)
     t_bool use_dma = (cmd & 0x80u) != 0u;
     uint8 base = (uint8)(cmd & 0x7Fu);
     sbus_esp.cmd = cmd;
-    if (getenv("SPARC_ESP_TRACE"))
+    if (u5_tr_esp)
         fprintf(stderr, "[ESP] CMD 0x%02x busid=%u tc=%u fifo=%u csr=0x%08x\n",
                 cmd, sbus_esp.busid, sbus_esp.tcount, sbus_esp.fifo_cnt, sbus_esp.dma_csr);
 
@@ -881,7 +881,7 @@ static void sbus_esp_exec_cmd(uint8 cmd)
         /* [FAS366] SELECT_WITH_ATN reports Function Complete alongside Bus Service */
         if (sbus_esp.step == 0x04u && (sbus_esp.intr & ESP_INT_BSERV))
             sbus_esp.intr |= ESP_INT_FCMP;
-        if (getenv("SPARC_ESP_TRACE")) {
+        if (u5_tr_esp) {
             fprintf(stderr, "[ESP] SEL cmd=0x%02x dma=0 tgt=%u len=%u cdb=[%02x %02x %02x %02x %02x %02x] stat=0x%02x intr=0x%02x\n",
                     cmd, target, cdb_len,
                     cdb[0], cdb[1], cdb[2], cdb[3], cdb[4], cdb[5],
@@ -907,7 +907,7 @@ static t_uint64 sbus_dma_read(uint32 off)
 
 static void sbus_dma_write(uint32 off, uint32 val)
 {
-    if (getenv("SPARC_ESP_TRACE"))
+    if (u5_tr_esp)
         fprintf(stderr, "[ESP] DMA W off=0x%x val=0x%08x\n", off, val);
     switch (off & 0x0Cu) {
     case 0x00:

@@ -364,9 +364,26 @@ cif_do_getproplen:
     nop
     lduw    [%o5 + 24], %o2          ! props_off
     add     %o4, %o2, %o2            ! %o2 = current prop entry
+    ! O4: compute 32-bit FNV-1a hash of guest property name once into %o3
+    set     0x811c9dc5, %o3
+    srl     %o3, 0, %o3
+    set     0x01000193, %o5
+    srl     %o5, 0, %o5
+1:
+    ldub    [%o1], %g1
+    brz     %g1, cif_gpl_loop
+    add     %o1, 1, %o1
+    xor     %o3, %g1, %o3
+    mulx    %o3, %o5, %o3
+    ba      1b
+    srl     %o3, 0, %o3
 cif_gpl_loop:
     lduw    [%o2 + 0], %o5           ! prop->name_off (0 = end sentinel)
     brz     %o5, cif_gpl_notfound
+    nop
+    lduw    [%o2 + 12], %g1          ! O4: precomputed FNV-1a hash
+    cmp     %g1, %o3
+    bne     %xcc, cif_gpl_next
     nop
     add     %o4, %o5, %o5            ! %o5 = ROM prop name string
     ldx     [%o0 + 32], %o1          ! %o1 = guest prop name cursor
@@ -374,13 +391,15 @@ cif_gpl_cmp:
     ldub    [%o1], %g1
     ldub    [%o5], %o3
     cmp     %g1, %o3
-    bne     cif_gpl_next
+    bne     cif_gpl_collision
     nop
     brz     %g1, cif_gpl_found
     nop
     add     %o1, 1, %o1
     ba      cif_gpl_cmp
     add     %o5, 1, %o5
+cif_gpl_collision:
+    lduw    [%o2 + 12], %o3          ! restore target hash on rare collision
 cif_gpl_next:
     ba      cif_gpl_loop
     add     %o2, OFW_PROP_SZ, %o2
@@ -434,9 +453,26 @@ cif_do_getprop:
     nop
     lduw    [%o5 + 24], %o2          ! props_off
     add     %o4, %o2, %o2            ! %o2 = current prop entry
+    ! O4: compute 32-bit FNV-1a hash of guest property name once into %o3
+    set     0x811c9dc5, %o3
+    srl     %o3, 0, %o3
+    set     0x01000193, %o5
+    srl     %o5, 0, %o5
+1:
+    ldub    [%o1], %g1
+    brz     %g1, cif_gp_loop
+    add     %o1, 1, %o1
+    xor     %o3, %g1, %o3
+    mulx    %o3, %o5, %o3
+    ba      1b
+    srl     %o3, 0, %o3
 cif_gp_loop:
     lduw    [%o2 + 0], %o5           ! prop->name_off (0 = end sentinel)
     brz     %o5, cif_gp_notfound
+    nop
+    lduw    [%o2 + 12], %g1          ! O4: precomputed FNV-1a hash
+    cmp     %g1, %o3
+    bne     %xcc, cif_gp_next
     nop
     add     %o4, %o5, %o5
     ldx     [%o0 + 32], %o1
@@ -444,13 +480,15 @@ cif_gp_cmp:
     ldub    [%o1], %g1
     ldub    [%o5], %o3
     cmp     %g1, %o3
-    bne     cif_gp_next
+    bne     cif_gp_collision
     nop
     brz     %g1, cif_gp_found
     nop
     add     %o1, 1, %o1
     ba      cif_gp_cmp
     add     %o5, 1, %o5
+cif_gp_collision:
+    lduw    [%o2 + 12], %o3          ! restore target hash on rare collision
 cif_gp_next:
     ba      cif_gp_loop
     add     %o2, OFW_PROP_SZ, %o2
@@ -474,6 +512,24 @@ cif_gp_have_len:
     add     %o4, %o1, %o1            ! %o1 = src value ptr
     ldx     [%o0 + 40], %o2          ! %o2 = dst buf
     clr     %o3                      ! %o3 = byte index
+    ! O5: 8-byte aligned ldx/stx fast-path when cpy >= 8 and ((src|dst)&7) == 0
+    or      %o1, %o2, %g1
+    andcc   %g1, 7, %g0
+    bne     %xcc, cif_gp_copy
+    nop
+    andn    %o5, 7, %o4              ! %o4 = cpy & ~7
+    brz     %o4, cif_gp_copy
+    nop
+cif_gp_copy8:
+    ldx     [%o1 + %o3], %g1
+    stx     %g1, [%o2 + %o3]
+    add     %o3, 8, %o3
+    cmp     %o3, %o4
+    blu     %xcc, cif_gp_copy8
+    nop
+    cmp     %o3, %o5
+    bgeu    %xcc, cif_gp_done
+    nop
 cif_gp_copy:
     ldub    [%o1 + %o3], %g1
     stb     %g1, [%o2 + %o3]
@@ -533,9 +589,26 @@ cif_do_nextprop:
     ldub    [%o1], %g1
     brz     %g1, cif_np_emit         ! prev == "" -> return first property
     nop
+    ! O4: compute 32-bit FNV-1a hash of prev name once into %o3
+    set     0x811c9dc5, %o3
+    srl     %o3, 0, %o3
+    set     0x01000193, %o5
+    srl     %o5, 0, %o5
+1:
+    ldub    [%o1], %g1
+    brz     %g1, cif_np_loop
+    add     %o1, 1, %o1
+    xor     %o3, %g1, %o3
+    mulx    %o3, %o5, %o3
+    ba      1b
+    srl     %o3, 0, %o3
 cif_np_loop:
     lduw    [%o2 + 0], %o5           ! prop->name_off (0 = end sentinel -> prev not found)
     brz     %o5, cif_np_bad
+    nop
+    lduw    [%o2 + 12], %g1          ! O4: precomputed FNV-1a hash
+    cmp     %g1, %o3
+    bne     %xcc, cif_np_next
     nop
     add     %o4, %o5, %o5
     ldx     [%o0 + 32], %o1
@@ -543,13 +616,15 @@ cif_np_cmp:
     ldub    [%o1], %g1
     ldub    [%o5], %o3
     cmp     %g1, %o3
-    bne     cif_np_next
+    bne     cif_np_collision
     nop
     brz     %g1, cif_np_matched
     nop
     add     %o1, 1, %o1
     ba      cif_np_cmp
     add     %o5, 1, %o5
+cif_np_collision:
+    lduw    [%o2 + 12], %o3          ! restore target hash on rare collision
 cif_np_next:
     ba      cif_np_loop
     add     %o2, OFW_PROP_SZ, %o2
@@ -764,11 +839,184 @@ cif_do_inst2path:
 ! ==================== interpret(cmd_str, ...) ====================
 ! Natively handles IEEE 1275 Forth words used by NetBSD/sparc64 ofwboot:
 !   "my-self", "to my-self", "depth", "my-unit depth"
+! And Solaris 10/11 kmem64 va>tte-data constant installation:
+!   "h# <hex> constant kmem64-base h# <hex> constant kmem64-end
+!    h# <hex> constant kmem64-pagemask h# <hex> constant kmem64-template"
 ! Always guards ret[0] (catch) against nrets == 0.
 cif_do_interpret:
     ldx     [%o0 + 24], %o1          ! a[0] = cmd_str ptr
     brz     %o1, cif_fallback
     nop
+    ! Fast check: scan for "h# " and try kmem64 Forth constant parser
+cif_k64_scan:
+    ldub    [%o1], %g1
+    brz     %g1, cif_in_tbl_start    ! no "h# " -> check normal Forth words
+    nop
+    cmp     %g1, 0x68                ! 'h'
+    bne     %xcc, cif_k64_scan_next
+    nop
+    ldub    [%o1 + 1], %g1
+    cmp     %g1, 0x23                ! '#'
+    bne     %xcc, cif_k64_scan_next
+    nop
+    ldub    [%o1 + 2], %g1
+    cmp     %g1, 0x20                ! ' '
+    be      %xcc, cif_k64_try
+    nop
+cif_k64_scan_next:
+    ba      cif_k64_scan
+    add     %o1, 1, %o1
+
+cif_k64_try:
+    ! %o1 points at "h# <kbase> constant kmem64-base ..."
+    ! Parse 4 clauses sequentially, stashing values in SRAM tmp +0x80..+0x98.
+    ! %o2 = clause index (0..3), %o3 = parsed uint64, %o5 = temp / table ptr
+    clr     %o2                      ! clause = 0
+cif_k64_clause:
+    ! Skip whitespace
+1:
+    ldub    [%o1], %g1
+    cmp     %g1, 0x20
+    be      %xcc, 2f
+    nop
+    cmp     %g1, 0x09
+    be      %xcc, 2f
+    nop
+    cmp     %g1, 0x0A
+    be      %xcc, 2f
+    nop
+    cmp     %g1, 0x0D
+    bne     %xcc, 3f
+    nop
+2:
+    ba      1b
+    add     %o1, 1, %o1
+3:
+    ! Expect "h# "
+    ldub    [%o1], %g1
+    cmp     %g1, 0x68                ! 'h'
+    bne     %xcc, cif_in_tbl_start
+    nop
+    ldub    [%o1 + 1], %g1
+    cmp     %g1, 0x23                ! '#'
+    bne     %xcc, cif_in_tbl_start
+    nop
+    ldub    [%o1 + 2], %g1
+    cmp     %g1, 0x20                ! ' '
+    bne     %xcc, cif_in_tbl_start
+    nop
+    add     %o1, 3, %o1
+    ! Parse hex digits -> %o3 (at least 1 digit required)
+    clr     %o3
+    clr     %o5                      ! digit count
+4:
+    ldub    [%o1], %g1
+    cmp     %g1, 0x30                ! '0'
+    blu     %xcc, 7f
+    nop
+    cmp     %g1, 0x39                ! '9'
+    bgu     %xcc, 5f
+    nop
+    sub     %g1, 0x30, %g1
+    ba      6f
+    nop
+5:
+    or      %g1, 0x20, %g1           ! tolower
+    cmp     %g1, 0x61                ! 'a'
+    blu     %xcc, 7f
+    nop
+    cmp     %g1, 0x66                ! 'f'
+    bgu     %xcc, 7f
+    nop
+    sub     %g1, 0x57, %g1           ! 'a' -> 10
+6:
+    sllx    %o3, 4, %o3
+    or      %o3, %g1, %o3
+    add     %o5, 1, %o5
+    ba      4b
+    add     %o1, 1, %o1
+7:
+    brz     %o5, cif_in_tbl_start    ! zero hex digits -> mismatch
+    nop
+    ! Stash %o3 in SRAM tmp: +0x80 + clause * 8
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o5
+    sllx    %o2, 3, %g1
+    add     %g1, 0x80, %g1
+    stxa    %o3, [%o5 + %g1] 0x14
+    ! Skip whitespace before "constant kmem64-..."
+8:
+    ldub    [%o1], %g1
+    cmp     %g1, 0x20
+    be      %xcc, 9f
+    nop
+    cmp     %g1, 0x09
+    be      %xcc, 9f
+    nop
+    cmp     %g1, 0x0A
+    be      %xcc, 9f
+    nop
+    cmp     %g1, 0x0D
+    bne     %xcc, cif_k64_expect
+    nop
+9:
+    ba      8b
+    add     %o1, 1, %o1
+cif_k64_expect:
+    ! Look up expected clause keyword string in cif_k64_kw_table[clause]
+    set     cif_k64_kw_table - cif_pc_ref, %o5
+    add     %o4, %o5, %o5
+    sllx    %o2, 2, %g1
+    lduw    [%o5 + %g1], %o5
+    add     %o4, %o5, %o5            ! %o5 = expected keyword string
+cif_k64_kw_cmp:
+    ldub    [%o5], %g1
+    brz     %g1, cif_k64_kw_ok
+    nop
+    ldub    [%o1], %o3
+    cmp     %o3, %g1
+    bne     %xcc, cif_in_tbl_start
+    nop
+    add     %o1, 1, %o1
+    ba      cif_k64_kw_cmp
+    add     %o5, 1, %o5
+cif_k64_kw_ok:
+    add     %o2, 1, %o2
+    cmp     %o2, 4
+    blu     %xcc, cif_k64_clause
+    nop
+    ! All 4 clauses matched! Commit SRAM +0x80..+0x98 -> OF_SRAM_KMEM64_* (+0x10..+0x28)
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o5
+    mov     0x80, %g1
+    ldxa    [%o5 + %g1] 0x14, %o1
+    mov     0x10, %g1
+    stxa    %o1, [%o5 + %g1] 0x14
+    mov     0x88, %g1
+    ldxa    [%o5 + %g1] 0x14, %o1
+    mov     0x18, %g1
+    stxa    %o1, [%o5 + %g1] 0x14
+    mov     0x90, %g1
+    ldxa    [%o5 + %g1] 0x14, %o1
+    mov     0x20, %g1
+    stxa    %o1, [%o5 + %g1] 0x14
+    mov     0x98, %g1
+    ldxa    [%o5 + %g1] 0x14, %o1
+    mov     0x28, %g1
+    stxa    %o1, [%o5 + %g1] 0x14
+    ! Return catch = 0 if nrets >= 1
+    ldx     [%o0 + 16], %o3
+    cmp     %o3, 1
+    bl      %xcc, cif_k64_done
+    nop
+    ldx     [%o0 + 8], %o2
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    stx     %g0, [%o0 + %o2]
+cif_k64_done:
+    retl
+    clr     %o0
+
+cif_in_tbl_start:
+    ldx     [%o0 + 24], %o1          ! restore a[0] = cmd_str ptr
     set     cif_interp_table - cif_pc_ref, %o5
     add     %o4, %o5, %o2
 cif_in_loop:
@@ -1302,6 +1550,485 @@ cif_scb_done:
     retl
     clr     %o0
 
+! ==================== close(ihandle) ====================
+cif_do_close:
+    ldx     [%o0 + 24], %o2          ! a[0] = ihandle
+    srl     %o2, 0, %o2
+    set     OFW_IH_BASE, %o5
+    srl     %o5, 0, %o5
+    sub     %o2, %o5, %o2            ! idx = ih - OF_IH_BASE
+    cmp     %o2, 6                   ! OF_IH_DYN_START = 6
+    blu     %xcc, cif_close_done
+    nop
+    cmp     %o2, 32                  ! OF_MAX_IHANDLES = 32
+    bgeu    %xcc, cif_close_done
+    nop
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o5
+    sllx    %o2, 5, %o2              ! idx * 32
+    add     %o2, 0x100, %o2          ! OF_SRAM_IHANDLES + idx * 32
+    stwa    %g0, [%o5 + %o2] 0x14    ! used = 0
+cif_close_done:
+    retl
+    clr     %o0
+
+! ==================== seek(ihandle, pos_hi, pos_lo) ====================
+cif_do_seek:
+    ldx     [%o0 + 24], %o2          ! a[0] = ihandle
+    srl     %o2, 0, %o2
+    set     OFW_IH_BASE, %o5
+    srl     %o5, 0, %o5
+    sub     %o2, %o5, %o2            ! idx = ih - OF_IH_BASE
+    cmp     %o2, 32
+    bgeu    %xcc, cif_seek_err
+    nop
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o5
+    sllx    %o2, 5, %o2
+    add     %o2, 0x100, %o2
+    lduwa   [%o5 + %o2] 0x14, %g1    ! used
+    brz     %g1, cif_seek_err
+    nop
+    ldx     [%o0 + 32], %o1          ! pos_hi
+    ldx     [%o0 + 40], %o3          ! pos_lo
+    sllx    %o1, 32, %o1
+    srl     %o3, 0, %o3
+    or      %o1, %o3, %o1
+    add     %o2, 16, %o2             ! seek_pos offset (+16)
+    stxa    %o1, [%o5 + %o2] 0x14
+    stx     %g0, [%o0 + 48]          ! ret[0] = 0
+    retl
+    clr     %o0
+cif_seek_err:
+    mov     -1, %o3
+    stx     %o3, [%o0 + 48]          ! ret[0] = -1
+    retl
+    clr     %o0
+
+! ==================== call-method("map", ih, mode, size, virt, phys_hi, phys_lo) ====================
+cif_cm_map:
+    ldx     [%o0 + 8], %o5
+    cmp     %o5, 7
+    bl      %xcc, cif_fallback
+    nop
+    ! Guard catch = 0 write against nrets == 0 (OpenBSD 8.0 stack canary)
+    ldx     [%o0 + 16], %o3
+    cmp     %o3, 1
+    bl      %xcc, 1f
+    nop
+    sllx    %o5, 3, %o5
+    add     %o5, 24, %o5
+    stx     %g0, [%o0 + %o5]
+1:
+    ldx     [%o0 + 48], %o3          ! a[3] = size
+    set     0x1FFF, %g1
+    add     %o3, %g1, %o3
+    andn    %o3, %g1, %o3            ! sz = page-aligned size
+    brz     %o3, cif_cm_done
+    nop
+    ldx     [%o0 + 56], %o1          ! a[4] = virt
+    andn    %o1, %g1, %o1            ! va = page-aligned va
+    ldx     [%o0 + 64], %o2          ! a[5] = phys_hi
+    ldx     [%o0 + 72], %o5          ! a[6] = phys_lo
+    sllx    %o2, 32, %o2
+    srl     %o5, 0, %o5
+    or      %o2, %o5, %o2
+    andn    %o2, %g1, %o2            ! pa = page-aligned pa
+    ! Stash va (+0x80), pa (+0x88), sz (+0x90) in SRAM scratch
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o4
+    mov     0x80, %g1
+    stxa    %o1, [%o4 + %g1] 0x14
+    mov     0x88, %g1
+    stxa    %o2, [%o4 + %g1] 0x14
+    mov     0x90, %g1
+    stxa    %o3, [%o4 + %g1] 0x14
+    ! Default mode if 0 or -1: (pa >= mem_size) ? 0x0E : 0x36
+    ldx     [%o0 + 40], %o5          ! a[2] = mode
+    brz     %o5, cif_map_def_mode
+    nop
+    cmp     %o5, -1
+    bne     %xcc, cif_map_mode_ok
+    nop
+cif_map_def_mode:
+    ldxa    [%o4] 0x14, %g1          ! OF_SRAM_MEM_SIZE
+    cmp     %o2, %g1
+    bgeu    %xcc, 2f
+    mov     0x0E, %o5
+    mov     0x36, %o5
+2:
+    mov     0x98, %g1
+    stxa    %o5, [%o4 + %g1] 0x14    ! stash mode
+    ba      cif_map_pass1
+    nop
+cif_map_mode_ok:
+    mov     0x98, %g1
+    stxa    %o5, [%o4 + %g1] 0x14
+cif_map_pass1:
+    ! Pass 1: update existing entry matching (va, sz)
+    mov     0x30, %g1
+    lduwa   [%o4 + %g1] 0x14, %o5    ! cnt = of_map_count
+    brz     %o5, cif_map_pass2
+    nop
+    sllx    %o5, 5, %o5
+    add     %o4, 0x800, %o2          ! cur = &of_maps[0]
+    add     %o2, %o5, %o5            ! end
+cif_map_p1_loop:
+    mov     16, %g1
+    ldxa    [%o2 + %g1] 0x14, %g1    ! entry.size
+    brz     %g1, cif_map_p1_next
+    nop
+    cmp     %g1, %o3
+    bne     %xcc, cif_map_p1_sup
+    nop
+    ldxa    [%o2] 0x14, %g1          ! entry.va
+    cmp     %g1, %o1
+    bne     %xcc, cif_map_p1_next
+    nop
+    ! Found exact (va, sz): update pa & mode
+    mov     0x88, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1
+    mov     8, %g1
+    stxa    %o1, [%o2 + %g1] 0x14
+    mov     0x98, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1
+    mov     24, %g1
+    stxa    %o1, [%o2 + %g1] 0x14
+    ba,a    cif_map_demap
+cif_map_p1_sup:
+    ! Identical-PA superset (e.g. 4 MB nucleus): keep large mapping intact
+    cmp     %g1, %o3                 ! entry.size >= sz?
+    blu     %xcc, cif_map_p1_next
+    nop
+    ldxa    [%o2] 0x14, %g1          ! %g1 = mva
+    cmp     %o1, %g1                 ! va >= mva?
+    blu     %xcc, cif_map_p1_next
+    nop
+    sub     %o1, %g1, %g1            ! %g1 = va - mva
+    add     %g1, %o3, %g1            ! %g1 = (va - mva) + sz
+    mov     16, %o1
+    ldxa    [%o2 + %o1] 0x14, %o1    ! %o1 = msz
+    cmp     %g1, %o1                 ! (va - mva) + sz <= msz?
+    bgu     %xcc, cif_map_p1_restore
+    nop
+    ! Check mpa + (va - mva) == pa
+    mov     0x80, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! reload va
+    ldxa    [%o2] 0x14, %g1          ! mva
+    sub     %o1, %g1, %o1            ! va - mva
+    mov     8, %g1
+    ldxa    [%o2 + %g1] 0x14, %g1    ! mpa
+    add     %g1, %o1, %o1            ! mpa + (va - mva)
+    mov     0x88, %g1
+    ldxa    [%o4 + %g1] 0x14, %g1    ! pa
+    cmp     %o1, %g1
+    be      %xcc, cif_map_demap
+    nop
+cif_map_p1_restore:
+    mov     0x80, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! restore %o1 = va
+cif_map_p1_next:
+    add     %o2, 32, %o2
+    cmp     %o2, %o5
+    blu     %xcc, cif_map_p1_loop
+    nop
+    ! Trim/split/clear any overlapping old mappings covering [va, va + sz)
+    ! so of_maps[] never holds conflicting translations for the same VA.
+    add     %o1, %o3, %o2            ! end = va + sz
+    cmp     %o2, %o1
+    bgeu    %xcc, 3f
+    nop
+    set     0x1FFF, %g1
+    mov     -1, %o2
+    andn    %o2, %g1, %o2
+3:
+    mov     0xB8, %g1
+    stxa    %o2, [%o4 + %g1] 0x14    ! stash um_end
+    mov     1, %o5
+    mov     0xC8, %g1
+    ba      cif_um_start
+    stxa    %o5, [%o4 + %g1] 0x14    ! um_mode_flag = 1 (return to cif_map_pass2)
+cif_map_pass2:
+    mov     0x90, %g1
+    ldxa    [%o4 + %g1] 0x14, %o3    ! reload sz
+    ! Pass 2: find first free slot in 0..1023
+    add     %o4, 0x800, %o2          ! cur = &of_maps[0]
+    clr     %o5                      ! idx = 0
+cif_map_p2_loop:
+    mov     16, %g1
+    ldxa    [%o2 + %g1] 0x14, %g1    ! entry.size
+    brz     %g1, cif_map_write_slot
+    nop
+    add     %o2, 32, %o2
+    add     %o5, 1, %o5
+    cmp     %o5, 1024
+    blu     %xcc, cif_map_p2_loop
+    nop
+    ba,a    cif_cm_done              ! table full (1024)
+cif_map_write_slot:
+    mov     0x80, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! va
+    stxa    %o1, [%o2] 0x14
+    mov     0x88, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! pa
+    mov     8, %g1
+    stxa    %o1, [%o2 + %g1] 0x14
+    mov     16, %g1
+    stxa    %o3, [%o2 + %g1] 0x14
+    mov     0x98, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! mode
+    mov     24, %g1
+    stxa    %o1, [%o2 + %g1] 0x14
+    ! Bump of_map_count if idx + 1 > of_map_count
+    add     %o5, 1, %o5
+    mov     0x30, %g1
+    lduwa   [%o4 + %g1] 0x14, %o3
+    cmp     %o5, %o3
+    bleu    %xcc, cif_map_demap
+    nop
+    stwa    %o5, [%o4 + %g1] 0x14
+cif_map_demap:
+    ! Demap any overlapping ITLB/DTLB entries covering [va, va + sz)
+    mov     0x80, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! %o1 = start
+    mov     0x90, %g1
+    ldxa    [%o4 + %g1] 0x14, %o2    ! %o2 = sz
+    add     %o1, %o2, %o2            ! %o2 = end
+    sub     %o2, 1, %o2              ! inclusive end
+    clr     %o3
+cif_md_tlb_loop:
+    ldxa    [%o3] 0x55, %g1          ! ITLB data
+    brgez   %g1, cif_md_dtlb
+    nop
+    srlx    %g1, 61, %g1
+    and     %g1, 3, %g1
+    sllx    %g1, 1, %o5
+    add     %g1, %o5, %g1
+    add     %g1, 13, %g1
+    mov     1, %o5
+    sllx    %o5, %g1, %o5
+    sub     %o5, 1, %g1
+    ldxa    [%o3] 0x56, %o5          ! ITLB tag
+    andn    %o5, %g1, %o5
+    add     %o5, %g1, %g1
+    cmp     %g1, %o1
+    blu     %xcc, cif_md_dtlb
+    nop
+    cmp     %o5, %o2
+    bgu     %xcc, cif_md_dtlb
+    nop
+    stxa    %g0, [%o3] 0x55
+cif_md_dtlb:
+    ldxa    [%o3] 0x5D, %g1          ! DTLB data
+    brgez   %g1, cif_md_next
+    nop
+    srlx    %g1, 61, %g1
+    and     %g1, 3, %g1
+    sllx    %g1, 1, %o5
+    add     %g1, %o5, %g1
+    add     %g1, 13, %g1
+    mov     1, %o5
+    sllx    %o5, %g1, %o5
+    sub     %o5, 1, %g1
+    ldxa    [%o3] 0x5E, %o5          ! DTLB tag
+    andn    %o5, %g1, %o5
+    add     %o5, %g1, %g1
+    cmp     %g1, %o1
+    blu     %xcc, cif_md_next
+    nop
+    cmp     %o5, %o2
+    bgu     %xcc, cif_md_next
+    nop
+    stxa    %g0, [%o3] 0x5D
+cif_md_next:
+    add     %o3, 8, %o3
+    cmp     %o3, 512
+    blu     %xcc, cif_md_tlb_loop
+    nop
+    membar  #Sync
+    retl
+    clr     %o0
+
+! ==================== call-method("unmap", ih, size, virt) ====================
+cif_cm_unmap:
+    ldx     [%o0 + 8], %o5
+    cmp     %o5, 4
+    bl      %xcc, cif_fallback
+    nop
+    ldx     [%o0 + 16], %o3
+    cmp     %o3, 1
+    bl      %xcc, 1f
+    nop
+    sllx    %o5, 3, %o5
+    add     %o5, 24, %o5
+    stx     %g0, [%o0 + %o5]
+1:
+    set     0x1FFF, %g1
+    ldx     [%o0 + 40], %o2          ! a[2] = size
+    add     %o2, %g1, %o2
+    andn    %o2, %g1, %o2            ! sz = page-aligned
+    brz     %o2, cif_cm_done
+    nop
+    ldx     [%o0 + 48], %o1          ! a[3] = virt
+    andn    %o1, %g1, %o1            ! va
+    add     %o1, %o2, %o2            ! end = va + sz
+    cmp     %o2, %o1
+    bgeu    %xcc, 2f
+    nop
+    mov     -1, %o2
+    andn    %o2, %g1, %o2            ! saturate on wrap
+2:
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o4
+    mov     0x80, %g1
+    stxa    %o1, [%o4 + %g1] 0x14    ! stash va
+    mov     0xB8, %g1
+    stxa    %o2, [%o4 + %g1] 0x14    ! stash um_end
+    mov     0xC8, %g1
+    stxa    %g0, [%o4 + %g1] 0x14    ! um_mode_flag = 0 (unmap)
+cif_um_start:
+    mov     0x30, %g1
+    lduwa   [%o4 + %g1] 0x14, %o5    ! cnt = of_map_count
+    brz     %o5, cif_um_finish
+    nop
+    sllx    %o5, 5, %o5
+    add     %o4, 0x800, %o3          ! cur = &of_maps[0]
+    add     %o3, %o5, %o5            ! loop_end
+    mov     0xC0, %g1
+    stxa    %o5, [%o4 + %g1] 0x14    ! stash um_loop_end
+cif_um_loop:
+    mov     16, %g1
+    ldxa    [%o3 + %g1] 0x14, %o5    ! msz
+    brz     %o5, cif_um_next
+    nop
+    ldxa    [%o3] 0x14, %o1          ! mva
+    add     %o1, %o5, %o2            ! mend = mva + msz
+    cmp     %o2, %o1
+    bgeu    %xcc, 3f
+    nop
+    set     0x1FFF, %g1
+    mov     -1, %o2
+    andn    %o2, %g1, %o2
+3:
+    mov     0x80, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! va
+    cmp     %o2, %o5
+    bleu    %xcc, cif_um_next        ! mend <= va
+    nop
+    mov     0xB8, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! um_end
+    cmp     %o1, %o5
+    bgeu    %xcc, cif_um_next        ! mva >= end
+    nop
+    ! Overlap! Reload va
+    mov     0x80, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! %o5 = va
+    cmp     %o1, %o5
+    blu     %xcc, cif_um_left_part
+    nop
+    ! mva >= va
+    mov     0xB8, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! %o5 = end
+    cmp     %o2, %o5
+    bgu     %xcc, cif_um_trim_left
+    nop
+    ! Fully covered: clear size
+    mov     16, %g1
+    ba      cif_um_next
+    stxa    %g0, [%o3 + %g1] 0x14
+cif_um_trim_left:
+    ! Left-trim: new_va=end, new_pa=mpa+(end-mva), new_sz=mend-end
+    sub     %o5, %o1, %o1            ! end - mva
+    mov     8, %g1
+    ldxa    [%o3 + %g1] 0x14, %g1    ! mpa
+    add     %g1, %o1, %g1            ! new_pa
+    stxa    %o5, [%o3] 0x14          ! entry.va = end
+    mov     8, %o1
+    stxa    %g1, [%o3 + %o1] 0x14    ! entry.pa = new_pa
+    sub     %o2, %o5, %o2            ! new_sz = mend - end
+    mov     16, %g1
+    ba      cif_um_next
+    stxa    %o2, [%o3 + %g1] 0x14
+cif_um_left_part:
+    ! mva < va: trim left entry to size = va - mva
+    sub     %o5, %o1, %g1            ! left_sz = va - mva
+    mov     16, %o5
+    stxa    %g1, [%o3 + %o5] 0x14
+    ! Check if mend > end (split needed!)
+    mov     0xB8, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! %o5 = end
+    cmp     %o2, %o5
+    bleu    %xcc, cif_um_next
+    nop
+    ! Split: stash right_pa (+0xA0), right_sz (+0xA8), mode (+0xB0)
+    sub     %o2, %o5, %o2            ! right_sz = mend - end
+    mov     0xA8, %g1
+    stxa    %o2, [%o4 + %g1] 0x14
+    sub     %o5, %o1, %o1            ! end - mva
+    mov     8, %g1
+    ldxa    [%o3 + %g1] 0x14, %g1    ! mpa
+    add     %g1, %o1, %g1            ! right_pa
+    mov     0xA0, %o1
+    stxa    %g1, [%o4 + %o1] 0x14
+    mov     24, %g1
+    ldxa    [%o3 + %g1] 0x14, %g1    ! mmode
+    mov     0xB0, %o1
+    stxa    %g1, [%o4 + %o1] 0x14
+    ! Find a free slot in 0..1023 (using %o1, %o2, %o5; preserve %o3)
+    add     %o4, 0x800, %o1
+    clr     %o2
+cif_um_free_loop:
+    mov     16, %g1
+    ldxa    [%o1 + %g1] 0x14, %g1
+    brz     %g1, cif_um_free_found
+    nop
+    add     %o1, 32, %o1
+    add     %o2, 1, %o2
+    cmp     %o2, 1024
+    blu     %xcc, cif_um_free_loop
+    nop
+    ba,a    cif_um_next
+cif_um_free_found:
+    mov     0xB8, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! right_va = end
+    stxa    %o5, [%o1] 0x14
+    mov     0xA0, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! right_pa
+    mov     8, %g1
+    stxa    %o5, [%o1 + %g1] 0x14
+    mov     0xA8, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! right_sz
+    mov     16, %g1
+    stxa    %o5, [%o1 + %g1] 0x14
+    mov     0xB0, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! mmode
+    mov     24, %g1
+    stxa    %o5, [%o1 + %g1] 0x14
+    add     %o2, 1, %o2
+    mov     0x30, %g1
+    lduwa   [%o4 + %g1] 0x14, %o5
+    cmp     %o2, %o5
+    bleu    %xcc, cif_um_next
+    nop
+    stwa    %o2, [%o4 + %g1] 0x14
+cif_um_next:
+    add     %o3, 32, %o3
+    mov     0xC0, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! um_loop_end
+    cmp     %o3, %o5
+    blu     %xcc, cif_um_loop
+    nop
+cif_um_finish:
+    mov     0xC8, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! um_mode_flag
+    brnz    %o5, cif_map_pass2
+    nop
+cif_unmap_demap:
+    ! Demap overlapping ITLB/DTLB entries for [va, end)
+    mov     0x80, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! start
+    mov     0xB8, %g1
+    ldxa    [%o4 + %g1] 0x14, %o2    ! end
+    sub     %o2, 1, %o2              ! inclusive end
+    clr     %o3
+    ba,a    cif_md_tlb_loop
+
 cif_fallback:
     hcall   1
     retl
@@ -1333,7 +2060,15 @@ cif_svc_table:
     .word s_svc_interpret - cif_pc_ref,   cif_do_interpret - cif_pc_ref,    1, 0
     .word s_svc_call_method - cif_pc_ref, cif_do_call_method - cif_pc_ref,  2, 0
     .word s_svc_set_cb - cif_pc_ref,      cif_do_set_callback - cif_pc_ref, 1, 0
+    .word s_svc_close - cif_pc_ref,       cif_do_close - cif_pc_ref,        1, 0
+    .word s_svc_seek - cif_pc_ref,        cif_do_seek - cif_pc_ref,         3, 1
     .word 0, 0, 0, 0
+
+cif_k64_kw_table:
+    .word s_k64_kw0 - cif_pc_ref
+    .word s_k64_kw1 - cif_pc_ref
+    .word s_k64_kw2 - cif_pc_ref
+    .word s_k64_kw3 - cif_pc_ref
 
 cif_interp_table:
     .word s_fw_myself - cif_pc_ref,       cif_interp_myself - cif_pc_ref
@@ -1349,6 +2084,8 @@ cif_cm_table:
     .word s_svc_itlb_load - cif_pc_ref,   cif_cm_itlb_load - cif_pc_ref
     .word s_svc_dtlb_load - cif_pc_ref,   cif_cm_dtlb_load - cif_pc_ref
     .word s_cm_translate - cif_pc_ref,    cif_cm_translate - cif_pc_ref
+    .word s_cm_map - cif_pc_ref,          cif_cm_map - cif_pc_ref
+    .word s_cm_unmap - cif_pc_ref,        cif_cm_unmap - cif_pc_ref
     .word 0, 0
 
 s_svc_peer:        .asciz "peer"
@@ -1372,6 +2109,13 @@ s_svc_inst2path:   .asciz "instance-to-path"
 s_svc_interpret:   .asciz "interpret"
 s_svc_call_method: .asciz "call-method"
 s_svc_set_cb:      .asciz "set-callback"
+s_svc_close:       .asciz "close"
+s_svc_seek:        .asciz "seek"
+
+s_k64_kw0:         .asciz "constant kmem64-base"
+s_k64_kw1:         .asciz "constant kmem64-end"
+s_k64_kw2:         .asciz "constant kmem64-pagemask"
+s_k64_kw3:         .asciz "constant kmem64-template"
 
 s_fw_myself:       .asciz "my-self"
 s_fw_to_myself:    .asciz "to my-self"
@@ -1381,5 +2125,7 @@ s_cm_block_size:   .asciz "block-size"
 s_cm_nblocks:      .asciz "#blocks"
 s_cm_nblocks64:    .asciz "#blocks64"
 s_cm_translate:    .asciz "translate"
+s_cm_map:          .asciz "map"
+s_cm_unmap:        .asciz "unmap"
 
     .align 4

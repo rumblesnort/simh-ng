@@ -1330,7 +1330,6 @@ static void sparc_cpu_idle_wait(SPARC_CPU *cpu)
 t_stat sim_instr(void)
 {
     t_stat reason = SCPE_OK;
-    int32 step_cnt = 0;
     uint32 trace_iv = sparc_pc_trace_interval();
     uint32 trace_cnt = 0;
     sparc_halt_req = FALSE;
@@ -1356,7 +1355,8 @@ t_stat sim_instr(void)
          * sets TL=1 at boot (0xc00c0084) and runs thread0/mi_startup with IE=1,
          * handling TL=1 interrupts at TBA+0x4000 (tl1_lvl14 / tl1_ivec).
          */
-        if (sparc_irq_dirty && (sparc_cpu.pstate & PSTATE_IE) && sparc_cpu.tl < SPARC_MAXTL) {
+        if (__atomic_load_n(&sparc_irq_dirty, __ATOMIC_ACQUIRE) &&
+            (sparc_cpu.pstate & PSTATE_IE) && sparc_cpu.tl < SPARC_MAXTL) {
             sparc_check_irqs(&sparc_cpu);
             if (sparc_cpu.intr_rx_reg & (1ULL << 5)) {
                 sparc_trap(&sparc_cpu, TT_INT_VEC);
@@ -1377,7 +1377,7 @@ t_stat sim_instr(void)
                     }
                 }
             }
-            sparc_irq_dirty = 0u;
+            __atomic_store_n(&sparc_irq_dirty, 0u, __ATOMIC_RELEASE);
         }
 
 #if SPARC_HAS_ARM64_JIT
@@ -1558,7 +1558,6 @@ tick_advance:
             reason = SCPE_STOP;
             break;
         }
-        (void)step_cnt;
 next_iter:
         ;
     }

@@ -53,6 +53,32 @@
 #include <pthread.h>
 #endif
 
+/* ==================== Cached Trace Flags ==================== */
+static int u5_tr_init = 0;
+static int u5_tr_zs = 0;    /* 0=off, 1=on, 2=mode "2" */
+static int u5_tr_esp = 0;
+static int u5_tr_ide = 0;
+static int u5_tr_se = 0;    /* 0=off, 1/2/3=mode digit */
+static int u5_tr_sysio = 0;
+
+static void ultra5_init_trace_flags(void)
+{
+    const char *e;
+    e = getenv("SPARC_ZS_TRACE");
+    u5_tr_zs = (e && e[0] && e[0] != '0') ? (e[0] == '2' && e[1] == '\0' ? 2 : 1) : 0;
+    e = getenv("SPARC_ESP_TRACE");
+    u5_tr_esp = (e && e[0] && e[0] != '0') ? 1 : 0;
+    e = getenv("SPARC_IDE_TRACE");
+    u5_tr_ide = (e && e[0] && e[0] != '0') ? 1 : 0;
+    e = getenv("SPARC_SE_TRACE");
+    u5_tr_se = (e && e[0] && e[0] != '0') ? (int)(e[0] - '0') : 0;
+    if (u5_tr_se < 0 || u5_tr_se > 9)
+        u5_tr_se = 1;
+    e = getenv("SPARC_SYSIO_TRACE");
+    u5_tr_sysio = (e && e[0] && e[0] != '0') ? 1 : 0;
+    u5_tr_init = 1;
+}
+
 /* ==================== Boot PROM ==================== */
 static uint8 prom_buf[U5_PROM_SIZE];
 
@@ -189,6 +215,7 @@ static t_stat rom_reset(DEVICE *dptr)
 {
     t_stat st = SCPE_OK;
     (void)dptr;
+    ultra5_init_trace_flags();
     if (rom_unit.flags & UNIT_ATT)
         st = rom_load_file(rom_unit.filename);
     else if (rom_load_file("sparc/ultra5/firmware/build/ultra5_prom.bin") == SCPE_OK)
@@ -431,6 +458,8 @@ static t_stat sabre_reset(DEVICE *dptr)
 {
     uint32 i;
     (void)dptr;
+    if (!u5_tr_init)
+        ultra5_init_trace_flags();
     memset(&sabre, 0, sizeof(sabre));
     sabre.ign = 0x1Fu;
     /*
@@ -498,10 +527,8 @@ void sparc_check_irqs(SPARC_CPU *cpu)
             cpu->intr_data[2] = 0;
             cpu->intr_rx_reg |= (1ULL << 5);
             if (i == U5_INO_IDE || i == U5_INO_SE) {
-                const char *it = getenv("SPARC_IDE_TRACE");
-                const char *st = getenv("SPARC_SE_TRACE");
-                if ((i == U5_INO_IDE && it && it[0] && it[0] != '0') ||
-                    (i == U5_INO_SE && st && st[0] && st[0] != '0')) {
+                if ((i == U5_INO_IDE && u5_tr_ide) ||
+                    (i == U5_INO_SE && u5_tr_se)) {
                     fprintf(stderr, "[SABRE-DELIVER] ino=0x%x vec=0x%llx\n",
                             i, (unsigned long long)cpu->intr_data[0]);
                     fflush(stderr);
@@ -900,8 +927,7 @@ static void se_push_rx(uint8 c)
             se_rx_seen = TRUE;
         se_isr0[0] |= 0x80u; /* TCD */
         {
-            const char *env = getenv("SPARC_SE_TRACE");
-            if (env && env[0] && env[0] != '0')
+            if (u5_tr_se)
                 fprintf(stderr, "[IO] SE RX c=0x%02x cnt=%u gis=0x%x imr0=0x%02x imr43=0x%llx icr43=0x%llx\n",
                         c, se_rx_cnt, se_gis(), se_imr0[0],
                         (unsigned long long)sabre.imr[U5_INO_SE],
@@ -1037,8 +1063,7 @@ static uint8 se_read(uint32 off)
         }
     }
     if (reg != 0x20u && reg != 0x35u && se_trace_cnt < 400u) {
-        const char *env = getenv("SPARC_SE_TRACE");
-        if (env && ((env[0] == '2' && se_rx_seen) || (env[0] == '1') || (env[0] == '3' && reg >= 0x20u))) {
+        if (u5_tr_se && ((u5_tr_se == 2 && se_rx_seen) || (u5_tr_se == 1) || (u5_tr_se == 3 && reg >= 0x20u))) {
             se_trace_cnt++;
             fprintf(stderr, "[IO] SE R off=0x%02x -> 0x%02x\n", off, res);
         }
@@ -1051,8 +1076,7 @@ static void se_write(uint32 off, uint8 val)
     int ch = (off >= 0x40u) ? 1 : 0;
     uint32 reg = off & 0x3Fu;
     if (reg != 0x35u && se_trace_cnt < 400u) {
-        const char *env = getenv("SPARC_SE_TRACE");
-        if (env && ((env[0] == '2' && se_rx_seen) || (env[0] == '1') || (env[0] == '3' && reg >= 0x20u))) {
+        if (u5_tr_se && ((u5_tr_se == 2 && se_rx_seen) || (u5_tr_se == 1) || (u5_tr_se == 3 && reg >= 0x20u))) {
             se_trace_cnt++;
             fprintf(stderr, "[IO] SE W off=0x%02x val=0x%02x\n", off, val);
         }
@@ -1735,7 +1759,6 @@ static pthread_mutex_t ide_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void ide_raise_irq_locked(int ch)
 {
-    const char *it = getenv("SPARC_IDE_TRACE");
     uint8 *c = sabre.pci_cfg[U5_IDE_CFG_SLOT][0];
     /*
      * [CMD646] MRDMODE (PCI cfg 0x71 / BAR4 + 0x01): bit 4 (INT_BLOCK_CH0) and
@@ -1751,7 +1774,7 @@ static void ide_raise_irq_locked(int ch)
     if (!(ide_ch.devctl[ch] & 0x02u) && !(c[0x71] & blk_mask))
         ultra5_set_irq(U5_INO_IDE, TRUE);
     ide_ch.bm_stat[ch] |= 0x04u; /* Interrupt bit */
-    if (it && it[0] && it[0] != '0') {
+    if (u5_tr_ide) {
         fprintf(stderr, "[IDE-IRQ ch=%d] devctl=0x%02x c71=0x%02x imr=0x%llx icr=0x%llx pstate=0x%x pil=%u tl=%u irx=0x%llx pend=%08x:%08x\n",
                 ch, ide_ch.devctl[ch], c[0x71],
                 (unsigned long long)sabre.imr[U5_INO_IDE],
@@ -2458,7 +2481,6 @@ static uint32 ide_io_read(int ch, uint32 reg, uint32 size)
     }
     {
         int unit = ch * 2 + ((ide_ch.dev[ch] >> 4) & 1);
-        const char *it = getenv("SPARC_IDE_TRACE");
         uint32 res = 0;
         if (reg >= 1u && reg <= 5u && !ultra5_ide_is_attached(unit)) {
             res = 0xFFu;
@@ -2490,7 +2512,7 @@ static uint32 ide_io_read(int ch, uint32 reg, uint32 size)
             default: res = 0; break;
             }
         }
-        if (it && it[0] && it[0] != '0' && ch == 1 && u5_atapi_trace_cnt < 120u) {
+        if (u5_tr_ide && ch == 1 && u5_atapi_trace_cnt < 120u) {
             u5_atapi_trace_cnt++;
             fprintf(stderr, "[IDE1] R reg=%u -> 0x%02x (att=%d dev=0x%02x)\n",
                     reg, res, ultra5_ide_is_attached(unit), ide_ch.dev[ch]);
@@ -2530,8 +2552,7 @@ static void ide_io_write(int ch, uint32 reg, uint32 size, uint32 val)
         return;
     }
     if (ch == 1 && u5_atapi_trace_cnt < 120u) {
-        const char *it = getenv("SPARC_IDE_TRACE");
-        if (it && it[0] && it[0] != '0') {
+        if (u5_tr_ide) {
             u5_atapi_trace_cnt++;
             fprintf(stderr, "[IDE1] W reg=%u val=0x%02x\n", reg, (uint8)val);
         }
@@ -2628,7 +2649,7 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
             u5_io_trace_cnt++;
             fprintf(stderr, "[IO] R pa=0x%llx sz=%u val=0x%llx\n",
                     (unsigned long long)pa, size, (unsigned long long)*val);
-        } else if (off >= 0x2C00 && off < 0x3900 && getenv("SPARC_SYSIO_TRACE")) {
+        } else if (off >= 0x2C00 && off < 0x3900 && u5_tr_sysio) {
             static uint32 sysio_tr_cnt = 0;
             if (sysio_tr_cnt < 600u) {
                 sysio_tr_cnt++;
@@ -2910,7 +2931,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             u5_io_trace_cnt++;
             fprintf(stderr, "[IO] W pa=0x%llx sz=%u val=0x%llx\n",
                     (unsigned long long)pa, size, (unsigned long long)val);
-        } else if (off >= 0x2C00 && off < 0x3900 && getenv("SPARC_SYSIO_TRACE")) {
+        } else if (off >= 0x2C00 && off < 0x3900 && u5_tr_sysio) {
             static uint32 sysio_tr_cnt_w = 0;
             if (sysio_tr_cnt_w < 600u) {
                 sysio_tr_cnt_w++;
@@ -2933,8 +2954,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             uint32 idx = 0x20u + (uint32)((off - 0x1000ULL) >> 3);
             if (idx < 64u) sabre.imr[idx] = val;
             if (idx == U5_INO_SE) {
-                const char *st = getenv("SPARC_SE_TRACE");
-                if (st && st[0] && st[0] != '0')
+                if (u5_tr_se)
                     fprintf(stderr, "[SABRE-IMR] idx=0x%x val=0x%llx gis=0x%x\n",
                             idx, (unsigned long long)val, se_gis());
             }
@@ -2946,8 +2966,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             else
                 sabre.icr[idx] = val;
             if (idx == U5_INO_IDE) {
-                const char *it = getenv("SPARC_IDE_TRACE");
-                if (it && it[0] && it[0] != '0') {
+                if (u5_tr_ide) {
                     fprintf(stderr, "[SABRE-ICR] idx=0x%x val=0x%llx pend=%d\n",
                             idx, (unsigned long long)val,
                             (sabre.irq_pending[idx >> 5] >> (idx & 31u)) & 1u);
@@ -2982,7 +3001,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
         } else if (off >= 0x3000 && off < 0x3100) {
             uint32 idx = sbus_obio_idx((uint32)(off - 0x3000ULL));
             if (idx < 64u) sabre.imr[idx] = val;
-            if (getenv("SPARC_ZS_TRACE"))
+            if (u5_tr_zs)
                 fprintf(stderr, "[SYSIO] IMR W off=0x%llx idx=0x%x val=0x%llx\n",
                         (unsigned long long)off, idx, (unsigned long long)val);
             sparc_irq_dirty = 1u;
@@ -2993,7 +3012,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
         } else if (off >= 0x3800 && off < 0x3900) {
             uint32 idx = sbus_obio_idx((uint32)(off - 0x3800ULL));
             if (idx < 64u) sabre.icr[idx] = ((val & 3ULL) == 0ULL) ? 0ULL : val;
-            if (getenv("SPARC_ZS_TRACE"))
+            if (u5_tr_zs)
                 fprintf(stderr, "[SYSIO] ICR W off=0x%llx idx=0x%x val=0x%llx\n",
                         (unsigned long long)off, idx, (unsigned long long)val);
             sparc_irq_dirty = 1u;

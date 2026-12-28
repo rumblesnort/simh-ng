@@ -218,11 +218,77 @@ tlb_map_loop:
     nop
     mov     8, %g6
     ldxa    [%g3 + %g6] 0x14, %g6       ! %g6 = entry.pa
-    add     %g6, %g5, %g5               ! %g5 = pa = entry.pa + (va - entry.va)
-    mov     24, %g6
-    ldxa    [%g3 + %g6] 0x14, %g4       ! %g4 = entry.mode
-    ba      tlb_build_tte
-    and     %g4, 0x3BF, %g4             ! honor E/CP/CV/P/W/G, strip L (bit 6)
+    mov     16, %g4
+    ldxa    [%g3 + %g4] 0x14, %g1       ! %g1 = entry.size
+    ldxa    [%g3] 0x14, %g4             ! %g4 = entry.va
+    mov     24, %g2
+    ldxa    [%g3 + %g2] 0x14, %g3       ! %g3 = entry.mode (raw)
+    and     %g3, 0x3BF, %g3             ! honor E/CP/CV/P/W/G, strip L (bit 6)
+    or      %g4, %g6, %g4               ! %g4 = entry.va | entry.pa (alignment mask)
+    add     %g6, %g5, %g2               ! %g2 = pa = entry.pa + (va - entry.va)
+    ! O8: Select largest aligned page size (4M / 512K / 64K / 8K) covering %g5
+    ! Preserves %g1=entry.size, %g2=pa, %g3=mode, %g4=entry.va|entry.pa, %g5=offset.
+    sethi   %hi(0x400000), %g6
+    sub     %g6, 1, %g7                 ! 0x3FFFFF
+    andcc   %g4, %g7, %g0
+    bne     %xcc, 1f
+    nop
+    andn    %g5, %g7, %g7
+    add     %g7, %g6, %g7               ! aligned_off + 4 MB
+    cmp     %g7, %g1
+    bgu     %xcc, 1f
+    nop
+    ba      tlb_sz_done
+    mov     3, %g6                      ! 4 MB
+1:
+    sethi   %hi(0x80000), %g6
+    sub     %g6, 1, %g7                 ! 0x7FFFF
+    andcc   %g4, %g7, %g0
+    bne     %xcc, 2f
+    nop
+    andn    %g5, %g7, %g7
+    add     %g7, %g6, %g7               ! aligned_off + 512 KB
+    cmp     %g7, %g1
+    bgu     %xcc, 2f
+    nop
+    ba      tlb_sz_done
+    mov     2, %g6                      ! 512 KB
+2:
+    sethi   %hi(0x10000), %g6
+    sub     %g6, 1, %g7                 ! 0xFFFF
+    andcc   %g4, %g7, %g0
+    bne     %xcc, 4f
+    nop
+    andn    %g5, %g7, %g7
+    add     %g7, %g6, %g7               ! aligned_off + 64 KB
+    cmp     %g7, %g1
+    bgu     %xcc, 4f
+    nop
+    ba      tlb_sz_done
+    mov     1, %g6                      ! 64 KB
+4:
+    clr     %g6                         ! 8 KB
+tlb_sz_done:
+    ! Recover %g7 (is_immu) from %tt: 0x64=IMMU miss, 0x68=DMMU miss
+    rdpr    %tt, %g7
+    cmp     %g7, 0x64
+    be      %xcc, 3f
+    mov     1, %g7
+    clr     %g7
+3:
+    ! Build TTE: V=1 (63) | (sz_bits << 61) | (pa & 0x000001FFFFFFE000) | mode
+    mov     %g2, %g5                    ! %g5 = pa
+    mov     %g3, %g4                    ! %g4 = mode
+    sllx    %g5, 23, %g1
+    srlx    %g1, 36, %g1
+    sllx    %g1, 13, %g1                ! pa & 0x000001FFFFFFE000
+    sllx    %g6, 61, %g6                ! sz_bits << 61
+    or      %g1, %g6, %g6
+    mov     1, %g3
+    sllx    %g3, 63, %g3
+    or      %g6, %g3, %g6
+    ba      tlb_install_tte
+    or      %g6, %g4, %g6
 tlb_map_next:
     add     %g3, 32, %g3
     cmp     %g3, %g4

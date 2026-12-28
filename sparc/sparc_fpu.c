@@ -524,7 +524,7 @@ void sparc_exec_vis(SPARC_CPU *cpu, uint32 insn)
         int i;
         for (i = 0; i < 2; i++) {
             int32 v = (int32)(uint32)(a64 >> (i * 32));
-            t_int64 sv = ((t_int64)v << sf) >> 23;
+            t_int64 sv = (t_int64)((t_uint64)(t_int64)v << sf) >> 23;
             uint32 byte_v = (sv < 0) ? 0u : (sv > 255) ? 255u : (uint32)sv;
             uint32 lane_b = (uint32)(b64 >> (i * 32));
             uint32 out32 = (lane_b << 8) | byte_v;
@@ -540,7 +540,7 @@ void sparc_exec_vis(SPARC_CPU *cpu, uint32 insn)
         int i;
         for (i = 0; i < 4; i++) {
             int32 v = (int32)(int16)(uint16)(b64 >> (i * 16));
-            t_int64 sv = ((t_int64)v << sf) >> 7;
+            t_int64 sv = (t_int64)((t_uint64)(t_int64)v << sf) >> 7;
             uint32 byte_v = (sv < 0) ? 0u : (sv > 255) ? 255u : (uint32)sv;
             res |= byte_v << (i * 8);
         }
@@ -555,7 +555,7 @@ void sparc_exec_vis(SPARC_CPU *cpu, uint32 insn)
         int i;
         for (i = 0; i < 2; i++) {
             int32 v = (int32)(uint32)(b64 >> (i * 32));
-            t_int64 sv = ((t_int64)v << sf) >> 16;
+            t_int64 sv = (t_int64)((t_uint64)(t_int64)v << sf) >> 16;
             int16 hw = (sv < -32768) ? -32768 : (sv > 32767) ? 32767 : (int16)sv;
             res |= ((uint32)(uint16)hw) << (i * 16);
         }
