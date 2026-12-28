@@ -180,7 +180,8 @@ _srm_entry:
     HW_ST/VQ r1, 0x0B8(r11)
 
     LI      r1, -1
-    SRL     r6, 6, r3
+    SUBQ    r6, 0xC0, r3
+    SRL     r3, 6, r3
     MOV     0, r4
 5:  HW_ST/VQ r1, 0(r2)
     ADDQ    r4, r1, r4

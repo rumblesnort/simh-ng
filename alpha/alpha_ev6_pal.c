@@ -297,10 +297,26 @@ switch (ipr) {
         break;
     default:
         if (ipr >= EV6_PCTX_BASE && ipr <= EV6_PCTX_END) {
-            ev6_pctx = val;
-            itlb_set_asn ((uint32) ((val >> 39) & 0xFF));
-            dtlb_set_asn ((uint32) ((val >> 39) & 0xFF));
-            fpen = (uint32) ((val >> 2) & 1);
+            /* [EV6HRM] Sec. 5.2.9: IPR 0x40..0x7F encodes field-select mask in ipr<4:0>:
+             * bit 0 = ASN<46:39>, bit 1 = ASTER<8:5>, bit 2 = ASTRR<12:9>,
+             * bit 3 = PPCE<1>, bit 4 = FPE<2>. Treat unmasked 0x40 as full write. */
+            uint32 pmask = ipr & 0x1Fu;
+            if (pmask == 0u) pmask = 0x1Fu;
+            if (pmask & 0x01u) {
+                ev6_pctx = (ev6_pctx & ~0x00007F8000000000ULL) | (val & 0x00007F8000000000ULL);
+                itlb_set_asn ((uint32) ((val >> 39) & 0xFFu));
+                dtlb_set_asn ((uint32) ((val >> 39) & 0xFFu));
+                }
+            if (pmask & 0x02u)
+                ev6_pctx = (ev6_pctx & ~0x00000000000001E0ULL) | (val & 0x00000000000001E0ULL);
+            if (pmask & 0x04u)
+                ev6_pctx = (ev6_pctx & ~0x0000000000001E00ULL) | (val & 0x0000000000001E00ULL);
+            if (pmask & 0x08u)
+                ev6_pctx = (ev6_pctx & ~0x0000000000000002ULL) | (val & 0x0000000000000002ULL);
+            if (pmask & 0x10u) {
+                ev6_pctx = (ev6_pctx & ~0x0000000000000004ULL) | (val & 0x0000000000000004ULL);
+                fpen = (uint32) ((val >> 2) & 1u);
+                }
             }
         break;
     }
@@ -356,14 +372,19 @@ if (ir & HW_LS_VIRT) {
 else pa = va & EV6_PA_MASK;
 
 if (ir & HW_LS_LOCK) {
+    if (ir & HW_LS_QUAD) {
+        if (pa & 7) ABORT1 (va, EXC_ALIGN);
+        }
+    else {
+        if (pa & 3) ABORT1 (va, EXC_ALIGN);
+        }
     if (ev6_va_lock && (ev6_ld_lock == pa)) {
         if (ir & HW_LS_QUAD) WritePQ (pa, R[ra]);
         else WritePL (pa, R[ra]);
-        R[ra] = 1;
+        if (ra != 31u) R[ra] = 1;
         }
-    else R[ra] = 0;
+    else if (ra != 31u) R[ra] = 0;
     ev6_va_lock = 0;
-pcc_enb = 1;
     }
 else {
     if (ir & HW_LS_QUAD) {
@@ -395,15 +416,22 @@ if ((target & 1ULL) == 0) {
         }
     }
 ev6_va_lock = 0;
-pcc_enb = 1;
 return SCPE_OK;
+}
+
+static t_uint64 ev6_build_va_form (t_uint64 va)
+{
+/* [EV6HRM] Sec. 5.2.3 & 5.2.15: preserve full 30-bit (43b VA) or 35-bit (48b VA) VPN. */
+if (ev6_va_ctl & 1ULL)
+    return (ev6_va_ctl & ~0x0000003FFFFFFFFFULL) | ((va >> 10) & 0x0000003FFFFFFFF8ULL);
+return (ev6_va_ctl & ~0x00000001FFFFFFFFULL) | ((va >> 10) & 0x00000001FFFFFFF8ULL);
 }
 
 static t_stat ev6_palent (t_uint64 fpc, uint32 off)
 {
 ev6_excaddr = fpc | (pal_mode ? 1ULL : 0ULL);
 if (off == PALO_ITBM)
-    ev6_iva_form = (ev6_va_ctl & ~0x3FFFFFFFULL) | ((fpc >> 10) & 0x3FFFFFF8ULL);
+    ev6_iva_form = ev6_build_va_form (fpc);
 if (!pal_mode) {
     pal_mode = 1;
     dmapen = 0;
@@ -421,7 +449,7 @@ static t_stat ev6_palent_d (t_uint64 fpc, uint32 off, uint32 sta)
 ev6_va = p1;
 ev6_mm_stat = sta | ((ir >> (I_V_RA - 6)) & 0x1FFC0u);
 if (off == PALO_DTBM_S)
-    ev6_va_form = (ev6_va_ctl & ~0x3FFFFFFFULL) | ((p1 >> 10) & 0x3FFFFFF8ULL);
+    ev6_va_form = ev6_build_va_form (p1);
 return ev6_palent (fpc, off);
 }
 

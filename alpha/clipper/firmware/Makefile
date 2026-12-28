@@ -10,23 +10,23 @@ TEST_BUILD = tests/build
 
 all: $(BUILD_DIR)/pal_ev6_osf1.bin $(BUILD_DIR)/pal_ev6_vms.bin $(BUILD_DIR)/clipper_fw.bin $(BUILD_DIR)/clipper_fw.elf $(TEST_BUILD)/pal_ev6_verify.bin
 
-$(BUILD_DIR)/pal_ev6_osf1.bin: ../../PALcode/src/pal_ev6_osf1.S ../../PALcode/include/ev6_ipr.inc ../../PALcode/include/alpha_pal_arch.inc
+$(BUILD_DIR)/pal_ev6_osf1.bin: ../../PALcode/src/pal_ev6_osf1.S ../../PALcode/include/ev6_ipr.inc ../../PALcode/include/alpha_pal_arch.inc ../../PALcode/tools/alpha_asm.py
 	@mkdir -p $(BUILD_DIR)
 	$(ASM) -o $@ --base 0x0 $<
 
-$(BUILD_DIR)/pal_ev6_vms.bin: ../../PALcode/src/pal_ev6_vms.S ../../PALcode/include/ev6_ipr.inc ../../PALcode/include/alpha_pal_arch.inc
+$(BUILD_DIR)/pal_ev6_vms.bin: ../../PALcode/src/pal_ev6_vms.S ../../PALcode/include/ev6_ipr.inc ../../PALcode/include/alpha_pal_arch.inc ../../PALcode/tools/alpha_asm.py
 	@mkdir -p $(BUILD_DIR)
 	$(ASM) -o $@ --base 0x0 $<
 
-$(BUILD_DIR)/clipper_fw.bin: src/clipper_fw.S src/entry_srom.S src/entry_resident.S src/resident_fw.S src/clipper_srm.S include/clipper_hw.inc $(BUILD_DIR)/pal_ev6_osf1.bin $(BUILD_DIR)/pal_ev6_vms.bin
+$(BUILD_DIR)/clipper_fw.bin: src/clipper_fw.S src/entry_srom.S src/entry_resident.S src/resident_fw.S src/clipper_srm.S include/clipper_hw.inc $(BUILD_DIR)/pal_ev6_osf1.bin $(BUILD_DIR)/pal_ev6_vms.bin ../../PALcode/tools/alpha_asm.py
 	@mkdir -p $(BUILD_DIR)
 	$(ASM) -o $@ --base 0x10000 $<
 
-$(BUILD_DIR)/clipper_fw.elf: src/clipper_fw.S src/entry_srom.S src/entry_resident.S src/resident_fw.S src/clipper_srm.S include/clipper_hw.inc $(BUILD_DIR)/pal_ev6_osf1.bin $(BUILD_DIR)/pal_ev6_vms.bin
+$(BUILD_DIR)/clipper_fw.elf: src/clipper_fw.S src/entry_srom.S src/entry_resident.S src/resident_fw.S src/clipper_srm.S include/clipper_hw.inc $(BUILD_DIR)/pal_ev6_osf1.bin $(BUILD_DIR)/pal_ev6_vms.bin ../../PALcode/tools/alpha_asm.py
 	@mkdir -p $(BUILD_DIR)
 	$(ASM) -o $@ --format elf64 --base 0x10000 --entry-sym _srom_entry $<
 
-$(TEST_BUILD)/pal_ev6_verify.bin: tests/pal_ev6_verify.S include/clipper_hw.inc
+$(TEST_BUILD)/pal_ev6_verify.bin: tests/pal_ev6_verify.S include/clipper_hw.inc ../../PALcode/tools/alpha_asm.py
 	@mkdir -p $(TEST_BUILD)
 	$(ASM) -o $@ --base 0x200000 $<
 

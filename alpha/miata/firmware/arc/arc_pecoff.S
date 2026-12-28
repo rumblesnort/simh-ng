@@ -230,12 +230,18 @@ reloc_high:
         STW     $1, 0($28)
         BR      $31, reloc_ent_loop
 reloc_highadj:
+        ; PE/COFF IMAGE_REL_BASED_HIGHADJ: combine current high halfword with
+        ; paired signed 16-bit low halfword at 0($20), add delta + 0x8000, store high 16.
         LDWU    $1, 0($28)
+        SLL     $1, 16, $1
+        LDWU    $2, 0($20)
+        SEXTW   $2, $2
+        ADDQ    $1, $2, $1
+        ADDQ    $1, $19, $1
         LDA     $2, (0x8000 - 0x10000)($31)
         ZAPNOT  $2, 0x03, $2
-        ADDQ    $19, $2, $2
-        SRL     $2, 16, $2
         ADDQ    $1, $2, $1
+        SRL     $1, 16, $1
         STW     $1, 0($28)
         ADDQ    $20, 2, $20             ; skip paired low word
         BR      $31, reloc_ent_loop

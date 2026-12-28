@@ -262,9 +262,10 @@ _resident_entry:
         lda     $1, 1($31)
         hw_st/pq $1, 0x0B8($11)         ; /* c2 usage = 1 */
 
-        ; /* Fill (total_pages >> 6) qwords of bitmap at 0x90000 with 0xFFFFFFFFFFFFFFFF and compute csum */
+        ; /* Fill ((total_pages - 0xC0) >> 6) qwords of Cluster 1 bitmap at 0x90000 with -1 and compute csum */
         lda     $1, -1($31)
-        srl     $6, 6, $3               ; /* qwords = total_pages / 64 */
+        subq    $6, 0xC0, $3
+        srl     $3, 6, $3               ; /* qwords = c1_numpages / 64 */
         lda     $4, 0($31)
 5:      hw_st/pq $1, 0($2)
         addq    $4, $1, $4

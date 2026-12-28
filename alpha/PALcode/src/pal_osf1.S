@@ -276,10 +276,9 @@ osf_intr_handler:
     MOV     r25, r12                    ; r12 = highest pending hardware IPL (0..31)
     HW_MFPR r9, PT_ENT_INT
     BEQ     r9, osf_rti_handler         ; If entInt not registered, unwind frame & return
-    ; Clear pending hardware interrupts acknowledged by this trap
-    LI      r8, 0x00000003C8000000
-    HW_MTPR r8, EV5_HWINT_CLR
-    ; Classify interrupt source type in r16 (a0) and vector/SCB in r17 (a1):
+    ; Classify interrupt source type in r16 (a0) and vector/SCB in r17 (a1);
+    ; clear only the EV5_HWINT_CLR bit(s) matching INTID so pending clock ticks
+    ; are never silently dropped on simultaneous I/O, SW, or AST interrupts.
     CMPEQ   r12, 22, r8
     BNE     r8, 10f
     CMPEQ   r12, 31, r8
@@ -288,18 +287,31 @@ osf_intr_handler:
     BNE     r8, 12f
     ; Hardware I/O interrupt: dispatch to board-specific handler
     BR      r31, pal_board_osf_io_intr
-10: ; Interval Clock (IPL 22 -> OSF/1 IPL 5)
+10: ; Interval Clock (IPL 22 -> OSF/1 IPL 5): ack clock latch only
+    LI      r8, 0x0000000048000000
+    HW_MTPR r8, EV5_HWINT_CLR
     MOV     OSF_INT_CLK, r16
     LDA     r17, SCB_CLOCK(r31)
     MOV     5, r13
     BR      r31, 20f
-11: ; Corrected Read Data / Machine Check (OSF/1 IPL 7)
+11: ; Corrected Read Data / Machine Check (OSF/1 IPL 7): ack MCHK/SLI/CRD only
+    LI      r8, 0x0000000300000000
+    HW_MTPR r8, EV5_HWINT_CLR
     MOV     OSF_INT_MCRD, r16
     LDA     r17, SCB_MCHK(r31)
     MOV     7, r13
     BR      r31, 20f
-12: ; Software / IPIR (keep IPL <= 2)
-    MOV     OSF_INT_IPIR, r16
+12: ; Software / IPIR (keep IPL <= 2): clear matching EV5_SIRR<18:4> bit
+    BEQ     r12, 13f
+    CMPULE  r12, 15, r8
+    BEQ     r8, 13f
+    MOV     1, r8
+    SLL     r8, r12, r8
+    SLL     r8, 3, r8
+    HW_MFPR r9, EV5_SIRR
+    BIC     r9, r8, r9
+    HW_MTPR r9, EV5_SIRR
+13: MOV     OSF_INT_IPIR, r16
     LDA     r17, SCB_IPIR(r31)
     MOV     2, r13
 20:

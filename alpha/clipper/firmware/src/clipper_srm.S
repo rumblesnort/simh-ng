@@ -66,6 +66,9 @@ clipper_readline:
         bne     $1, 3f
         cmpeq   $0, 10, $1
         bne     $1, 3f
+        subq    $10, $9, $1
+        cmpult  $1, 127, $1             ; /* Cap at 127 chars (+ NUL < 0x700F8) */
+        beq     $1, 2b
         stb     $0, 0($10)
         addq    $10, 1, $10
         lda     $16, 0($0)

@@ -95,7 +95,7 @@
 ; EV5/EV56 MBox Internal Processor Registers
 ; Source: [EV5HRM] Ch. 5, Sec. 5.2, Table 5-2 (MBox IPRs 0x200..0x217)
 ; -----------------------------------------------------------------------------
-.equ EV5_DTB_ASN,       0x200           ; DTB Address Space Number <63:57> (RW)
+.equ EV5_DTB_ASN,       0x200           ; DTB Address Space Number <63:57> (WO)
 .equ EV5_DTB_CM,        0x201           ; DTB Current Mode <4:3> (RW)
 .equ EV5_DTB_TAG,       0x202           ; DTB Tag Write (WO)
 .equ EV5_DTB_PTE,       0x203           ; DTB PTE Read/Write (RW)

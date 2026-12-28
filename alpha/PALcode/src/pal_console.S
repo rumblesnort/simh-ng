@@ -426,9 +426,9 @@ con_fatal_trap:
     BR      r31, vms_swpctx_handler     ; 0x05 SWPCTX
 
     .org PAL_CONSOLE_BASE + PALO_CALLPR + (0x06 << 6)
-    ; MFPR_ASN (0x06)
-    HW_MFPR v0, EV5_DTB_ASN
-    SRL     v0, 57, v0
+    ; MFPR_ASN (0x06): EV5_ITB_ASN<10:4> (EV5_DTB_ASN is write-only per [EV5HRM] Table 5-2)
+    HW_MFPR v0, EV5_ITB_ASN
+    SRL     v0, 4, v0
     AND     v0, 0x7F, v0
     HW_REI
 
@@ -628,8 +628,8 @@ con_fatal_trap:
     HW_REI
 
     .org PAL_CONSOLE_BASE + PALO_CALLPR + (0x29 << 6)
-    ; MFPR_VTBR (0x29)
-    HW_MFPR v0, EV5_MVPTBR
+    ; MFPR_VTBR (0x29): EV5_IVPTBR is RW (EV5_MVPTBR is write-only per [EV5HRM] Table 5-2)
+    HW_MFPR v0, EV5_IVPTBR
     HW_REI
 
     .org PAL_CONSOLE_BASE + PALO_CALLPR + (0x2A << 6)

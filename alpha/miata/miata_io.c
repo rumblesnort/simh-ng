@@ -3186,8 +3186,8 @@ if (ccb_op == 0x02) {                                   /* CCB_PUTS */
     srm_ccb_return ();
     return TRUE;
     }
-else if (ccb_op == 0x20 || ccb_op == 0x21 || ccb_op == 0x23) { /* RESET_ENV / SET_ENV / SAVE_ENV */
-    if (ccb_op == 0x21) {
+else if (ccb_op == 0x20 || ccb_op == 0x21 || ccb_op == 0x23) { /* SET_ENV / RESET_ENV / SAVE_ENV */
+    if (ccb_op == 0x20) {
         uint32 env_id = (uint32) (R[17] & M32);
         t_uint64 buf_va = R[18];
         uint32 slen = (uint32) (R[19] & M32);
@@ -3226,7 +3226,7 @@ else if (ccb_op == 0x22) {                              /* CCB_GET_ENV */
         case 0x07: val_str = alpha_boot_flags; break; /* boot_osflags */
         case 0x08: val_str = alpha_boot_flags; break; /* booted_osflags */
         case 0x09: val_str = "ON"; break;               /* boot_reset */
-        case 0x0F: val_str = alpha_vga_enabled ()? "1": "0"; break; /* console (0=serial, 1=graphics) */
+        case 0x0F: val_str = "0"; break;                /* console: 0=serial (matches ctb_term_type=2 & srm_console.S) */
         default:
             R[0] = 0x8000000000000000ULL;
             srm_ccb_return ();

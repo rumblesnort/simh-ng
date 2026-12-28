@@ -13,8 +13,31 @@ _srm_console_trap_halt:
     call_pal 0x00
 
     .globl  alcor_srm_main
-alcor_srm_main:
 _srm_halt_to_prompt:
+    ; Warm reset from CALL_PAL HALT (PALmode): mask interrupts, clear OS PALcode
+    ; state/vectors/PCB/ASNs, preserve PT_MEMSIZE in r17, and re-enter _srm_entry
+    ; so Console PALcode, HWRPB, and page tables are restored and PALmode is
+    ; exited cleanly via HW_REI before returning to the >>> prompt.
+    LI      r1, 31
+    HW_MTPR r1, EV5_IPL
+    HW_MTPR r31, EV5_ICM
+    HW_MTPR r31, EV5_DTB_CM
+    HW_MTPR r31, EV5_ITB_ASN
+    HW_MTPR r31, EV5_DTB_ASN
+    HW_MTPR r31, EV5_SIRR
+    HW_MTPR r31, PT_PS
+    HW_MTPR r31, PT_PCBB
+    HW_MTPR r31, PT_ENT_INT
+    HW_MTPR r31, PT_ENT_ARITH
+    HW_MTPR r31, PT_ENT_MM
+    HW_MTPR r31, PT_ENT_IF
+    HW_MTPR r31, PT_ENT_UNA
+    HW_MTPR r31, PT_ENT_SYS
+    HW_MFPR r17, PT_MEMSIZE
+    MOV     r31, r21
+    BR      r31, _srm_entry
+
+alcor_srm_main:
 1:  bsr     $26, alcor_print_prompt
     bsr     $26, alcor_readline
     ldq_u   $1, 0($16)
@@ -63,6 +86,9 @@ alcor_readline:
     bne     $1, 3f
     cmpeq   $0, 10, $1
     bne     $1, 3f
+    subq    $10, $9, $1
+    cmpult  $1, 127, $1                 ; Cap at 127 chars (+ NUL < 0x700F8)
+    beq     $1, 2b
     ldq_u   $1, 0($10)
     insbl   $0, $10, $2
     mskbl   $1, $10, $1

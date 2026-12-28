@@ -482,8 +482,8 @@ srm_build_hwrpb:
     HW_ST/VQ r2, 0x090(r3)              ; pal_scratch_size
     LI      r2, PAL_CONSOLE_BASE
     HW_ST/VQ r2, 0x098(r3)              ; pal_mem_pa
-    LI      r2, 0x028000
-    HW_ST/VQ r2, 0x0A0(r3)              ; pal_scratch_pa (above srm_cmd_buf)
+    LI      r2, 0x03C000
+    HW_ST/VQ r2, 0x0A0(r3)              ; pal_scratch_pa (above SRM_STACK_PA, below SRM_BOOTPT_PA)
     LI      r2, 0x0001000100010702
     HW_ST/VQ r2, 0x0A8(r3)              ; Active Console pal_revision (7.2-1)
     MOV     5, r2                       ; INTENTIONAL QUIRK: Report EV5 major type 5 (not EV56=7) for OpenVMS 1E05; Unix/Linux use AMASK for BWX

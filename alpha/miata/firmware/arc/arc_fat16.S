@@ -156,27 +156,8 @@ fat_walk_comp:
         BR      $31, fat_walk_comp
 2:      BEQ     $14, fat_found_target
 
-        ; Read directory sector (root_lba if $12==0, else data_lba + ($12-2)*spc)
-        BSR     $27, 99f
-99:     LDQ     $11, (arc_fs_buf_va - 99b)($27)
-        LDA     $13, 0x3F00($11)
-        BNE     $12, 3f
-        LDQ     $17, 0x10($13)          ; root_lba
-        BR      $31, 4f
-3:      SUBQ    $12, 2, $14
-        LDQ     $15, 0x20($13)          ; spc
-        MULQ    $14, $15, $14
-        LDQ     $17, 0x18($13)          ; data_lba
-        ADDQ    $17, $14, $17
-4:      BIS     $31, $31, $16
-        LDA     $18, 1($31)
-        BSR     $27, 99f
-99:     LDQ     $19, (arc_fs_buf_pa - 99b)($27)
-        LDA     $20, 512($31)
-        BSR     $26, arc_isp_read_sectors
-        BNE     $0, 9f
-
         ; Format component at $9 into 11-byte 8.3 uppercase name on stack
+        ; Bounds-checked (<= 8 name chars, <= 3 ext chars) to prevent stack overflow.
         LDA     $30, -16($30)
         LDA     $14, 0x20($31)          ; ' '
         LDA     $15, 11($31)
@@ -186,8 +167,9 @@ fat_walk_comp:
         SUBQ    $15, 1, $15
         BNE     $15, 5b
 
-        BIS     $30, $31, $16          ; 8-char name ptr
+        BIS     $30, $31, $16           ; 8-char name ptr
         LDA     $17, 0($31)             ; idx
+        LDA     $22, 8($31)             ; max length (8 for name, 3 for ext)
 6:      LDBU    $18, 0($9)
         BEQ     $18, 7f
         CMPEQ   $18, 0x5C, $19
@@ -199,8 +181,11 @@ fat_walk_comp:
         ADDQ    $9, 1, $9
         LDA     $16, 8($30)             ; switch to 3-char ext
         LDA     $17, 0($31)
+        LDA     $22, 3($31)
         BR      $31, 6b
-8:      CMPULT  $18, 0x61, $19
+8:      CMPULT  $17, $22, $19           ; ignore excess chars beyond 8.3 limit
+        BEQ     $19, 101f
+        CMPULT  $18, 0x61, $19
         BNE     $19, 10f
         CMPULE  $18, 0x7A, $19
         BEQ     $19, 10f
@@ -208,10 +193,82 @@ fat_walk_comp:
 10:     ADDQ    $16, $17, $19
         STB     $18, 0($19)
         ADDQ    $17, 1, $17
-        ADDQ    $9, 1, $9
+101:    ADDQ    $9, 1, $9
         BR      $31, 6b
 
-7:      ; Scan 16 directory entries in 512B sector
+7:      ; Scan all sectors of current directory (root dir or cluster chain)
+        ; Save $9 (remaining path) and $10 (fd_entry) across multi-sector scan;
+        ; use $21 = cur_clus (0 = root), $22 = sec_in_dir/clus, $23 = max_secs
+        BIS     $12, $31, $21
+        BIS     $31, $31, $22           ; sector index = 0
+        BSR     $27, 99f
+99:     LDQ     $11, (arc_fs_buf_va - 99b)($27)
+        LDA     $13, 0x3F00($11)
+        BNE     $21, fat_dir_sub_init
+        LDQ     $23, 0x28($13)          ; root_ent_cnt
+        MULQ    $23, 32, $23
+        LDA     $14, 511($31)
+        ADDQ    $23, $14, $23
+        SRL     $23, 9, $23             ; root_dir_sectors
+        BR      $31, fat_dir_sec_loop
+fat_dir_sub_init:
+        LDQ     $23, 0x20($13)          ; spc (sectors per cluster)
+
+fat_dir_sec_loop:
+        CMPULT  $22, $23, $14
+        BNE     $14, fat_dir_read_sec
+        BEQ     $21, fat_not_found_pop  ; end of fixed FAT16 root directory
+        ; Follow FAT16 cluster chain for subdirectory
+        BSR     $27, 99f
+99:     LDQ     $11, (arc_fs_buf_va - 99b)($27)
+        LDA     $13, 0x3F00($11)
+        SRL     $21, 8, $17             ; FAT sector = clus / 256
+        LDQ     $14, 0x08($13)          ; fat_lba
+        ADDQ    $17, $14, $17
+        BIS     $31, $31, $16
+        LDA     $18, 1($31)
+        BSR     $27, 99f
+99:     LDQ     $19, (arc_fs_buf_pa - 99b)($27)
+        LDA     $20, 512($31)
+        BSR     $26, arc_isp_read_sectors
+        BNE     $0, fat_not_found_pop
+        AND     $21, 0xFF, $17
+        SLL     $17, 1, $17
+        BSR     $27, 99f
+99:     LDQ     $11, (arc_fs_buf_va - 99b)($27)
+        ADDQ    $11, $17, $11
+        LDWU    $21, 0($11)             ; next cluster
+        LDA     $14, 2($31)
+        CMPULT  $21, $14, $15
+        BNE     $15, fat_not_found_pop
+        LI      $14, 0xFFF8
+        CMPULT  $21, $14, $15
+        BEQ     $15, fat_not_found_pop  ; EOC
+        BIS     $31, $31, $22           ; sec_in_clus = 0
+
+fat_dir_read_sec:
+        BSR     $27, 99f
+99:     LDQ     $11, (arc_fs_buf_va - 99b)($27)
+        LDA     $13, 0x3F00($11)
+        BNE     $21, 30f
+        LDQ     $17, 0x10($13)          ; root_lba
+        ADDQ    $17, $22, $17
+        BR      $31, 40f
+30:     SUBQ    $21, 2, $14
+        LDQ     $15, 0x20($13)          ; spc
+        MULQ    $14, $15, $14
+        LDQ     $17, 0x18($13)          ; data_lba
+        ADDQ    $17, $14, $17
+        ADDQ    $17, $22, $17
+40:     BIS     $31, $31, $16
+        LDA     $18, 1($31)
+        BSR     $27, 99f
+99:     LDQ     $19, (arc_fs_buf_pa - 99b)($27)
+        LDA     $20, 512($31)
+        BSR     $26, arc_isp_read_sectors
+        BNE     $0, fat_not_found_pop
+
+        ; Scan 16 directory entries in 512B sector
         BSR     $27, 99f
 99:     LDQ     $11, (arc_fs_buf_va - 99b)($27)
         LDA     $14, 16($31)
@@ -243,6 +300,8 @@ fat_dir_next:
         ADDQ    $11, 32, $11
         SUBQ    $14, 1, $14
         BNE     $14, fat_dir_loop
+        ADDQ    $22, 1, $22             ; advance to next directory sector
+        BR      $31, fat_dir_sec_loop
 
 fat_not_found_pop:
         LDA     $30, 16($30)
@@ -288,6 +347,7 @@ arc_fat_read:
         ZAPNOT  $18, 0x0F, $11          ; count
         BIS     $19, $31, $12           ; pcount
 
+        BIS     $31, $31, $15           ; bytes_done = 0 (must precede EOF branch)
         LDQ     $13, FD_FILE_POS($9)
         LDQ     $14, FD_FILE_SIZE($9)
         SUBQ    $14, $13, $14
@@ -296,7 +356,7 @@ arc_fat_read:
         BNE     $15, 1f
         BIS     $14, $31, $11
 1:      BIS     $11, $31, $14           ; remaining to read
-        BIS     $31, $31, $15           ; bytes_done
+        BIS     $31, $31, $15           ; bytes_done = 0
 
         ; Walk cluster chain from FD_START_LBA to cluster containing $13
         LDQ     $21, FD_START_LBA($9)

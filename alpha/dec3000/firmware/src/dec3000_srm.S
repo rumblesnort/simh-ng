@@ -146,6 +146,7 @@ srm_puts:
 
 srm_gets:
     MOV     r26, r15
+    MOV     r16, r13                    ; Save buffer base for 127-byte length cap
     MOV     r16, r14
 1:  MOV     0x01, r16                   ; CCB_GETC
     BSR     r26, srm_ccb_call
@@ -155,6 +156,9 @@ srm_gets:
     BNE     r1, 2f
     CMPEQ   r0, 0x0A, r1
     BNE     r1, 2f
+    SUBQ    r14, r13, r1
+    CMPULT  r1, 127, r1                 ; Cap at 127 chars (+ NUL)
+    BEQ     r1, 1b
     LDQ_U   r3, 0(r14)
     INSBL   r0, r14, r4
     MSKBL   r3, r14, r3

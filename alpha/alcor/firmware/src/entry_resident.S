@@ -280,9 +280,10 @@ _resident_srom_entry:
     LI      r1, 1
     HW_ST/VQ r1, 0x0B8(r11)             ; c2 usage = 1
 
-    ; Fill bitmap at 0x90000 with -1 and compute csum
+    ; Fill Cluster 1 bitmap ((total_pages - 0xC0) >> 6 qwords) at 0x90000 with -1 and compute csum
     LI      r1, -1
-    SRL     r6, 6, r3
+    SUBQ    r6, 0xC0, r3
+    SRL     r3, 6, r3
     MOV     0, r4
 5:  HW_ST/VQ r1, 0(r2)
     ADDQ    r4, r1, r4

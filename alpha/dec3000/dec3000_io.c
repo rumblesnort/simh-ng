@@ -2556,8 +2556,9 @@ switch (func) {
         }
     case 0x03u:                                         /* CCB_RESET_TERM */
     case 0x05u:                                         /* CCB_SET_TERM_CTL */
+    case 0x20u:                                         /* CCB_SET_ENV */
     case 0x21u:                                         /* CCB_RESET_ENV */
-    case 0x23u:                                         /* CCB_SET_ENV */
+    case 0x23u:                                         /* CCB_SAVE_ENV */
         ret = 0ULL;
         break;
     case 0x04u: {                                       /* CCB_SET_TERM_INT */
@@ -2640,8 +2641,7 @@ switch (func) {
     case 0x14u:                                         /* CCB_WRITE */
         ret = R[18];
         break;
-    case 0x20u:                                         /* CCB_GET_ENV */
-    case 0x22u: {
+    case 0x22u: {                                       /* CCB_GET_ENV */
         uint32 var = (uint32) (R[17] & 0xFFu);
         t_uint64 va = R[18];
         uint32 maxl = (uint32) (R[19] & 0xFFFFFFFFu), i;

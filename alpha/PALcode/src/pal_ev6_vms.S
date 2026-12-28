@@ -276,7 +276,11 @@ vms_pal_va_to_pa_core:
         srl     $21, 3, $21
         and     $21, 3, $21
         bne     $21, vms_pal_fault_acv
-        zapnot  $20, 0x1F, $21
+        zapnot  $20, 0x1F, $21          ; /* PA<39:0> = VA<39:0> */
+        srl     $20, 40, $22
+        and     $22, 1, $22
+        sll     $22, 43, $22            ; /* PA<43> = VA<40> (EV6 I/O bit) */
+        bis     $21, $22, $21
         ret     $31, ($23), 1
 vms_pal_fault_acv:
         lda     $4, SCB_ACV($31)
@@ -340,7 +344,11 @@ vms_pal_va_to_pa_ksp:
         and     $20, $22, $22
         bis     $21, $22, $21
         ret     $31, ($23), 1
-8:      zapnot  $20, 0x1F, $21
+8:      zapnot  $20, 0x1F, $21          ; /* PA<39:0> = VA<39:0> */
+        srl     $20, 40, $22
+        and     $22, 1, $22
+        sll     $22, 43, $22            ; /* PA<43> = VA<40> (EV6 I/O bit) */
+        bis     $21, $22, $21
         ret     $31, ($23), 1
 9:      call_pal 0x00
 
@@ -1458,10 +1466,26 @@ vms_rei_handler:
         hw_ld/pq $4, 0($21)
         hw_st/pq $4, VMS_SCR_REI_R7($7)
 21:
-        lda     $30, VMS_FRAME_SIZE($30)
+        ; /* Validate target PS before modifying SP/mode/R2..R7 ([AARM3] Part II-A Sec. 5.5) */
         hw_mfpr $7, EV6_PAL_BASE
         lda     $7, VMS_SCR_OFF($7)
         hw_ld/pq $6, VMS_SCR_REI_PS($7)
+        LI      $20, 0xC0FFFFFFFFFFE0E0 ; /* MBZ bits <63:62>, <55:13>, <7:5> */
+        and     $6, $20, $20
+        bne     $20, vms_rei_rsvo
+        hw_ld/pq $4, VMS_SCR_PS($7)
+        srl     $4, 3, $4
+        and     $4, 3, $4               ; /* cur_mode */
+        srl     $6, 3, $5
+        and     $5, 3, $5               ; /* new_mode */
+        cmpult  $5, $4, $20             ; /* new_mode < cur_mode (privilege escalation)? */
+        bne     $20, vms_rei_rsvo
+        beq     $5, 22f                 ; /* Kernel target may have IPL != 0 / IP != 0 */
+        lda     $20, 0x1F04($31)        ; /* Non-kernel requires IPL == 0 and IP == 0 */
+        and     $6, $20, $20
+        bne     $20, vms_rei_rsvo
+22:
+        lda     $30, VMS_FRAME_SIZE($30)
         srl     $6, 56, $4
         and     $4, 0x3F, $4
         addq    $30, $4, $30
@@ -1529,6 +1553,14 @@ vms_rei_handler:
         hw_ld/pq $3, VMS_SCR_REI_R3($2)
         hw_ld/pq $2, VMS_SCR_REI_R2($2)
         hw_ret  ($20)
+
+vms_rei_rsvo:
+        hw_mfpr $20, EV6_EXC_ADDR
+        bic     $20, 3, $20
+        subq    $20, 4, $20             ; /* Fault PC = CALL_PAL REI */
+        hw_mtpr $20, EV6_EXC_ADDR
+        lda     $4, SCB_RSVO($31)
+        br      $31, vms_post_scb_same_ipl
 
 vms_chm_dispatch:
         hw_mfpr $7, EV6_PAL_BASE

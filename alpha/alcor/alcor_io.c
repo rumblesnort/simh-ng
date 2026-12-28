@@ -984,7 +984,7 @@ else if (ccb_op == 0x10u) {                             /* CCB_OPEN */
     R[0] = (t_uint64) (boot_tid + 1u);
     }
 else if (ccb_op == 0x11u || ccb_op == 0x03u || ccb_op == 0x05u ||
-         ccb_op == 0x21u || ccb_op == 0x23u) {
+         ccb_op == 0x20u || ccb_op == 0x21u || ccb_op == 0x23u) { /* CLOSE / TERM / SET_ENV / RESET_ENV / SAVE_ENV */
     R[0] = 0;
     }
 else if (ccb_op == 0x13u) {                             /* CCB_READ */
@@ -1033,7 +1033,7 @@ else if (ccb_op == 0x14u) {                             /* CCB_WRITE */
         }
     else R[0] = 0x8000000000000000ULL;
     }
-else if (ccb_op == 0x20u || ccb_op == 0x22u) {          /* CCB_GET_ENV */
+else if (ccb_op == 0x22u) {                             /* CCB_GET_ENV */
     uint32 eid = (uint32) (R[17] & M32);
     t_uint64 buf_va = R[18];
     uint32 max_len = (uint32) (R[19] & M32), i;

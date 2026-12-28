@@ -126,35 +126,116 @@ arc_open:
         STQ     $13, 40($30)
         STQ     $14, 48($30)
 
-        ; Check for console paths: "key(" -> fd 0, "video(" / "monitor(" -> fd 1
+        ; Find end of ARC device prefix (last ')') so file paths such as
+        ; \WINNT\SYSTEM32\kernel32.dll, video.sys, or cdfs.sys are never matched
+        ; as ARC device tokens.
         BIS     $16, $31, $12
-0:      LDBU    $13, 0($12)
-        BEQ     $13, 10f
-        CMPEQ   $13, 0x6B, $14          ; 'k'
-        BNE     $14, 11f
-        CMPEQ   $13, 0x4B, $14          ; 'K'
-        BNE     $14, 11f
-        CMPEQ   $13, 0x76, $14          ; 'v'
-        BNE     $14, 12f
-        CMPEQ   $13, 0x56, $14          ; 'V'
-        BNE     $14, 12f
-        ADDQ    $12, 1, $12
-        BR      $31, 0b
-11:     LDBU    $13, 1($12)
-        CMPEQ   $13, 0x65, $14          ; 'e'
-        BEQ     $14, 13f
+        BIS     $16, $31, $14           ; $14 = dev_end (one past last ')')
+00:     LDBU    $13, 0($12)
+        BEQ     $13, 01f
+        CMPEQ   $13, 0x29, $11          ; ')'
+        BEQ     $11, 02f
+        ADDQ    $12, 1, $14
+02:     ADDQ    $12, 1, $12
+        BR      $31, 00b
+01:
+        ; Check ARC device tokens ONLY within [$16, $14) at start or after ')':
+        ;   "key(" -> fd 0 (stdin)
+        ;   "video(" / "monitor(" -> fd 1 (stdout)
+        BIS     $16, $31, $12
+0:      CMPULT  $12, $14, $11
+        BEQ     $11, 10f
+        ; Match "key(" (case-insensitive)
+        LDBU    $13, 0($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x4B, $11          ; 'K'
+        BEQ     $11, 11f
+        LDBU    $13, 1($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x45, $11          ; 'E'
+        BEQ     $11, 11f
+        LDBU    $13, 2($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x59, $11          ; 'Y'
+        BEQ     $11, 11f
+        LDBU    $13, 3($12)
+        CMPEQ   $13, 0x28, $11          ; '('
+        BEQ     $11, 11f
         STL     $31, 0($18)             ; *fd_out = 0 (stdin)
         LDA     $0, ESUCCESS($31)
         BR      $31, 9f
-12:     LDBU    $13, 1($12)
-        CMPEQ   $13, 0x69, $14          ; 'i'
-        BEQ     $14, 13f
-        LDA     $14, 1($31)
-        STL     $14, 0($18)             ; *fd_out = 1 (stdout)
+11:     ; Match "video(" (case-insensitive)
+        LDBU    $13, 0($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x56, $11          ; 'V'
+        BEQ     $11, 12f
+        LDBU    $13, 1($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x49, $11          ; 'I'
+        BEQ     $11, 12f
+        LDBU    $13, 2($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x44, $11          ; 'D'
+        BEQ     $11, 12f
+        LDBU    $13, 3($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x45, $11          ; 'E'
+        BEQ     $11, 12f
+        LDBU    $13, 4($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x4F, $11          ; 'O'
+        BEQ     $11, 12f
+        LDBU    $13, 5($12)
+        CMPEQ   $13, 0x28, $11          ; '('
+        BEQ     $11, 12f
+        LDA     $11, 1($31)
+        STL     $11, 0($18)             ; *fd_out = 1 (stdout)
         LDA     $0, ESUCCESS($31)
         BR      $31, 9f
-13:     ADDQ    $12, 1, $12
+12:     ; Match "monitor(" (case-insensitive)
+        LDBU    $13, 0($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x4D, $11          ; 'M'
+        BEQ     $11, 13f
+        LDBU    $13, 1($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x4F, $11          ; 'O'
+        BEQ     $11, 13f
+        LDBU    $13, 2($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x4E, $11          ; 'N'
+        BEQ     $11, 13f
+        LDBU    $13, 3($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x49, $11          ; 'I'
+        BEQ     $11, 13f
+        LDBU    $13, 4($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x54, $11          ; 'T'
+        BEQ     $11, 13f
+        LDBU    $13, 5($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x4F, $11          ; 'O'
+        BEQ     $11, 13f
+        LDBU    $13, 6($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x52, $11          ; 'R'
+        BEQ     $11, 13f
+        LDBU    $13, 7($12)
+        CMPEQ   $13, 0x28, $11          ; '('
+        BEQ     $11, 13f
+        LDA     $11, 1($31)
+        STL     $11, 0($18)             ; *fd_out = 1 (stdout)
+        LDA     $0, ESUCCESS($31)
+        BR      $31, 9f
+13:     ; Advance past next ')' to start of next ARC device token
+        LDBU    $13, 0($12)
+        ADDQ    $12, 1, $12
+        CMPEQ   $13, 0x29, $11          ; ')'
+        BEQ     $11, 14f
         BR      $31, 0b
+14:     CMPULT  $12, $14, $11
+        BNE     $11, 13b
 
 10:     ; Allocate fd >= 2
         BSR     $27, 99f
@@ -170,28 +251,43 @@ arc_open:
         LDA     $0, EMFILE($31)
         BR      $31, 9f
 
-2:      ; $10 = fd, $11 = fd_entry ptr
-        ; Check if path contains "cdrom(" -> ISO-9660 on SCSI ID 4
-        ; else "disk(" -> MBR + FAT16 on SCSI ID 0
+2:      ; $10 = fd, $11 = fd_entry ptr, $14 = dev_end
+        ; Check if ARC device prefix [$16, $14) contains token "cdrom(" -> ISO-9660 SCSI ID 4
+        ; else -> MBR + FAT16 on SCSI ID 0
         BIS     $16, $31, $12
-3:      LDBU    $13, 0($12)
+3:      CMPULT  $12, $14, $13
         BEQ     $13, 4f                 ; default: disk
-        CMPEQ   $13, 0x63, $14          ; 'c'
-        BNE     $14, 5f
-        CMPEQ   $13, 0x43, $14          ; 'C'
-        BNE     $14, 5f
-        ADDQ    $12, 1, $12
-        BR      $31, 3b
-
-5:      ; Check "cdrom"
+        LDBU    $13, 0($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x43, $13          ; 'C'
+        BEQ     $13, 5f
         LDBU    $13, 1($12)
-        CMPEQ   $13, 0x64, $14          ; 'd'
-        BNE     $14, 6f
-        LDBU    $13, 1($12)
-        CMPEQ   $13, 0x44, $14          ; 'D'
-        BNE     $14, 6f
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x44, $13          ; 'D'
+        BEQ     $13, 5f
+        LDBU    $13, 2($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x52, $13          ; 'R'
+        BEQ     $13, 5f
+        LDBU    $13, 3($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x4F, $13          ; 'O'
+        BEQ     $13, 5f
+        LDBU    $13, 4($12)
+        AND     $13, 0xDF, $13
+        CMPEQ   $13, 0x4D, $13          ; 'M'
+        BEQ     $13, 5f
+        LDBU    $13, 5($12)
+        CMPEQ   $13, 0x28, $13          ; '('
+        BNE     $13, 6f
+5:      ; Advance to next ARC token after ')'
+        LDBU    $13, 0($12)
         ADDQ    $12, 1, $12
-        BR      $31, 3b
+        CMPEQ   $13, 0x29, $13          ; ')'
+        BNE     $13, 3b
+        CMPULT  $12, $14, $13
+        BNE     $13, 5b
+        BR      $31, 4f
 
 6:      ; ISO-9660 on SCSI ID 4
         STL     $10, 0($18)             ; *fd_out = fd
@@ -217,8 +313,11 @@ arc_open:
         RET     $31, ($26), 1
 
 arc_close:
-        CMPLT   $16, 2, $8
+        ZAPNOT  $16, 0x0F, $16
+        CMPULT  $16, 2, $8
         BNE     $8, 1f
+        CMPULT  $16, 16, $8
+        BEQ     $8, 2f
         BSR     $27, 99f
 99:     LDQ     $1, (arc_fd_va - 99b)($27)
         MULQ    $16, FD_ENTRY_SIZE, $2
@@ -226,11 +325,18 @@ arc_close:
         STQ     $31, FD_IN_USE($1)
 1:      LDA     $0, ESUCCESS($31)
         RET     $31, ($26), 1
+2:      LDA     $0, EBADF($31)
+        RET     $31, ($26), 1
 
 ; arc_read(fd, buf, count, pcount)
 arc_read:
+        ZAPNOT  $16, 0x0F, $16
         CMPEQ   $16, 0, $8
         BNE     $8, arc_console_read
+        CMPULT  $16, 2, $8
+        BNE     $8, 1f
+        CMPULT  $16, 16, $8
+        BEQ     $8, 1f
         BSR     $27, 99f
 99:     LDQ     $1, (arc_fd_va - 99b)($27)
         MULQ    $16, FD_ENTRY_SIZE, $2
@@ -255,8 +361,11 @@ arc_write:
 
 ; arc_seek(fd, PLARGE_INTEGER offset, seek_mode)
 arc_seek:
-        CMPLT   $16, 2, $8
+        ZAPNOT  $16, 0x0F, $16
+        CMPULT  $16, 2, $8
         BNE     $8, 1f
+        CMPULT  $16, 16, $8
+        BEQ     $8, 1f
         BSR     $27, 99f
 99:     LDQ     $1, (arc_fd_va - 99b)($27)
         MULQ    $16, FD_ENTRY_SIZE, $2
@@ -282,8 +391,11 @@ arc_seek:
         RET     $31, ($26), 1
 
 arc_get_file_info:
-        CMPLT   $16, 2, $8
+        ZAPNOT  $16, 0x0F, $16
+        CMPULT  $16, 2, $8
         BNE     $8, 1f
+        CMPULT  $16, 16, $8
+        BEQ     $8, 2f
         BSR     $27, 99f
 99:     LDQ     $1, (arc_fd_va - 99b)($27)
         MULQ    $16, FD_ENTRY_SIZE, $2

@@ -196,12 +196,12 @@ nt_itbm_load_pte:
         BIS     $12, $13, $12
         LDA     $13, 0x0101($31)        ; PTE_V | PTE_KRE
         BIS     $12, $13, $12
-        AND     $11, NTPTE_OWNER, $13   ; Owner == 1 -> PTE_URE
+        AND     $11, NTPTE_OWNER, $13   ; Owner == 1 -> PTE_URE (bit 11 = 0x0800)
         BEQ     $13, 1f
-        LDA     $13, 0x0200($31)
+        LDA     $13, 0x0800($31)
         BIS     $12, $13, $12
-1:      HW_MTPR $12, EV5_ITB_PTE
-        HW_MTPR $8, EV5_ITB_TAG
+1:      HW_MTPR $8, EV5_ITB_TAG
+        HW_MTPR $12, EV5_ITB_PTE
         HW_REI
 
 nt_dtbm_load_pte:
@@ -211,9 +211,9 @@ nt_dtbm_load_pte:
         BIS     $12, $13, $12
         LDA     $13, 0x1101($31)        ; PTE_V | PTE_KRE | PTE_KWE
         BIS     $12, $13, $12
-        AND     $11, NTPTE_OWNER, $13   ; Owner == 1 -> PTE_URE | PTE_UWE
+        AND     $11, NTPTE_OWNER, $13   ; Owner == 1 -> PTE_URE | PTE_UWE (0x8800)
         BEQ     $13, 1f
-        LDA     $13, 0x2200($31)
+        LI      $13, 0x8800
         BIS     $12, $13, $12
 1:      AND     $11, NTPTE_DIRTY, $13   ; Dirty == 0 -> PTE_FOW
         BNE     $13, 2f
@@ -263,7 +263,9 @@ nt_dispatch_trap:
         BR      $31, 2f
 1:      HW_MTPR $30, PT_NT_USP          ; user mode: save USP
         HW_MFPR $11, PT_NT_KSP          ; load KSP
-2:      LDA     $11, -NTF_SIZE($11)     ; allocate KTRAP_FRAME
+2:      HW_MTPR $31, EV5_ICM            ; Switch to Kernel mode BEFORE kernel-stack stores
+        HW_MTPR $31, EV5_DTB_CM
+        LDA     $11, -NTF_SIZE($11)     ; allocate KTRAP_FRAME
         HW_MFPR $12, EV5_EXC_ADDR
         HW_ST/VIRT/QUAD $12, NTF_FIR($11)
         HW_MFPR $13, PT_NT_IRQL
@@ -281,8 +283,7 @@ nt_dispatch_trap:
         BIS     $8, $31, $16            ; a0 = arg0
         BIS     $9, $31, $17            ; a1 = arg1
         BIS     $11, $31, $18           ; a2 = trap_frame
-        HW_MTPR $31, EV5_ICM            ; Kernel mode (0)
-        HW_MTPR $31, EV5_DTB_CM
+        BIC     $14, 3, $14
         HW_MTPR $14, EV5_EXC_ADDR
         HW_REI
 
@@ -461,10 +462,13 @@ nt_halt_loop:
         .org    pal_nt_base + PALO_CALLUNPR + ((NT_CALLSYS & 0x3F) << 6)
         HW_MFPR $14, PT_NT_ENT_SYS
         HW_MFPR $8, EV5_EXC_ADDR
+        HW_MFPR $9, EV5_ICM
+        BEQ     $9, 1f                  ; Already kernel: preserve USP and KSP
         HW_MTPR $30, PT_NT_USP
         HW_MFPR $30, PT_NT_KSP
         HW_MTPR $31, EV5_ICM
         HW_MTPR $31, EV5_DTB_CM
+1:      BIC     $14, 3, $14
         HW_MTPR $14, EV5_EXC_ADDR
         BIS     $8, $31, $26            ; return PC in $26 (ra)
         HW_REI
@@ -549,7 +553,8 @@ nt_rfe_common:
         BIS     $8, $31, $30            ; restore USP
         BR      $31, 2f
 1:      BIS     $8, $31, $30            ; restore KSP
-2:      HW_MTPR $12, EV5_EXC_ADDR
+2:      BIC     $12, 3, $12
+        HW_MTPR $12, EV5_EXC_ADDR
         HW_REI
 
 nt_retsys_common:
@@ -559,7 +564,8 @@ nt_retsys_common:
         LDA     $8, 0x18($31)           ; MODE_U (3 << 3)
         HW_MTPR $8, EV5_ICM
         HW_MTPR $8, EV5_DTB_CM
-        HW_MTPR $26, EV5_EXC_ADDR
+        BIC     $26, 3, $8
+        HW_MTPR $8, EV5_EXC_ADDR
         HW_REI
 
 nt_swpctx_common:

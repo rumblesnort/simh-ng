@@ -120,6 +120,8 @@ ev6_mchk:
         .org    PALO_RSVI
 ev6_rsvi:
         hw_mfpr $6, EV6_EXC_ADDR
+        bic     $6, 3, $6
+        addq    $6, 4, $6               ; /* [AARM3] Part II-B Sec. 3.3: entIF(OPCDEC) pushes PC+4 */
         hw_mfpr $4, EV6_PAL_BASE
         lda     $4, PAL_SCRATCH_OFF($4)
         lda     $5, 4($31)              ; /* OSF_IF_OPCDEC = 4 */
@@ -478,6 +480,7 @@ ev6_deliver_intr:
         hw_ld/pq $17, SCR_NEW_A1($7)
         hw_ld/pq $18, SCR_NEW_A2($7)
         lda     $29, 0($22)             ; /* gp = KGP */
+        bic     $5, 3, $5               ; /* prevent PALmode escape on odd handler VA */
         hw_ret  ($5)
 
 ev6_halt_spin:
@@ -494,6 +497,7 @@ pal_rti_cont:
         hw_ld/vq $17, 32($30)
         hw_ld/vq $18, 40($30)
         lda     $30, 48($30)
+        bic     $6, 3, $6               ; /* ensure non-PAL return PC */
         lda     $7, 0($4)               ; /* save ps in $7 (apply_ipl clobbers $4,$5) */
         and     $7, 8, $5
         beq     $5, 1f
@@ -506,25 +510,6 @@ pal_rti_cont:
         hw_ret  ($6)
 1:      bsr     $20, ev6_apply_ipl      ; /* Kernel mode: sets IPL = ps & 7 */
         hw_mtpr $31, EV6_CM
-        hw_ret  ($6)
-
-; /* OS QUIRK (Tru64 UNIX 5.1B libpthread): CALL_PAL 0x92 (urti) is a user-mode
-;  * fast return with an 8-qword stack frame:
-;  *   0x00(sp)=r28, 0x08(sp)=new_sp, 0x10(sp)=ps, 0x18(sp)=pc,
-;  *   0x20(sp)=gp,  0x28(sp)=a0,     0x30(sp)=a1, 0x38(sp)=a2.
-;  * Keep current privilege mode (user) and IPL unchanged. */
-pal_urti_cont:
-        hw_ld/vq $7, 0($30)             ; /* pre-touch frame (DTBM-safe) */
-        hw_ld/vq $7, 56($30)
-        hw_ld/vq $28, 0($30)            ; /* r28 */
-        hw_ld/vq $5, 8($30)             ; /* target sp */
-        hw_ld/vq $6, 24($30)            ; /* target pc */
-        hw_ld/vq $29, 32($30)           ; /* gp */
-        hw_ld/vq $16, 40($30)           ; /* a0 */
-        hw_ld/vq $17, 48($30)           ; /* a1 */
-        hw_ld/vq $18, 56($30)           ; /* a2 */
-        lda     $30, 0($5)              ; /* sp = target sp */
-        bic     $6, 3, $6               ; /* ensure non-PAL return PC */
         hw_ret  ($6)
 
 pal_wrfen_cont:
@@ -607,6 +592,7 @@ pal_swppal_cont:
         hw_mtpr $31, EV6_ITB_IA
         hw_mtpr $31, EV6_DTB_IA
         lda     $0, 0($31)
+        bic     $17, 3, $17             ; /* ensure non-PAL target PC */
         hw_ret_stall ($17)
 
 pal_swppal_vms:
@@ -657,10 +643,12 @@ pal_swppal_vms:
         hw_mtpr $31, EV6_ITB_IA
         hw_mtpr $31, EV6_DTB_IA
         lda     $0, 0($31)
+        bic     $17, 3, $17             ; /* ensure non-PAL target PC */
         hw_ret_stall ($17)
 
 pal_mtpr_scbb_cont:
         hw_mfpr $6, EV6_EXC_ADDR
+        bic     $6, 3, $6
         beq     $16, 1f
         lda     $4, 0x28($31)
         sll     $4, 12, $4              ; /* 0x28000 = OpenVMS PAL_BASE */
@@ -988,6 +976,7 @@ pal_retsys:
         hw_mtpr $4, EV6_CM
         lda     $4, 0($31)
         bsr     $20, ev6_apply_ipl
+        bic     $6, 3, $6               ; /* ensure non-PAL return PC */
         hw_ret  ($6)
 
         .org    PALO_CALLPR + (0x3E << 6)   ; /* wtint */
@@ -1074,6 +1063,150 @@ pal_gentrap:
         .org    PALO_CALLUNPR + ((0xAE & 0x3F) << 6)   ; /* clrfen */
 pal_clrfen:
         br      $31, pal_clrfen_cont
+
+; /* ======================================================================
+;  * Extended Helpers (0x3C00 .. 0x3FFF): Safe URTI with Page-Table Walk
+;  * ====================================================================== */
+        .org    0x3C00
+
+; /* Translate user-stack VA in $4 -> PA in $5 (preserves $21,$22,$23; returns via $20).
+;  * On TNV/ACV/FOR: backs up EV6_EXC_ADDR by -4 (retry CALL_PAL URTI) and delivers entMM
+;  * via ev6_deliver_kern instead of halting in PALmode. */
+ev6_urti_va_to_pa:
+        sll     $4, 21, $6
+        sra     $6, 21, $6
+        cmpeq   $6, $4, $6
+        beq     $6, ev6_urti_acv        ; /* non-canonical 43-bit VA */
+        srl     $4, 41, $6
+        and     $6, 3, $6
+        cmpeq   $6, 2, $6               ; /* 43-bit KSEG? */
+        beq     $6, 1f
+        hw_mfpr $6, EV6_CM
+        bne     $6, ev6_urti_acv        ; /* user mode cannot read KSEG */
+        zapnot  $4, 0x1F, $5
+        srl     $4, 40, $6
+        and     $6, 1, $6
+        sll     $6, 43, $6
+        bis     $5, $6, $5
+        ret     $31, ($20), 1
+1:      hw_ld/pq $5, PCB_PTBR($23)
+        sll     $5, 13, $5
+        srl     $4, 33, $7
+        sll     $7, 54, $7
+        srl     $7, 54, $7
+        s8addq  $7, $5, $5
+        hw_ld/pq $5, 0($5)              ; /* L1 PTE */
+        blbc    $5, 8f
+        srl     $5, 32, $5
+        sll     $5, 13, $5
+        srl     $4, 23, $7
+        sll     $7, 54, $7
+        srl     $7, 54, $7
+        s8addq  $7, $5, $5
+        hw_ld/pq $5, 0($5)              ; /* L2 PTE */
+        blbc    $5, 8f
+        srl     $5, 32, $5
+        sll     $5, 13, $5
+        srl     $4, 13, $7
+        sll     $7, 54, $7
+        srl     $7, 54, $7
+        s8addq  $7, $5, $5
+        hw_ld/pq $5, 0($5)              ; /* L3 PTE */
+        hw_mfpr $6, EV6_CM
+        beq     $6, 2f
+        ; /* User mode: require URE (bit 11) or Tru64 ERE (bit 9) */
+        srl     $5, 9, $7
+        and     $7, 5, $7
+        beq     $7, ev6_urti_acv
+        br      $31, 3f
+2:      srl     $5, 8, $7               ; /* Kernel mode: require KRE (bit 8) */
+        blbc    $7, ev6_urti_acv
+3:      blbc    $5, ev6_urti_tnv        ; /* PTE_V == 0 -> TNV */
+        and     $5, 2, $7               ; /* PTE_FOR (bit 1) -> FOR */
+        bne     $7, ev6_urti_for
+        srl     $5, 32, $5
+        sll     $5, 13, $5
+        lda     $6, 0x1FFF($31)
+        and     $4, $6, $6
+        bis     $5, $6, $5
+        ret     $31, ($20), 1
+8:      srl     $5, 8, $7               ; /* Invalid L1/L2: KRE=0 -> ACV, else TNV */
+        blbc    $7, ev6_urti_acv
+ev6_urti_tnv:
+        lda     $7, 0($31)              ; /* OSF_MMCSR_TNV */
+        br      $31, ev6_urti_mmf
+ev6_urti_acv:
+        lda     $7, 1($31)              ; /* OSF_MMCSR_ACV */
+        br      $31, ev6_urti_mmf
+ev6_urti_for:
+        lda     $7, 2($31)              ; /* OSF_MMCSR_FOR */
+ev6_urti_mmf:
+        hw_mfpr $6, EV6_EXC_ADDR
+        bic     $6, 3, $6
+        subq    $6, 4, $6               ; /* Retry CALL_PAL URTI after page-in */
+        hw_mfpr $5, EV6_PAL_BASE
+        lda     $5, PAL_SCRATCH_OFF($5)
+        hw_st/pq $4, SCR_NEW_A0($5)
+        hw_st/pq $7, SCR_NEW_A1($5)
+        hw_st/pq $31, SCR_NEW_A2($5)    ; /* read = 0 */
+        hw_ld/pq $5, SCR_ENT_MM($5)
+        br      $31, ev6_deliver_kern
+
+; /* OS QUIRK (Tru64 UNIX 5.1B libpthread): CALL_PAL 0x92 (urti) is a user-mode
+;  * fast return with an 8-qword stack frame:
+;  *   0x00(sp)=r28, 0x08(sp)=new_sp, 0x10(sp)=ps, 0x18(sp)=pc,
+;  *   0x20(sp)=gp,  0x28(sp)=a0,     0x30(sp)=a1, 0x38(sp)=a2.
+;  * Validates & translates frame physically before modifying registers so paged-out
+;  * user stacks fault cleanly to entMM instead of halting in PALmode. */
+pal_urti_cont:
+        lda     $4, 0($30)
+        bsr     $20, ev6_urti_va_to_pa  ; /* $5 = PA(sp) */
+        lda     $6, 0x1FFF($31)
+        and     $30, $6, $6
+        lda     $7, 0x1FC0($31)
+        cmpule  $6, $7, $6
+        beq     $6, 20f                 ; /* Crosses 8KB page boundary? */
+        ; /* Fast path: entire 64B frame on one page */
+        hw_ld/pq $28, 0($5)             ; /* r28 */
+        hw_ld/pq $7,  8($5)             ; /* target sp */
+        hw_ld/pq $6,  24($5)            ; /* target pc */
+        hw_ld/pq $29, 32($5)            ; /* gp */
+        hw_ld/pq $16, 40($5)            ; /* a0 */
+        hw_ld/pq $17, 48($5)            ; /* a1 */
+        hw_ld/pq $18, 56($5)            ; /* a2 */
+        lda     $30, 0($7)              ; /* sp = target sp */
+        bic     $6, 3, $6               ; /* ensure non-PAL return PC */
+        hw_ret  ($6)
+20:     ; /* Slow path: validate second page first so any fault leaves all regs intact */
+        lda     $4, 56($30)
+        bsr     $20, ev6_urti_va_to_pa  ; /* $5 = PA(sp + 56) */
+        hw_ld/pq $18, 0($5)             ; /* a2 */
+        lda     $4, 48($30)
+        bsr     $20, ev6_urti_va_to_pa
+        hw_ld/pq $17, 0($5)             ; /* a1 */
+        lda     $4, 40($30)
+        bsr     $20, ev6_urti_va_to_pa
+        hw_ld/pq $16, 0($5)             ; /* a0 */
+        lda     $4, 32($30)
+        bsr     $20, ev6_urti_va_to_pa
+        hw_ld/pq $29, 0($5)             ; /* gp */
+        lda     $4, 0($30)
+        bsr     $20, ev6_urti_va_to_pa
+        hw_ld/pq $28, 0($5)             ; /* r28 */
+        lda     $4, 8($30)
+        bsr     $20, ev6_urti_va_to_pa
+        hw_ld/pq $7, 0($5)              ; /* target sp -> SCR_TMP0 */
+        hw_mfpr $6, EV6_PAL_BASE
+        lda     $6, PAL_SCRATCH_OFF($6)
+        hw_st/pq $7, SCR_TMP0($6)
+        lda     $4, 24($30)
+        bsr     $20, ev6_urti_va_to_pa  ; /* clobbers $6,$7; returns PA(sp+24) in $5 */
+        hw_ld/pq $6, 0($5)              ; /* target pc */
+        hw_mfpr $7, EV6_PAL_BASE
+        lda     $7, PAL_SCRATCH_OFF($7)
+        hw_ld/pq $30, SCR_TMP0($7)      ; /* sp = target sp */
+        bic     $6, 3, $6               ; /* ensure non-PAL return PC */
+        hw_ret  ($6)
 
         .org    0x4000
 pal_ev6_osf1_end:

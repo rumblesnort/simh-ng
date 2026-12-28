@@ -42,7 +42,7 @@
         .equ    EV6_DC_STAT,        0x2A
         .equ    EV6_C_DATA,         0x2B
         .equ    EV6_C_SHFT,         0x2C
-        .equ    EV6_PCTX,           0x40
+        .equ    EV6_PCTX,           0x5F    ; /* All fields: ASN|ASTER|ASTRR|PPCE|FPE */
         .equ    EV6_DTB_TAG1,       0xA0
         .equ    EV6_DTB_PTE1,       0xA1
         .equ    EV6_DTB_IAP,        0xA2

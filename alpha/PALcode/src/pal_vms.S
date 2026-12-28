@@ -236,6 +236,9 @@ vms_rei_handler:
     LDA     r13, 0x1FC0(r31)
     CMPULE  r10, r13, r10
     BEQ     r10, 20f
+    ; Validate target PS before mutating R2..R7 or SP ([AARM3] Part II-A Sec. 5.5)
+    HW_LD/VQ r9, VMS_FRM_PS(r11)         ; target PS
+    BSR     r14, vms_rei_check_ps
     HW_LD/VQ r2, VMS_FRM_R2(r11)
     HW_LD/VQ r3, VMS_FRM_R3(r11)
     HW_LD/VQ r4, VMS_FRM_R4(r11)
@@ -243,12 +246,12 @@ vms_rei_handler:
     HW_LD/VQ r6, VMS_FRM_R6(r11)
     HW_LD/VQ r7, VMS_FRM_R7(r11)
     HW_LD/VQ r8, VMS_FRM_PC(r11)         ; saved PC
-    HW_LD/VQ r9, VMS_FRM_PS(r11)         ; target PS
     BR      r31, 21f
-20: ; Slow path: frame crosses 8KB page boundary; translate end first so faults leave R2..R7 intact
+20: ; Slow path: frame crosses 8KB page boundary; translate & validate PS first
     ADDQ    sp, VMS_FRM_PS, r12
     BSR     r14, vms_pal_va_to_pa
     HW_LD/VQ r9, 0(r11)
+    BSR     r14, vms_rei_check_ps
     ADDQ    sp, VMS_FRM_PC, r12
     BSR     r14, vms_pal_va_to_pa
     HW_LD/VQ r8, 0(r11)
@@ -327,6 +330,34 @@ vms_rei_handler:
     HW_MTPR r8, EV5_EXC_ADDR
     HW_REI
 
+; Validate target OpenVMS PS in r9 ([AARM3] Part II-A Sec. 5.5):
+; Preserves r9, r11, r12, r13, r14; clobbers r10, r25.
+; On illegal target PS: backs up EXC_ADDR to CALL_PAL REI and posts SCB_RSVO.
+vms_rei_check_ps:
+    LI      r10, 0xC0FFFFFFFFFFE0E0     ; MBZ bits <63:62>, <55:13>, <7:5>
+    AND     r9, r10, r10
+    BNE     r10, vms_rei_rsvo
+    HW_MFPR r10, PT_PS
+    SRL     r10, 3, r10
+    AND     r10, 3, r10                 ; cur_mode
+    SRL     r9, 3, r25
+    AND     r25, 3, r25                 ; new_mode
+    CMPULT  r25, r10, r10               ; new_mode < cur_mode (privilege escalation)?
+    BNE     r10, vms_rei_rsvo
+    BEQ     r25, 1f                     ; Kernel target may have IPL != 0 / IP != 0
+    LI      r10, 0x1F04                 ; Non-kernel target requires IPL == 0 and IP == 0
+    AND     r9, r10, r10
+    BNE     r10, vms_rei_rsvo
+1:  RET     (r14)
+
+vms_rei_rsvo:
+    HW_MFPR r10, EV5_EXC_ADDR
+    BIC     r10, 3, r10
+    SUBQ    r10, 4, r10                 ; Fault PC = CALL_PAL REI
+    HW_MTPR r10, EV5_EXC_ADDR
+    LDA     r8, SCB_RSVO(r31)
+    BR      r31, vms_post_scb_same_ipl
+
 ; OpenVMS Trap / Fault / Interrupt Handlers
 vms_iaccv_handler:
     HW_MFPR r9, EV5_EXC_ADDR
@@ -359,8 +390,6 @@ vms_dflt_handler:
 
 vms_intr_handler:
     HW_MFPR r9, EV5_INTID               ; r9 = highest pending IPL
-    LI      r8, 0x00000003C8000000
-    HW_MTPR r8, EV5_HWINT_CLR
     CMPEQ   r9, 2, r8
     BEQ     r8, 9f
     HW_MFPR r10, EV5_SIRR
@@ -372,7 +401,7 @@ vms_intr_handler:
     BNE     r8, 11f                     ; Interval Clock
     CMPULT  r9, 16, r8
     BNE     r8, 12f                     ; Software interrupt (SISR 1..15)
-    ; Hardware I/O IRQ: dispatch to board-specific handler
+    ; Hardware I/O IRQ: dispatch to board-specific handler (do not clear clock latch)
     BR      r31, pal_board_vms_io_intr
 10: ; Deliver AST for highest enabled pending mode -> SCB 0x240 + 0x10*mode
     HW_MFPR r13, EV5_ASTRR
@@ -400,10 +429,12 @@ vms_intr_handler:
     HW_MTPR r13, EV5_ASTRR
     LDA     r8, SCB_SAST(r31)
     BR      r31, vms_post_scb_kernel
-11: ; [AARM3] Part II-A Sec. 2.18 / Sec. 5.4: Advance the 64-bit monotonic System
-    ; Cycle Counter (RSCC) on every 1024 Hz interval clock tick so 32-bit PCC<31:0>
-    ; wrap-arounds are never missed, then ack the board-specific RTC Reg C before
-    ; dispatching SCB_CLOCK (0x600).
+11: ; [AARM3] Part II-A Sec. 2.18 / Sec. 5.4: Ack clock interrupt latch only,
+    ; advance the 64-bit monotonic System Cycle Counter (RSCC) on every 1024 Hz
+    ; interval clock tick so 32-bit PCC<31:0> wrap-arounds are never missed,
+    ; then ack the board-specific RTC Reg C before dispatching SCB_CLOCK (0x600).
+    LI      r8, 0x0000000048000000
+    HW_MTPR r8, EV5_HWINT_CLR
     RPCC    r8
     ZAPNOT  r8, 0x0F, r8
     LI      r10, vms_scc_state
@@ -600,8 +631,8 @@ vms_dtbm_handler:
     BR      r31, vms_swpctx_handler      ; 0x05 SWPCTX
 
     .org PAL_VMS_BASE + PALO_CALLPR + (0x06 << 6)
-    HW_MFPR v0, EV5_DTB_ASN              ; 0x06 MFPR_ASN
-    SRL     v0, 57, v0
+    HW_MFPR v0, EV5_ITB_ASN              ; 0x06 MFPR_ASN (EV5_ITB_ASN<10:4>; EV5_DTB_ASN is WO)
+    SRL     v0, 4, v0
     AND     v0, 0x7F, v0
     HW_REI
 
@@ -757,7 +788,7 @@ vms_dtbm_handler:
     HW_REI
 
     .org PAL_VMS_BASE + PALO_CALLPR + (0x29 << 6)
-    HW_MFPR v0, EV5_MVPTBR               ; 0x29 MFPR_VTBR
+    HW_MFPR v0, EV5_IVPTBR               ; 0x29 MFPR_VTBR (EV5_IVPTBR is RW; EV5_MVPTBR is WO)
     HW_REI
 
     .org PAL_VMS_BASE + PALO_CALLPR + (0x2A << 6)
@@ -1193,8 +1224,8 @@ vms_probe_single_va:
     SRL     r11, 8, r13
     AND     r13, 1, r13
     BEQ     r13, 8f
-    ; Compute L3 PTE VA then L2 PTE VA = MVPTBR | (((L3_PTE_VA << 21) >> 34) << 3)
-    HW_MFPR r11, EV5_MVPTBR
+    ; Compute L3 PTE VA then L2 PTE VA = IVPTBR | (((L3_PTE_VA << 21) >> 34) << 3)
+    HW_MFPR r11, EV5_IVPTBR
     SLL     r12, 21, r13
     SRL     r13, 34, r13
     SLL     r13, 3, r13
@@ -1208,7 +1239,7 @@ vms_probe_single_va:
     SRL     r11, 8, r13
     AND     r13, 1, r13
     BEQ     r13, 8f
-    HW_MFPR r11, EV5_MVPTBR
+    HW_MFPR r11, EV5_IVPTBR
     SLL     r12, 21, r13
     SRL     r13, 34, r13
     SLL     r13, 3, r13
@@ -2263,47 +2294,85 @@ vms_algn_finish:
 vms_algn_rei:
     HW_REI
 
-; Walk 3-level VMS PT for 8-byte aligned VA in r8 -> PA in r12 (or SCB_TNV)
+; Walk 3-level VMS PT for 8-byte aligned VA in r8 -> PA in r12
+; Enforces KSEG kernel-only check, 43-bit canonical VA, mode R/W protection, and FOR/FOW.
 vms_algn_va_to_pa:
     SRL     r8, 41, r9
     AND     r9, 3, r9
     CMPEQ   r9, 2, r10
     BNE     r10, 1f
+    SLL     r8, 21, r9
+    SRA     r9, 21, r9
+    CMPEQ   r9, r8, r9                  ; Canonical 43-bit sign-extension?
+    BEQ     r9, vms_algn_acv
     HW_MFPR r11, PT_VMS_PTBR
-    BEQ     r11, vms_algn_tnv
+    BEQ     r11, vms_algn_acv
     SLL     r8, 21, r9
     SRL     r9, 54, r9
     S8ADDQ  r9, r11, r10
-    HW_LD/VQ r12, 0(r10)
-    BLBC    r12, vms_algn_tnv
+    HW_LD/VQ r12, 0(r10)                ; L1 PTE
+    BLBC    r12, 5f
     SRL     r12, 32, r12
     SLL     r12, 13, r11
     SLL     r8, 31, r9
     SRL     r9, 54, r9
     S8ADDQ  r9, r11, r10
-    HW_LD/VQ r12, 0(r10)
-    BLBC    r12, vms_algn_tnv
+    HW_LD/VQ r12, 0(r10)                ; L2 PTE
+    BLBC    r12, 5f
     SRL     r12, 32, r12
     SLL     r12, 13, r11
     SLL     r8, 41, r9
     SRL     r9, 54, r9
     S8ADDQ  r9, r11, r10
-    HW_LD/VQ r12, 0(r10)
-    BLBC    r12, vms_algn_tnv
-    SRL     r12, 32, r12
+    HW_LD/VQ r12, 0(r10)                ; L3 PTE
+    HW_MFPR r9, PT_PS
+    SRL     r9, 3, r9
+    AND     r9, 3, r9                   ; current mode (0..3)
+    ADDQ    r9, 8, r9                   ; Read enable bit = 8 + mode
+    HW_MFPR r10, PT_ENT_IF              ; saved MM_STAT (bit 0 = write)
+    BLBC    r10, 2f
+    ADDQ    r9, 4, r9                   ; Write enable bit = 12 + mode
+2:  SRL     r12, r9, r11
+    BLBC    r11, vms_algn_acv           ; Permission denied -> SCB_ACV
+    BLBC    r12, vms_algn_tnv           ; PTE<V> == 0 -> SCB_TNV
+    BLBS    r10, 3f                     ; Write path: check FOW
+    SRL     r12, 1, r11
+    BLBS    r11, vms_algn_for           ; PTE<FOR> -> SCB_FOR
+    BR      r31, 4f
+3:  SRL     r12, 2, r11
+    BLBS    r11, vms_algn_fow           ; PTE<FOW> -> SCB_FOW
+4:  SRL     r12, 32, r12
     SLL     r12, 13, r12
     LDA     r10, 0x1FFF(r31)
     AND     r8, r10, r10
     BIS     r12, r10, r12
     RET     (r14)
-1:  ZAPNOT  r8, 0x1F, r12
+5:  ; Invalid L1/L2 PTE: KRE=0 -> ACV, KRE=1 -> TNV
+    SRL     r12, 8, r9
+    BLBC    r9, vms_algn_acv
+    BR      r31, vms_algn_tnv
+1:  HW_MFPR r9, PT_PS
+    SRL     r9, 3, r9
+    AND     r9, 3, r9
+    BNE     r9, vms_algn_acv            ; KSEG requires Kernel mode (0)
+    ZAPNOT  r8, 0x1F, r12
     RET     (r14)
 
+vms_algn_acv:
+    LDA     r8, SCB_ACV(r31)
+    BR      r31, vms_algn_mmf
+vms_algn_for:
+    LDA     r8, SCB_FOR(r31)
+    BR      r31, vms_algn_mmf
+vms_algn_fow:
+    LDA     r8, SCB_FOW(r31)
+    BR      r31, vms_algn_mmf
 vms_algn_tnv:
+    LDA     r8, SCB_TNV(r31)
+vms_algn_mmf:
     HW_MFPR r9, PT_ENT_UNA
     HW_MFPR r10, PT_ENT_IF
     AND     r10, 1, r10
-    LDA     r8, SCB_TNV(r31)
     BR      r31, vms_post_scb_fault_same_ipl
 
 ; Read architectural register r10 (0..31) into r13 (preserves r0..r2 via PALtemps)
