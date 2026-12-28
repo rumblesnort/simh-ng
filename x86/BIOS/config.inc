@@ -34,8 +34,10 @@
 ; Set to 1 if you use 80286 CPU and need protected mode exit on reset
 %define USE_PMODE_EXIT		0
 
-; Set to 1 to enable debug output to COM1 (port 0x3F8, 115200 8n1)
-%define USE_DEBUG_UART		1
+; Set to 1 to enable debug output to COM1 (port 0x3F8, 115200 8n1).
+; Disabled in simh-ng because port 0xBC (DEBUG_UART) already mirrors BIOS output
+; to the SIMH console; enabling both duplicates every character.
+%define USE_DEBUG_UART		0
 
 
 ; HDD cylinder count
