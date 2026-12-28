@@ -90,9 +90,6 @@
 #define IP22_PHYS_INT3_BASE     0x1FBD9880ULL
 #define IP22_PHYS_RTC_BASE      0x1FBE0000ULL
 
-/* Internal clean-room ARCS PROM service doorbell (unused PBUS hole) */
-#define IP22_PHYS_ARCS_DOORBELL 0x1FBF8000ULL
-
 #define IP22_PHYS_ROM_BASE      0x1FC00000ULL
 #define IP22_PHYS_ROM_END       0x1FC80000ULL
 

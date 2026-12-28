@@ -112,6 +112,7 @@ All source files, definitions, REX PROM firmware, assembler tooling, and tests u
 - **[NEWSOS421]**: Sony *NEWS-OS 4.2.1R* (`vmunix_50`, `scsi_spifi.c`, `xa`/`fbprobe`) — factual cross-reference.
 - **[BRICEONK-NEWS]**: Brice Onken, *Sony NEWS / NEWS-OS preservation & setup documentation* (`https://github.com/briceonk/news-os/`) — NWS-3400/5000 hardware, ROM monitor `bo scsi(,60)` boot conventions, and NEWS-OS 4.2.1RD / 6.x release lineage.
 - **[SGI-IP22]** / **[SGI-MC]** / **[SGI-HPC3]** / **[SGI-ARCS]**: Silicon Graphics, Inc., *Indy / Indigo2 / Challenge S (IP22 / IP24) Hardware Architecture*, *MC / IMC (Indy Memory Controller) Specification*, *HPC3 (High-Performance Peripheral Controller 3) Specification*, and *ARCS (Advanced RISC Computing) Firmware Specification* (`SPB 0x53435241`, `FirmwareVector`, SGI Volume Header `0x0BE5A941`).
+- **[SGI-XFS]**: Silicon Graphics, Inc., *XFS Filesystem Structure Specification* (superblock magic `0x58465342`, `IN` dinodes, dir2 shortform/block/leaf `XD2B`/`XD2D`, BMBT inline & `BMAP` B+tree extents — used by clean-room `MIPS/ip22/firmware/ip22_arcs.S`).
 - **[WD33C93B]**: Western Digital *WD33C93B SCSI-2 Bus Interface Controller* Data Sheet.
 - **[SEEQ8003]**: SEEQ Technology *8003 / 80C03 Ethernet Data Link Controller* Data Sheet.
 - **[DS1286]**: Dallas Semiconductor *DS1286 Watchdog Timekeeper* Data Sheet.
