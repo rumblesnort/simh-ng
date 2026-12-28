@@ -38,6 +38,7 @@
     .equ BLK_VTOC_SLICE,     0x7E8
     .equ BLK_PUTS_O7,        0x7F0
     .equ BLK_PUTS_PTR,       0x7F8
+    .equ BLK_MULTI_CNT,      0x738          ! multi-block count / byte limit
 
 ! ==================== Polled Serial Console (SAB82532 / Z8530) ====================
 
@@ -193,13 +194,18 @@ ofw_uart_puthex64:
     nop
 
 ! ==================== Polled Block Sector Reader ====================
-! ofw_blk_read_sector_pa(%o1 = unit [0=HDD, 2=CD], %o2 = native lba, %o3 = dst_pa)
-!   Reads 1 native block (512 B for unit 0, 2048 B for unit 2) into physical
-!   address %o3 via ASI 0x14.
+! ofw_blk_read_multi_pa(%o1 = unit [0=HDD, 2=CD], %o2 = native lba, %o3 = dst_pa,
+!                       %o4 = cnt_blocks [1..128 ATA, 1..16 ATAPI/ESP])
+!   Reads cnt_blocks native blocks (512 B for unit 0, 2048 B for unit 2) into
+!   physical address %o3 via ASI 0x14.
 !   Returns %o1 = 1 on success, 0 on failure.
 !   Preserves %o0, %g2..%g7, %sp, %fp, %l*, %i*, %o7.
 ofw_blk_read_sector_pa:
+    mov     1, %o4
+ofw_blk_read_multi_pa:
     setx    BLK_SRAM_PA, %g1, %o5
+    mov     BLK_MULTI_CNT, %g1
+    stxa    %o4, [%o5 + %g1] 0x14           ! save cnt_blocks
     mov     0x64, %g1
     lduwa   [%o5 + %g1] 0x14, %o4           ! board_id (1=SBUS, 2=SABRE, 3=HUMMINGBIRD)
     cmp     %o4, 1
@@ -213,7 +219,9 @@ ofw_blk_read_sector_pa:
     brnz    %o1, blk_rd_fail
     nop
 
-    ! Primary Master ATA PIO READ SECTORS (0x20), 512 B, PCI I/O 0x1F0..0x1F7
+    ! Primary Master ATA PIO READ SECTORS (0x20), cnt*512 B, PCI I/O 0x1F0..0x1F7
+    mov     BLK_MULTI_CNT, %g1
+    ldxa    [%o5 + %g1] 0x14, %o1           ! cnt (1..128)
     setx    0x1FE020001F0, %g1, %o5
     mov     7, %g1
     lduba   [%o5 + %g1] 0x15, %o4           ! status
@@ -232,9 +240,8 @@ ofw_blk_read_sector_pa:
     or      %o4, 0xE0, %o4                  ! LBA=1, DEV=0, LBA[27:24]
     mov     6, %g1
     stba    %o4, [%o5 + %g1] 0x15           ! dev
-    mov     1, %o4
     mov     2, %g1
-    stba    %o4, [%o5 + %g1] 0x15           ! nsect = 1
+    stba    %o1, [%o5 + %g1] 0x15           ! nsect = cnt
     and     %o2, 0xFF, %o4
     mov     3, %g1
     stba    %o4, [%o5 + %g1] 0x15           ! lba0
@@ -256,13 +263,14 @@ ofw_blk_read_sector_pa:
     andcc   %o4, 0x08, %g0                  ! DRQ?
     be      %xcc, blk_pci_ata_err
     nop
-    ! Drain 512 bytes (256 x 16-bit PIO halfwords)
+    ! Drain cnt * 512 bytes (16-bit PIO halfwords)
+    sllx    %o1, 9, %o1                     ! total bytes = cnt * 512
     clr     %o4
 1:
     lduha   [%o5 + %g0] 0x15, %g1
     stha    %g1, [%o3 + %o4] 0x14
     add     %o4, 2, %o4
-    cmp     %o4, 512
+    cmp     %o4, %o1
     blu     %xcc, 1b
     nop
     mov     7, %g1
@@ -278,8 +286,10 @@ blk_pci_ata_err:
     retl
     clr     %o1
 
-    ! Secondary Master ATAPI PIO PACKET (0xA0) + SCSI READ(10) (0x28), 2048 B, PCI I/O 0x170..0x177
+    ! Secondary Master ATAPI PIO PACKET (0xA0) + SCSI READ(10) (0x28), cnt*2048 B (cnt<=16)
 blk_pci_atapi_read:
+    mov     BLK_MULTI_CNT, %g1
+    ldxa    [%o5 + %g1] 0x14, %o1           ! cnt (1..16)
     setx    0x1FE02000170, %g1, %o5
     mov     0xA0, %o4
     mov     6, %g1
@@ -316,10 +326,10 @@ blk_pci_atapi_read:
     stha    %o4, [%o5 + %g0] 0x15
     stha    %o2, [%o5 + %g0] 0x15           ! [4..5]=lba[15:0] (stha uses low 16 bits)
     stha    %g0, [%o5 + %g0] 0x15           ! [6]=0x00, [7]=cnt_hi (0)
-    mov     0x0100, %o4                     ! [8]=cnt_lo (1), [9]=0x00
+    sllx    %o1, 8, %o4                     ! [8]=cnt_lo, [9]=0x00
     stha    %o4, [%o5 + %g0] 0x15
     stha    %g0, [%o5 + %g0] 0x15           ! [10..11]=0x0000
-    ! Check DRQ for 2048-byte data-in phase
+    ! Check DRQ for cnt*2048-byte data-in phase (cnt <= 16 fits in single 32 KB DRQ)
     mov     7, %g1
     lduba   [%o5 + %g1] 0x15, %o4
     andcc   %o4, 0x01, %g0                  ! ERR?
@@ -328,13 +338,14 @@ blk_pci_atapi_read:
     andcc   %o4, 0x08, %g0                  ! DRQ?
     be      %xcc, blk_pci_ata_err
     nop
-    ! Drain 2048 bytes (1024 x 16-bit PIO halfwords)
+    ! Drain cnt * 2048 bytes (16-bit PIO halfwords)
+    sllx    %o1, 11, %o1                    ! total bytes = cnt * 2048
     clr     %o4
 1:
     lduha   [%o5 + %g0] 0x15, %g1
     stha    %g1, [%o3 + %o4] 0x14
     add     %o4, 2, %o4
-    cmp     %o4, 2048
+    cmp     %o4, %o1
     blu     %xcc, 1b
     nop
     mov     7, %g1
@@ -346,30 +357,32 @@ blk_pci_atapi_read:
 
     ! ---- SBus NCR 53C9X ESP / QLogic FAS366 Polled PIO SCSI [FAS366, SBC-2] ----
     ! %o1 = unit (0 -> target 0 / 512 B, 2 -> target 6 / 2048 B)
-    ! %o2 = native lba, %o3 = dst_pa, %o5 = BLK_SRAM_PA
+    ! %o2 = native lba, %o3 = dst_pa, %o5 = BLK_SRAM_PA, BLK_MULTI_CNT = cnt (1..16)
 blk_sbus_esp_read:
-    mov     0x600, %g1
-    lduwa   [%o5 + %g1] 0x14, %o4           ! board_flags
+    mov     BLK_MULTI_CNT, %g1
+    ldxa    [%o5 + %g1] 0x14, %g1           ! cnt
     ! Save expected byte count in BLK_TMP1 and target ID in BLK_TMP2
     cmp     %o1, 2
     be      %xcc, 1f
     nop
     brnz    %o1, blk_rd_fail
     nop
-    mov     512, %g1
+    sllx    %g1, 9, %g1                     ! cnt * 512
     mov     BLK_TMP1, %o1
-    stxa    %g1, [%o5 + %o1] 0x14           ! expected = 512
+    stxa    %g1, [%o5 + %o1] 0x14           ! expected = cnt * 512
     mov     BLK_TMP2, %o1
     stxa    %g0, [%o5 + %o1] 0x14           ! target = 0
     ba,a    2f
 1:
-    mov     2048, %g1
+    sllx    %g1, 11, %g1                    ! cnt * 2048
     mov     BLK_TMP1, %o1
-    stxa    %g1, [%o5 + %o1] 0x14           ! expected = 2048
+    stxa    %g1, [%o5 + %o1] 0x14           ! expected = cnt * 2048
     mov     6, %g1
     mov     BLK_TMP2, %o1
     stxa    %g1, [%o5 + %o1] 0x14           ! target = 6
 2:
+    mov     0x600, %g1
+    lduwa   [%o5 + %g1] 0x14, %o4           ! board_flags
     ! Select ESP (0x1FFE8800000) vs FAS366 (0x1FFE8810000) via board_flags bit 8
     andcc   %o4, 0x100, %g0
     bne     %xcc, 3f
@@ -388,9 +401,11 @@ blk_sbus_esp_read:
     ! Write BUSID (+0x10) = target
     setx    BLK_SRAM_PA, %g1, %o4
     mov     BLK_TMP2, %g1
-    ldxa    [%o4 + %g1] 0x14, %o4           ! target (0 or 6)
+    ldxa    [%o4 + %g1] 0x14, %o1           ! target (0 or 6)
     mov     0x10, %g1
-    stba    %o4, [%o5 + %g1] 0x15           ! BUSID
+    stba    %o1, [%o5 + %g1] 0x15           ! BUSID
+    mov     BLK_MULTI_CNT, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1           ! cnt (1..16)
     ! Push 10-byte SCSI READ(10) CDB into FIFO (+0x08)
     mov     0x08, %g1
     mov     0x28, %o4
@@ -404,9 +419,9 @@ blk_sbus_esp_read:
     stba    %o4, [%o5 + %g1] 0x15           ! [4] lba[15:8]
     stba    %o2, [%o5 + %g1] 0x15           ! [5] lba[7:0]
     stba    %g0, [%o5 + %g1] 0x15           ! [6] group=0
-    stba    %g0, [%o5 + %g1] 0x15           ! [7] cnt_hi=0
-    mov     1, %o4
-    stba    %o4, [%o5 + %g1] 0x15           ! [8] cnt_lo=1
+    srlx    %o1, 8, %o4
+    stba    %o4, [%o5 + %g1] 0x15           ! [7] cnt_hi
+    stba    %o1, [%o5 + %g1] 0x15           ! [8] cnt_lo
     stba    %g0, [%o5 + %g1] 0x15           ! [9] control=0
     ! Issue SELECT WITHOUT ATN (0x41, non-DMA)
     mov     0x0C, %g1
@@ -694,11 +709,97 @@ brb_loop:
     srlx    %o2, 9, %o4                     ! lba = cur_off >> 9
     and     %o2, 0x1FF, %o2                 ! boff = cur_off & 0x1FF
     mov     512, %g1
+    ! Bulk aligned PA fast path: boff == 0 && rem >= 1024 && dst_is_pa == 1 && (dst & 1) == 0
+    brnz    %o2, 20f
+    nop
+    cmp     %o3, 1024
+    blu     %xcc, 20f
+    nop
+    mov     BLK_DST_IS_PA, %g1
+    ldxa    [%o5 + %g1] 0x14, %g1
+    brz     %g1, 20f
+    nop
+    mov     BLK_DST, %g1
+    ldxa    [%o5 + %g1] 0x14, %g1
+    andcc   %g1, 1, %g0
+    bne     %xcc, 20f
+    nop
+    ! Direct multi-sector read (up to 16 blocks on SBus, 128 on PCI ATA)
+    srlx    %o3, 9, %o2                     ! nblks = rem >> 9
+    mov     0x64, %g1
+    lduwa   [%o5 + %g1] 0x14, %g1
+    cmp     %g1, 1
+    be      %xcc, 10f
+    mov     16, %g1
+    mov     128, %g1
+10:
+    cmp     %o2, %g1
+    bleu    %xcc, 11f
+    nop
+    mov     %g1, %o2
+11:
+    sllx    %o2, 9, %g1                     ! bytes = nblks * 512
+    mov     BLK_TMP0, %o3
+    stxa    %g1, [%o5 + %o3] 0x14           ! save bytes
+    mov     BLK_DST, %g1
+    ldxa    [%o5 + %g1] 0x14, %o3           ! dst_pa
+    mov     %o2, %o4                        ! cnt_blocks
+    mov     BLK_CUR_OFF, %g1
+    ldxa    [%o5 + %g1] 0x14, %o2
+    call    ofw_blk_read_multi_pa
+    srlx    %o2, 9, %o2                     ! lba
+    brz     %o1, brb_done_err
+    nop
+    setx    BLK_SRAM_PA, %g1, %o5
+    mov     BLK_TMP0, %g1
+    ba      brb_advance
+    ldxa    [%o5 + %g1] 0x14, %o3           ! %o3 = bytes read
+20:
+    mov     512, %g1
     sub     %g1, %o2, %g1                   ! avail = 512 - boff
     ba,a    2f
 1:
     srlx    %o2, 11, %o4                    ! lba = cur_off >> 11
     and     %o2, 0x7FF, %o2                 ! boff = cur_off & 0x7FF
+    ! Bulk aligned PA fast path for CD-ROM: boff == 0 && rem >= 4096 && dst_is_pa == 1 && (dst & 1) == 0
+    brnz    %o2, 21f
+    nop
+    set     4096, %g1
+    cmp     %o3, %g1
+    blu     %xcc, 21f
+    nop
+    mov     BLK_DST_IS_PA, %g1
+    ldxa    [%o5 + %g1] 0x14, %g1
+    brz     %g1, 21f
+    nop
+    mov     BLK_DST, %g1
+    ldxa    [%o5 + %g1] 0x14, %g1
+    andcc   %g1, 1, %g0
+    bne     %xcc, 21f
+    nop
+    srlx    %o3, 11, %o2                    ! nblks = rem >> 11
+    cmp     %o2, 16                         ! cap at 16 blocks (32 KB)
+    bleu    %xcc, 12f
+    nop
+    mov     16, %o2
+12:
+    sllx    %o2, 11, %g1                    ! bytes = nblks * 2048
+    mov     BLK_TMP0, %o3
+    stxa    %g1, [%o5 + %o3] 0x14
+    mov     BLK_DST, %g1
+    ldxa    [%o5 + %g1] 0x14, %o3           ! dst_pa
+    mov     %o2, %o4                        ! cnt_blocks
+    mov     BLK_CUR_OFF, %g1
+    ldxa    [%o5 + %g1] 0x14, %o2
+    call    ofw_blk_read_multi_pa
+    srlx    %o2, 11, %o2                    ! lba
+    brz     %o1, brb_done_err
+    nop
+    setx    BLK_SRAM_PA, %g1, %o5
+    mov     BLK_TMP0, %g1
+    ba      brb_advance
+    ldxa    [%o5 + %g1] 0x14, %o3
+21:
     mov     2048, %g1
     sub     %g1, %o2, %g1                   ! avail = 2048 - boff
 2:

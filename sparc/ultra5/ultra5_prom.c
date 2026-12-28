@@ -98,7 +98,8 @@ static uint32  of_disk_ph = 0;
 static uint32  of_rd_ph = 0;
 static t_uint64 of_rd_pa = 0;
 static t_uint64 of_rd_size = 0;
-static uint32  of_unknown_log_cnt = 0;
+static t_bool   of_want_rd_node = FALSE;
+static uint32   of_unknown_log_cnt = 0;
 
 static t_bool of_trace_enabled(void)
 {
@@ -170,6 +171,12 @@ static t_bool of_trace_enabled(void)
 #define OF_SRAM_BOOT_UNIT   (U5_PROM_SCRATCH_OFF + 0x628u)
 #define OF_SRAM_BOOT_GO     (U5_PROM_SCRATCH_OFF + 0x62Cu)
 #define OF_SRAM_BOOT_PATH   (U5_PROM_SCRATCH_OFF + 0x630u)
+#define OF_SRAM_BOOTFS_MODE (U5_PROM_SCRATCH_OFF + 0x700u)
+#define OF_SRAM_BOOTFS_UNIT (U5_PROM_SCRATCH_OFF + 0x704u)
+#define OF_SRAM_BOOTFS_PA   (U5_PROM_SCRATCH_OFF + 0x708u)
+#define OF_SRAM_BOOTFS_SIZE (U5_PROM_SCRATCH_OFF + 0x710u)
+#define OF_SRAM_BOOTFS_FBOF (U5_PROM_SCRATCH_OFF + 0x718u)
+#define OF_SRAM_BOOTFS_FBTY (U5_PROM_SCRATCH_OFF + 0x720u)
 #define OF_SRAM_MAPS        (U5_PROM_SCRATCH_OFF + 0x800u)
 #define OF_SRAM_MAP_STRIDE  32u
 #define OF_SRAM_PHYS_USED   (U5_PROM_SCRATCH_OFF + 0x8800u)
@@ -216,13 +223,6 @@ static void of_sram_ih_write(uint32 idx, t_bool used, uint32 phandle, int ide_un
     ultra5_prom_patch_u64(off + 24u, part_offset);
 }
 
-static void of_sram_ih_clear_dyn(void)
-{
-    if (OF_MAX_IHANDLES > OF_IH_DYN_START)
-        ultra5_prom_write_bytes(OF_SRAM_IHANDLES + OF_IH_DYN_START * OF_SRAM_IH_STRIDE,
-                                NULL, (OF_MAX_IHANDLES - OF_IH_DYN_START) * OF_SRAM_IH_STRIDE);
-}
-
 static uint32 of_sram_map_count(void)
 {
     uint32 cnt = ultra5_prom_read_u32(OF_SRAM_MAP_COUNT);
@@ -246,229 +246,7 @@ static t_bool of_sram_map_read(uint32 idx, t_uint64 *va, t_uint64 *pa, t_uint64 
     return TRUE;
 }
 
-static void of_sram_map_write(uint32 idx, t_uint64 va, t_uint64 pa, t_uint64 size, t_uint64 mode)
-{
-    uint32 off;
-    if (idx >= OF_MAX_MAPS)
-        return;
-    off = OF_SRAM_MAPS + idx * OF_SRAM_MAP_STRIDE;
-    ultra5_prom_patch_u64(off + 0u,  va);
-    ultra5_prom_patch_u64(off + 8u,  pa);
-    ultra5_prom_patch_u64(off + 16u, size);
-    ultra5_prom_patch_u64(off + 24u, mode);
-    if (size != 0ULL && idx + 1u > of_sram_map_count())
-        ultra5_prom_patch_u32(OF_SRAM_MAP_COUNT, idx + 1u);
-}
-
-static void of_sram_clear_maps(void)
-{
-    ultra5_prom_write_bytes(OF_SRAM_MAPS, NULL, OF_MAX_MAPS * OF_SRAM_MAP_STRIDE);
-    ultra5_prom_patch_u32(OF_SRAM_MAP_COUNT, 0u);
-}
-
-static void of_sram_reset_runtime(void)
-{
-    of_sram_clear_maps();
-    ultra5_prom_patch_u64(OF_SRAM_KMEM64_BASE, 0ULL);
-    ultra5_prom_patch_u64(OF_SRAM_KMEM64_END,  0ULL);
-    ultra5_prom_patch_u64(OF_SRAM_KMEM64_MASK, 0ULL);
-    ultra5_prom_patch_u64(OF_SRAM_KMEM64_TMPL, 0ULL);
-    ultra5_prom_patch_u64(OF_SRAM_CALLBACK,    0ULL);
-    ultra5_prom_patch_u64(OF_SRAM_PHYS_NEXT,   0x02000000ULL);
-    ultra5_prom_patch_u64(OF_SRAM_VIRT_NEXT,   0x02000000ULL);
-    ultra5_prom_patch_u64(OF_SRAM_PHYS_LIMIT,  0ULL);
-    ultra5_prom_patch_u32(OF_SRAM_N_PHYS_USED, 0u);
-    ultra5_prom_patch_u32(OF_SRAM_N_VIRT_USED, 0u);
-    ultra5_prom_patch_u32(OF_SRAM_N_DYN_PROPS, 0u);
-    of_sram_refresh_board_header();
-}
-
 static void of_serialize_tree_to_prom(void);
-
-static void of_phys_record_used(t_uint64 start, t_uint64 sz)
-{
-    t_uint64 rsz = (sz + 0x1FFFULL) & ~0x1FFFULL;
-    t_uint64 end;
-    uint32 n;
-    if (rsz == 0) rsz = 8192ULL;
-    start &= ~0x1FFFULL;
-    end = start + rsz;
-    if (end <= start) return;
-    n = ultra5_prom_read_u32(OF_SRAM_N_PHYS_USED);
-    if (n < OF_MAX_PHYS_USED) {
-        uint32 off = OF_SRAM_PHYS_USED + n * 16u;
-        ultra5_prom_patch_u64(off + 0u, start);
-        ultra5_prom_patch_u64(off + 8u, end);
-        ultra5_prom_patch_u32(OF_SRAM_N_PHYS_USED, n + 1u);
-    }
-}
-
-static t_uint64 of_phys_alloc(t_uint64 sz, t_uint64 align)
-{
-    t_uint64 al = (align >= 8192ULL) ? align : 8192ULL;
-    t_uint64 rsz = (sz + 0x1FFFULL) & ~0x1FFFULL;
-    t_uint64 plim = ultra5_prom_read_u64(OF_SRAM_PHYS_LIMIT);
-    t_uint64 lim = (plim > 0 && plim <= sparc_mem_size) ? plim : sparc_mem_size;
-    t_uint64 pnext = ultra5_prom_read_u64(OF_SRAM_PHYS_NEXT);
-    t_uint64 pa;
-    if (rsz == 0) rsz = 8192ULL;
-    pa = (pnext + al - 1ULL) & ~(al - 1ULL);
-    if (pa + rsz < pa || pa + rsz > lim) {
-        if (of_trace_enabled())
-            fprintf(stderr, "[OFW] of_phys_alloc FAILED sz=0x%llx align=0x%llx next=0x%llx lim=0x%llx\n",
-                    (unsigned long long)sz, (unsigned long long)align,
-                    (unsigned long long)pnext, (unsigned long long)lim);
-        return 0;
-    }
-    ultra5_prom_patch_u64(OF_SRAM_PHYS_NEXT, pa + rsz);
-    return pa;
-}
-
-static void of_install_tte_range(t_uint64 va, t_uint64 pa, t_uint64 size, t_bool exec_ok, t_bool locked)
-{
-    t_uint64 off = 0;
-    uint32 nttes = 0;
-    if (!locked) {
-        while (off < size) {
-            t_uint64 rem = size - off;
-            t_uint64 cva = va + off;
-            t_uint64 cpa = pa + off;
-            t_uint64 psz = 8192ULL;
-            if (rem >= 0x400000ULL && ((cva | cpa) & 0x3FFFFFULL) == 0)
-                psz = 0x400000ULL;
-            else if (rem >= 0x80000ULL && ((cva | cpa) & 0x7FFFFULL) == 0)
-                psz = 0x80000ULL;
-            else if (rem >= 0x10000ULL && ((cva | cpa) & 0xFFFFULL) == 0)
-                psz = 0x10000ULL;
-            off += psz;
-            if (++nttes > 8u)
-                return; /* Large unaligned mapping: let PROM TLB miss handler demand-fill without evicting active stack/code TTEs */
-        }
-        off = 0;
-    }
-    while (off < size) {
-        t_uint64 rem = size - off;
-        t_uint64 cva = va + off;
-        t_uint64 cpa = pa + off;
-        t_uint64 psz = 8192ULL;
-        t_uint64 sz_bits = 0ULL;
-        if (rem >= 0x400000ULL && ((cva | cpa) & 0x3FFFFFULL) == 0) {
-            psz = 0x400000ULL; sz_bits = 3ULL;
-        } else if (rem >= 0x80000ULL && ((cva | cpa) & 0x7FFFFULL) == 0) {
-            psz = 0x80000ULL; sz_bits = 2ULL;
-        } else if (rem >= 0x10000ULL && ((cva | cpa) & 0xFFFFULL) == 0) {
-            psz = 0x10000ULL; sz_bits = 1ULL;
-        }
-        {
-            t_uint64 tte = (1ULL << 63) | (sz_bits << 61) |
-                           (cpa & 0x000001FFFFFFE000ULL) |
-                           (locked ? (1ULL << 6) : 0ULL) |
-                           ((cpa >= sparc_mem_size) ? (1ULL << 3) : 0ULL) |
-                           (1ULL << 2) | (1ULL << 1);
-            if (exec_ok) {
-                sparc_cpu.immu.tag_access = cva & ~0x1FFFULL;
-                sparc_asi_store(&sparc_cpu, 0, ASI_ITLB_DATA_IN, 8, tte);
-            }
-            sparc_cpu.dmmu.tag_access = cva & ~0x1FFFULL;
-            sparc_asi_store(&sparc_cpu, 0, ASI_DTLB_DATA_IN, 8, tte);
-        }
-        off += psz;
-    }
-}
-
-static void of_map_remove(t_uint64 va, t_uint64 size);
-
-static void of_map_add(t_uint64 va, t_uint64 pa, t_uint64 size, t_uint64 mode)
-{
-    uint32 i, cnt = of_sram_map_count();
-    va &= ~0x1FFFULL;
-    pa &= ~0x1FFFULL;
-    size = (size + 0x1FFFULL) & ~0x1FFFULL;
-    if (size == 0) return;
-    if (mode == (t_uint64)-1LL || mode == 0ULL)
-        mode = (pa >= sparc_mem_size) ? 0x0EULL : 0x36ULL; /* E|P|W for I/O, CP|CV|P|W for RAM [US2I] */
-    /* Exact match: update in place. Identical superset (e.g. 4 MB nucleus): keep intact. */
-    {
-        t_bool has_conflict = FALSE;
-        t_uint64 end = (va + size < va) ? 0xFFFFFFFFFFFFE000ULL : (va + size);
-        for (i = 0; i < cnt; i++) {
-            t_uint64 mva, mpa, msz, mmode, mend;
-            if (!of_sram_map_read(i, &mva, &mpa, &msz, &mmode))
-                continue;
-            if (mva == va && msz == size) {
-                of_sram_map_write(i, va, pa, size, mode);
-                of_install_tte_range(va, pa, size, TRUE, FALSE);
-                return;
-            }
-            mend = (mva + msz < mva) ? 0xFFFFFFFFFFFFE000ULL : (mva + msz);
-            if (mend <= va || mva >= end)
-                continue;
-            if (mva <= va && mend >= end && mpa + (va - mva) == pa && mmode == mode) {
-                of_install_tte_range(va, pa, size, TRUE, FALSE);
-                return;
-            }
-            has_conflict = TRUE;
-        }
-        if (has_conflict)
-            of_map_remove(va, size);
-    }
-    for (i = 0; i < OF_MAX_MAPS; i++) {
-        if (!of_sram_map_read(i, NULL, NULL, NULL, NULL)) {
-            of_sram_map_write(i, va, pa, size, mode);
-            of_install_tte_range(va, pa, size, TRUE, FALSE);
-            return;
-        }
-    }
-    if (of_trace_enabled())
-        fprintf(stderr, "[OFW] of_map_add FULL (%u entries) va=0x%llx pa=0x%llx sz=0x%llx\n",
-                OF_MAX_MAPS, (unsigned long long)va, (unsigned long long)pa, (unsigned long long)size);
-}
-
-static void of_map_remove(t_uint64 va, t_uint64 size)
-{
-    uint32 i, cnt = of_sram_map_count();
-    t_uint64 off, end;
-    va &= ~0x1FFFULL;
-    size = (size + 0x1FFFULL) & ~0x1FFFULL;
-    if (size == 0) return;
-    end = (va + size < va) ? 0xFFFFFFFFFFFFE000ULL : (va + size);
-    for (i = 0; i < cnt; i++) {
-        t_uint64 mva, mpa, msz, mmode, mend;
-        if (!of_sram_map_read(i, &mva, &mpa, &msz, &mmode)) continue;
-        mend = (mva + msz < mva) ? 0xFFFFFFFFFFFFE000ULL : (mva + msz);
-        if (mend <= va || mva >= end) continue;
-        if (mva >= va && mend <= end) {
-            of_sram_map_write(i, mva, mpa, 0ULL, mmode);
-        } else if (mva < va && mend > end) {
-            t_uint64 right_va = end;
-            t_uint64 right_pa = mpa + (end - mva);
-            t_uint64 right_sz = mend - end;
-            uint32 j;
-            of_sram_map_write(i, mva, mpa, va - mva, mmode);
-            for (j = 0; j < OF_MAX_MAPS; j++) {
-                if (!of_sram_map_read(j, NULL, NULL, NULL, NULL)) {
-                    of_sram_map_write(j, right_va, right_pa, right_sz, mmode);
-                    break;
-                }
-            }
-        } else if (mva < va) {
-            of_sram_map_write(i, mva, mpa, va - mva, mmode);
-        } else {
-            t_uint64 diff = end - mva;
-            of_sram_map_write(i, end, mpa + diff, mend - end, mmode);
-        }
-    }
-    if (size <= 0x80000ULL) {
-        for (off = 0; off < size; off += 0x2000ULL) {
-            sparc_asi_store(&sparc_cpu, va + off, ASI_IMMU_DEMAP, 8, 0);
-            sparc_asi_store(&sparc_cpu, va + off, ASI_DMMU_DEMAP, 8, 0);
-        }
-    } else {
-        /* Demap All (type=2 at VA bit 7:6 -> 0x80) */
-        sparc_asi_store(&sparc_cpu, 0x80ULL, ASI_IMMU_DEMAP, 8, 0);
-        sparc_asi_store(&sparc_cpu, 0x80ULL, ASI_DMMU_DEMAP, 8, 0);
-    }
-}
 
 static t_bool of_map_lookup(t_uint64 va, t_uint64 *pa, t_uint64 *mode, t_uint64 *sz_bits)
 {
@@ -1570,6 +1348,16 @@ static void of_build_tree(void)
         }
     }
 
+    if (of_want_rd_node) {
+        uint32 rd_n = of_add_node(0, "ramdisk-root", "/ramdisk-root");
+        static const uint32 zero_exist[4] = { 0u, 0u, 0u, 0u };
+        of_rd_ph = of_nodes[rd_n].phandle;
+        of_set_str(rd_n, "name", "ramdisk-root");
+        of_set_str(rd_n, "compatible", "SUNW,ramdisk");
+        of_set_str(rd_n, "device_type", "block");
+        of_set_u32_arr(rd_n, "existing", zero_exist, 4);
+    }
+
     of_sram_ih_write(1u, TRUE, of_stdout_ph, -1, FALSE, 0ULL, 0ULL);
     of_sram_ih_write(2u, TRUE, of_stdout_ph, -1, FALSE, 0ULL, 0ULL);
     of_sram_ih_write(3u, TRUE, of_mem_ph,    -1, FALSE, 0ULL, 0ULL);
@@ -1795,31 +1583,7 @@ static void of_serialize_tree_to_prom(void)
     ultra5_prom_patch_u32(U5_PROM_TREE_OFF + 0u,  OFW_TREE_MAGIC);
 }
 
-/* ==================== Sun VTOC & Big-Endian UFS Reader ==================== */
-static t_bool vtoc_slice_offset(int ide_unit, int slice, t_uint64 *byte_off)
-{
-    uint8 s0[512];
-    uint16 magic, nhead, nsect;
-    uint32 cyl, nblk;
-    if (slice < 0 || slice > 7)
-        return FALSE;
-    if (!ultra5_ide_read_sectors(ide_unit, 0, 1, s0))
-        return FALSE;
-    magic = be16(s0 + 508);
-    if (magic != 0xDABE) {
-        *byte_off = 0;
-        return TRUE;
-    }
-    nhead = be16(s0 + 436);
-    nsect = be16(s0 + 438);
-    cyl = be32(s0 + 444 + slice * 8);
-    nblk = be32(s0 + 444 + slice * 8 + 4);
-    if (nblk == 0)
-        return FALSE;
-    *byte_off = (t_uint64)cyl * (t_uint64)nhead * (t_uint64)nsect * 512ULL;
-    return TRUE;
-}
-
+/* ==================== Temporary C BootFS Helpers (Retiring in Wave 6C) ==================== */
 static t_bool ufs_read_bytes(int ide_unit, t_uint64 part_off, t_uint64 off, uint32 len, uint8 *out)
 {
     uint8 sec[512];
@@ -2483,11 +2247,56 @@ static t_bool of_zcmp_try_decompress(uint8 **data_io, uint32 *sz_io)
 }
 #endif
 
+static void of_bootfs_sync_from_sram(void)
+{
+    uint32 mode = ultra5_prom_read_u32(OF_SRAM_BOOTFS_MODE);
+    uint32 unit = ultra5_prom_read_u32(OF_SRAM_BOOTFS_UNIT);
+    t_uint64 bpa = ultra5_prom_read_u64(OF_SRAM_BOOTFS_PA);
+    t_uint64 bsz = ultra5_prom_read_u64(OF_SRAM_BOOTFS_SIZE);
+    t_uint64 fbo = ultra5_prom_read_u64(OF_SRAM_BOOTFS_FBOF);
+    uint32 fbty = ultra5_prom_read_u32(OF_SRAM_BOOTFS_FBTY);
+    BOOT_DEV bdev;
+
+    if (of_bootfs_type != OF_BOOTFS_NONE || mode == 0u)
+        return;
+
+    if (fbty == 1u) {
+        if (ufs_mount((int)unit, fbo, &of_bootfs_fallback_ufs))
+            of_bootfs_has_fallback = TRUE;
+    }
+
+    if ((mode == 1u || mode == 2u) && sparc_mem != NULL && bpa + bsz <= sparc_mem_size) {
+        memset(&bdev, 0, sizeof(bdev));
+        bdev.ide_unit = -1;
+        bdev.mem_buf = sparc_mem + bpa;
+        bdev.mem_size = bsz;
+        if (mode == 1u && ufs_mount_dev(&bdev, &of_bootfs_ufs))
+            of_bootfs_type = OF_BOOTFS_UFS;
+        else if (mode == 2u && iso_mount_dev(&bdev, &of_bootfs_iso))
+            of_bootfs_type = OF_BOOTFS_ISO;
+    } else if (mode == 3u && of_bootfs_has_fallback) {
+        uint8 *arch = NULL;
+        uint32 arch_sz = 0;
+        if (ufs_read_inode_data(&of_bootfs_fallback_ufs, (uint32)bsz, &arch, &arch_sz) && arch_sz > 0u) {
+            of_bootfs_host_buf = arch;
+            memset(&bdev, 0, sizeof(bdev));
+            bdev.ide_unit = -1;
+            bdev.mem_buf = arch;
+            bdev.mem_size = arch_sz;
+            if (ufs_mount_dev(&bdev, &of_bootfs_ufs))
+                of_bootfs_type = OF_BOOTFS_UFS;
+            else if (iso_mount_dev(&bdev, &of_bootfs_iso))
+                of_bootfs_type = OF_BOOTFS_ISO;
+        }
+    }
+}
+
 static int of_bootfs_open(const char *path)
 {
     uint8 *data = NULL;
     uint32 sz = 0;
     int i;
+    of_bootfs_sync_from_sram();
     if (of_bootfs_type == OF_BOOTFS_UFS) {
         uint32 ino = 0;
         if (ufs_lookup(&of_bootfs_ufs, path, &ino))
@@ -2518,7 +2327,7 @@ static int of_bootfs_open(const char *path)
     return 0;
 }
 
-/* ==================== PROM Bootloader ==================== */
+/* ==================== PROM Boot Wrappers (Pure-ASM Execution at PA 0x1FFF0002080) ==================== */
 static void prom_puts(const char *s)
 {
     while (*s) {
@@ -2526,234 +2335,6 @@ static void prom_puts(const char *s)
             sim_putchar('\r');
         sim_putchar(*s++);
     }
-}
-
-static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_newboot,
-                                   t_bool is_ramdisk_root, const char *fstype,
-                                   t_uint64 rd_pa, t_uint64 rd_sz, const char *boot_msg)
-{
-    t_uint64 entry = 0, phoff = 0;
-    uint16 phent = 0, phnum = 0, i;
-    t_uint64 max_va = 0x00800000ULL;
-
-    if (elf_sz < 64 || elf[0] != 0x7F || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F' || elf[4] != 2)
-        return SCPE_FMT;
-
-    of_sram_ih_clear_dyn();
-
-    entry = be64(elf + 24);
-    phoff = be64(elf + 32);
-    phent = be16(elf + 54);
-    phnum = be16(elf + 56);
-    for (i = 0; i < phnum; i++) {
-        const uint8 *ph = elf + phoff + i * phent;
-        if (be32(ph) != 1) continue;
-        {
-            t_uint64 off = be64(ph + 8);
-            t_uint64 va  = be64(ph + 16);
-            t_uint64 fsz = be64(ph + 32);
-            t_uint64 msz = be64(ph + 40);
-            t_uint64 j;
-            for (j = 0; j < fsz && off + j < elf_sz; j++)
-                sparc_phys_write(va + j, 1, elf[off + j]);
-            for (; j < msz; j++)
-                sparc_phys_write(va + j, 1, 0);
-            if (va + msz > max_va)
-                max_va = va + msz;
-        }
-    }
-
-    /* Reset CPU & install initial TLB mappings */
-    cpu_dev.reset(&cpu_dev);
-    of_sram_reset_runtime();
-    ultra5_prom_patch_u64(OF_SRAM_PHYS_LIMIT, (is_newboot && is_ramdisk_root) ? rd_pa : 0ULL);
-
-    if (is_newboot) {
-        t_uint64 next_free = (max_va + 0x3FFFFFULL) & ~0x3FFFFFULL;
-        if (next_free < 0x02000000ULL)
-            next_free = 0x02000000ULL;
-        ultra5_prom_patch_u64(OF_SRAM_PHYS_NEXT, next_free);
-        ultra5_prom_patch_u64(OF_SRAM_VIRT_NEXT, next_free);
-
-        /* Map initial boot stack in OBP VA window (0xF00E0000..0xF0100000 -> PA 0xE0000..0x100000) */
-        of_map_add(0xF00E0000ULL, 0x000E0000ULL, 0x00020000ULL, 0x36ULL);
-        for (i = 0; i < phnum; i++) {
-            const uint8 *ph = elf + phoff + i * phent;
-            t_uint64 va, msz;
-            if (be32(ph) != 1) continue;
-            va = be64(ph + 16);
-            msz = be64(ph + 40);
-            if ((va & 0x3FFFFFULL) == 0ULL && msz <= 0x400000ULL) {
-                /* 4 MB-aligned nucleus text/data segments (0x1000000, 0x1800000) */
-                t_uint64 pa_chk = 0;
-                if (!of_map_lookup(va, &pa_chk, NULL, NULL))
-                    of_map_add(va, va, 0x400000ULL, 0x36ULL);
-            } else {
-                /* Exact 8 KB page-aligned range (e.g. krtld at 0x1402000, released before sfmmu takeover) */
-                t_uint64 seg_s = va & ~0x1FFFULL;
-                t_uint64 seg_e = (va + msz + 0x1FFFULL) & ~0x1FFFULL;
-                of_map_add(seg_s, seg_s, seg_e - seg_s, 0x36ULL);
-            }
-        }
-        of_map_add(0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, 0x0EULL);
-        of_install_tte_range(0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, TRUE, TRUE);
-#if SPARC_MACH_BUS == SPARC_BUS_SABRE || SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
-        of_map_add(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE, 0x2000ULL, 0x0EULL);
-        of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE, 0x2000ULL, FALSE, TRUE);
-#elif SPARC_MACH_BUS == SPARC_BUS_SBUS
-        of_map_add(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + 0xF1200000ULL, 0x2000ULL, 0x0EULL);
-        of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + 0xF1200000ULL, 0x2000ULL, FALSE, TRUE);
-        of_map_add(U5_OFW_EEPROM_VA + 0x2000ULL, U5_PHYS_PCI_MEM + 0xF1900000ULL, 0x2000ULL, 0x0EULL);
-        of_install_tte_range(U5_OFW_EEPROM_VA + 0x2000ULL, U5_PHYS_PCI_MEM + 0xF1900000ULL, 0x2000ULL, FALSE, TRUE);
-        of_map_add(U5_OFW_EEPROM_VA + 0x4000ULL, U5_PHYS_SABRE_PBM, 0x6000ULL, 0x0EULL);
-        of_install_tte_range(U5_OFW_EEPROM_VA + 0x4000ULL, U5_PHYS_SABRE_PBM, 0x6000ULL, FALSE, TRUE);
-#endif
-        if (is_ramdisk_root)
-            of_phys_record_used(rd_pa, rd_sz);
-
-        /* Copy full ELF64 image for krtld/unix (/chosen elfheader-address & elfheader-length) */
-        {
-            t_uint64 eh_sz = ((t_uint64)elf_sz + 0x1FFFULL) & ~0x1FFFULL;
-            t_uint64 eh_addr = of_phys_alloc(eh_sz, 0x2000ULL);
-            if (eh_addr != 0ULL && sparc_mem != NULL && eh_addr + eh_sz <= sparc_mem_size) {
-                memcpy(sparc_mem + eh_addr, elf, elf_sz);
-                of_map_add(eh_addr, eh_addr, eh_sz, 0x36ULL);
-                if (ultra5_prom_read_u64(OF_SRAM_VIRT_NEXT) < eh_addr + eh_sz)
-                    ultra5_prom_patch_u64(OF_SRAM_VIRT_NEXT, eh_addr + eh_sz);
-                of_set_u32(of_chosen_id, "elfheader-address", (uint32)eh_addr);
-                of_set_u32(of_chosen_id, "elfheader-length", (uint32)eh_sz);
-            }
-        }
-
-        /* Register /chosen Newboot properties (and /ramdisk-root for CD/DVD miniroot boots) */
-        {
-            of_set_str(of_chosen_id, "whoami", "/platform/sun4u/kernel/sparcv9/unix");
-            of_set_str(of_chosen_id, "impl-arch-name", "sun4u");
-            if (fstype && fstype[0])
-                of_set_str(of_chosen_id, "fstype", fstype);
-            of_set_str(of_chosen_id, "archive-fstype",
-                       (of_bootfs_type == OF_BOOTFS_ISO) ? "hsfs" : "ufs");
-            if (is_ramdisk_root) {
-                uint32 rd_n = of_add_node(0, "ramdisk-root", "/ramdisk-root");
-                uint32 exist[4] = {
-                    (uint32)(rd_pa >> 32), (uint32)(rd_pa & 0xFFFFFFFFULL),
-                    (uint32)(rd_sz >> 32), (uint32)(rd_sz & 0xFFFFFFFFULL)
-                };
-                of_rd_ph = of_nodes[rd_n].phandle;
-                of_rd_pa = rd_pa;
-                of_rd_size = rd_sz;
-                of_set_str(rd_n, "name", "ramdisk-root");
-                of_set_str(rd_n, "compatible", "SUNW,ramdisk");
-                of_set_str(rd_n, "device_type", "block");
-                of_set_u32_arr(rd_n, "existing", exist, 4);
-                of_set_str(of_chosen_id, "bootarchive", "/ramdisk-root");
-                of_sram_ih_write(5u, TRUE, of_rd_ph, -1, TRUE, 0ULL, 0ULL);
-            } else {
-                of_rd_ph = 0;
-                of_rd_pa = 0;
-                of_rd_size = 0;
-                of_sram_ih_write(5u, TRUE, of_disk_ph, -1, FALSE, 0ULL, 0ULL);
-            }
-            of_set_u32(of_chosen_id, "bootfs", OF_IH_BOOTFS);
-        }
-    } else {
-        ultra5_prom_patch_u64(OF_SRAM_PHYS_NEXT, 0x00800000ULL);
-        ultra5_prom_patch_u64(OF_SRAM_VIRT_NEXT, 0x00800000ULL);
-        of_install_tte_range(0ULL, 0ULL, 0x00800000ULL, TRUE, FALSE);
-        of_sram_map_write(0u, 0ULL, 0ULL, 0x00800000ULL, 0x36ULL);
-        of_sram_map_write(1u, 0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, 0x0EULL);
-        of_install_tte_range(0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, TRUE, TRUE);
-#if SPARC_MACH_BUS == SPARC_BUS_SABRE || SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
-        of_sram_map_write(2u, U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE, 0x2000ULL, 0x0EULL);
-        of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE, 0x2000ULL, FALSE, TRUE);
-#elif SPARC_MACH_BUS == SPARC_BUS_SBUS
-        of_sram_map_write(2u, U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + 0xF1200000ULL, 0x2000ULL, 0x0EULL);
-        of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + 0xF1200000ULL, 0x2000ULL, FALSE, TRUE);
-        of_sram_map_write(3u, U5_OFW_EEPROM_VA + 0x2000ULL, U5_PHYS_PCI_MEM + 0xF1900000ULL, 0x2000ULL, 0x0EULL);
-        of_install_tte_range(U5_OFW_EEPROM_VA + 0x2000ULL, U5_PHYS_PCI_MEM + 0xF1900000ULL, 0x2000ULL, FALSE, TRUE);
-        of_sram_map_write(4u, U5_OFW_EEPROM_VA + 0x4000ULL, U5_PHYS_SABRE_PBM, 0x6000ULL, 0x0EULL);
-        of_install_tte_range(U5_OFW_EEPROM_VA + 0x4000ULL, U5_PHYS_SABRE_PBM, 0x6000ULL, FALSE, TRUE);
-#endif
-    }
-
-    of_sram_refresh_board_header();
-    of_serialize_tree_to_prom();
-
-    sparc_cpu.lsu_ctrl = LSU_IM | LSU_DM;
-    sparc_cpu.tba = 0xF0000000ULL;
-    sparc_cpu.pstate = PSTATE_PRIV | PSTATE_PEF;
-    sparc_cpu.tl = 0;
-    sparc_cpu.cwp = 0;
-    sparc_cpu.cansave = 6;
-    sparc_cpu.canrestore = 0;
-    sparc_cpu.cleanwin = 7;
-    sparc_cpu.otherwin = 0;
-    sparc_cpu.wstate = 0;
-
-    sparc_set_reg(&sparc_cpu, 8, 0);              /* %o0 = 0 */
-    sparc_set_reg(&sparc_cpu, 9, 0);              /* %o1 = 0 */
-    sparc_set_reg(&sparc_cpu, 10, 0);             /* %o2 = 0 */
-    sparc_set_reg(&sparc_cpu, 11, 0);             /* %o3 = 0 */
-    sparc_set_reg(&sparc_cpu, 12, 0xF0002000ULL); /* %o4 = cif_entry */
-    sparc_set_reg(&sparc_cpu, 14, (is_newboot ? 0xF00FE000ULL : 0x000FE000ULL) - 2047ULL); /* %sp (64-bit biased) */
-    sparc_cpu.pc = entry;
-    sparc_cpu.npc = entry + 4;
-
-    prom_puts(boot_msg);
-    return SCPE_OK;
-}
-
-static t_stat prom_boot_newboot_archive(const uint8 *archive_buf, t_bool is_ramdisk_root,
-                                        const char *fstype, t_uint64 rd_pa, uint32 archive_len,
-                                        const UFS_FS *fallback_ufs, const ISO_FS *fallback_iso)
-{
-    BOOT_DEV rd_dev;
-    UFS_FS rd_ufs;
-    ISO_FS rd_iso;
-    uint8 *elf = NULL;
-    uint32 elf_sz = 0;
-    uint32 ino = 0;
-    t_uint64 rd_sz_aligned = ((t_uint64)archive_len + 0x1FFFULL) & ~0x1FFFULL;
-    t_stat st;
-
-    memset(&rd_dev, 0, sizeof(rd_dev));
-    rd_dev.ide_unit = -1;
-    rd_dev.mem_buf = archive_buf;
-    rd_dev.mem_size = archive_len;
-
-    /* Extract /platform/sun4u/kernel/sparcv9/unix from UFS or HSFS boot_archive */
-    if (ufs_mount_dev(&rd_dev, &rd_ufs)) {
-        of_bootfs_type = OF_BOOTFS_UFS;
-        of_bootfs_ufs = rd_ufs;
-        if (ufs_lookup(&rd_ufs, "/platform/sun4u/kernel/sparcv9/unix", &ino))
-            ufs_read_inode_data(&rd_ufs, ino, &elf, &elf_sz);
-    } else if (iso_mount_dev(&rd_dev, &rd_iso)) {
-        of_bootfs_type = OF_BOOTFS_ISO;
-        of_bootfs_iso = rd_iso;
-        iso_read_file(&rd_iso, "/platform/sun4u/kernel/sparcv9/unix", &elf, &elf_sz);
-    }
-
-    if (fallback_ufs != NULL) {
-        of_bootfs_has_fallback = TRUE;
-        of_bootfs_fallback_ufs = *fallback_ufs;
-    }
-
-    if (!elf && fallback_ufs != NULL &&
-        ufs_lookup(fallback_ufs, "/platform/sun4u/kernel/sparcv9/unix", &ino)) {
-        ufs_read_inode_data(fallback_ufs, ino, &elf, &elf_sz);
-    }
-    if (!elf && fallback_iso != NULL) {
-        iso_read_file(fallback_iso, "/platform/sun4u/kernel/sparcv9/unix", &elf, &elf_sz);
-    }
-    if (!elf)
-        return SCPE_FMT;
-
-    st = prom_finish_elf_boot(elf, elf_sz, TRUE, is_ramdisk_root, fstype, rd_pa, rd_sz_aligned,
-                              is_ramdisk_root
-                                  ? "Booting /platform/sun4u/kernel/sparcv9/unix (ramdisk-root)...\n"
-                                  : "Booting /platform/sun4u/kernel/sparcv9/unix (ufs-newboot)...\n");
-    free(elf);
-    return st;
 }
 
 /* Thin SIMH BOOT HOSTFS wrapper: writes boot request to PROM scratch SRAM
@@ -2768,12 +2349,13 @@ t_stat ultra5_prom_boot_host(const char *rel_path, t_bool go)
         prom_puts("HOSTFS: not attached\n");
         return SCPE_UNATT;
     }
+    of_want_rd_node = FALSE;
     of_ensure_initialized();
     of_sram_refresh_board_header();
     len = strlen(rel_path);
-    if (len > 255u)
-        len = 255u;
-    ultra5_prom_write_bytes(OF_SRAM_BOOT_PATH, NULL, 256u);
+    if (len > 207u)
+        len = 207u;
+    ultra5_prom_write_bytes(OF_SRAM_BOOT_PATH, NULL, 208u);
     ultra5_prom_write_bytes(OF_SRAM_BOOT_PATH, rel_path, (uint32)len);
     ultra5_prom_patch_u32(OF_SRAM_BOOT_MODE, 1u);
     ultra5_prom_patch_u32(OF_SRAM_BOOT_GO, go ? 1u : 0u);
@@ -2796,329 +2378,52 @@ t_stat ultra5_prom_boot_host(const char *rel_path, t_bool go)
     return SCPE_OK;
 }
 
+/* Thin SIMH BOOT IDE0/IDE2 wrapper: resets RAM/CPU, serializes board "OFWT"
+   tree + SRAM boot request, and starts the CPU at PA 0x1FFF0002080 where
+   100% of disk reading, VTOC/UFS/ISO/a.out/ELF/HdrS parsing, and OS handoff
+   executes natively in clean-room SPARC v9 ASM (ofw_blk.S/ofw_fs.S/ofw_devboot.S). */
 t_stat ultra5_prom_boot_device(int ide_unit)
 {
-    UFS_FS fs;
-    ISO_FS iso;
-    BOOT_DEV bdev;
-    t_uint64 part_off = 0;
-    int slice = ultra5_ide_is_cdrom(ide_unit) ? 5 : 0;
-    uint32 ino = 0;
-    uint8 *elf = NULL;
-    uint32 elf_sz = 0;
-    t_stat st;
-
+    const char *ba;
     if (!ultra5_ide_is_attached(ide_unit))
         return SCPE_UNATT;
     if (!sparc_mem)
         cpu_dev.reset(&cpu_dev);
+    if (sparc_mem && sparc_mem_size > 0) {
+        memset(sparc_mem, 0, (size_t)sparc_mem_size);
+        sparc_jit_invalidate_all(&sparc_cpu);
+    }
+    cpu_dev.reset(&cpu_dev);
     of_bootfs_reset();
+    of_want_rd_node = ultra5_ide_is_cdrom(ide_unit);
     of_build_tree();
-    ultra5_prom_patch_u32(OF_SRAM_ALIGN_4M, 0u);
+    of_sram_refresh_board_header();
 
-    {
-        char bp[128];
-        if (ultra5_ide_is_cdrom(ide_unit)) {
-            snprintf(bp, sizeof(bp), "%s@%d,0:f",
-                     (SPARC_MACH_BUS == SPARC_BUS_SBUS) ?
-                         (SPARC_MACH_HAS_FAS ? "/sbus@1f,0/SUNW,fas@e,8800000/sd" : "/sbus@1f,0/espdma@e,8400000/esp@e,8800000/sd") :
-                     (SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD) ? "/pci@1f,0/ide@d/cdrom" :
-                     "/pci@1f,0/pci@1,1/ide@3/cdrom",
-                     (SPARC_MACH_BUS == SPARC_BUS_SBUS) ? 6 : 2);
-        } else {
-            snprintf(bp, sizeof(bp), "%s@0,0:a",
-                     (SPARC_MACH_BUS == SPARC_BUS_SBUS) ?
-                         (SPARC_MACH_HAS_FAS ? "/sbus@1f,0/SUNW,fas@e,8800000/sd" : "/sbus@1f,0/espdma@e,8400000/esp@e,8800000/sd") :
-                     (SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD) ? "/pci@1f,0/ide@d/disk" :
-                     "/pci@1f,0/pci@1,1/ide@3/disk");
-        }
-        of_set_str(of_chosen_id, "bootpath", bp);
+    ultra5_prom_write_bytes(OF_SRAM_BOOT_PATH, NULL, 208u);
+    ba = getenv("SPARC_BOOTARGS");
+    if (ba && ba[0]) {
+        size_t len = strlen(ba);
+        if (len > 207u) len = 207u;
+        ultra5_prom_write_bytes(OF_SRAM_BOOT_PATH, ba, (uint32)len);
     }
+    ultra5_prom_patch_u32(OF_SRAM_BOOT_MODE, 2u);
+    ultra5_prom_patch_u32(OF_SRAM_BOOT_UNIT, (uint32)ide_unit);
+    ultra5_prom_patch_u32(OF_SRAM_BOOT_GO,   1u);
 
-    /* Path 1: UFS slice (legacy ufsboot for Solaris 8/9, or Newboot boot_archive for Solaris 10 UFS) */
-    if (vtoc_slice_offset(ide_unit, slice, &part_off) && ufs_mount(ide_unit, part_off, &fs)) {
-        /* Check .SUNW-boot-redirect on CD-ROM :f -> :b */
-        if (ultra5_ide_is_cdrom(ide_unit) && ufs_lookup(&fs, "/.SUNW-boot-redirect", &ino)) {
-            uint8 *redir = NULL;
-            uint32 rsz = 0;
-            if (ufs_read_inode_data(&fs, ino, &redir, &rsz)) {
-                if (rsz > 0 && redir[0] >= '0' && redir[0] <= '7') {
-                    int new_slice = redir[0] - '0';
-                    t_uint64 new_off = 0;
-                    if (vtoc_slice_offset(ide_unit, new_slice, &new_off) && ufs_mount(ide_unit, new_off, &fs)) {
-                        char bp[128];
-                        snprintf(bp, sizeof(bp), "%s@%d,0:%c",
-                                 (SPARC_MACH_BUS == SPARC_BUS_SBUS) ?
-                                     (SPARC_MACH_HAS_FAS ? "/sbus@1f,0/SUNW,fas@e,8800000/sd" : "/sbus@1f,0/espdma@e,8400000/esp@e,8800000/sd") :
-                                 (SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD) ? "/pci@1f,0/ide@d/cdrom" :
-                                 "/pci@1f,0/pci@1,1/ide@3/cdrom",
-                                 (SPARC_MACH_BUS == SPARC_BUS_SBUS) ? 6 : 2,
-                                 'a' + new_slice);
-                        of_set_str(of_chosen_id, "bootpath", bp);
-                    }
-                }
-                free(redir);
-            }
-        }
-
-        if (ufs_lookup(&fs, "/platform/sun4u/ufsboot", &ino) &&
-            ufs_read_inode_data(&fs, ino, &elf, &elf_sz)) {
-            if (sparc_mem && sparc_mem_size > 0)
-                memset(sparc_mem, 0, (size_t)sparc_mem_size);
-            st = prom_finish_elf_boot(elf, elf_sz, FALSE, FALSE, NULL, 0ULL, 0ULL,
-                                      "Booting /platform/sun4u/ufsboot...\n");
-            free(elf);
-            return st;
-        }
-
-        if (ufs_lookup(&fs, "/ofwboot", &ino) &&
-            ufs_read_inode_data(&fs, ino, &elf, &elf_sz)) {
-            if (sparc_mem && sparc_mem_size > 0)
-                memset(sparc_mem, 0, (size_t)sparc_mem_size);
-            st = prom_finish_elf_boot(elf, elf_sz, FALSE, FALSE, NULL, 0ULL, 0ULL,
-                                      "Booting /ofwboot...\n");
-            free(elf);
-            return st;
-        }
-
-        if (ufs_lookup(&fs, "/boot/loader", &ino) &&
-            ufs_read_inode_data(&fs, ino, &elf, &elf_sz)) {
-            if (sparc_mem && sparc_mem_size > 0)
-                memset(sparc_mem, 0, (size_t)sparc_mem_size);
-            ultra5_prom_patch_u32(OF_SRAM_ALIGN_4M, 1u);
-            st = prom_finish_elf_boot(elf, elf_sz, FALSE, FALSE, NULL, 0ULL, 0ULL,
-                                      "Booting /boot/loader...\n");
-            free(elf);
-            return st;
-        }
-
-        if (ufs_lookup(&fs, "/platform/sun4u/boot_archive", &ino)) {
-            uint8 *arch = NULL;
-            uint32 arch_sz = 0;
-            if (ufs_read_inode_data(&fs, ino, &arch, &arch_sz) && arch_sz > 0u) {
-                t_bool is_cd = ultra5_ide_is_cdrom(ide_unit);
-                if (is_cd) {
-                    t_uint64 rd_sz_aligned = ((t_uint64)arch_sz + 0x1FFFULL) & ~0x1FFFULL;
-                    t_uint64 rd_pa;
-                    if (rd_sz_aligned + 0x04000000ULL > sparc_mem_size) {
-                        fprintf(stderr, "[OFW] Not enough RAM for UFS boot_archive (%u MB); increase CPU RAM (e.g. 'set cpu 1024m')\n",
-                                arch_sz / (1024u * 1024u));
-                        free(arch);
-                        return SCPE_MEM;
-                    }
-                    rd_pa = (sparc_mem_size - rd_sz_aligned) & ~0x3FFFFFULL;
-                    memset(sparc_mem, 0, (size_t)sparc_mem_size);
-                    memcpy(sparc_mem + rd_pa, arch, arch_sz);
-                    free(arch);
-                    return prom_boot_newboot_archive(sparc_mem + rd_pa, TRUE, "ufs", rd_pa, arch_sz, &fs, NULL);
-                } else {
-                    /* Installed UFS disk Newboot: keep boot_archive in host memory for OFW bootfs; real root is disk@0,0:a */
-                    memset(sparc_mem, 0, (size_t)sparc_mem_size);
-                    of_bootfs_host_buf = arch;
-                    return prom_boot_newboot_archive(of_bootfs_host_buf, FALSE, "ufs", 0ULL, arch_sz, &fs, NULL);
-                }
-            }
-            free(arch);
-        }
-    }
-
-    /* Path 2: ISO-9660 (HSFS + Rock Ridge) SPARC Newboot (Solaris 10 U8 / Solaris 11 install media) */
-    memset(&bdev, 0, sizeof(bdev));
-    bdev.ide_unit = ide_unit;
-    if (!vtoc_slice_offset(ide_unit, 0, &bdev.part_off))
-        bdev.part_off = 0;
-    if (iso_mount_dev(&bdev, &iso)) {
-        t_uint64 arch_off = 0;
-        uint32 arch_sz = 0;
-        t_bool is_dir = FALSE;
-        if (iso_lookup_rec(&iso, "/platform/sun4u/boot_archive", &arch_off, &arch_sz, &is_dir, 0) &&
-            !is_dir && arch_sz > 0u) {
-            t_uint64 rd_sz_aligned = ((t_uint64)arch_sz + 0x1FFFULL) & ~0x1FFFULL;
-            t_uint64 rd_pa;
-            if (rd_sz_aligned + 0x04000000ULL > sparc_mem_size) {
-                fprintf(stderr, "[OFW] Not enough RAM for ISO boot_archive (%u MB); increase CPU RAM (e.g. 'set cpu 1024m')\n",
-                        arch_sz / (1024u * 1024u));
-                return SCPE_MEM;
-            }
-            rd_pa = (sparc_mem_size - rd_sz_aligned) & ~0x3FFFFFULL;
-            memset(sparc_mem, 0, (size_t)sparc_mem_size);
-            if (!boot_dev_read(&iso.dev, arch_off, arch_sz, sparc_mem + rd_pa))
-                return SCPE_IOERR;
-            return prom_boot_newboot_archive(sparc_mem + rd_pa, TRUE, "hsfs", rd_pa, arch_sz, NULL, &iso);
-        }
-        if (iso_read_file(&iso, "/boot/loader", &elf, &elf_sz)) {
-            if (sparc_mem && sparc_mem_size > 0)
-                memset(sparc_mem, 0, (size_t)sparc_mem_size);
-            ultra5_prom_patch_u32(OF_SRAM_ALIGN_4M, 1u);
-            st = prom_finish_elf_boot(elf, elf_sz, FALSE, FALSE, NULL, 0ULL, 0ULL,
-                                      "Booting BSD ISO loader...\n");
-            free(elf);
-            return st;
-        }
-        if (iso_read_file(&iso, "/ofwboot", &elf, &elf_sz)) {
-            if (sparc_mem && sparc_mem_size > 0)
-                memset(sparc_mem, 0, (size_t)sparc_mem_size);
-            ultra5_prom_patch_u32(OF_SRAM_ALIGN_4M, 0u);
-            st = prom_finish_elf_boot(elf, elf_sz, FALSE, FALSE, NULL, 0ULL, 0ULL,
-                                      "Booting BSD ISO loader...\n");
-            free(elf);
-            return st;
-        }
-        /* Path 3: Direct Linux sparc64 ISO boot (e.g. Debian /install/vmlinux + /install/initrd.gz) */
-        if (iso_read_file(&iso, "/install/vmlinux", &elf, &elf_sz)) {
-            /* Place initrd at 256 MB (inside 512 MB RAM, well clear of early kernel allocations) */
-            t_uint64 rd_off = 0, rd_pa = 0x10000000ULL, rd_sz_aligned = 0;
-            uint32 rd_sz = 0;
-            t_bool is_dir = FALSE;
-            t_bool has_rd = iso_lookup_rec(&iso, "/install/initrd.gz", &rd_off, &rd_sz, &is_dir, 0) &&
-                            !is_dir && rd_sz > 0u;
-            if (sparc_mem && sparc_mem_size > 0)
-                memset(sparc_mem, 0, (size_t)sparc_mem_size);
-            st = prom_finish_elf_boot(elf, elf_sz, FALSE, FALSE, NULL, 0ULL, 0ULL,
-                                      "Booting Linux /install/vmlinux...\n");
-            free(elf);
-            if (st != SCPE_OK)
-                return st;
-            /* Extend identity map past 8 MB to cover the full ~18-24 MB Linux kernel */
-            if (sparc_mem_size > 0x00800000ULL) {
-                t_uint64 kmap_end = (sparc_mem_size < 0x02800000ULL) ? sparc_mem_size : 0x02800000ULL;
-                of_map_add(0x00800000ULL, 0x00800000ULL, kmap_end - 0x00800000ULL, 0x36ULL);
-                ultra5_prom_patch_u64(OF_SRAM_PHYS_NEXT, kmap_end);
-                ultra5_prom_patch_u64(OF_SRAM_VIRT_NEXT, kmap_end);
-            }
-            if (has_rd) {
-                t_bool rd_ok = FALSE;
-                rd_sz_aligned = ((t_uint64)rd_sz + 0x1FFFULL) & ~0x1FFFULL;
-                if (rd_pa + rd_sz_aligned <= sparc_mem_size &&
-                    boot_dev_read(&iso.dev, rd_off, rd_sz, sparc_mem + rd_pa)) {
-                    rd_ok = TRUE;
-                    of_map_add(rd_pa, rd_pa, rd_sz_aligned, 0x36ULL);
-                    /*
-                     * Linux sparc64 boot protocol (HdrS v0x0301 at entry + 8, i.e. 0x404008):
-                     *   +0x00 magic "HdrS", +0x04 version, +0x08 hdrs_ver, +0x0a root_flags,
-                     *   +0x0c root_dev (u16), +0x0e ram_flags (u16),
-                     *   +0x10 sparc_ramdisk_image (u32), +0x14 sparc_ramdisk_size (u32),
-                     *   +0x28 sparc_ramdisk_image64 (u64, checked by modern sparc64 kernels).
-                     *
-                     * OS QUIRK (Linux sparc64 arch/sparc/mm/init_64.c): Linux expects SILO-style
-                     * HdrS ramdisk addresses normalized to KERNBASE (0x400000) and converts them
-                     * back via `ramdisk_image = hdr_img - KERNBASE + phys_base`, where phys_base
-                     * is the start of /memory 'available' (OF_SRAM_PHYS_NEXT). Passing raw rd_pa makes
-                     * Linux read from rd_pa + (phys_base - 0x400000) (all zeros), so initramfs
-                     * unpacks nothing and panics with "Unable to mount root fs".
-                     * Keep initrd inside /memory 'available' so Linux memblock reserves it
-                     * via pfn_valid() rather than ignoring it as a memory hole.
-                     */
-                    if (0x404038ULL <= sparc_mem_size &&
-                        memcmp(sparc_mem + 0x404008ULL, "HdrS", 4) == 0) {
-                        uint8 *hdr = sparc_mem + 0x404008ULL;
-                        t_uint64 hdr_img = rd_pa - ultra5_prom_read_u64(OF_SRAM_PHYS_NEXT) + 0x00400000ULL;
-                        uint32 img32 = (uint32)hdr_img;
-                        uint32 sz32 = rd_sz;
-                        t_uint64 img64 = hdr_img;
-                        int k;
-                        hdr[0x10] = (uint8)(img32 >> 24); hdr[0x11] = (uint8)(img32 >> 16);
-                        hdr[0x12] = (uint8)(img32 >> 8);  hdr[0x13] = (uint8)img32;
-                        hdr[0x14] = (uint8)(sz32 >> 24);  hdr[0x15] = (uint8)(sz32 >> 16);
-                        hdr[0x16] = (uint8)(sz32 >> 8);   hdr[0x17] = (uint8)sz32;
-                        for (k = 0; k < 8; k++)
-                            hdr[0x28 + k] = (uint8)(img64 >> ((7 - k) * 8));
-                    }
-                    {
-                        uint32 rd_start_be[2] = { 0u, (uint32)rd_pa };
-                        uint32 rd_end_be[2] = { 0u, (uint32)(rd_pa + rd_sz) };
-                        of_set_u32_arr(of_chosen_id, "linux,initrd-start", rd_start_be, 2);
-                        of_set_u32_arr(of_chosen_id, "linux,initrd-end", rd_end_be, 2);
-                    }
-                    sparc_jit_invalidate_phys(rd_pa, rd_sz);
-                }
-                if (of_trace_enabled())
-                    fprintf(stderr, "[OFW] Linux initrd: ok=%d pa=0x%llx sz=%u hdr='%.4s'\n",
-                            rd_ok, (unsigned long long)rd_pa, rd_sz,
-                            (0x40400CULL <= sparc_mem_size) ? (const char *)(sparc_mem + 0x404008ULL) : "?");
-            }
-            {
-                /*
-                 * Linux sparc64 probes sunsu (su@14,3062f8) as ttyS0 before
-                 * sunsab (se@14,400000, the OFW stdout console) as ttyS1, so
-                 * default to console=ttyS1,9600 for clean serial I/O and IRQs.
-                 */
-                const char *ba = getenv("SPARC_BOOTARGS");
-#if SPARC_MACH_BUS == SPARC_BUS_SBUS
-                /* On SBus (Ultra 1/1E/2), Z8530 Channel A (ttya) is ttyS0. */
-                of_set_str(of_chosen_id, "bootargs", ba ? ba : "console=ttyS0,9600 ---");
-#else
-                of_set_str(of_chosen_id, "bootargs", ba ? ba : "console=ttyS1,9600 ---");
-#endif
-            }
-            of_serialize_tree_to_prom();
-            return SCPE_OK;
-        }
-    }
-
-    /* Path 4: Sun SPARC a.out bootblock (sectors 1..15 at offset 0x200, e.g. GRUB boot.img) */
-    {
-        uint8 blk[15 * 512];
-        if (ultra5_ide_read_sectors(ide_unit, 1ULL, 15u, blk)) {
-            uint32 magic = be32(blk);
-            uint32 a_text = be32(blk + 4);
-            uint32 a_data = be32(blk + 8);
-            uint32 a_bss = be32(blk + 12);
-            uint32 a_entry = be32(blk + 20);
-            if (magic == 0x01030107u && a_text > 0u && a_text + a_data <= sizeof(blk) - 32u &&
-                a_entry >= 0x4000u && (t_uint64)a_entry + a_text + a_data + a_bss <= sparc_mem_size) {
-                t_uint64 j;
-                of_sram_ih_clear_dyn();
-                if (sparc_mem && sparc_mem_size > 0)
-                    memset(sparc_mem, 0, (size_t)sparc_mem_size);
-                for (j = 0; j < (t_uint64)(a_text + a_data); j++)
-                    sparc_phys_write((t_uint64)a_entry + j, 1, blk[32u + j]);
-                cpu_dev.reset(&cpu_dev);
-                of_sram_reset_runtime();
-                ultra5_prom_patch_u64(OF_SRAM_PHYS_NEXT, 0x00800000ULL);
-                ultra5_prom_patch_u64(OF_SRAM_VIRT_NEXT, 0x00800000ULL);
-                of_install_tte_range(0ULL, 0ULL, 0x00800000ULL, TRUE, FALSE);
-                of_sram_map_write(0u, 0ULL, 0ULL, 0x00800000ULL, 0x36ULL);
-                of_sram_map_write(1u, 0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, 0x0EULL);
-                of_install_tte_range(0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, TRUE, TRUE);
-#if SPARC_MACH_BUS == SPARC_BUS_SABRE || SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
-                of_sram_map_write(2u, U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE, 0x2000ULL, 0x0EULL);
-                of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + U5_EBUS_BAR1_BASE, 0x2000ULL, FALSE, TRUE);
-#elif SPARC_MACH_BUS == SPARC_BUS_SBUS
-                of_sram_map_write(2u, U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + 0xF1200000ULL, 0x2000ULL, 0x0EULL);
-                of_install_tte_range(U5_OFW_EEPROM_VA, U5_PHYS_PCI_MEM + 0xF1200000ULL, 0x2000ULL, FALSE, TRUE);
-                of_sram_map_write(3u, U5_OFW_EEPROM_VA + 0x2000ULL, U5_PHYS_PCI_MEM + 0xF1900000ULL, 0x2000ULL, 0x0EULL);
-                of_install_tte_range(U5_OFW_EEPROM_VA + 0x2000ULL, U5_PHYS_PCI_MEM + 0xF1900000ULL, 0x2000ULL, FALSE, TRUE);
-                of_sram_map_write(4u, U5_OFW_EEPROM_VA + 0x4000ULL, U5_PHYS_SABRE_PBM, 0x6000ULL, 0x0EULL);
-                of_install_tte_range(U5_OFW_EEPROM_VA + 0x4000ULL, U5_PHYS_SABRE_PBM, 0x6000ULL, FALSE, TRUE);
-#endif
-                of_sram_refresh_board_header();
-                of_serialize_tree_to_prom();
-                sparc_cpu.lsu_ctrl = LSU_IM | LSU_DM;
-                sparc_cpu.tba = 0xF0000000ULL;
-                sparc_cpu.pstate = PSTATE_PRIV | PSTATE_PEF;
-                sparc_cpu.tl = 0;
-                sparc_cpu.cwp = 0;
-                sparc_cpu.cansave = 6;
-                sparc_cpu.canrestore = 0;
-                sparc_cpu.cleanwin = 7;
-                sparc_cpu.otherwin = 0;
-                sparc_cpu.wstate = 0;
-                sparc_set_reg(&sparc_cpu, 8, 0);
-                sparc_set_reg(&sparc_cpu, 9, 0);
-                sparc_set_reg(&sparc_cpu, 10, 0);
-                sparc_set_reg(&sparc_cpu, 11, 0);
-                sparc_set_reg(&sparc_cpu, 12, 0xF0002000ULL); /* %o4 = cif_entry */
-                sparc_set_reg(&sparc_cpu, 14, 0x000FE000ULL - 2047ULL);
-                sparc_cpu.pc = (t_uint64)a_entry;
-                sparc_cpu.npc = (t_uint64)a_entry + 4ULL;
-                prom_puts("Booting Sun a.out bootblock...\n");
-                return SCPE_OK;
-            }
-        }
-    }
-
-    return SCPE_FMT;
+    sparc_cpu.lsu_ctrl = 0ULL;
+    sparc_cpu.tba = U5_PHYS_PROM;
+    sparc_cpu.pstate = PSTATE_PRIV | PSTATE_PEF;
+    sparc_cpu.tl = 0;
+    sparc_cpu.cwp = 0;
+    sparc_cpu.cansave = 6;
+    sparc_cpu.canrestore = 0;
+    sparc_cpu.cleanwin = 7;
+    sparc_cpu.otherwin = 0;
+    sparc_cpu.wstate = 0;
+    sparc_cpu.pc = U5_PHYS_PROM + 0x2080ULL;
+    sparc_cpu.npc = sparc_cpu.pc + 4ULL;
+    sparc_halt_req = FALSE;
+    return SCPE_OK;
 }
 
 /* ==================== CIF Service Dispatcher ==================== */
@@ -3320,8 +2625,12 @@ static void handle_cif(SPARC_CPU *cpu)
             target_unit = 2;
         if (ultra5_prom_boot_device(target_unit) == SCPE_OK) {
             const char *sp = strchr(bspec, ' ');
-            of_set_str(of_chosen_id, "bootargs", (sp && sp[1]) ? (sp + 1) : "");
-            of_serialize_tree_to_prom();
+            if (sp && sp[1]) {
+                size_t bl = strlen(sp + 1);
+                if (bl > 207u) bl = 207u;
+                ultra5_prom_write_bytes(OF_SRAM_BOOT_PATH, NULL, 208u);
+                ultra5_prom_write_bytes(OF_SRAM_BOOT_PATH, sp + 1, (uint32)bl);
+            }
             if (sabre_dev.reset) sabre_dev.reset(&sabre_dev);
             if (ide_dev.reset) ide_dev.reset(&ide_dev);
             if (se_dev.reset) se_dev.reset(&se_dev);

@@ -117,8 +117,11 @@ ofw_boot_entry:
     wrpr    %g1, 0, %tba
     setx    BOOT_SRAM_PA, %g1, %o5
     mov     0x624, %g1
-    lduwa   [%o5 + %g1] 0x14, %o2           ! boot_mode
-    cmp     %o2, 1                          ! 1 = HostFS boot
+    lduwa   [%o5 + %g1] 0x14, %o2           ! boot_mode (1=hostfs, 2=device)
+    cmp     %o2, 2
+    be      %xcc, 1f
+    nop
+    cmp     %o2, 1
     bne     %xcc, ofw_boot_halt
     nop
     mov     0x62C, %g1
@@ -126,6 +129,11 @@ ofw_boot_entry:
     add     %o5, 0x630, %o1                 ! path_pa = OF_SRAM_BOOT_PATH
     call    ofw_hostfs_boot_asm
     mov     1, %o2                          ! path_is_pa = 1
+    ba,a    ofw_boot_halt
+1:
+    mov     0x628, %g1
+    lduwa   [%o5 + %g1] 0x14, %o1           ! boot_unit (0=disk, 2=cdrom)
+    ba,a    ofw_boot_device_asm
 ofw_boot_halt:
     hcall   2
     ba      ofw_boot_halt
@@ -930,16 +938,33 @@ ofw_enter_guest_elf:
     mov     16, %g1
     stxa    %g0, [%g1] 0x58
 
-    ! Install locked 512 KB PROM TTE (0xC00001FFF000004E) in iTLB[63] and dTLB[63]
+    ! Clear iTLB[1..63] and dTLB[0..63] first
+    mov     8, %o4
+1:
+    stxa    %g0, [%o4] 0x55
+    add     %o4, 8, %o4
+    cmp     %o4, 512
+    blu     %xcc, 1b
+    nop
+    clr     %o4
+2:
+    stxa    %g0, [%o4] 0x5D
+    add     %o4, 8, %o4
+    cmp     %o4, 512
+    blu     %xcc, 2b
+    nop
+
+    ! Install locked 512 KB PROM TTE (0xC00001FFF000004E) in iTLB[48] and dTLB[48]
+    ! (clear of both Solaris low slots 0..15 and Linux sparc64 high slots 63..56).
     set     0xF0000000, %o2
     srl     %o2, 0, %o2
     mov     0x30, %g1
     stxa    %o2, [%g1] 0x50                 ! IMMU TAG_ACCESS = 0xF0000000
     stxa    %o2, [%g1] 0x58                 ! DMMU TAG_ACCESS = 0xF0000000
     setx    0xC00001FFF000004E, %g1, %o3    ! V=1, sz=2 (512K), PA=0x1FFF0000000, L|E|P|W
-    mov     504, %o4                        ! slot 63 << 3
-    stxa    %o3, [%o4] 0x55                 ! ASI_ITLB_DATA_ACCESS[63]
-    stxa    %o3, [%o4] 0x5D                 ! ASI_DTLB_DATA_ACCESS[63]
+    mov     384, %o4                        ! slot 48 << 3
+    stxa    %o3, [%o4] 0x55                 ! ASI_ITLB_DATA_ACCESS[48]
+    stxa    %o3, [%o4] 0x5D                 ! ASI_DTLB_DATA_ACCESS[48]
 
     ! Install temporary identity 512 KB PROM TTE in iTLB[0] so PA->VA transition never faults
     sethi   %hi(0x1FFF0000), %o2
@@ -948,22 +973,6 @@ ofw_enter_guest_elf:
     stxa    %o2, [%g1] 0x50                 ! IMMU TAG_ACCESS = 0x1FFF0000000
     setx    0xC00001FFF000000E, %g1, %o3    ! unlocked 512K E|P|W
     stxa    %o3, [%g0] 0x55                 ! ASI_ITLB_DATA_ACCESS[0]
-
-    ! Clear remaining iTLB[1..62] and dTLB[0..62]
-    mov     8, %o4
-1:
-    stxa    %g0, [%o4] 0x55
-    add     %o4, 8, %o4
-    cmp     %o4, 504
-    blu     %xcc, 1b
-    nop
-    clr     %o4
-2:
-    stxa    %g0, [%o4] 0x5D
-    add     %o4, 8, %o4
-    cmp     %o4, 504
-    blu     %xcc, 2b
-    nop
 
     ! Set %tba = 0xF0000000 and enable IMMU + DMMU (LSU_IM | LSU_DM = 0x0C)
     set     0xF0000000, %o2

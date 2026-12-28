@@ -4567,6 +4567,11 @@ cif_open_ret:
     retl
     clr     %o0
 
+cif_do_halt:
+    hcall   2
+    retl
+    clr     %o0
+
 cif_fallback:
     hcall   1
     retl
@@ -4606,6 +4611,9 @@ cif_svc_table:
     .word s_svc_read - cif_pc_ref,        cif_do_read - cif_pc_ref,         3, 0
     .word s_svc_write - cif_pc_ref,       cif_do_write - cif_pc_ref,        3, 0
     .word s_svc_seek - cif_pc_ref,        cif_do_seek - cif_pc_ref,         3, 1
+    .word s_svc_poweroff - cif_pc_ref,    cif_do_halt - cif_pc_ref,         0, 0
+    .word s_svc_exit - cif_pc_ref,        cif_do_halt - cif_pc_ref,         0, 0
+    .word s_svc_enter - cif_pc_ref,       cif_do_halt - cif_pc_ref,         0, 0
     .word 0, 0, 0, 0
 
 cif_k64_kw_table:
@@ -4664,6 +4672,9 @@ s_svc_close:       .asciz "close"
 s_svc_read:        .asciz "read"
 s_svc_write:       .asciz "write"
 s_svc_seek:        .asciz "seek"
+s_svc_poweroff:    .asciz "SUNW,power-off"
+s_svc_exit:        .asciz "exit"
+s_svc_enter:       .asciz "enter"
 
 s_k64_kw0:         .asciz "constant kmem64-base"
 s_k64_kw1:         .asciz "constant kmem64-end"
