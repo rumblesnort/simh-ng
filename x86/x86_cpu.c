@@ -4940,9 +4940,11 @@ static void *x86_ap_thread_fn (void *arg)
         }
         atomic_store_explicit (&x86_ap_parked, FALSE, memory_order_release);
 
-        if (atomic_exchange_explicit (&ap->tlb_flush_all_req, 0u, memory_order_acquire))
+        if (atomic_load_explicit (&ap->tlb_flush_all_req, memory_order_relaxed) &&
+            atomic_exchange_explicit (&ap->tlb_flush_all_req, 0u, memory_order_acquire))
             x86_tlb_flush_all (ap);
-        else if (atomic_exchange_explicit (&ap->tlb_flush_wr_req, 0u, memory_order_acquire))
+        else if (atomic_load_explicit (&ap->tlb_flush_wr_req, memory_order_relaxed) &&
+                 atomic_exchange_explicit (&ap->tlb_flush_wr_req, 0u, memory_order_acquire))
             x86_tlb_flush_wr (ap);
 
         t_bool had_shadow = FALSE;
@@ -5079,9 +5081,11 @@ t_stat sim_instr (void)
             continue;
         }
 
-        if (atomic_exchange_explicit (&ctx->tlb_flush_all_req, 0u, memory_order_acquire))
+        if (atomic_load_explicit (&ctx->tlb_flush_all_req, memory_order_relaxed) &&
+            atomic_exchange_explicit (&ctx->tlb_flush_all_req, 0u, memory_order_acquire))
             x86_tlb_flush_all (ctx);
-        else if (atomic_exchange_explicit (&ctx->tlb_flush_wr_req, 0u, memory_order_acquire))
+        else if (atomic_load_explicit (&ctx->tlb_flush_wr_req, memory_order_relaxed) &&
+                 atomic_exchange_explicit (&ctx->tlb_flush_wr_req, 0u, memory_order_acquire))
             x86_tlb_flush_wr (ctx);
 
         /* External 8259 PIC interrupts route to BSP (CPU0) and wake HLT.

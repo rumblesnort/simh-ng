@@ -1436,6 +1436,21 @@ static t_bool vga_mem_rd (uint32 paddr, uint32 size, uint32 *val)
     return TRUE;
 }
 
+/* [P3] Lockless direct-LFB pointer fast path: returns host pointer into vga.vram
+ * when [paddr, paddr + size) lies wholly within the linear framebuffer window. */
+uint8 *x86_vga_lfb_direct (uint32 paddr, uint32 size, t_bool is_write)
+{
+    uint32 lfb = vga.lfb_base ? vga.lfb_base : X86_VGA_LFB_BASE;
+    if (!vga.vram || paddr < lfb || size == 0u || size > X86_VGA_VRAM_SIZE)
+        return NULL;
+    uint32 off = paddr - lfb;
+    if (off > (X86_VGA_VRAM_SIZE - size))
+        return NULL;
+    if (is_write)
+        vga.dirty = TRUE;
+    return vga.vram + off;
+}
+
 static t_bool vga_mem_wr (uint32 paddr, uint32 val, uint32 size)
 {
     uint32 lfb = vga.lfb_base ? vga.lfb_base : X86_VGA_LFB_BASE;

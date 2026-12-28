@@ -59,10 +59,14 @@ void x86_io_lock_release (void)
 static const X86_PERIPH_OPS *x86_periphs[X86_MAX_PERIPHS];
 static int x86_periph_count = 0;
 
+/* [P8] Lazy 65536-entry port dispatch table: 0 = unknown, 1 = chipset-only, 2 = periph */
+static _Atomic uint8 x86_io_port_tab[65536];
+
 void x86_register_periph (const X86_PERIPH_OPS *ops)
 {
     if (ops != NULL && x86_periph_count < X86_MAX_PERIPHS) {
         x86_periphs[x86_periph_count++] = ops;
+        memset ((void *)x86_io_port_tab, 0, sizeof (x86_io_port_tab));
     }
 }
 
@@ -81,6 +85,27 @@ typedef struct {
 
 static PIC8259 pic[2];
 
+/* [P1] Lock-free per-CPU IRQ pending summary hints so x86_pic_has_irq() avoids
+ * locking x86_io_lock / x86_apic_lock on every IF=1 instruction when idle. */
+static _Atomic uint32 x86_pic_irq_hint = 0u;
+static _Atomic uint32 x86_lapic_irq_hint[X86_MAX_CPUS];
+
+static inline void pic_update_hint_locked (void)
+{
+    uint8 pend = (uint8)(pic[0].irr & ~pic[0].imr);
+    uint32 has = 0u;
+    for (int i = 0; i < 8; i++) {
+        uint8 bit = (uint8)(1u << i);
+        if (pic[0].isr & bit)
+            break;
+        if (pend & bit) {
+            has = 1u;
+            break;
+        }
+    }
+    atomic_store_explicit (&x86_pic_irq_hint, has, memory_order_release);
+}
+
 static void pic_reset (void)
 {
     memset (pic, 0, sizeof (pic));
@@ -88,6 +113,7 @@ static void pic_reset (void)
     pic[1].vec_base = 0x70u;
     pic[0].imr = 0xFFu;
     pic[1].imr = 0xFFu;
+    atomic_store_explicit (&x86_pic_irq_hint, 0u, memory_order_release);
 }
 
 static void   lapic_try_route_irq (uint32 irq);
@@ -118,6 +144,7 @@ void x86_pic_set_irq (uint32 irq, t_bool level)
         else
             pic[0].irr &= (uint8)~(1u << 2);
     }
+    pic_update_hint_locked ();
     x86_io_lock_release ();
     if (level)
         x86_cpu_wake (0u);
@@ -125,9 +152,14 @@ void x86_pic_set_irq (uint32 irq, t_bool level)
 
 t_bool x86_pic_has_irq (X86_CPU_CTX *ctx)
 {
-    if (lapic_has_pending_irq (ctx))
+    uint32 cpu = ctx ? ctx->apic_id : 0u;
+    if (cpu < X86_MAX_CPUS &&
+        atomic_load_explicit (&x86_lapic_irq_hint[cpu], memory_order_acquire) != 0u &&
+        lapic_has_pending_irq (ctx))
         return TRUE;
-    if (ctx->apic_id != 0u)
+    if (cpu != 0u)
+        return FALSE;
+    if (atomic_load_explicit (&x86_pic_irq_hint, memory_order_acquire) == 0u)
         return FALSE;
     x86_io_lock_acquire ();
     uint8 pend = (uint8)(pic[0].irr & ~pic[0].imr);
@@ -141,6 +173,7 @@ t_bool x86_pic_has_irq (X86_CPU_CTX *ctx)
             break;
         }
     }
+    atomic_store_explicit (&x86_pic_irq_hint, res ? 1u : 0u, memory_order_release);
     x86_io_lock_release ();
     return res;
 }
@@ -186,6 +219,7 @@ uint8 x86_pic_ack_irq (X86_CPU_CTX *ctx)
         }
     }
 done_ack:
+    pic_update_hint_locked ();
     x86_io_lock_release ();
     return out_vec;
 }
@@ -263,6 +297,7 @@ static void pic_wr (int idx, uint16 off, uint8 val)
             }
         }
     }
+    pic_update_hint_locked ();
 }
 
 /* =========================================================================
@@ -2317,6 +2352,7 @@ void x86_lapic_raise_vec (uint32 cpu, uint8 vec)
     if (cpu >= X86_MAX_CPUS || vec < 0x10u)
         return;
     atomic_fetch_or_explicit (&lapic_irr[cpu][vec >> 5], (1u << (vec & 31u)), memory_order_release);
+    atomic_store_explicit (&x86_lapic_irq_hint[cpu], 1u, memory_order_release);
     x86_cpu_wake (cpu);
 }
 
@@ -2441,8 +2477,10 @@ static t_bool lapic_has_pending_irq (const X86_CPU_CTX *ctx)
     if (cpu >= X86_MAX_CPUS)
         return FALSE;
     int irr_top = lapic_highest_atomic_bit (lapic_irr[cpu]);
-    if (irr_top < 0x10)
+    if (irr_top < 0x10) {
+        atomic_store_explicit (&x86_lapic_irq_hint[cpu], 0u, memory_order_release);
         return FALSE;
+    }
     pthread_mutex_lock (&x86_apic_lock);
     t_bool ok = FALSE;
     if ((lapic_svr[cpu] & 0x100u) != 0u) {
@@ -2842,13 +2880,19 @@ uint8 x86_cpu_phys_rd8 (X86_CPU_CTX *ctx, uint32 paddr)
         uint32 v = ioapic_rd32 (paddr - X86_IOAPIC_BASE);
         return (uint8)(v >> ((paddr & 3u) * 8u));
     }
+    /* [P3] Lockless BIOS ROM & VGA LFB fast paths before peripheral MMIO lock */
+    if (x86_sys.rom_size && paddr >= x86_sys.rom_base && paddr < X86_ROM_TOP)
+        return x86_sys.rom[paddr - x86_sys.rom_base];
+    {
+        uint8 *lfbp = x86_vga_lfb_direct (paddr, 1u, FALSE);
+        if (lfbp)
+            return *lfbp;
+    }
     {
         uint32 v = 0;
         if (periph_mmio_rd (paddr, 1u, &v))
             return (uint8)v;
     }
-    if (x86_sys.rom_size && paddr >= x86_sys.rom_base && paddr < X86_ROM_TOP)
-        return x86_sys.rom[paddr - x86_sys.rom_base];
     if (paddr < x86_sys.mem_size)
         return x86_sys.mem[paddr];
     return 0xFFu;
@@ -2872,6 +2916,16 @@ uint16 x86_cpu_phys_rd16 (X86_CPU_CTX *ctx, uint32 paddr)
 #endif
     }
     if (a >= 0xA0000u) {
+        uint8 *lfbp = x86_vga_lfb_direct (a, 2u, FALSE);
+        if (lfbp) {
+#if X86_HOST_LITTLE_ENDIAN
+            uint16 v;
+            memcpy (&v, lfbp, 2u);
+            return v;
+#else
+            return (uint16)lfbp[0] | ((uint16)lfbp[1] << 8);
+#endif
+        }
         uint32 v = 0;
         if (periph_mmio_rd (a, 2u, &v))
             return (uint16)(v & 0xFFFFu);
@@ -2904,6 +2958,17 @@ uint32 x86_cpu_phys_rd32 (X86_CPU_CTX *ctx, uint32 paddr)
     if (a >= X86_IOAPIC_BASE && a < (X86_IOAPIC_BASE + X86_IOAPIC_SIZE))
         return ioapic_rd32 (a - X86_IOAPIC_BASE);
     if (a >= 0xA0000u) {
+        uint8 *lfbp = x86_vga_lfb_direct (a, 4u, FALSE);
+        if (lfbp) {
+#if X86_HOST_LITTLE_ENDIAN
+            uint32 v;
+            memcpy (&v, lfbp, 4u);
+            return v;
+#else
+            return (uint32)lfbp[0] | ((uint32)lfbp[1] << 8) |
+                   ((uint32)lfbp[2] << 16) | ((uint32)lfbp[3] << 24);
+#endif
+        }
         uint32 v = 0;
         if (periph_mmio_rd (a, 4u, &v))
             return v;
@@ -2923,6 +2988,13 @@ void x86_phys_wr8 (uint32 paddr, uint8 val)
         x86_sys.mem[paddr] = val;
         x86_jit_invalidate_phys (paddr);
         return;
+    }
+    {
+        uint8 *lfbp = x86_vga_lfb_direct (paddr, 1u, TRUE);
+        if (lfbp) {
+            *lfbp = val;
+            return;
+        }
     }
     if (periph_mmio_wr (paddr, val, 1u))
         return;
@@ -2950,8 +3022,20 @@ void x86_phys_wr16 (uint32 paddr, uint16 val)
             x86_jit_invalidate_phys (a + 1u);
         return;
     }
-    if (a >= 0xA0000u && periph_mmio_wr (a, (uint32)val, 2u))
-        return;
+    if (a >= 0xA0000u) {
+        uint8 *lfbp = x86_vga_lfb_direct (a, 2u, TRUE);
+        if (lfbp) {
+#if X86_HOST_LITTLE_ENDIAN
+            memcpy (lfbp, &val, 2u);
+#else
+            lfbp[0] = (uint8)(val & 0xFFu);
+            lfbp[1] = (uint8)(val >> 8);
+#endif
+            return;
+        }
+        if (periph_mmio_wr (a, (uint32)val, 2u))
+            return;
+    }
     x86_phys_wr8 (paddr, (uint8)(val & 0xFFu));
     x86_phys_wr8 (paddr + 1u, (uint8)(val >> 8));
 }
@@ -2993,8 +3077,22 @@ void x86_cpu_phys_wr32 (X86_CPU_CTX *ctx, uint32 paddr, uint32 val)
         ioapic_wr32 (a - X86_IOAPIC_BASE, val);
         return;
     }
-    if (a >= 0xA0000u && periph_mmio_wr (a, val, 4u))
-        return;
+    if (a >= 0xA0000u) {
+        uint8 *lfbp = x86_vga_lfb_direct (a, 4u, TRUE);
+        if (lfbp) {
+#if X86_HOST_LITTLE_ENDIAN
+            memcpy (lfbp, &val, 4u);
+#else
+            lfbp[0] = (uint8)(val & 0xFFu);
+            lfbp[1] = (uint8)((val >> 8) & 0xFFu);
+            lfbp[2] = (uint8)((val >> 16) & 0xFFu);
+            lfbp[3] = (uint8)((val >> 24) & 0xFFu);
+#endif
+            return;
+        }
+        if (periph_mmio_wr (a, val, 4u))
+            return;
+    }
     x86_phys_wr16 (paddr, (uint16)(val & 0xFFFFu));
     x86_phys_wr16 (paddr + 2u, (uint16)(val >> 16));
 }
@@ -3130,23 +3228,29 @@ uint16 x86_io_rd16 (uint16 port)
 {
     x86_io_lock_acquire ();
     uint16 res = 0u;
-    for (int i = 0; i < x86_periph_count; i++) {
-        uint32 v = 0;
-        if (x86_periphs[i]->io_rd && x86_periphs[i]->io_rd (port, 2, &v)) {
-            res = (uint16)v;
-            goto done;
-        }
-    }
-    if (port >= 0xCFCu && port <= 0xCFEu) {
-        res = (uint16)((pci_cfg_rd32 (pci_cfg_addr) >> ((port & 3u) * 8u)) & 0xFFFFu);
-        goto done;
-    }
+    /* [P8] Fast IDE data-port path before peripheral scan */
     if (port == 0x1F0) {
         res = ide_ch_has_drive (0) ? ide_data_rd16 (0) : 0xFFFFu;
         goto done;
     }
     if (port == 0x170) {
         res = ide_ch_has_drive (1) ? ide_data_rd16 (1) : 0xFFFFu;
+        goto done;
+    }
+    if (atomic_load_explicit (&x86_io_port_tab[port], memory_order_relaxed) != 1u) {
+        for (int i = 0; i < x86_periph_count; i++) {
+            uint32 v = 0;
+            if (x86_periphs[i]->io_rd && x86_periphs[i]->io_rd (port, 2, &v)) {
+                res = (uint16)v;
+                atomic_store_explicit (&x86_io_port_tab[port], 2u, memory_order_relaxed);
+                goto done;
+            }
+        }
+        if (port != 0xCFCu && port != 0xCFDu && port != 0xCFEu)
+            atomic_store_explicit (&x86_io_port_tab[port], 1u, memory_order_relaxed);
+    }
+    if (port >= 0xCFCu && port <= 0xCFEu) {
+        res = (uint16)((pci_cfg_rd32 (pci_cfg_addr) >> ((port & 3u) * 8u)) & 0xFFFFu);
         goto done;
     }
     res = (uint16)x86_io_rd8_impl (port) | ((uint16)x86_io_rd8_impl ((uint16)(port + 1)) << 8);
@@ -3461,14 +3565,7 @@ void x86_io_wr16 (uint16 port, uint16 val)
             return;
         }
     }
-    if (port >= 0xCFCu && port <= 0xCFEu) {
-        uint32 shift = (uint32)(port & 3u) * 8u;
-        uint32 cur = pci_cfg_rd32 (pci_cfg_addr);
-        cur = (cur & ~(0xFFFFu << shift)) | ((uint32)val << shift);
-        pci_cfg_wr32 (pci_cfg_addr, cur);
-        x86_io_lock_release ();
-        return;
-    }
+    /* [P8] Fast IDE data-port write path before peripheral scan */
     if (port == 0x1F0) {
         ide_data_wr16 (0, val);
         x86_io_lock_release ();
@@ -3476,6 +3573,14 @@ void x86_io_wr16 (uint16 port, uint16 val)
     }
     if (port == 0x170) {
         ide_data_wr16 (1, val);
+        x86_io_lock_release ();
+        return;
+    }
+    if (port >= 0xCFCu && port <= 0xCFEu) {
+        uint32 shift = (uint32)(port & 3u) * 8u;
+        uint32 cur = pci_cfg_rd32 (pci_cfg_addr);
+        cur = (cur & ~(0xFFFFu << shift)) | ((uint32)val << shift);
+        pci_cfg_wr32 (pci_cfg_addr, cur);
         x86_io_lock_release ();
         return;
     }
@@ -3612,6 +3717,9 @@ void x86_chipset_reset (void)
     memset (ioapic_redir, 0, sizeof (ioapic_redir));
     for (uint32 q = 0; q < 24u; q++)
         atomic_store_explicit (&ioapic_line_level[q], 0u, memory_order_release);
+    for (uint32 c = 0; c < X86_MAX_CPUS; c++)
+        atomic_store_explicit (&x86_lapic_irq_hint[c], 0u, memory_order_release);
+    memset ((void *)x86_io_port_tab, 0, sizeof (x86_io_port_tab));
     ioapic_sel = 0;
     ioapic_id = 0x02000000u;
     memset ((void *)lapic_irr, 0, sizeof (lapic_irr));

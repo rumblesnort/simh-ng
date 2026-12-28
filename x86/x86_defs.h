@@ -369,6 +369,7 @@ extern t_stat x86_vga_set_window (UNIT *uptr, int32 val, CONST char *cptr, void 
 extern t_stat x86_vga_set_screenshot (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 extern uint32 x86_vga_get_lfb_base (void);
 extern void   x86_vga_set_lfb_base (uint32 base);
+extern uint8 *x86_vga_lfb_direct (uint32 paddr, uint32 size, t_bool is_write);
 
 /* SIMH devices */
 extern DEVICE cpu_dev;
