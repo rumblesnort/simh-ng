@@ -1166,8 +1166,10 @@ uint32 p = port & 0xFFFFu;
 (void) lnt;
 if (p < 0x3F0u || p > 0x3F7u || p == 0x3F6u)
     return 0xFFFFFFFFu;
-if ((fd_dev.flags & DEV_DIS) || (fd_units[0].flags & UNIT_DIS))
-    return 0xFFFFFFFFu;
+if ((fd_dev.flags & DEV_DIS) || (fd_units[0].flags & UNIT_DIS)) {
+    *hit = TRUE;
+    return 0x00u;
+    }
 *hit = TRUE;
 if (p == 0x3F0u) return (fdc.irq? 0x80u: 0x00u) | ((fdc.cyl == 0u)? 0x10u: 0x00u); /* SRA */
 if (p == 0x3F1u) return 0x00u;                          /* SRB */
@@ -3908,6 +3910,11 @@ static void kbd_send_sim_key (uint32 key, uint32 state)
 {
 t_bool ext = FALSE;
 uint8 code;
+/* Ignore key repeat on lock keys so holding Caps/Num/Scroll Lock cannot
+ * re-toggle guest state unexpectedly (e.g. macOS SDL2 toggle events). */
+if (state == SIM_KEYPRESS_REPEAT &&
+    (key == SIM_KEY_CAPS_LOCK || key == SIM_KEY_NUM_LOCK || key == SIM_KEY_SCRL_LOCK))
+    return;
 if ((kbd8042.ccb & 0x40u) != 0u || kbd8042.kbd_scancode_set == 1u) {
     code = sim_key_to_ps2 (key, &ext);
     if (code != 0u) {
