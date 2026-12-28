@@ -3325,8 +3325,8 @@ switch (p) {
 #include <stdatomic.h>
 #endif
 
-#define KBD_Q_SIZE 64u
-#define KBD_Q_MASK 63u
+#define KBD_Q_SIZE 256u
+#define KBD_Q_MASK 255u
 
 static struct {
     uint8 obuf[KBD_Q_SIZE];
@@ -3365,6 +3365,12 @@ else {
     }
 }
 
+static uint32 kbd_q_free (void)
+{
+uint32 used = (kbd8042.obuf_tail - kbd8042.obuf_head) & KBD_Q_MASK;
+return (KBD_Q_SIZE - 1u) - used;
+}
+
 static void kbd_push (uint8 b, t_bool aux)
 {
 uint8 next = (kbd8042.obuf_tail + 1u) & KBD_Q_MASK;
@@ -3374,6 +3380,17 @@ if (next != kbd8042.obuf_head) {
     kbd8042.obuf_tail = next;
     kbd_update_irq ();
     }
+}
+
+/* Push a 3-byte PS/2 mouse packet atomically so FIFO saturation never splits a
+   packet and desynchronizes button/delta framing on fast host mouse motion. */
+static void kbd_push_mouse3 (uint8 b0, uint8 dx, uint8 dy)
+{
+if (kbd_q_free () < 3u)
+    return;
+kbd_push (b0, TRUE);
+kbd_push (dx, TRUE);
+kbd_push (dy, TRUE);
 }
 
 static t_stat kbd_reset (DEVICE *dptr)
@@ -3463,9 +3480,7 @@ if (dx > 127) dx = 127;
 if (dy < -127) dy = -127;
 if (dy > 127) dy = 127;
 hdr = (uint8) (0x08u | (btn & 0x07u) | ((dx < 0)? 0x10u: 0u) | ((dy < 0)? 0x20u: 0u));
-kbd_push (hdr, TRUE);
-kbd_push ((uint8) (dx & 0xFF), TRUE);
-kbd_push ((uint8) (dy & 0xFF), TRUE);
+kbd_push_mouse3 (hdr, (uint8) (dx & 0xFF), (uint8) (dy & 0xFF));
 return SCPE_OK;
 }
 
@@ -3961,9 +3976,7 @@ while (vid_poll_mouse (&mev) == SCPE_OK) {
         if (mev.b2_state) b0 |= 0x04u;
         if (dx < 0) b0 |= 0x10u;
         if (dy < 0) b0 |= 0x20u;
-        kbd_push (b0, TRUE);
-        kbd_push ((uint8) (dx & 0xFF), TRUE);
-        kbd_push ((uint8) (dy & 0xFF), TRUE);
+        kbd_push_mouse3 (b0, (uint8) (dx & 0xFF), (uint8) (dy & 0xFF));
         }
         }
     }
@@ -4434,7 +4447,7 @@ static uint8 tga_copy_shifted_byte (uint32 i, uint32 len)
 int32 s = tga_pixelshift;
 if (s > 0 && s <= 7)
     return (i < (uint32) s)? tga_copy_res[8u - (uint32) s + i]: tga_copy_buf[i - (uint32) s];
-if (s < 0 && s >= -7) {
+if (s < 0 && s >= -8) {
     uint32 k = (uint32) (-s);
     return (i + k < len)? tga_copy_buf[i + k]: tga_copy_res[i + k - len];
     }
@@ -4790,12 +4803,14 @@ switch (reg & 0x0Fu) {
     case 0x7u: return tga_coc_rd_idx;
     case 0x8u: return tga_bt485_cmd[1];
     case 0x9u: return tga_bt485_cmd[2];
-    case 0xAu: return (tga_bt485_cmd[0] & 0x80u)? tga_bt485_cmd[3]: 0x00u;
+    case 0xAu: return ((tga_bt485_cmd[0] & 0x80u) && tga_dac_wr_idx == 0x01u)? tga_bt485_cmd[3]: 0x00u;
     case 0xBu: {
         /* Brooktree Bt485: 10-bit cursor RAM address {CMD3<1:0>, ADDR<7:0>}
          * only carries into CMD3<1:0> in 64x64 mode (CMD3<2> == 1); in 32x32
-         * mode ADDR<7:0> wraps within the 256-byte page selected by CMD3<1:0>. */
-        uint32 idx = (((uint32) (tga_bt485_cmd[3] & 0x03u)) << 8) | tga_dac_rd_idx;
+         * mode ADDR<7:0> wraps within the 256-byte cursor RAM (0..255). */
+        uint32 idx = (tga_bt485_cmd[3] & 0x04u)
+                     ? ((((uint32) (tga_bt485_cmd[3] & 0x03u)) << 8) | tga_dac_rd_idx)
+                     : (uint32) tga_dac_rd_idx;
         uint8 b = tga_bt485_cur_ram[idx & 1023u];
         tga_dac_rd_idx++;
         if (tga_dac_rd_idx == 0u && (tga_bt485_cmd[3] & 0x04u))
@@ -4864,15 +4879,17 @@ switch (reg & 0x0Fu) {
         }
         break;
     case 0xAu:
-        if (tga_bt485_cmd[0] & 0x80u) {
+        if ((tga_bt485_cmd[0] & 0x80u) && tga_dac_wr_idx == 0x01u) {
             tga_bt485_cmd[3] = val;
             sim_debug (0x0004u, &vga_dev, "bt485 CMD3=0x%02X (dac_wr_idx=0x%02X)\n", val, tga_dac_wr_idx);
             }
         break;
     case 0xBu: {
-        /* Brooktree Bt485: 10-bit cursor RAM address is {CMD3<1:0>, ADDR<7:0>};
-         * carry into CMD3<1:0> when ADDR<7:0> wraps 0xFF -> 0x00. */
-        uint32 idx = (((uint32) (tga_bt485_cmd[3] & 0x03u)) << 8) | tga_dac_wr_idx;
+        /* Brooktree Bt485: 10-bit cursor RAM address {CMD3<1:0>, ADDR<7:0>}
+         * in 64x64 mode (CMD3<2> == 1), or 8-bit ADDR<7:0> in 32x32 mode. */
+        uint32 idx = (tga_bt485_cmd[3] & 0x04u)
+                     ? ((((uint32) (tga_bt485_cmd[3] & 0x03u)) << 8) | tga_dac_wr_idx)
+                     : (uint32) tga_dac_wr_idx;
         int32 r, cur_sz = (tga_bt485_cmd[3] & 0x04u)? 64: 32;
         if (tga_dac_wr_idx == 0u)
             sim_debug (0x0004u, &vga_dev, "bt485 CUR_RAM write idx=0x%03X CMD2=0x%02X CMD3=0x%02X val=0x%02X\n",
@@ -5190,6 +5207,38 @@ for (y = 0; y < h; y++) {
             uint32 off = 0x200000u + vga_pbxga_vbase () + y * stride + x;
             uint8 idx = (off < VGA_FB_SIZE)? vga_fb[off]: 0u;
             uint32 rgb = tga_cmap[idx & tga_dac_mask];
+            if ((tga_bt485_cmd[2] & 0x03u) != 0u) {
+                t_bool cur_64 = (tga_bt485_cmd[3] & 0x04u) != 0u;
+                int32 cur_sz = cur_64? 64: 32;
+                uint32 cur_bpr = cur_64? 8u: 4u;
+                uint32 cur_p1 = cur_64? 512u: 128u;
+                int32 cx = (int32) tga_bt485_cur_x - cur_sz;
+                int32 cy = (int32) tga_bt485_cur_y - cur_sz;
+                if ((int32) x >= cx && (int32) x < cx + cur_sz &&
+                    (int32) y >= cy && (int32) y < cy + cur_sz) {
+                    uint32 crow = (uint32) ((int32) y - cy);
+                    uint32 col = (uint32) ((int32) x - cx);
+                    uint8 p0 = (tga_bt485_cur_ram[crow * cur_bpr + (col >> 3)] >> (7u - (col & 7u))) & 1u;
+                    uint8 p1 = (tga_bt485_cur_ram[cur_p1 + crow * cur_bpr + (col >> 3)] >> (7u - (col & 7u))) & 1u;
+                    uint8 cidx = (uint8) ((p1 << 1) | p0);
+                    uint8 cur_mode = tga_bt485_cmd[2] & 0x03u;
+                    /* Brooktree Bt485 CMD2<1:0> (CR21:CR20):
+                     *   0x01 = Three-color (00=trans, 01=CC1, 10=CC2, 11=CC3)
+                     *   0x02 = Windows/PM (00=CC1, 01=CC2, 10=trans, 11=complement)
+                     *   0x03 = X-Windows (00/01=trans, 10=CC1, 11=CC2) */
+                    if (cur_mode == 0x02u) {
+                        if (cidx == 0u) rgb = tga_cur_cmap[1];
+                        else if (cidx == 1u) rgb = tga_cur_cmap[2];
+                        else if (cidx == 3u) rgb ^= 0xFFFFFFu;
+                        }
+                    else if (cur_mode == 0x03u) {
+                        if (cidx >= 2u)
+                            rgb = tga_cur_cmap[cidx - 1u];
+                        }
+                    else if (cidx != 0u)
+                        rgb = tga_cur_cmap[cidx];
+                    }
+                }
             r = (uint8) ((rgb >> 16) & 0xFFu);
             g = (uint8) ((rgb >> 8) & 0xFFu);
             b = (uint8) (rgb & 0xFFu);
@@ -5212,11 +5261,13 @@ for (y = 0; y < h; y++) {
 fclose (f);
 {
     uint32 li;
-    sim_messagef (SCPE_OK, "VGA_DUMP %ux%u writes=%u VHCR=0x%X VVCR=0x%X VBA=0x%X MODE=0x%X modes_lo=0x%llX modes_hi=0x%llX dac_mask=0x%02X cmap0..3=%06X,%06X,%06X,%06X\n",
+    sim_messagef (SCPE_OK, "VGA_DUMP %ux%u writes=%u VHCR=0x%X VVCR=0x%X VBA=0x%X MODE=0x%X modes_lo=0x%llX modes_hi=0x%llX dac_mask=0x%02X bt485(c2=%02X,c3=%02X,x=%u,y=%u) cmap0..3=%06X,%06X,%06X,%06X\n",
                   w, h, vga_vram_writes, vga_mmio_regs[0x64u >> 2], vga_mmio_regs[0x68u >> 2],
                   vga_mmio_regs[0x58u >> 2], vga_mmio_regs[0x30u >> 2],
                   (unsigned long long) tga_modes_lo, (unsigned long long) tga_modes_hi,
-                  tga_dac_mask, tga_cmap[0], tga_cmap[1], tga_cmap[2], tga_cmap[3]);
+                  tga_dac_mask, tga_bt485_cmd[2], tga_bt485_cmd[3],
+                  tga_bt485_cur_x, tga_bt485_cur_y,
+                  tga_cmap[0], tga_cmap[1], tga_cmap[2], tga_cmap[3]);
     for (li = 0; li < tga_log_cnt; li++)
         sim_messagef (SCPE_OK, "  TGA_LOG[%u]: mode=0x%02X foff=0x%06X val=0x%08X extra=0x%08X\n",
                       li, tga_log[li].mode, tga_log[li].foff, tga_log[li].val, tga_log[li].extra);
@@ -5397,7 +5448,7 @@ if (alpha_vga_enabled ()) {
         if (cur_en != vga_prev_cur_en ||
             (cur_en && (vga_cur_x != vga_prev_cur_x || vga_cur_y != vga_prev_cur_y))) {
             int32 r;
-            for (r = 0; r < cur_sz; r++) {
+            for (r = 0; r < 64; r++) {
                 if (vga_prev_cur_en && vga_prev_cur_y + r >= 0 && vga_prev_cur_y + r < (int32) h)
                     vga_mark_dirty_row ((uint32) (vga_prev_cur_y + r));
                 if (cur_en && vga_cur_y + r >= 0 && vga_cur_y + r < (int32) h)
@@ -5453,11 +5504,21 @@ if (vga_is_pbxga_active ()) {
                                 uint8 p0 = (tga_bt485_cur_ram[crow * cur_bpr + (col >> 3)] >> (7u - (col & 7u))) & 1u;
                                 uint8 p1 = (tga_bt485_cur_ram[cur_p1 + crow * cur_bpr + (col >> 3)] >> (7u - (col & 7u))) & 1u;
                                 uint8 cidx = (uint8) ((p1 << 1) | p0);
-                                /* Brooktree Bt485 CMD2<1:0>:
-                                 *   0x01 = 3-color (0=trans, 1..3=cur color 1..3)
-                                 *   0x02 = X-Windows (0..1=trans, 2=cur color 1, 3=cur color 2)
-                                 *   0x03 = 3-color (same mapping as 0x01 on Bt485) */
+                                /* Brooktree Bt485 CMD2<1:0> (CR21:CR20):
+                                 *   0x01 = Three-color (00=trans, 01=CC1, 10=CC2, 11=CC3)
+                                 *   0x02 = Windows/PM (00=CC1, 01=CC2, 10=trans, 11=complement)
+                                 *   0x03 = X-Windows (00/01=trans, 10=CC1, 11=CC2) */
                                 if (cur_mode == 0x02u) {
+                                    if (cidx == 0u)
+                                        dst[sx] = tga_cur_lut[1];
+                                    else if (cidx == 1u)
+                                        dst[sx] = tga_cur_lut[2];
+                                    else if (cidx == 3u) {
+                                        uint32 inv = tga_cmap[src[sx] & tga_dac_mask] ^ 0xFFFFFFu;
+                                        dst[sx] = vid_map_rgb ((uint8) (inv >> 16), (uint8) (inv >> 8), (uint8) inv);
+                                        }
+                                    }
+                                else if (cur_mode == 0x03u) {
                                     if (cidx >= 2u)
                                         dst[sx] = tga_cur_lut[cidx - 1u];
                                     }
@@ -5982,7 +6043,7 @@ if (vga_model_idx == VGA_MODEL_PBXGA) {
             }
         else if (r == 0x0034u) tga_rop = val;
         else if (r == 0x0038u) {
-            tga_pixelshift = (int32) (val << 28) >> 28;
+            tga_pixelshift = (int32) ((val & 0x0Fu) ^ 0x08u) - 8;
             sim_debug (0x0002u, &vga_dev, "PIXELSHIFT=%d (raw=0x%08X)\n", tga_pixelshift, val);
             }
         else if (r == 0x003Cu) tga_address = val & 0x1FFFFFu;
@@ -6021,12 +6082,27 @@ if (vga_model_idx == VGA_MODEL_PBXGA) {
         else if (r >= 0x0140u && r <= 0x015Cu)
             tga_block_color[(r - 0x0140u) >> 2] = val;
         else if (r >= 0x0160u && r <= 0x017Cu) {
+            /* DEC 21030 TGA COPY64 (8x 64-bit quadwords = 64 bytes):
+               PIXELSHIFT >= 0 (0..+7) steps forward (+8 bytes/qword from boff);
+               PIXELSHIFT < 0 (-8..-1) steps backward (-8 bytes/qword from boff,
+               covering [boff - 56 .. boff + 7]) for right-to-left overlapping copies. */
             uint32 boff = val & 0x1FFFF8u;
-            sim_debug (0x0002u, &vga_dev, "COPY64 %s r=0x%03X boff=0x%06X rop=%u pm=0x%02X\n",
-                       ((r & 4u) == 0u)? "SRC": "DST", r, boff, tga_rop & 0xFu, tga_planemask & 0xFFu);
+            sim_debug (0x0002u, &vga_dev, "COPY64 %s r=0x%03X boff=0x%06X raw=0x%08X pshift=%d rop=%u pm=0x%02X\n",
+                       ((r & 4u) == 0u)? "SRC": "DST", r, boff, val, tga_pixelshift, tga_rop & 0xFu, tga_planemask & 0xFFu);
             if ((r & 4u) == 0u) {
-                if (boff + 64u <= 0x200000u)
+                if (tga_pixelshift < 0) {
+                    uint32 q;
+                    for (q = 0; q < 8u; q++) {
+                        uint32 qaddr = boff - q * 8u;
+                        if (boff >= q * 8u && qaddr + 8u <= 0x200000u)
+                            memcpy (&tga_copy_buf[(7u - q) * 8u], &vga_fb[0x200000u + qaddr], 8u);
+                        else
+                            memset (&tga_copy_buf[(7u - q) * 8u], 0, 8u);
+                        }
+                    }
+                else if (boff + 64u <= 0x200000u) {
                     memcpy (tga_copy_buf, &vga_fb[0x200000u + boff], 64u);
+                    }
                 }
             else {
                 uint32 w, h, i, stride, vb;
@@ -6035,13 +6111,25 @@ if (vga_model_idx == VGA_MODEL_PBXGA) {
                 vga_get_dims (&w, &h);
                 stride = vga_pbxga_stride ();
                 vb = vga_pbxga_vbase ();
-                for (i = 0; i < 64u; i++)
-                    tga_write_px_raw (boff + i, tga_copy_shifted_byte (i, 64u), pm, rop);
-                tga_mark_span_dirty (boff, 64u, h, stride, vb);
-                if (tga_pixelshift >= 0)
-                    memcpy (tga_copy_res, &tga_copy_buf[56], 8u);
-                else
+                if (tga_pixelshift < 0) {
+                    uint32 q, b;
+                    for (q = 0; q < 8u; q++) {
+                        uint32 qaddr = boff - q * 8u;
+                        uint32 base_idx = (7u - q) * 8u;
+                        if (boff < q * 8u)
+                            continue;
+                        for (b = 0; b < 8u; b++)
+                            tga_write_px_raw (qaddr + b, tga_copy_shifted_byte (base_idx + b, 64u), pm, rop);
+                        }
+                    tga_mark_span_dirty ((boff >= 56u)? (boff - 56u): 0u, 64u, h, stride, vb);
                     memcpy (tga_copy_res, tga_copy_buf, 8u);
+                    }
+                else {
+                    for (i = 0; i < 64u; i++)
+                        tga_write_px_raw (boff + i, tga_copy_shifted_byte (i, 64u), pm, rop);
+                    tga_mark_span_dirty (boff, 64u, h, stride, vb);
+                    memcpy (tga_copy_res, &tga_copy_buf[56], 8u);
+                    }
                 }
             }
         }
@@ -6079,15 +6167,17 @@ if (vga_model_idx == VGA_MODEL_PBXGA && off >= 0x200000u) {
         }
     else if (mode == 0x01u || mode == 0x05u || mode == 0x0Du) { /* STIPPLE */
         uint32 base = foff & ~3u;
-        uint32 bits = val & tga_pmask_oneshot;
+        uint32 pmo = tga_pmask_oneshot;
         uint32 i;
         tga_pmask_oneshot = tga_pmask_persist;
         for (i = 0; i < 32u; i++) {
+            if (!((pmo >> i) & 1u))
+                continue;
             if (mode == 0x0Du) {
-                if ((bits >> i) & 1u)
+                if ((val >> i) & 1u)
                     tga_write_px_raw (base + i, tga_block_px (base + i), 0xFFu, 3u);
                 }
-            else if ((bits >> i) & 1u)
+            else if ((val >> i) & 1u)
                 tga_write_px_raw (base + i, (uint8) (tga_fore & 0xFFu), pm, rop);
             else if (mode == 0x01u)
                 tga_write_px_raw (base + i, (uint8) (tga_back & 0xFFu), pm, rop);
@@ -6114,8 +6204,19 @@ if (vga_model_idx == VGA_MODEL_PBXGA && off >= 0x200000u) {
             uint32 sbase = foff & ~7u;
             sim_debug (0x0002u, &vga_dev, "COPY SRC foff=0x%06X sbase=0x%06X val=0x%08X pshift=%d rop=%u\n",
                        foff, sbase, val, tga_pixelshift, rop);
-            if (sbase + 32u <= 0x200000u)
+            if (tga_pixelshift < 0) {
+                uint32 q;
+                for (q = 0; q < 4u; q++) {
+                    uint32 qaddr = sbase - q * 8u;
+                    if (sbase >= q * 8u && qaddr + 8u <= 0x200000u)
+                        memcpy (&tga_copy_buf[(3u - q) * 8u], &vga_fb[0x200000u + qaddr], 8u);
+                    else
+                        memset (&tga_copy_buf[(3u - q) * 8u], 0, 8u);
+                    }
+                }
+            else if (sbase + 32u <= 0x200000u) {
                 memcpy (tga_copy_buf, &vga_fb[0x200000u + sbase], 32u);
+                }
             tga_copy_phase = 1u;
             }
         else {
@@ -6127,16 +6228,31 @@ if (vga_model_idx == VGA_MODEL_PBXGA && off >= 0x200000u) {
             tga_copy_phase = 0u;
             tga_pmask_oneshot = tga_pmask_persist;
             /* DEC 21030 TGA COPY barrel shifter with 8-byte cross-write residue
-               (tga_copy_res), shared with COPY64 (0x160..0x17C). */
-            for (i = 0; i < 32u; i++) {
-                if ((mask >> i) & 1u)
-                    tga_write_px_raw (dbase + i, tga_copy_shifted_byte (i, 32u), pm, rop);
-                }
-            tga_mark_span_dirty (dbase, 32u, h, stride, vb);
-            if (tga_pixelshift >= 0)
-                memcpy (tga_copy_res, &tga_copy_buf[24], 8u);
-            else
+               (tga_copy_res), shared with COPY64 (0x160..0x17C). PIXELSHIFT < 0
+               steps backward (-8 bytes per 8-byte quadword, mask bits q*8+b). */
+            if (tga_pixelshift < 0) {
+                uint32 q, b;
+                for (q = 0; q < 4u; q++) {
+                    uint32 qaddr = dbase - q * 8u;
+                    uint32 base_idx = (3u - q) * 8u;
+                    if (dbase < q * 8u)
+                        continue;
+                    for (b = 0; b < 8u; b++) {
+                        if ((mask >> (q * 8u + b)) & 1u)
+                            tga_write_px_raw (qaddr + b, tga_copy_shifted_byte (base_idx + b, 32u), pm, rop);
+                        }
+                    }
+                tga_mark_span_dirty ((dbase >= 24u)? (dbase - 24u): 0u, 32u, h, stride, vb);
                 memcpy (tga_copy_res, tga_copy_buf, 8u);
+                }
+            else {
+                for (i = 0; i < 32u; i++) {
+                    if ((mask >> i) & 1u)
+                        tga_write_px_raw (dbase + i, tga_copy_shifted_byte (i, 32u), pm, rop);
+                    }
+                tga_mark_span_dirty (dbase, 32u, h, stride, vb);
+                memcpy (tga_copy_res, &tga_copy_buf[24], 8u);
+                }
             }
         }
     else if (mode == 0x17u) { /* DMA_READ_COPY_ND */
