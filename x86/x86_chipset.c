@@ -2352,9 +2352,9 @@ DEVICE tti_dev = {
 static MTAB vga_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, "TEXT", NULL, NULL, &x86_vga_show_text, NULL, "Display 80x25 VGA text buffer" },
     { MTAB_XTD | MTAB_VDV, 0, "MODE", NULL, NULL, &x86_vga_show_mode, NULL, "Display active VGA/SVGA resolution & mode" },
-    { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, "TYPE", "TYPE", &x86_vga_set_type, NULL, NULL, "Inject ASCII keystrokes into i8042" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, "TYPE", "TYPE", &x86_vga_set_type, NULL, NULL, "Inject ASCII keystrokes into i8042" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, "MOUSE", "MOUSE", &x86_vga_set_mouse, NULL, NULL, "Inject PS/2 mouse packet (dx,dy,btn)" },
-    { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, "SCREENSHOT", "SCREENSHOT", &x86_vga_set_screenshot, NULL, NULL, "Dump rendered VGA/SVGA frame to PPM" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, "SCREENSHOT", "SCREENSHOT", &x86_vga_set_screenshot, NULL, NULL, "Dump rendered VGA/SVGA frame to PPM" },
     { MTAB_XTD | MTAB_VDV, 1, NULL, "WINDOW", &x86_vga_set_window, NULL, NULL, "Open SDL2 VGA/SVGA display window" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOWINDOW", &x86_vga_set_window, NULL, NULL, "Close SDL2 VGA/SVGA display window" },
     { 0 }
