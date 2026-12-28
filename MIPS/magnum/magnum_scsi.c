@@ -208,7 +208,7 @@ static void rz_sw_reset(void)
     scsi_release(&rz_bus);
 }
 
-static void rz_dma_transfer_in(uint32 count)
+static void rz_dma_transfer_in(uint32 count, t_bool use_dma)
 {
     uint32 n, done;
     if (count == 0u || !rz_buf)
@@ -216,37 +216,37 @@ static void rz_dma_transfer_in(uint32 count)
     if (count > RZ_MAXFR)
         count = RZ_MAXFR;
     n = scsi_read(&rz_bus, rz_buf, count);
-        if (n > 0u) {
-            if (magnum_dma_enabled(R4030_DMA_CH_SCSI)) {
-                done = magnum_dma_to_mem(R4030_DMA_CH_SCSI, rz_buf, n);
-                sim_debug(SCSI_DBG_BUS, &rz_dev, "DMA IN req=%u scsi=%u done=%u\n", count, n, done);
-                if (done < rz_txc)
-                    rz_txc -= done;
-                else
-                    rz_txc = 0;
-            } else {
-                uint32 i;
-                sim_debug(SCSI_DBG_BUS, &rz_dev, "PIO IN req=%u scsi=%u\n", count, n);
-                for (i = 0; i < n && i < 16u; i++)
-                    rz_fifo_put(rz_buf[i]);
-                if (n < rz_txc)
-                    rz_txc -= n;
-                else
-                    rz_txc = 0;
-            }
+    if (n > 0u) {
+        if (use_dma && magnum_dma_enabled(R4030_DMA_CH_SCSI)) {
+            done = magnum_dma_to_mem(R4030_DMA_CH_SCSI, rz_buf, n);
+            sim_debug(SCSI_DBG_BUS, &rz_dev, "DMA IN req=%u scsi=%u done=%u\n", count, n, done);
+            if (done < rz_txc)
+                rz_txc -= done;
+            else
+                rz_txc = 0;
+        } else {
+            uint32 i;
+            sim_debug(SCSI_DBG_BUS, &rz_dev, "PIO IN req=%u scsi=%u\n", count, n);
+            for (i = 0; i < n && i < 16u; i++)
+                rz_fifo_put(rz_buf[i]);
+            if (n < rz_txc)
+                rz_txc -= n;
+            else
+                rz_txc = 0;
         }
+    }
     if (rz_txc == 0u)
         rz_stat |= STS_TC;
 }
 
-static void rz_dma_transfer_out(uint32 count)
+static void rz_dma_transfer_out(uint32 count, t_bool use_dma)
 {
     uint32 done;
     if (count == 0u || !rz_buf)
         return;
     if (count > RZ_MAXFR)
         count = RZ_MAXFR;
-    if (magnum_dma_enabled(R4030_DMA_CH_SCSI)) {
+    if (use_dma && magnum_dma_enabled(R4030_DMA_CH_SCSI)) {
         done = magnum_dma_from_mem(R4030_DMA_CH_SCSI, rz_buf, count);
         if (done > 0u) {
             scsi_write(&rz_bus, rz_buf, done);
@@ -377,10 +377,10 @@ static void rz_cmd(uint32 cmd)
         }
         if (ph == SCSI_DATI) {
             uint32 cnt = dma ? rz_txc : 16u;
-            rz_dma_transfer_in(cnt);
+            rz_dma_transfer_in(cnt, dma);
         } else if (ph == SCSI_DATO) {
             uint32 cnt = dma ? rz_txc : rz_fifo_c;
-            rz_dma_transfer_out(cnt);
+            rz_dma_transfer_out(cnt, dma);
         } else if (ph == SCSI_CMD) {
             uint8 cdb[16];
             uint32 len = 0;
@@ -450,15 +450,34 @@ static void rz_cmd(uint32 cmd)
         scsi_release(&rz_bus);
         rz_set_irq(INT_DIS);
         break;
-    case 0x18: /* Transfer Pad */
+    case 0x18: /* Transfer Pad */ {
+        uint32 old_phase;
+        uint8 pad = 0;
         if (scsi_state(&rz_bus, RZ_SCSI_ID) != SCSI_INIT) {
             rz_set_irq(INT_ILLCMD);
             break;
         }
-        rz_txc = 0;
-        rz_stat |= STS_TC;
+        if (dma) {
+            rz_txc = rz_txi ? rz_txi : 65536u;
+            rz_stat &= ~STS_TC;
+        } else if (rz_txc == 0u) {
+            rz_txc = 1u;
+        }
+        old_phase = rz_phase();
+        if (old_phase == SCSI_DATO || old_phase == SCSI_CMD || old_phase == SCSI_MSGO) {
+            if (old_phase == SCSI_MSGO)
+                scsi_release_atn(&rz_bus);
+            for (; rz_phase() == old_phase && rz_txc > 0u; rz_txc--)
+                scsi_write(&rz_bus, &pad, 1);
+        } else {
+            for (; rz_phase() == old_phase && rz_txc > 0u; rz_txc--)
+                scsi_read(&rz_bus, &pad, 1);
+        }
+        if (rz_txc == 0u)
+            rz_stat |= STS_TC;
         rz_set_irq(INT_BUSSV);
         break;
+    }
     case 0x44: /* Enable Selection/Reselection */
         break;
     case 0x1A: /* Set ATN */

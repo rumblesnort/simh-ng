@@ -68,7 +68,120 @@ static _Thread_local uint32 mips_tls_cpu_id = 0u;
 static pthread_mutex_t mips_smp_ctl_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t mips_vcpu_thread[MIPS_MAX_CPUS];
 static t_bool mips_vcpu_thread_live[MIPS_MAX_CPUS];
+static t_bool mips_vcpu_paused[MIPS_MAX_CPUS];
 static _Atomic uint32 mips_vcpu_stop_req[MIPS_MAX_CPUS];
+
+/* Deferred CPU-0 sim_clock_queue activation/cancel queue for secondary vCPUs.
+   Lock hierarchy: mips_bus_lock -> mips_evtq_lock -> mips_idle_lock. */
+#define MIPS_EVTQ_CAP 32u
+typedef struct {
+    UNIT *uptr;
+    int32 delay;
+    t_bool is_cancel;
+} MIPS_DEFERRED_EVT;
+static pthread_mutex_t mips_evtq_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint32 mips_evtq_pending = 0u;
+static MIPS_DEFERRED_EVT mips_evtq[MIPS_EVTQ_CAP];
+static uint32 mips_evtq_count = 0u;
+#endif
+
+void mips_event_activate(UNIT *uptr, int32 event_time)
+{
+#if MIPS_HAS_PTHREAD
+    if (mips_ncpus > 1u && mips_tls_cpu_id != 0u) {
+        uint32 i;
+        pthread_mutex_lock(&mips_evtq_lock);
+        for (i = 0; i < mips_evtq_count; i++) {
+            if (mips_evtq[i].uptr == uptr) {
+                mips_evtq[i].delay = event_time;
+                mips_evtq[i].is_cancel = FALSE;
+                atomic_store_explicit(&mips_evtq_pending, 1u, memory_order_release);
+                pthread_mutex_unlock(&mips_evtq_lock);
+                mips_idle_wake();
+                return;
+            }
+        }
+        if (mips_evtq_count < MIPS_EVTQ_CAP) {
+            mips_evtq[mips_evtq_count].uptr = uptr;
+            mips_evtq[mips_evtq_count].delay = event_time;
+            mips_evtq[mips_evtq_count].is_cancel = FALSE;
+            mips_evtq_count++;
+            atomic_store_explicit(&mips_evtq_pending, 1u, memory_order_release);
+        }
+        pthread_mutex_unlock(&mips_evtq_lock);
+        mips_idle_wake();
+        return;
+    }
+#endif
+    sim_activate(uptr, event_time);
+}
+
+void mips_event_cancel(UNIT *uptr)
+{
+#if MIPS_HAS_PTHREAD
+    if (mips_ncpus > 1u && mips_tls_cpu_id != 0u) {
+        uint32 i;
+        pthread_mutex_lock(&mips_evtq_lock);
+        for (i = 0; i < mips_evtq_count; i++) {
+            if (mips_evtq[i].uptr == uptr) {
+                mips_evtq[i].delay = 0;
+                mips_evtq[i].is_cancel = TRUE;
+                atomic_store_explicit(&mips_evtq_pending, 1u, memory_order_release);
+                pthread_mutex_unlock(&mips_evtq_lock);
+                mips_idle_wake();
+                return;
+            }
+        }
+        if (mips_evtq_count < MIPS_EVTQ_CAP) {
+            mips_evtq[mips_evtq_count].uptr = uptr;
+            mips_evtq[mips_evtq_count].delay = 0;
+            mips_evtq[mips_evtq_count].is_cancel = TRUE;
+            mips_evtq_count++;
+            atomic_store_explicit(&mips_evtq_pending, 1u, memory_order_release);
+        }
+        pthread_mutex_unlock(&mips_evtq_lock);
+        mips_idle_wake();
+        return;
+    }
+#endif
+    sim_cancel(uptr);
+}
+
+#if MIPS_HAS_PTHREAD
+static void mips_event_drain_cpu0(t_bool bus_locked)
+{
+    MIPS_DEFERRED_EVT local[MIPS_EVTQ_CAP];
+    uint32 n, i;
+    if (atomic_load_explicit(&mips_evtq_pending, memory_order_acquire) == 0u)
+        return;
+    pthread_mutex_lock(&mips_evtq_lock);
+    n = mips_evtq_count;
+    if (n > 0u)
+        memcpy(local, mips_evtq, n * sizeof(local[0]));
+    mips_evtq_count = 0u;
+    atomic_store_explicit(&mips_evtq_pending, 0u, memory_order_release);
+    pthread_mutex_unlock(&mips_evtq_lock);
+    if (n == 0u)
+        return;
+    if (!bus_locked && mips_ncpus > 1u)
+        pthread_mutex_lock(&mips_bus_lock);
+    for (i = 0; i < n; i++) {
+        if (local[i].is_cancel)
+            sim_cancel(local[i].uptr);
+        else
+            sim_activate(local[i].uptr, local[i].delay);
+    }
+    if (!bus_locked && mips_ncpus > 1u)
+        pthread_mutex_unlock(&mips_bus_lock);
+}
+
+static void mips_event_queue_clear(void)
+{
+    pthread_mutex_lock(&mips_evtq_lock);
+    mips_evtq_count = 0u;
+    atomic_store_explicit(&mips_evtq_pending, 0u, memory_order_release);
+    pthread_mutex_unlock(&mips_evtq_lock);
+}
 #endif
 
 uint32 mips_current_cpu_id(void)
@@ -187,7 +300,7 @@ static void mips_idle_park(MIPS_CPU *c, uint32 max_us)
 void mips_llsc_clear_pa(t_uint64 pa)
 {
     uint32 i;
-    t_uint64 word = pa & ~3ULL;
+    t_uint64 line = pa & ~7ULL;
 #if MIPS_HAS_PTHREAD
     if (atomic_load_explicit(&mips_ll_active_mask, memory_order_acquire) == 0ULL)
         return;
@@ -195,7 +308,7 @@ void mips_llsc_clear_pa(t_uint64 pa)
 #endif
     for (i = 0; i < mips_ncpus && i < MIPS_MAX_CPUS; i++) {
         MIPS_CPU *tc = &mips_cpu[i];
-        if (tc->ll_bit && (tc->ll_addr & ~3ULL) == word) {
+        if (tc->ll_bit && (tc->ll_addr & ~7ULL) == line) {
             tc->ll_bit = FALSE;
 #if MIPS_HAS_PTHREAD
             atomic_fetch_and_explicit(&mips_ll_active_mask, ~(1ULL << i), memory_order_release);
@@ -460,10 +573,59 @@ static void *mips_vcpu_thread_main(void *arg)
 {
     uint32 cpu_id = (uint32)(uintptr_t)arg;
     MIPS_CPU *c = &mips_cpu[cpu_id];
+    t_stat st;
     mips_tls_cpu_id = cpu_id;
-    (void)mips_cpu_run_loop(c, TRUE);
-    c->cpu_active = FALSE;
+    st = mips_cpu_run_loop(c, TRUE);
+    if (st == STOP_HALT)
+        c->cpu_active = FALSE;
     return NULL;
+}
+
+static void mips_smp_pause_all(void)
+{
+    uint32 i;
+    pthread_t to_join[MIPS_MAX_CPUS];
+    t_bool have_join[MIPS_MAX_CPUS];
+    memset(have_join, 0, sizeof(have_join));
+
+    pthread_mutex_lock(&mips_smp_ctl_lock);
+    for (i = 1; i < MIPS_MAX_CPUS; i++) {
+        if (mips_vcpu_thread_live[i]) {
+            atomic_store_explicit(&mips_vcpu_stop_req[i], 1u, memory_order_release);
+            to_join[i] = mips_vcpu_thread[i];
+            mips_vcpu_thread_live[i] = FALSE;
+            have_join[i] = TRUE;
+        }
+    }
+    pthread_mutex_unlock(&mips_smp_ctl_lock);
+
+    mips_idle_wake();
+
+    for (i = 1; i < MIPS_MAX_CPUS; i++) {
+        if (have_join[i]) {
+            pthread_join(to_join[i], NULL);
+            if (mips_cpu[i].cpu_active)
+                mips_vcpu_paused[i] = TRUE;
+        }
+    }
+    mips_event_drain_cpu0(FALSE);
+}
+
+static void mips_smp_resume_all(void)
+{
+    uint32 i;
+    pthread_mutex_lock(&mips_smp_ctl_lock);
+    for (i = 1; i < mips_ncpus && i < MIPS_MAX_CPUS; i++) {
+        if (mips_vcpu_paused[i] && mips_cpu[i].cpu_active && !mips_vcpu_thread_live[i]) {
+            mips_vcpu_paused[i] = FALSE;
+            atomic_store_explicit(&mips_vcpu_stop_req[i], 0u, memory_order_release);
+            if (pthread_create(&mips_vcpu_thread[i], NULL,
+                               mips_vcpu_thread_main, (void *)(uintptr_t)i) == 0) {
+                mips_vcpu_thread_live[i] = TRUE;
+            }
+        }
+    }
+    pthread_mutex_unlock(&mips_smp_ctl_lock);
 }
 #endif
 
@@ -477,12 +639,15 @@ void mips_smp_join_all(void)
 
     pthread_mutex_lock(&mips_smp_ctl_lock);
     for (i = 1; i < MIPS_MAX_CPUS; i++) {
+        mips_vcpu_paused[i] = FALSE;
         if (mips_vcpu_thread_live[i]) {
             atomic_store_explicit(&mips_vcpu_stop_req[i], 1u, memory_order_release);
             mips_cpu[i].cpu_active = FALSE;
             to_join[i] = mips_vcpu_thread[i];
             mips_vcpu_thread_live[i] = FALSE;
             have_join[i] = TRUE;
+        } else {
+            mips_cpu[i].cpu_active = FALSE;
         }
     }
     pthread_mutex_unlock(&mips_smp_ctl_lock);
@@ -559,6 +724,7 @@ void mips_smp_start_cpu(uint32 cpu_id, t_uint64 start_pc)
 
 #if MIPS_HAS_PTHREAD
     pthread_mutex_lock(&mips_smp_ctl_lock);
+    mips_vcpu_paused[cpu_id] = FALSE;
     atomic_store_explicit(&mips_vcpu_stop_req[cpu_id], 0u, memory_order_release);
     if (pthread_create(&mips_vcpu_thread[cpu_id], NULL,
                        mips_vcpu_thread_main, (void *)(uintptr_t)cpu_id) == 0) {
@@ -575,6 +741,7 @@ void mips_smp_stop_cpu(uint32 cpu_id)
         pthread_t old_th;
         t_bool need_join = FALSE;
         pthread_mutex_lock(&mips_smp_ctl_lock);
+        mips_vcpu_paused[cpu_id] = FALSE;
         atomic_store_explicit(&mips_vcpu_stop_req[cpu_id], 1u, memory_order_release);
         mips_cpu[cpu_id].cpu_active = FALSE;
         mips_cpu[cpu_id].halted = FALSE;
@@ -587,6 +754,7 @@ void mips_smp_stop_cpu(uint32 cpu_id)
         mips_idle_wake();
         if (need_join)
             pthread_join(old_th, NULL);
+        atomic_fetch_and_explicit(&mips_ll_active_mask, ~(1ULL << cpu_id), memory_order_release);
 #else
         mips_cpu[cpu_id].cpu_active = FALSE;
         mips_cpu[cpu_id].halted = FALSE;
@@ -953,8 +1121,12 @@ static inline void llsc_note_store_pa(MIPS_CPU *c, t_uint64 pa)
     if (c->cpu_id < MIPS_MAX_CPUS)
         idle_store_epoch[c->cpu_id]++;
     if (mips_ncpus > 1u) {
+#if MIPS_HAS_PTHREAD
+        /* Full StoreLoad barrier: pair with LL/LLD seq_cst mask set before load */
+        atomic_thread_fence(memory_order_seq_cst);
+#endif
         mips_llsc_clear_pa(pa);
-    } else if (c->ll_bit && (pa & ~3ULL) == (c->ll_addr & ~3ULL)) {
+    } else if (c->ll_bit && (pa & ~7ULL) == (c->ll_addr & ~7ULL)) {
         c->ll_bit = FALSE;
     }
 }
@@ -1101,9 +1273,24 @@ static t_stat mips_cpu_run_loop(MIPS_CPU *c, t_bool is_secondary)
 
     for (;;) {
         if (!is_secondary) {
+#if MIPS_HAS_PTHREAD
+            if (atomic_load_explicit(&mips_evtq_pending, memory_order_acquire) != 0u)
+                mips_event_drain_cpu0(FALSE);
+#endif
             AIO_CHECK_EVENT;
             if (*interval_ptr <= 0) {
-                if ((reason = sim_process_event()) != SCPE_OK)
+#if MIPS_HAS_PTHREAD
+                if (mips_ncpus > 1u) {
+                    pthread_mutex_lock(&mips_bus_lock);
+                    mips_event_drain_cpu0(TRUE);
+                    reason = sim_process_event();
+                    pthread_mutex_unlock(&mips_bus_lock);
+                } else
+#endif
+                {
+                    reason = sim_process_event();
+                }
+                if (reason != SCPE_OK)
                     return reason;
             }
         } else {
@@ -1785,9 +1972,20 @@ fetch_done:;
                         c->cp0[CP0_COMPARE] = c->gpr[rt] & 0xFFFFFFFFULL;
                         c->cp0[CP0_CAUSE] &= ~CAUSE_IP7;
                         c->compare_armed = TRUE;
-                    } else if (rd != CP0_PRID && rd != CP0_RANDOM) {
+                    } else if (rd == CP0_CAUSE) {
+                        c->cp0[CP0_CAUSE] = (c->cp0[CP0_CAUSE] & ~(CAUSE_IP0 | CAUSE_IP1)) |
+                                            (c->gpr[rt] & (CAUSE_IP0 | CAUSE_IP1));
+                    } else if (rd == CP0_PRID || rd == CP0_RANDOM) {
+                        /* read-only */
+                    } else if (rd == CP0_CONFIG && !c->is_r3000) {
+                        /* [R4400UM] §4.3: preserve read-only Config hardware bits */
+                        c->cp0[CP0_CONFIG] = (c->cp0[CP0_CONFIG] & ~0x0FULL) |
+                                             (c->gpr[rt] & 0x0FULL);
+                    } else {
                         t_uint64 old_val = c->cp0[rd];
                         c->cp0[rd] = c->gpr[rt];
+                        if (rd == CP0_WIRED && !c->is_r3000)
+                            c->cp0[CP0_RANDOM] = MIPS_R4400_TLB_ENTRIES - 1;
                         if (rd == CP0_ENTRYHI || rd == CP0_STATUS) {
                             c->cur_ctx = utlb_ctx(c);
                             if (rd == CP0_STATUS && c->is_r3000 &&
@@ -1844,7 +2042,19 @@ fetch_done:;
                         c->pc = c->cp0[CP0_EPC];
                         c->cp0[CP0_STATUS] &= ~ST_EXL;
                     }
-                    c->ll_bit = FALSE;
+#if MIPS_HAS_PTHREAD
+                    if (mips_ncpus > 1u) {
+                        if (c->ll_bit) {
+                            pthread_mutex_lock(&mips_llsc_lock);
+                            c->ll_bit = FALSE;
+                            atomic_fetch_and_explicit(&mips_ll_active_mask, ~(1ULL << c->cpu_id), memory_order_release);
+                            pthread_mutex_unlock(&mips_llsc_lock);
+                        }
+                    } else
+#endif
+                    {
+                        c->ll_bit = FALSE;
+                    }
                     c->in_delay_slot = FALSE;
                     c->nullify_delay = FALSE;
                     c->ifetch_page.valid = FALSE;
@@ -1865,16 +2075,19 @@ fetch_done:;
                 set_delay = c->in_delay_slot && !was_delay;
             break;
 
-        case 0x13: /* COP3 (R3000 BC3F/BC3T for KN230 wbflush) */
+        case 0x13: /* COP3 (R3000 BC3F/BC3T/BC3FL/BC3TL for KN230 wbflush) */
             if (c->is_r3000 && rs == 0x08u) {
                 t_bool cp3_cond = TRUE;
                 t_bool cond = (rt & 1u) ? cp3_cond : !cp3_cond;
                 t_bool likely = (rt & 2u) != 0;
                 if (cond) {
-                    next_pc = c->pc + 4 + ((t_uint64)simm << 2);
+                    c->delay_pc = c->pc + 4 + ((t_uint64)simm << 2);
+                    c->nullify_delay = FALSE;
                     set_delay = TRUE;
                 } else if (likely) {
+                    c->delay_pc = c->pc + 8;
                     c->nullify_delay = TRUE;
+                    set_delay = TRUE;
                 }
             } else {
                 mips_exception(c, EXC_CPU, 0, FALSE, FALSE, 3);
@@ -2088,23 +2301,34 @@ fetch_done:;
             t_uint64 pa, v = 0;
             uint32 exc;
             t_bool refill, xtlb;
+            uint8 *hp = NULL;
             if (va & 3ULL) { mips_exception(c, EXC_ADEL, va, FALSE, FALSE, 0); exc_raised = TRUE; break; }
             if (!mips_vtop(c, va, ACC_LOAD, &pa, &exc, &refill, &xtlb)) { mips_exception(c, exc, va, refill, xtlb, 0); exc_raised = TRUE; break; }
-            if (!mips_phys_read(pa, 4, &v)) { mips_exception(c, EXC_DBE, va, FALSE, FALSE, 0); exc_raised = TRUE; break; }
-            c->gpr[rt] = SEXT32((uint32)v);
 #if MIPS_HAS_PTHREAD
             if (mips_ncpus > 1u) {
-                pthread_mutex_lock(&mips_llsc_lock);
-                c->ll_bit = TRUE;
-                c->ll_addr = pa;
-                atomic_fetch_or_explicit(&mips_ll_active_mask, 1ULL << c->cpu_id, memory_order_release);
-                pthread_mutex_unlock(&mips_llsc_lock);
+                if (pa_in_ram(c, pa, 4u, &hp)) {
+                    pthread_mutex_lock(&mips_llsc_lock);
+                    c->ll_bit = TRUE;
+                    c->ll_addr = pa;
+                    atomic_fetch_or_explicit(&mips_ll_active_mask, 1ULL << c->cpu_id, memory_order_seq_cst);
+                    v = ram_read_w(hp, 4u);
+                    pthread_mutex_unlock(&mips_llsc_lock);
+                } else {
+                    pthread_mutex_lock(&mips_llsc_lock);
+                    c->ll_bit = TRUE;
+                    c->ll_addr = pa;
+                    atomic_fetch_or_explicit(&mips_ll_active_mask, 1ULL << c->cpu_id, memory_order_seq_cst);
+                    pthread_mutex_unlock(&mips_llsc_lock);
+                    if (!mips_phys_read(pa, 4, &v)) { mips_exception(c, EXC_DBE, va, FALSE, FALSE, 0); exc_raised = TRUE; break; }
+                }
             } else
 #endif
             {
+                if (!mips_phys_read(pa, 4, &v)) { mips_exception(c, EXC_DBE, va, FALSE, FALSE, 0); exc_raised = TRUE; break; }
                 c->ll_bit = TRUE;
                 c->ll_addr = pa;
             }
+            c->gpr[rt] = SEXT32((uint32)v);
             break;
         }
         case 0x31: { /* LWC1 */
@@ -2120,23 +2344,34 @@ fetch_done:;
             t_uint64 pa, v = 0;
             uint32 exc;
             t_bool refill, xtlb;
+            uint8 *hp = NULL;
             if (va & 7ULL) { mips_exception(c, EXC_ADEL, va, FALSE, FALSE, 0); exc_raised = TRUE; break; }
             if (!mips_vtop(c, va, ACC_LOAD, &pa, &exc, &refill, &xtlb)) { mips_exception(c, exc, va, refill, xtlb, 0); exc_raised = TRUE; break; }
-            if (!mips_phys_read(pa, 8, &v)) { mips_exception(c, EXC_DBE, va, FALSE, FALSE, 0); exc_raised = TRUE; break; }
-            c->gpr[rt] = v;
 #if MIPS_HAS_PTHREAD
             if (mips_ncpus > 1u) {
-                pthread_mutex_lock(&mips_llsc_lock);
-                c->ll_bit = TRUE;
-                c->ll_addr = pa;
-                atomic_fetch_or_explicit(&mips_ll_active_mask, 1ULL << c->cpu_id, memory_order_release);
-                pthread_mutex_unlock(&mips_llsc_lock);
+                if (pa_in_ram(c, pa, 8u, &hp)) {
+                    pthread_mutex_lock(&mips_llsc_lock);
+                    c->ll_bit = TRUE;
+                    c->ll_addr = pa;
+                    atomic_fetch_or_explicit(&mips_ll_active_mask, 1ULL << c->cpu_id, memory_order_seq_cst);
+                    v = ram_read_w(hp, 8u);
+                    pthread_mutex_unlock(&mips_llsc_lock);
+                } else {
+                    pthread_mutex_lock(&mips_llsc_lock);
+                    c->ll_bit = TRUE;
+                    c->ll_addr = pa;
+                    atomic_fetch_or_explicit(&mips_ll_active_mask, 1ULL << c->cpu_id, memory_order_seq_cst);
+                    pthread_mutex_unlock(&mips_llsc_lock);
+                    if (!mips_phys_read(pa, 8, &v)) { mips_exception(c, EXC_DBE, va, FALSE, FALSE, 0); exc_raised = TRUE; break; }
+                }
             } else
 #endif
             {
+                if (!mips_phys_read(pa, 8, &v)) { mips_exception(c, EXC_DBE, va, FALSE, FALSE, 0); exc_raised = TRUE; break; }
                 c->ll_bit = TRUE;
                 c->ll_addr = pa;
             }
+            c->gpr[rt] = v;
             break;
         }
         case 0x35: { /* LDC1 */
@@ -2172,11 +2407,11 @@ fetch_done:;
                 if (pa_in_ram(c, pa, 4u, &hp)) {
                     t_bool ok = FALSE;
                     pthread_mutex_lock(&mips_llsc_lock);
-                    if (c->ll_bit && (pa & ~3ULL) == (c->ll_addr & ~3ULL)) {
+                    if (c->ll_bit && (pa & ~7ULL) == (c->ll_addr & ~7ULL)) {
                         uint32 j;
                         ram_write_w(hp, 4u, c->gpr[rt] & 0xFFFFFFFFULL);
                         for (j = 0; j < mips_ncpus && j < MIPS_MAX_CPUS; j++) {
-                            if (mips_cpu[j].ll_bit && (mips_cpu[j].ll_addr & ~3ULL) == (pa & ~3ULL)) {
+                            if (mips_cpu[j].ll_bit && (mips_cpu[j].ll_addr & ~7ULL) == (pa & ~7ULL)) {
                                 mips_cpu[j].ll_bit = FALSE;
                                 atomic_fetch_and_explicit(&mips_ll_active_mask, ~(1ULL << j), memory_order_release);
                             }
@@ -2228,11 +2463,11 @@ fetch_done:;
                 if (pa_in_ram(c, pa, 8u, &hp)) {
                     t_bool ok = FALSE;
                     pthread_mutex_lock(&mips_llsc_lock);
-                    if (c->ll_bit && (pa & ~3ULL) == (c->ll_addr & ~3ULL)) {
+                    if (c->ll_bit && (pa & ~7ULL) == (c->ll_addr & ~7ULL)) {
                         uint32 j;
                         ram_write_w(hp, 8u, c->gpr[rt]);
                         for (j = 0; j < mips_ncpus && j < MIPS_MAX_CPUS; j++) {
-                            if (mips_cpu[j].ll_bit && (mips_cpu[j].ll_addr & ~3ULL) == (pa & ~3ULL)) {
+                            if (mips_cpu[j].ll_bit && (mips_cpu[j].ll_addr & ~7ULL) == (pa & ~7ULL)) {
                                 mips_cpu[j].ll_bit = FALSE;
                                 atomic_fetch_and_explicit(&mips_ll_active_mask, ~(1ULL << j), memory_order_release);
                             }
@@ -2323,8 +2558,13 @@ t_stat sim_instr(void)
             mips_board_ram_set(ram, MIPS_MACH_RAM_BASE, sz);
     }
 
+#if MIPS_HAS_PTHREAD
+    mips_smp_resume_all();
+#endif
     reason = mips_cpu_run_loop(c, FALSE);
-    mips_smp_join_all();
+#if MIPS_HAS_PTHREAD
+    mips_smp_pause_all();
+#endif
 #ifdef USE_SIM_VIDEO
     mips_vid_run_close_hooks();
 #endif
@@ -2353,6 +2593,10 @@ static t_stat cpu_reset(DEVICE *dptr)
 {
     uint32 i;
     mips_smp_join_all();
+#if MIPS_HAS_PTHREAD
+    mips_event_queue_clear();
+    atomic_store_explicit(&mips_ll_active_mask, 0ULL, memory_order_release);
+#endif
     for (i = 0; i < MIPS_MAX_CPUS; i++) {
         MIPS_CPU *c = &mips_cpu[i];
         struct MIPS_JIT_STATE *saved_jit = c->jit;

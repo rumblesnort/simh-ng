@@ -101,6 +101,17 @@ static uint32 kn5800_cpu_csr[KN5800_MAX_CPUS];
 static uint32 kn5800_ipl16_pending = 0;
 static t_bool kn5800_rq_pending = FALSE;
 static t_bool kn5800_tq_pending = FALSE;
+#if MIPS_HAS_PTHREAD
+/* Dedicated leaf lock protecting KN5800 IRQ pending state & kn5800_cpu_csr[].
+   Lock hierarchy: mips_bus_lock -> kn5800_irq_lock -> mips_idle_lock.
+   Never call rq_inta()/tq_inta()/mips_iccs_write() while holding this lock. */
+static pthread_mutex_t kn5800_irq_lock = PTHREAD_MUTEX_INITIALIZER;
+#define KN5800_IRQ_LOCK()   do { if (mips_ncpus > 1u) pthread_mutex_lock(&kn5800_irq_lock); } while (0)
+#define KN5800_IRQ_UNLOCK() do { if (mips_ncpus > 1u) pthread_mutex_unlock(&kn5800_irq_lock); } while (0)
+#else
+#define KN5800_IRQ_LOCK()   do { } while (0)
+#define KN5800_IRQ_UNLOCK() do { } while (0)
+#endif
 static uint32 kn5800_kdm_pd = 0;
 static t_bool kn5800_kdm_s1 = FALSE;
 static uint32 kn5800_kdm_tape_pd = 0;
@@ -193,7 +204,7 @@ static uint32 current_cpu_id(void)
     return (id < KN5800_MAX_CPUS) ? id : 0u;
 }
 
-static void kn5800_update_irqs(void)
+static void kn5800_update_irqs_locked(void)
 {
     uint32 i;
     for (i = 0; i < mips_ncpus && i < KN5800_MAX_CPUS; i++) {
@@ -224,6 +235,13 @@ static void kn5800_update_irqs(void)
     }
 }
 
+static void kn5800_update_irqs(void)
+{
+    KN5800_IRQ_LOCK();
+    kn5800_update_irqs_locked();
+    KN5800_IRQ_UNLOCK();
+}
+
 void kn5800_xna_irq_notify(void)
 {
     kn5800_update_irqs();
@@ -250,11 +268,14 @@ static t_stat kn5800_reset(DEVICE *dptr)
 {
     uint32 i;
     (void)dptr;
+    KN5800_IRQ_LOCK();
     for (i = 0; i < KN5800_MAX_CPUS; i++)
         kn5800_cpu_csr[i] = i;
     kn5800_ipl16_pending = 0;
     kn5800_rq_pending = FALSE;
     kn5800_tq_pending = FALSE;
+    kn5800_update_irqs_locked();
+    KN5800_IRQ_UNLOCK();
     kn5800_kdm_pd = 0;
     kn5800_kdm_s1 = TRUE;
     kn5800_kdm_tape_pd = 0;
@@ -265,7 +286,6 @@ static t_stat kn5800_reset(DEVICE *dptr)
     tq_dib.ba = 0x10001940u;
     memset(kn5800_cca, 0, sizeof(kn5800_cca));
     kn5800_sync_cca();
-    kn5800_update_irqs();
     return SCPE_OK;
 }
 
@@ -276,6 +296,7 @@ uint32 kn210_oldpc(void)
 
 void kn210_ipl16_set(uint32 bit)
 {
+    KN5800_IRQ_LOCK();
     if (bit & KN5800_IRQ_CLK) {
         uint32 i;
         for (i = 0; i < mips_ncpus && i < KN5800_MAX_CPUS; i++) {
@@ -284,11 +305,13 @@ void kn210_ipl16_set(uint32 bit)
         }
     }
     kn5800_ipl16_pending |= (bit & (KN5800_IRQ_RX | KN5800_IRQ_TX));
-    kn5800_update_irqs();
+    kn5800_update_irqs_locked();
+    KN5800_IRQ_UNLOCK();
 }
 
 void kn210_ipl16_clr(uint32 bit)
 {
+    KN5800_IRQ_LOCK();
     if (bit & KN5800_IRQ_CLK) {
         if (mips_ncpus <= 1u) {
             uint32 i;
@@ -299,7 +322,8 @@ void kn210_ipl16_clr(uint32 bit)
         }
     }
     kn5800_ipl16_pending &= ~(bit & (KN5800_IRQ_RX | KN5800_IRQ_TX));
-    kn5800_update_irqs();
+    kn5800_update_irqs_locked();
+    KN5800_IRQ_UNLOCK();
 }
 
 int32 fault_PC = 0;
@@ -308,24 +332,28 @@ uint32 kn210_qbus_int_req = 0;
 
 void kn210_qbus_set_int(uint32 mask)
 {
+    KN5800_IRQ_LOCK();
     kn210_qbus_int_req |= mask;
     if (mask & INT_RQ)
         kn5800_rq_pending = TRUE;
     if (mask & INT_TQ)
         kn5800_tq_pending = TRUE;
     if (mask & (INT_RQ | INT_TQ))
-        kn5800_update_irqs();
+        kn5800_update_irqs_locked();
+    KN5800_IRQ_UNLOCK();
 }
 
 void kn210_qbus_clr_int(uint32 mask)
 {
+    KN5800_IRQ_LOCK();
     kn210_qbus_int_req &= ~mask;
     if (mask & INT_RQ)
         kn5800_rq_pending = FALSE;
     if (mask & INT_TQ)
         kn5800_tq_pending = FALSE;
     if (mask & (INT_RQ | INT_TQ))
-        kn5800_update_irqs();
+        kn5800_update_irqs_locked();
+    KN5800_IRQ_UNLOCK();
 }
 
 t_stat auto_config(const char *name, int32 num)
@@ -434,66 +462,77 @@ static uint32 kn5800_iack(uint32 off)
 {
     uint32 cpu = current_cpu_id();
     if (off == 0x50u) {
+        uint32 vec = 0;
+        KN5800_IRQ_LOCK();
         if (kn5800_cpu_csr[cpu] & KN5800_CSR_IPI_PEND) {
             kn5800_cpu_csr[cpu] &= ~KN5800_CSR_IPI_PEND;
-            kn5800_update_irqs();
-            return 0x80u;
+            kn5800_update_irqs_locked();
+            vec = 0x80u;
         }
-        return 0;
+        KN5800_IRQ_UNLOCK();
+        return vec;
     }
     if (off == 0x54u) {
         /* [KN5800SYS]: CAUSE_IP2 device IACK (masked by splbio/splimp/spltty/
            splcons = 0xF801): KDM70 MSCP/TMSCP, SSC console RX (0xF8) / TX
-           (0xFC), and XNA Ethernet (IPL 14/15). */
+           (0xFC), and XNA Ethernet (IPL 14/15). Unlock kn5800_irq_lock before
+           calling rq_inta()/tq_inta() because they invoke kn210_qbus_clr_int(). */
+        t_bool do_rq = FALSE, do_tq = FALSE;
+        uint32 vec = 0;
+        KN5800_IRQ_LOCK();
         if (kn5800_rq_pending) {
-            int32 v = rq_inta();
             kn5800_rq_pending = FALSE;
-            kn5800_update_irqs();
-            return (uint32)(v & 0x1FF);
-        }
-        if (kn5800_tq_pending) {
-            int32 v = tq_inta();
+            do_rq = TRUE;
+        } else if (kn5800_tq_pending) {
             kn5800_tq_pending = FALSE;
+            do_tq = TRUE;
+        } else if (kn5800_ipl16_pending & KN5800_IRQ_RX) {
+            kn5800_ipl16_pending &= ~KN5800_IRQ_RX;
+            kn5800_update_irqs_locked();
+            vec = 0xF8u;
+        } else if (kn5800_ipl16_pending & KN5800_IRQ_TX) {
+            kn5800_ipl16_pending &= ~KN5800_IRQ_TX;
+            kn5800_update_irqs_locked();
+            vec = 0xFCu;
+        } else if (kn5800_xna_irq_level(0u)) {
+            vec = kn5800_xna_iack(0u) & 0xFFFCu;
+            kn5800_update_irqs_locked();
+        } else if (kn5800_xna_irq_level(1u)) {
+            vec = kn5800_xna_iack(1u) & 0xFFFCu;
+            kn5800_update_irqs_locked();
+        }
+        KN5800_IRQ_UNLOCK();
+        if (do_rq) {
+            int32 v = rq_inta();
             kn5800_update_irqs();
             return (uint32)(v & 0x1FF);
         }
-        if (kn5800_ipl16_pending & KN5800_IRQ_RX) {
-            kn5800_ipl16_pending &= ~KN5800_IRQ_RX;
+        if (do_tq) {
+            int32 v = tq_inta();
             kn5800_update_irqs();
-            return 0xF8u;
+            return (uint32)(v & 0x1FF);
         }
-        if (kn5800_ipl16_pending & KN5800_IRQ_TX) {
-            kn5800_ipl16_pending &= ~KN5800_IRQ_TX;
-            kn5800_update_irqs();
-            return 0xFCu;
-        }
-        if (kn5800_xna_irq_level(0u)) {
-            uint32 v = kn5800_xna_iack(0u);
-            kn5800_update_irqs();
-            return v & 0xFFFCu;
-        }
-        if (kn5800_xna_irq_level(1u)) {
-            uint32 v = kn5800_xna_iack(1u);
-            kn5800_update_irqs();
-            return v & 0xFFFCu;
-        }
-        return 0;
+        return vec;
     }
     if (off == 0x58u) {
+        uint32 vec = 0;
+        KN5800_IRQ_LOCK();
         if (kn5800_xna_irq_level(2u)) {
-            uint32 v = kn5800_xna_iack(2u);
-            kn5800_update_irqs();
-            return v & 0xFFFCu;
+            vec = kn5800_xna_iack(2u) & 0xFFFCu;
+            kn5800_update_irqs_locked();
         }
-        return 0;
+        KN5800_IRQ_UNLOCK();
+        return vec;
     }
     if (off == 0x5Cu) {
+        uint32 vec = 0;
+        KN5800_IRQ_LOCK();
         if (kn5800_xna_irq_level(3u)) {
-            uint32 v = kn5800_xna_iack(3u);
-            kn5800_update_irqs();
-            return v & 0xFFFCu;
+            vec = kn5800_xna_iack(3u) & 0xFFFCu;
+            kn5800_update_irqs_locked();
         }
-        return 0;
+        KN5800_IRQ_UNLOCK();
+        return vec;
     }
     return 0;
 }
@@ -698,7 +737,9 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
     /* KN5800 local CPU CSR (v5800csr: PA 0x10000000..0x10000FFF) */
     if (pa >= 0x10000000ULL && pa < 0x10001000ULL) {
         uint32 cpu = current_cpu_id();
+        KN5800_IRQ_LOCK();
         *val = kn5800_cpu_csr[cpu];
+        KN5800_IRQ_UNLOCK();
         ok = TRUE;
     } else if (pa >= 0x10140000ULL && pa < 0x10141000ULL) {
         /* CVAX SSC (0x10140000..0x10140FFF) */
@@ -782,6 +823,7 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
         uint32 cpu = current_cpu_id();
         uint32 w = (uint32)val;
         t_bool any_clk = FALSE;
+        KN5800_IRQ_LOCK();
         if ((w & KN5800_CSR_CLK_IE) == 0u) {
             kn5800_cpu_csr[cpu] &= ~(KN5800_CSR_CLK_IE | KN5800_CSR_CLK_PEND);
         } else {
@@ -795,12 +837,14 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
                 break;
             }
         }
-        mips_iccs_write(any_clk ? 0x40u : 0u);
         if (w & 0x00010000u)
             kn5800_cpu_csr[cpu] |= 0x00010000u;
         else
             kn5800_cpu_csr[cpu] &= ~0x00010000u;
-        kn5800_update_irqs();
+        kn5800_update_irqs_locked();
+        KN5800_IRQ_UNLOCK();
+        /* Call outside kn5800_irq_lock because mips_iccs_write(0) invokes kn210_ipl16_clr() */
+        mips_iccs_write(any_clk ? 0x40u : 0u);
         ok = TRUE;
     } else if (pa >= 0x10140000ULL && pa < 0x10141000ULL) {
         mips_ssc_write((uint32)(pa - 0x10140000ULL), (uint32)val);
@@ -812,6 +856,7 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
         ok = TRUE;
     } else if (pa >= 0x11010000ULL && pa < 0x11020000ULL) {
         uint32 mask = (uint32)(pa - 0x11010000ULL);
+        KN5800_IRQ_LOCK();
         for (i = 0; i < mips_ncpus && i < KN5800_MAX_CPUS; i++) {
             if ((mask & (1u << i)) != 0u) {
                 if (i > 0u && !mips_cpu[i].cpu_active) {
@@ -829,7 +874,8 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
                 }
             }
         }
-        kn5800_update_irqs();
+        kn5800_update_irqs_locked();
+        KN5800_IRQ_UNLOCK();
         ok = TRUE;
     } else if (pa >= 0x11800000ULL && pa < 0x12000000ULL) {
         uint32 node = (uint32)((pa - 0x11800000ULL) >> 19);

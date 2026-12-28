@@ -305,6 +305,9 @@ void mips_smp_start_cpu(uint32 cpu_id, t_uint64 start_pc);
 void mips_smp_stop_cpu(uint32 cpu_id);
 void mips_smp_join_all(void);
 uint32 mips_current_cpu_id(void);
+void mips_idle_wake(void);
+void mips_event_activate(UNIT *uptr, int32 event_time);
+void mips_event_cancel(UNIT *uptr);
 
 /* MMU & FPU & Exception interfaces */
 t_bool mips_vtop(MIPS_CPU *c, t_uint64 va, uint32 access, t_uint64 *pa,

@@ -151,6 +151,7 @@ typedef struct MIPS_JIT_STATE {
     pthread_mutex_t lock;
     _Atomic uint32 inval_pending;
     _Atomic uint32 pending_inval_all;
+    _Atomic uint32 pending_inval_gen;
     MIPS_JIT_INVAL_RANGE inval_ring[MIPS_JIT_INVAL_RING];
     uint32 inval_head;
     uint32 inval_tail;
@@ -300,6 +301,7 @@ static void jit_clear_phys_range_locked(MIPS_JIT_STATE *js, t_uint64 base, t_uin
 static MIPS_JIT_STATE *jit_alloc_cpu(MIPS_CPU *c)
 {
     MIPS_JIT_STATE *js = c->jit;
+    t_bool newly_alloc = FALSE;
     if (js == NULL) {
         js = (MIPS_JIT_STATE *)calloc(1u, sizeof(MIPS_JIT_STATE));
         if (js == NULL)
@@ -310,7 +312,7 @@ static MIPS_JIT_STATE *jit_alloc_cpu(MIPS_CPU *c)
 #if MIPS_HAS_PTHREAD
         pthread_mutex_init(&js->lock, NULL);
 #endif
-        c->jit = js;
+        newly_alloc = TRUE;
     }
     if (js->arena == NULL) {
 #if MIPS_JIT_OS_APPLE && defined(__aarch64__)
@@ -365,8 +367,17 @@ static MIPS_JIT_STATE *jit_alloc_cpu(MIPS_CPU *c)
 #if MIPS_HAS_PTHREAD
     atomic_store_explicit(&js->inval_pending, 0u, memory_order_release);
     atomic_store_explicit(&js->pending_inval_all, 0u, memory_order_release);
+    atomic_store_explicit(&js->pending_inval_gen, 0u, memory_order_release);
     js->inval_head = 0u;
     js->inval_tail = 0u;
+    if (newly_alloc) {
+        /* Publish fully initialized JIT state only after arena & trampoline are ready */
+        atomic_thread_fence(memory_order_release);
+        c->jit = js;
+    }
+#else
+    if (newly_alloc)
+        c->jit = js;
 #endif
     return js;
 }
@@ -417,17 +428,27 @@ void mips_jit_free_all(void)
 void mips_jit_invalidate_all(void)
 {
     uint32 i;
+#if MIPS_HAS_PTHREAD
+    uint32 self = mips_current_cpu_id();
+#endif
     for (i = 0; i < MIPS_MAX_CPUS; i++) {
         MIPS_JIT_STATE *js = mips_cpu[i].jit;
         if (js == NULL)
             continue;
 #if MIPS_HAS_PTHREAD
         pthread_mutex_lock(&js->lock);
-        jit_reset_state_locked(js);
-        atomic_store_explicit(&js->inval_pending, 0u, memory_order_release);
-        atomic_store_explicit(&js->pending_inval_all, 0u, memory_order_release);
-        js->inval_head = 0u;
-        js->inval_tail = 0u;
+        if (mips_ncpus > 1u && i != self && mips_cpu[i].cpu_active) {
+            /* Never mutate a live remote vCPU's cache/arena_used/gen directly */
+            atomic_store_explicit(&js->pending_inval_all, 1u, memory_order_release);
+            atomic_store_explicit(&js->inval_pending, 1u, memory_order_release);
+        } else {
+            jit_reset_state_locked(js);
+            atomic_store_explicit(&js->inval_pending, 0u, memory_order_release);
+            atomic_store_explicit(&js->pending_inval_all, 0u, memory_order_release);
+            atomic_store_explicit(&js->pending_inval_gen, 0u, memory_order_release);
+            js->inval_head = 0u;
+            js->inval_tail = 0u;
+        }
         pthread_mutex_unlock(&js->lock);
 #else
         jit_reset_state_locked(js);
@@ -445,19 +466,30 @@ void mips_jit_invalidate_all(void)
 void mips_jit_invalidate_gen(void)
 {
     uint32 i;
+#if MIPS_HAS_PTHREAD
+    uint32 self = mips_current_cpu_id();
+#endif
     for (i = 0; i < MIPS_MAX_CPUS; i++) {
         MIPS_JIT_STATE *js = mips_cpu[i].jit;
         if (js == NULL)
             continue;
 #if MIPS_HAS_PTHREAD
         pthread_mutex_lock(&js->lock);
-#endif
+        if (mips_ncpus > 1u && i != self && mips_cpu[i].cpu_active) {
+            atomic_store_explicit(&js->pending_inval_gen, 1u, memory_order_release);
+            atomic_store_explicit(&js->inval_pending, 1u, memory_order_release);
+        } else {
+            js->stat_invals++;
+            js->gen++;
+            if (js->gen == 0u)
+                jit_reset_state_locked(js);
+        }
+        pthread_mutex_unlock(&js->lock);
+#else
         js->stat_invals++;
         js->gen++;
         if (js->gen == 0u)
             jit_reset_state_locked(js);
-#if MIPS_HAS_PTHREAD
-        pthread_mutex_unlock(&js->lock);
 #endif
     }
 }
@@ -533,7 +565,7 @@ void mips_jit_invalidate_phys(t_uint64 pa, t_uint64 len)
         jit_bmp_and_rel((uint32)(p >> 6), ~(1ULL << (p & 63u)));
 }
 
-static void jit_drain_mailbox(MIPS_JIT_STATE *js)
+static void jit_drain_mailbox(MIPS_CPU *c, MIPS_JIT_STATE *js)
 {
 #if MIPS_HAS_PTHREAD
     t_uint64 base = jit_get_ram_base();
@@ -541,18 +573,37 @@ static void jit_drain_mailbox(MIPS_JIT_STATE *js)
         return;
     pthread_mutex_lock(&js->lock);
     if (atomic_exchange_explicit(&js->pending_inval_all, 0u, memory_order_acq_rel) != 0u) {
+        atomic_store_explicit(&js->pending_inval_gen, 0u, memory_order_release);
         js->inval_tail = js->inval_head;
         jit_reset_state_locked(js);
+        c->ifetch_page.valid = FALSE;
+        mips_utlb_invalidate_d(c);
     } else {
+        if (atomic_exchange_explicit(&js->pending_inval_gen, 0u, memory_order_acq_rel) != 0u) {
+            js->stat_invals++;
+            js->gen++;
+            if (js->gen == 0u)
+                jit_reset_state_locked(js);
+            c->ifetch_page.valid = FALSE;
+        }
         while (js->inval_tail != js->inval_head) {
             MIPS_JIT_INVAL_RANGE r = js->inval_ring[js->inval_tail];
             js->inval_tail = (js->inval_tail + 1u) & (MIPS_JIT_INVAL_RING - 1u);
             jit_clear_phys_range_locked(js, base, r.p0, r.p1);
+            c->ifetch_page.valid = FALSE;
+            if (r.p1 - r.p0 >= 64ULL) {
+                mips_utlb_invalidate_d(c);
+            } else {
+                t_uint64 p;
+                for (p = r.p0; p <= r.p1; p++)
+                    mips_utlb_evict_phys_write(c, base + (p << 12));
+            }
         }
     }
     atomic_store_explicit(&js->inval_pending, 0u, memory_order_release);
     pthread_mutex_unlock(&js->lock);
 #else
+    (void)c;
     (void)js;
 #endif
 }
@@ -1155,41 +1206,15 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
             emit_str32_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, idle_dirty));
             j->has_store_mark = TRUE;
         }
-#if MIPS_HAS_PTHREAD
-        if (mips_ncpus > 1u) {
-            /* Fast lockless check: bail to C only when some vCPU has an active LL reservation */
-            emit_mov_imm64(j, A64_X14, (t_uint64)(uintptr_t)&mips_ll_active_mask);
-            emit32(j, 0xC8DFFC00u | (A64_X14 << 5) | A64_X14); /* LDAR x14, [x14] */
-            emit32(j, 0xF100001Fu | (A64_X14 << 5));
-            emit_bail_bcond(j, A64_COND_NE, pc, executed);
-        } else
-#endif
-        {
-            /* Inline ll_bit clear if store word matches ll_addr (matches mips_cpu.c) */
-            emit_ldr32_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ll_bit));
-            {
-                uint32 skip_ll = j->len;
-                uint32 skip_ll2;
-                emit32(j, 0x34000000u | A64_X14); /* CBZ w14, skip_ll */
-                emit_ldr64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ll_addr));
-                emit32(j, 0xCA000000u | (x_pa << 16) | (A64_X14 << 5) | A64_X14); /* EOR x14, x14, x_pa */
-                emit32(j, 0xD342FC00u | (A64_X14 << 5) | A64_X14); /* LSR x14, x14, #2 */
-                skip_ll2 = j->len;
-                emit32(j, 0xB5000000u | A64_X14); /* CBNZ x14, skip_ll */
-                emit_str32_off(j, A64_XZR, A64_X19, (uint32)offsetof(MIPS_CPU, ll_bit));
-                j->buf[skip_ll]  |= ((j->len - skip_ll)  & 0x7FFFFu) << 5;
-                j->buf[skip_ll2] |= ((j->len - skip_ll2) & 0x7FFFFu) << 5;
-            }
-        }
 
         /*
-         * Safe SMC check:
-         * - Mapped utlb_write stores EXCLUDE pages present in jit_code_bitmap,
-         *   so no bitmap check is needed on the user/supervisor/KSEG2 path.
-         * - Unmapped KSEG0/KSEG1 kernel stores bypass utlb_write, so keep the
-         *   atomic LDAR jit_code_bitmap check when is_kseg_kern is TRUE.
+         * Safe SMC check before executing STR:
+         * - Single-CPU mapped utlb_write excludes pages in jit_code_bitmap.
+         * - KSEG0/1 kernel stores AND SMP (mips_ncpus > 1) stores always check
+         *   jit_code_bitmap with atomic LDAR so remote compiled code pages are
+         *   never silently overwritten via a sibling's cached utlb_write.
          */
-        if (is_kseg_kern) {
+        if (is_kseg_kern || mips_ncpus > 1u) {
             emit_ldr64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ram_phys_base));
             emit32(j, 0xEB000000u | (A64_X14 << 16) | (x_pa << 5) | A64_X13); /* SUBS x13, x_pa, x14 */
             {
@@ -1215,18 +1240,6 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
             }
         }
 
-        /* Invalidate c->ifetch_page if ppage_base == (x_pa & ~0xFFF) */
-        emit_mov_imm64(j, A64_X14, ~0xFFFULL);
-        emit32(j, 0x8A000000u | (A64_X14 << 16) | (x_pa << 5) | A64_X13);
-        emit_ldr64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ifetch_page.ppage_base));
-        emit32(j, 0xEB000000u | (A64_X14 << 16) | (A64_X13 << 5) | A64_XZR);
-        {
-            uint32 skip = j->len;
-            emit32(j, 0x54000000u | A64_COND_NE);
-            emit_str32_off(j, A64_XZR, A64_X19, (uint32)offsetof(MIPS_CPU, ifetch_page.valid));
-            j->buf[skip] |= ((j->len - skip) & 0x7FFFFu) << 5;
-        }
-
         /* Perform store from guest rt */
         {
             uint32 src = guest_read(j, rt, A64_X9);
@@ -1250,6 +1263,42 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
                 emit32(j, 0xB9000000u | (x_hp << 5) | src);
             else
                 emit32(j, 0xF9000000u | (x_hp << 5) | src);
+        }
+
+        /* Post-store LL/SC invalidation: on SMP issue full StoreLoad barrier (DMB ISH)
+           then check mips_ll_active_mask AFTER STR so concurrent LL/LLD cannot miss it. */
+#if MIPS_HAS_PTHREAD
+        if (mips_ncpus > 1u) {
+            uint32 skip_llsc;
+            emit32(j, 0xD5033BBFu); /* DMB ISH */
+            emit_mov_imm64(j, A64_X14, (t_uint64)(uintptr_t)&mips_ll_active_mask);
+            emit32(j, 0xF9400000u | (A64_X14 << 5) | A64_X14); /* LDR x14, [x14] */
+            skip_llsc = j->len;
+            emit32(j, 0xB4000000u | A64_X14); /* CBZ x14, skip_llsc */
+            emit32(j, 0xA9BF7FEFu); /* STP x15, xzr, [sp, #-16]! */
+            emit32(j, 0xAA0003E0u | (x_pa << 16) | A64_X0); /* MOV x0, x_pa */
+            emit_mov_imm64(j, A64_X14, (t_uint64)(uintptr_t)&mips_llsc_clear_pa);
+            emit32(j, 0xD63F0000u | (A64_X14 << 5)); /* BLR x14 */
+            emit32(j, 0xA8C17FEFu); /* LDP x15, xzr, [sp], #16 */
+            j->buf[skip_llsc] |= ((j->len - skip_llsc) & 0x7FFFFu) << 5;
+        } else
+#endif
+        {
+            /* Inline ll_bit clear if store 8-byte line (~7ULL) matches ll_addr */
+            emit_ldr32_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ll_bit));
+            {
+                uint32 skip_ll = j->len;
+                uint32 skip_ll2;
+                emit32(j, 0x34000000u | A64_X14); /* CBZ w14, skip_ll */
+                emit_ldr64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ll_addr));
+                emit32(j, 0xCA000000u | (x_pa << 16) | (A64_X14 << 5) | A64_X14); /* EOR x14, x14, x_pa */
+                emit32(j, 0xD343FC00u | (A64_X14 << 5) | A64_X14); /* LSR x14, x14, #3 */
+                skip_ll2 = j->len;
+                emit32(j, 0xB5000000u | A64_X14); /* CBNZ x14, skip_ll */
+                emit_str32_off(j, A64_XZR, A64_X19, (uint32)offsetof(MIPS_CPU, ll_bit));
+                j->buf[skip_ll]  |= ((j->len - skip_ll)  & 0x7FFFFu) << 5;
+                j->buf[skip_ll2] |= ((j->len - skip_ll2) & 0x7FFFFu) << 5;
+            }
         }
     } else {
         /* Perform load into guest rt */
@@ -1462,32 +1511,8 @@ static void emit_unaligned_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ct
             emit_str32_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, idle_dirty));
             j->has_store_mark = TRUE;
         }
-#if MIPS_HAS_PTHREAD
-        if (mips_ncpus > 1u) {
-            emit_mov_imm64(j, A64_X14, (t_uint64)(uintptr_t)&mips_ll_active_mask);
-            emit32(j, 0xC8DFFC00u | (A64_X14 << 5) | A64_X14); /* LDAR x14, [x14] */
-            emit32(j, 0xF100001Fu | (A64_X14 << 5));
-            emit_bail_bcond(j, A64_COND_NE, pc, executed);
-        } else
-#endif
-        {
-            /* Inline ll_bit clear if store word matches ll_addr */
-            emit_ldr32_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ll_bit));
-            {
-                uint32 skip_ll = j->len, skip_ll2;
-                emit32(j, 0x34000000u | A64_X14);
-                emit_ldr64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ll_addr));
-                emit32(j, 0xCA000000u | (x_pa << 16) | (A64_X14 << 5) | A64_X14);
-                emit32(j, 0xD342FC00u | (A64_X14 << 5) | A64_X14);
-                skip_ll2 = j->len;
-                emit32(j, 0xB5000000u | A64_X14);
-                emit_str32_off(j, A64_XZR, A64_X19, (uint32)offsetof(MIPS_CPU, ll_bit));
-                j->buf[skip_ll]  |= ((j->len - skip_ll)  & 0x7FFFFu) << 5;
-                j->buf[skip_ll2] |= ((j->len - skip_ll2) & 0x7FFFFu) << 5;
-            }
-        }
-        /* Keep atomic LDAR SMC check on unmapped KSEG0/KSEG1 kernel stores */
-        if (is_kseg_kern) {
+        /* Keep atomic LDAR SMC check on unmapped KSEG0/KSEG1 kernel stores and all SMP stores */
+        if (is_kseg_kern || mips_ncpus > 1u) {
             emit_ldr64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ram_phys_base));
             emit32(j, 0xEB000000u | (A64_X14 << 16) | (x_pa << 5) | A64_X15);
             {
@@ -1511,17 +1536,6 @@ static void emit_unaligned_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ct
                 emit_bail_bcond(j, A64_COND_NE, pc, executed);
                 j->buf[skip_bmp] |= ((j->len - skip_bmp) & 0x7FFFFu) << 5;
             }
-        }
-        /* Invalidate c->ifetch_page if ppage_base == (x_pa & ~0xFFF) */
-        emit_mov_imm64(j, A64_X14, ~0xFFFULL);
-        emit32(j, 0x8A000000u | (A64_X14 << 16) | (x_pa << 5) | A64_X15);
-        emit_ldr64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ifetch_page.ppage_base));
-        emit32(j, 0xEB000000u | (A64_X14 << 16) | (A64_X15 << 5) | A64_XZR);
-        {
-            uint32 skip = j->len;
-            emit32(j, 0x54000000u | A64_COND_NE);
-            emit_str32_off(j, A64_XZR, A64_X19, (uint32)offsetof(MIPS_CPU, ifetch_page.valid));
-            j->buf[skip] |= ((j->len - skip) & 0x7FFFFu) << 5;
         }
         {
             uint32 src = guest_read(j, rt, A64_X9);
@@ -1554,6 +1568,38 @@ static void emit_unaligned_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ct
             emit32(j, 0x5AC00800u | (A64_X10 << 5) | A64_X10);
 #endif
             emit32(j, 0xB9000000u | (x_hp << 5) | A64_X10);
+        }
+#if MIPS_HAS_PTHREAD
+        if (mips_ncpus > 1u) {
+            uint32 skip_llsc;
+            emit32(j, 0xD5033BBFu); /* DMB ISH */
+            emit_mov_imm64(j, A64_X14, (t_uint64)(uintptr_t)&mips_ll_active_mask);
+            emit32(j, 0xF9400000u | (A64_X14 << 5) | A64_X14); /* LDR x14, [x14] */
+            skip_llsc = j->len;
+            emit32(j, 0xB4000000u | A64_X14); /* CBZ x14, skip_llsc */
+            emit32(j, 0xA9BF7FEFu); /* STP x15, xzr, [sp, #-16]! */
+            emit32(j, 0xAA0003E0u | (x_pa << 16) | A64_X0); /* MOV x0, x_pa */
+            emit_mov_imm64(j, A64_X14, (t_uint64)(uintptr_t)&mips_llsc_clear_pa);
+            emit32(j, 0xD63F0000u | (A64_X14 << 5)); /* BLR x14 */
+            emit32(j, 0xA8C17FEFu); /* LDP x15, xzr, [sp], #16 */
+            j->buf[skip_llsc] |= ((j->len - skip_llsc) & 0x7FFFFu) << 5;
+        } else
+#endif
+        {
+            /* Inline ll_bit clear if store 8-byte line (~7ULL) matches ll_addr */
+            emit_ldr32_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ll_bit));
+            {
+                uint32 skip_ll = j->len, skip_ll2;
+                emit32(j, 0x34000000u | A64_X14);
+                emit_ldr64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ll_addr));
+                emit32(j, 0xCA000000u | (x_pa << 16) | (A64_X14 << 5) | A64_X14);
+                emit32(j, 0xD343FC00u | (A64_X14 << 5) | A64_X14); /* LSR x14, x14, #3 */
+                skip_ll2 = j->len;
+                emit32(j, 0xB5000000u | A64_X14);
+                emit_str32_off(j, A64_XZR, A64_X19, (uint32)offsetof(MIPS_CPU, ll_bit));
+                j->buf[skip_ll]  |= ((j->len - skip_ll)  & 0x7FFFFu) << 5;
+                j->buf[skip_ll2] |= ((j->len - skip_ll2) & 0x7FFFFu) << 5;
+            }
         }
     }
 }
@@ -1977,6 +2023,21 @@ static jit_block_fn compile_block(MIPS_CPU *c, MIPS_JIT_STATE *js, uint16 block_
 
     memset(gpr_uses, 0, sizeof(gpr_uses));
 
+    /* Set jit_code_bitmap BEFORE reading guest instructions so any concurrent
+       DMA or sibling-vCPU store cannot race past SMC invalidation. */
+    if (ppage >= c->ram_phys_base) {
+        t_uint64 pg = (ppage - c->ram_phys_base) >> 12;
+        if (pg < JIT_BITMAP_PAGES) {
+            t_uint64 mask = 1ULL << (pg & 63u);
+            if ((jit_bmp_or_rel((uint32)(pg >> 6), mask) & mask) == 0ULL)
+                mips_utlb_evict_phys_write(c, ppage);
+#if MIPS_HAS_PTHREAD
+            if (mips_ncpus > 1u)
+                atomic_thread_fence(memory_order_seq_cst);
+#endif
+        }
+    }
+
     while (count < MIPS_JIT_MAX_INSNS && off <= 0xFFCu) {
         uint32 inst = read_guest_inst(hpage, off);
         if (is_branch_or_jump(inst)) {
@@ -2183,16 +2244,6 @@ static jit_block_fn compile_block(MIPS_CPU *c, MIPS_JIT_STATE *js, uint16 block_
         uint32 bytes = (j.len * 4u + 15u) & ~15u;
         jit_write_end(js, j.rx_buf, bytes);
         js->arena_used += bytes;
-        if (ppage >= c->ram_phys_base) {
-            t_uint64 pg = (ppage - c->ram_phys_base) >> 12;
-            if (pg < JIT_BITMAP_PAGES) {
-                t_uint64 mask = 1ULL << (pg & 63u);
-                if ((jit_bmp_or_rel((uint32)(pg >> 6), mask) & mask) == 0ULL) {
-                    /* Exclude newly compiled code page from mapped utlb_write */
-                    mips_utlb_evict_phys_write(c, ppage);
-                }
-            }
-        }
         js->stat_compiled++;
         if (inner_fn_out != NULL)
             *inner_fn_out = (void *)(j.rx_buf + inner_entry_idx);
@@ -2263,7 +2314,7 @@ uint32 mips_jit_exec(MIPS_CPU *c, uint16 mode_ctx, uint32 budget)
         if (js == NULL)
             return 0u;
     }
-    jit_drain_mailbox(js);
+    jit_drain_mailbox(c, js);
     set = &js->cache[set_idx * MIPS_JIT_CACHE_WAYS];
 
     if (pc & 3ULL)

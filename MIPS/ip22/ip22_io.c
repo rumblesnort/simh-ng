@@ -151,6 +151,8 @@ static t_bool ip22_phys_rw(t_uint64 pa, uint32 width, t_uint64 *val, t_bool is_w
 static t_uint64 be_load(const uint8 *buf, uint32 off, uint32 width);
 static void be_store(uint8 *buf, uint32 off, uint32 width, t_uint64 val);
 static uint32 ram_be_load32(uint32 ram_off);
+static t_addr ip22_low_ram_bytes(void);
+static t_bool ip22_pa_to_ram_off(t_uint64 pa, uint32 len, uint32 *off_out);
 
 static t_uint64 ip22_vdma_translate(uint32 vaddr)
 {
@@ -163,8 +165,9 @@ static t_uint64 ip22_vdma_translate(uint32 vaddr)
             (vaddr & 0xFFC00000u) == (vdma_tlb_hi[i] & 0xFFC00000u)) {
             t_uint64 pt_pa = ((t_uint64)((vdma_tlb_lo[i] >> 6) & 0x00FFFFFFu)) << 12;
             uint32 vpn_idx = (vaddr >> 12) & 0x3FFu;
-            if (pt_pa >= IP22_RAM_BASE && pt_pa + 4096ULL <= IP22_RAM_BASE + ip22_ram_size) {
-                uint32 pte = ram_be_load32((uint32)(pt_pa - IP22_RAM_BASE) + vpn_idx * 4u);
+            uint32 pt_off = 0;
+            if (ip22_pa_to_ram_off(pt_pa, 4096u, &pt_off)) {
+                uint32 pte = ram_be_load32(pt_off + vpn_idx * 4u);
                 t_uint64 pfn;
                 if (pte_dbg_cnt < 16u) {
                     pte_dbg_cnt++;
@@ -231,14 +234,16 @@ static void ip22_vdma_exec(void)
                 chunk = (page_rem >= 2u && (page_rem & 1u) == 0u) ? 2u : 1u;
             pa = ip22_vdma_translate(cur_mem);
             if (gio_to_mem) {
+                uint32 roff = 0;
                 ip22_phys_rw((t_uint64)gio, chunk, &val, FALSE, FALSE);
-                if (pa >= IP22_RAM_BASE && pa + chunk <= IP22_RAM_BASE + ip22_ram_size)
-                    be_store(ip22_ram, (uint32)(pa - IP22_RAM_BASE), chunk, val);
+                if (ip22_pa_to_ram_off(pa, chunk, &roff))
+                    be_store(ip22_ram, roff, chunk, val);
             } else {
+                uint32 roff = 0;
                 if (is_fill) {
                     val = ((t_uint64)vdma_memadr << 32) | (t_uint64)vdma_memadr;
-                } else if (pa >= IP22_RAM_BASE && pa + chunk <= IP22_RAM_BASE + ip22_ram_size) {
-                    val = be_load(ip22_ram, (uint32)(pa - IP22_RAM_BASE), chunk);
+                } else if (ip22_pa_to_ram_off(pa, chunk, &roff)) {
+                    val = be_load(ip22_ram, roff, chunk);
                 }
                 ip22_phys_rw((t_uint64)gio, chunk, &val, TRUE, FALSE);
             }
@@ -410,21 +415,65 @@ static uint32 ram_be_load32(uint32 ram_off)
     return 0;
 }
 
+/* [SGI-MC]: Physical I/O & Boot PROM occupy 0x1F000000..0x1FFFFFFF.
+   When RAM <= 368 MB, all RAM sits contiguously at 0x08000000..0x1EFFFFFF.
+   When RAM > 368 MB (e.g. Indigo2 384M/480M/512M), split banks cleanly around
+   the I/O hole: 256 MB low at 0x08000000..0x17FFFFFF (Banks 0-1) and the
+   remainder at 0x20000000.. (Banks 2-3). */
+static t_addr ip22_low_ram_bytes(void)
+{
+    if (ip22_ram_size > IP22_LOW_RAM_MAX)
+        return IP22_LOW_RAM_SPLIT;
+    return ip22_ram_size;
+}
+
+static t_bool ip22_pa_to_ram_off(t_uint64 pa, uint32 len, uint32 *off_out)
+{
+    t_uint64 low_sz;
+    if (ip22_ram == NULL || len == 0u)
+        return FALSE;
+    low_sz = (t_uint64)ip22_low_ram_bytes();
+    if (pa >= IP22_RAM_BASE && pa - IP22_RAM_BASE <= low_sz &&
+        (t_uint64)len <= low_sz - (pa - IP22_RAM_BASE)) {
+        *off_out = (uint32)(pa - IP22_RAM_BASE);
+        return TRUE;
+    }
+    if ((t_uint64)ip22_ram_size > low_sz) {
+        t_uint64 high_sz = (t_uint64)ip22_ram_size - low_sz;
+        if (pa >= IP22_HIGH_RAM_BASE && pa - IP22_HIGH_RAM_BASE <= high_sz &&
+            (t_uint64)len <= high_sz - (pa - IP22_HIGH_RAM_BASE)) {
+            *off_out = (uint32)(low_sz + (pa - IP22_HIGH_RAM_BASE));
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static void ensure_ram(void)
 {
     if (ip22_ram == NULL || ip22_ram_size != cpu_unit.capac) {
         free(ip22_ram);
         ip22_ram_size = cpu_unit.capac;
         ip22_ram = (uint8 *)calloc(1, (size_t)ip22_ram_size);
-        mips_board_ram_set(ip22_ram, IP22_RAM_BASE, ip22_ram_size);
+        /* Fast-path CPU/JIT RAM window covers low RAM strictly below 0x1F000000 I/O hole */
+        mips_board_ram_set(ip22_ram, IP22_RAM_BASE, ip22_low_ram_bytes());
     }
+}
+
+uint8 *ip22_dma_ram_ptr(t_uint64 pa, uint32 len)
+{
+    uint32 off = 0;
+    ensure_ram();
+    if (ip22_pa_to_ram_off(pa, len, &off))
+        return ip22_ram + off;
+    return NULL;
 }
 
 uint8 *mips_ram_ptr(t_addr *ram_size)
 {
     ensure_ram();
     if (ram_size != NULL)
-        *ram_size = ip22_ram_size;
+        *ram_size = ip22_low_ram_bytes();
     return ip22_ram;
 }
 
@@ -562,7 +611,7 @@ typedef struct {
 
 static uint32 arcs_env_ram_off(void)
 {
-    return (uint32)ip22_ram_size - ARCS_ENV_TOP_OFF;
+    return (uint32)ip22_low_ram_bytes() - ARCS_ENV_TOP_OFF;
 }
 
 static uint32 arcs_fd_ram_off(uint32 fd)
@@ -672,7 +721,7 @@ static void arcs_init_state(void)
        model description to ip22_arcs.S, which builds SPB, RB, FVT, PVT, SystemId,
        Component Tree, MemoryDescriptors, and default ARCS env in MIPS assembly. */
     memset(ip22_ram + cfg, 0, 0x80u);
-    ram_be_store32(cfg + 0x00u, (uint32)ip22_ram_size);
+    ram_be_store32(cfg + 0x00u, (uint32)ip22_low_ram_bytes());
     ram_be_store32(cfg + 0x04u, (ng1_dev.flags & DEV_DIS) ? 0u : 1u);
     {
         size_t slen = strlen(m->arcs_sysid);
@@ -1830,7 +1879,7 @@ static t_bool arcs_boot_buf(uint32 unit_id, uint32 part_num, const char *fname,
         c->gpr[4] = out_argc;
         c->gpr[5] = SEXT32(argv_va);
         c->gpr[6] = SEXT32(envp_va);
-        c->gpr[29] = SEXT32(0x88000000u + (uint32)ip22_ram_size - 0x4000u);
+        c->gpr[29] = SEXT32(0x88000000u + (uint32)ip22_low_ram_bytes() - 0x4000u);
         io_seen_cnt = 0;
         arcs_boot_entry = entry;
     }
@@ -2355,6 +2404,7 @@ void ip22_kbc_mouse_event(int32 dx, int32 dy, t_bool b1, t_bool b2, t_bool b3)
 static t_bool ip22_phys_rw(t_uint64 pa, uint32 width, t_uint64 *val, t_bool is_write, t_bool is_debug)
 {
     const IP22_MODEL *m = &ip22_models[ip22_model_idx];
+    ensure_ram();
 
     /* Newport (NG1) GIO64 Graphics at 0x1F0F0000 */
     if (!(ng1_dev.flags & DEV_DIS) &&
@@ -2381,16 +2431,20 @@ static t_bool ip22_phys_rw(t_uint64 pa, uint32 width, t_uint64 *val, t_bool is_w
         return TRUE;
     }
 
-    /* Main RAM at 0x08000000 */
-    if (pa >= IP22_RAM_BASE && pa + width <= IP22_RAM_BASE + ip22_ram_size) {
-        uint32 off = (uint32)(pa - IP22_RAM_BASE);
-        if (is_write) {
-            be_store(ip22_ram, off, width, *val);
-            mips_ifetch_invalidate_phys(pa, width);
-        } else {
-            *val = be_load(ip22_ram, off, width);
+    /* Main RAM: low window 0x08000000..<=0x1EFFFFFF and Indigo2 high window 0x20000000..
+       Strictly disjoint from 0x1F000000..0x1FFFFFFF I/O & Boot PROM space. */
+    {
+        uint32 off = 0;
+        if ((pa < 0x1F000000ULL || pa >= 0x20000000ULL) &&
+            ip22_pa_to_ram_off(pa, width, &off)) {
+            if (is_write) {
+                be_store(ip22_ram, off, width, *val);
+                mips_ifetch_invalidate_phys(pa, width);
+            } else {
+                *val = be_load(ip22_ram, off, width);
+            }
+            return TRUE;
         }
-        return TRUE;
     }
 
     /* MC Low-Memory Alias: 0x00000000..0x0007FFFF -> RAM[0..512KB] */
@@ -2502,17 +2556,21 @@ static t_bool ip22_phys_rw(t_uint64 pa, uint32 width, t_uint64 *val, t_bool is_w
             }
             case IMC_MEMCFG1:
             {
+                /* [SGI-MC]: When RAM <= 368 MB, Bank 2 sits at 0x18000000 (base 0x60, <=112 MB).
+                   When RAM > 368 MB (Indigo2 384M/480M/512M), skip the 0x1F000000 I/O hole:
+                   Bank 2 sits at 0x20000000 (base 0x80) and Bank 3 at 0x28000000 (base 0xA0). */
                 uint32 mb = (uint32)(ip22_ram_size >> 20);
                 uint32 bank2 = 0u, bank3 = 0u;
                 if (mb > 256u) {
                     uint32 mb2 = (mb - 256u > 128u) ? 128u : (mb - 256u);
                     uint32 sz2 = (mb2 >= 4u) ? ((mb2 / 4u) - 1u) : 0u;
-                    bank2 = 0x2000u | ((sz2 & 0x1Fu) << 8) | 0x60u;
+                    uint32 base2 = (mb > 368u) ? 0x80u : 0x60u;
+                    bank2 = 0x2000u | ((sz2 & 0x1Fu) << 8) | base2;
                 }
                 if (mb > 384u) {
                     uint32 mb3 = (mb - 384u > 128u) ? 128u : (mb - 384u);
                     uint32 sz3 = (mb3 >= 4u) ? ((mb3 / 4u) - 1u) : 0u;
-                    bank3 = 0x2000u | ((sz3 & 0x1Fu) << 8) | 0x80u;
+                    bank3 = 0x2000u | ((sz3 & 0x1Fu) << 8) | 0xA0u;
                 }
                 v = (bank3 << 16) | bank2;
                 break;

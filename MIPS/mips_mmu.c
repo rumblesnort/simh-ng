@@ -396,7 +396,7 @@ t_bool mips_vtop(MIPS_CPU *c, t_uint64 va, uint32 access, t_uint64 *pa,
         goto tlb_lookup;
     }
 
-    /* 64-bit kernel segments */
+    /* 64-bit kernel & supervisor segments ([R4400UM] Table 4-1) */
     if (va >= 0x8000000000000000ULL && va <= 0xBFFFFFFFFFFFFFFFULL) {
         if (ksu != KSU_K || !(st & ST_KX))
             goto addr_err;
@@ -406,11 +406,18 @@ t_bool mips_vtop(MIPS_CPU *c, t_uint64 va, uint32 access, t_uint64 *pa,
     if (va >= 0xC000000000000000ULL && va <= 0xC00000FF7FFFFFFFULL) {
         if (ksu != KSU_K || !(st & ST_KX))
             goto addr_err;
-        *is_xtlb = TRUE;
+        goto tlb_lookup;
+    }
+    if (va >= 0x4000000000000000ULL && va <= 0x400000FFFFFFFFFFULL) {
+        /* XSSEG: 64-bit mapped supervisor segment (Supervisor w/ SX or Kernel w/ KX) */
+        t_bool s_ok = (ksu == KSU_K && (st & ST_KX)) ||
+                      (ksu == KSU_S && (st & ST_SX));
+        if (!s_ok)
+            goto addr_err;
         goto tlb_lookup;
     }
 
-    /* User / KUSEG */
+    /* User / KUSEG / XUSEG */
     if (va <= 0x000000007FFFFFFFULL) {
         if (st & ST_ERL) {
             *pa = va & 0x7FFFFFFFULL;
@@ -424,7 +431,6 @@ t_bool mips_vtop(MIPS_CPU *c, t_uint64 va, uint32 access, t_uint64 *pa,
                       (ksu == KSU_U && (st & ST_UX));
         if (!x_ok)
             goto addr_err;
-        *is_xtlb = TRUE;
         goto tlb_lookup;
     }
 
@@ -461,7 +467,12 @@ tlb_lookup:
         }
     }
 
+    /* [R4400UM] §5.4: XTLB Refill vector (+0x080) is selected by current mode's
+       UX/SX/KX extended-addressing bit, not merely by VA range. */
     *exc_code = (access == ACC_STORE) ? EXC_TLBS : EXC_TLBL;
     *is_tlb_refill = TRUE;
+    *is_xtlb = (ksu == KSU_U) ? ((st & ST_UX) != 0u)
+             : (ksu == KSU_S) ? ((st & ST_SX) != 0u)
+             : ((st & ST_KX) != 0u);
     return FALSE;
 }

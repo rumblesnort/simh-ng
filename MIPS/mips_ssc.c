@@ -278,7 +278,7 @@ void mips_ssc_write(uint32 offset, uint32 data)
            and overflow the kernel stack on long console bursts. */
         ssc_txcs &= ~SSC_CSR_DONE;
         ssc_update_tx_irq();
-        sim_activate(&ssc_unit[1], ssc_unit[1].wait);
+        mips_event_activate(&ssc_unit[1], ssc_unit[1].wait);
         break;
     case 0x100: ssc_tcr[0] = data; break;
     case 0x104: ssc_tir[0] = data; break;

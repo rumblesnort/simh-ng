@@ -57,6 +57,9 @@
 
 #define IP22_ROM_SIZE           (512u * 1024u)
 #define IP22_RAM_BASE           0x08000000ULL
+#define IP22_LOW_RAM_MAX        (368u * 1024u * 1024u)  /* 0x08000000..0x1EFFFFFF */
+#define IP22_LOW_RAM_SPLIT      (256u * 1024u * 1024u)  /* Banks 0+1 when >368 MB */
+#define IP22_HIGH_RAM_BASE      0x20000000ULL           /* Banks 2+3 above 0x1F000000 I/O hole */
 #define IP22_LOW_ALIAS_SIZE     (512u * 1024u)
 
 /* Physical Address Map ([SGI-MC], [SGI-HPC3], [NETBSD-SGI]) */
@@ -249,5 +252,8 @@ void ip22_kbc_mouse_event(int32 dx, int32 dy, t_bool b1, t_bool b2, t_bool b3);
 /* SCC */
 extern uint32 mips_scc_read(uint32 chip, uint32 offset);
 extern void mips_scc_write(uint32 chip, uint32 offset, uint32 data);
+
+/* IP22 RAM DMA helper (maps both low RAM 0x08000000.. and Indigo2 high RAM 0x20000000..) */
+uint8 *ip22_dma_ram_ptr(t_uint64 pa, uint32 len);
 
 #endif /* _IP22_DEFS_H_ */

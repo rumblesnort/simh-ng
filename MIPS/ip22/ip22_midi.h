@@ -98,6 +98,7 @@ typedef struct {
     pthread_cond_t  cm_init_cond;
     t_bool          cm_init_lock_init;
     t_bool          cm_init_done;
+    t_bool          cm_stop_req;
     OSStatus        cm_init_status;
 #endif
 } IP22_MIDI_STATE;
@@ -366,9 +367,12 @@ static void *midi_coremidi_thread(void *arg)
     int attempt;
     (void)arg;
 
+    pthread_mutex_lock(&ip22_midi.cm_init_lock);
     ip22_midi.cm_runloop = cm_api.RLGetCurrent();
-    timer = cm_api.RLTimerCreate(NULL, cm_api.AbsTimeGetCurrent() + 86400.0 * 365.0,
-                                 86400.0 * 365.0, 0, 0, midi_coremidi_keepalive_cb, NULL);
+    ip22_midi.cm_stop_req = FALSE;
+    pthread_mutex_unlock(&ip22_midi.cm_init_lock);
+    timer = cm_api.RLTimerCreate(NULL, cm_api.AbsTimeGetCurrent() + 0.25,
+                                 0.25, 0, 0, midi_coremidi_keepalive_cb, NULL);
     if (timer != NULL) {
         cm_api.RLAddTimer(ip22_midi.cm_runloop, timer, cm_api.rl_default_mode);
         cm_api.Release(timer);
@@ -430,13 +434,23 @@ static void *midi_coremidi_thread(void *arg)
     pthread_mutex_unlock(&ip22_midi.cm_init_lock);
 
     if (st == noErr) {
-        cm_api.RLRun();
+        for (;;) {
+            t_bool stop_now;
+            pthread_mutex_lock(&ip22_midi.cm_init_lock);
+            stop_now = ip22_midi.cm_stop_req;
+            pthread_mutex_unlock(&ip22_midi.cm_init_lock);
+            if (stop_now)
+                break;
+            cm_api.RLRunInMode(cm_api.rl_default_mode, 0.25, false);
+        }
         if (ip22_midi.out_port != 0) { cm_api.PortDispose(ip22_midi.out_port); ip22_midi.out_port = 0; }
         if (ip22_midi.v_src != 0)    { cm_api.EndDispose(ip22_midi.v_src);     ip22_midi.v_src = 0; }
         if (ip22_midi.v_dst != 0)    { cm_api.EndDispose(ip22_midi.v_dst);     ip22_midi.v_dst = 0; }
         if (ip22_midi.client != 0)   { cm_api.ClientDispose(ip22_midi.client); ip22_midi.client = 0; }
     }
+    pthread_mutex_lock(&ip22_midi.cm_init_lock);
     ip22_midi.cm_runloop = NULL;
+    pthread_mutex_unlock(&ip22_midi.cm_init_lock);
     return NULL;
 }
 
@@ -447,12 +461,16 @@ static void midi_coremidi_read_proc(const MIDIPacketList *pktlist, void *readPro
     (void)readProcRefCon; (void)srcConnRefCon;
     if (pktlist == NULL)
         return;
+    /* CoreMIDI callback runs on a realtime audio thread: never call sim_debug() here. */
     pkt = &pktlist->packet[0];
     for (i = 0; i < pktlist->numPackets; i++) {
         if (pkt->length > 0u) {
             midi_rx_push_raw(pkt->data, pkt->length);
+            if (ip22_midi.lock_init)
+                pthread_mutex_lock(&ip22_midi.rx_lock);
             ip22_midi.rx_msgs++;
-            midi_log_msg("RX", pkt->data, pkt->length);
+            if (ip22_midi.lock_init)
+                pthread_mutex_unlock(&ip22_midi.rx_lock);
         }
         pkt = MIDIPacketNext(pkt);
     }
@@ -460,8 +478,11 @@ static void midi_coremidi_read_proc(const MIDIPacketList *pktlist, void *readPro
 
 static void midi_coremidi_send_msg(const uint8 *buf, uint32 len)
 {
-    uint8 pkt_storage[512];
-    MIDIPacketList *plist = (MIDIPacketList *)pkt_storage;
+    union {
+        MIDIPacketList plist;
+        t_uint64 align64[64];
+    } pkt_storage;
+    MIDIPacketList *plist = &pkt_storage.plist;
     MIDIPacket *pkt;
     if (!cm_api.loaded || len == 0u || len > 256u)
         return;
@@ -590,9 +611,17 @@ static t_stat midi_reset(DEVICE *dptr)
     ip22_midi.msg_len = 0u;
     ip22_midi.msg_expected = 0u;
     ip22_midi.in_sysex = FALSE;
+#if defined(__APPLE__)
+    if (ip22_midi.lock_init)
+        pthread_mutex_lock(&ip22_midi.rx_lock);
+#endif
     ip22_midi.rx_head = 0u;
     ip22_midi.rx_tail = 0u;
     ip22_midi.rx_cnt = 0u;
+#if defined(__APPLE__)
+    if (ip22_midi.lock_init)
+        pthread_mutex_unlock(&ip22_midi.rx_lock);
+#endif
     return SCPE_OK;
 }
 
@@ -607,8 +636,15 @@ static t_stat midi_detach(UNIT *uptr)
 #if defined(__APPLE__)
     if (ip22_midi.mode == MIDI_MODE_COREMIDI && cm_api.loaded) {
         if (ip22_midi.cm_thread_running) {
-            if (ip22_midi.cm_runloop != NULL)
-                cm_api.RLStop(ip22_midi.cm_runloop);
+            CFRunLoopRef rl = NULL;
+            if (ip22_midi.cm_init_lock_init) {
+                pthread_mutex_lock(&ip22_midi.cm_init_lock);
+                ip22_midi.cm_stop_req = TRUE;
+                rl = ip22_midi.cm_runloop;
+                pthread_mutex_unlock(&ip22_midi.cm_init_lock);
+            }
+            if (rl != NULL)
+                cm_api.RLStop(rl);
             pthread_join(ip22_midi.cm_thread, NULL);
             ip22_midi.cm_thread_running = FALSE;
         }

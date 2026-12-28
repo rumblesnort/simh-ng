@@ -101,16 +101,60 @@ static void fpr_write_f64(MIPS_CPU *c, uint32 reg, double d)
     fpr_write_u64(c, reg, v.u);
 }
 
-static int apply_fcsr_round(uint32 fcsr)
+/* Fast-path FCSR.RM == 0 (default IEEE FE_TONEAREST) to avoid fesetround() overhead */
+static inline int fpu_enter_rm(uint32 fcsr, t_bool *changed)
 {
-    int old = fegetround();
-    switch (fcsr & 3u) {
-    case 0: fesetround(FE_TONEAREST); break;
-    case 1: fesetround(FE_TOWARDZERO); break;
-    case 2: fesetround(FE_UPWARD); break;
-    case 3: fesetround(FE_DOWNWARD); break;
+    uint32 rm = fcsr & 3u;
+    if (rm == 0u) {
+        *changed = FALSE;
+        return FE_TONEAREST;
     }
-    return old;
+    {
+        int old = fegetround();
+        switch (rm) {
+        case 1u: fesetround(FE_TOWARDZERO); break;
+        case 2u: fesetround(FE_UPWARD); break;
+        case 3u: fesetround(FE_DOWNWARD); break;
+        default: fesetround(FE_TONEAREST); break;
+        }
+        *changed = TRUE;
+        return old;
+    }
+}
+
+static inline void fpu_leave_rm(int old_rnd, t_bool changed)
+{
+    if (changed)
+        fesetround(old_rnd);
+}
+
+/* [R4400UM] Ch. 7: IEEE round-to-nearest-even independent of FCSR.RM */
+static double fpu_round_rne(double x)
+{
+    int cur = fegetround();
+    double r;
+    if (cur != FE_TONEAREST)
+        fesetround(FE_TONEAREST);
+    r = nearbyint(x);
+    if (cur != FE_TONEAREST)
+        fesetround(cur);
+    return r;
+}
+
+/* [R4400UM] §7.3: Explicit overflow/NaN clamping to MIPS 0x7FFFFFFF /
+   0x7FFFFFFFFFFFFFFF without invoking C undefined behavior on out-of-range casts. */
+static uint32 fpu_double_to_w(double r)
+{
+    if (isnan(r) || r < -2147483648.0 || r > 2147483647.0)
+        return 0x7FFFFFFFu;
+    return (uint32)(int32)r;
+}
+
+static t_uint64 fpu_double_to_l(double r)
+{
+    if (isnan(r) || r < -9223372036854775808.0 || r >= 9223372036854775808.0)
+        return 0x7FFFFFFFFFFFFFFFULL;
+    return (t_uint64)(t_int64)r;
 }
 
 t_bool mips_fpu_exec(MIPS_CPU *c, uint32 inst)
@@ -170,94 +214,114 @@ t_bool mips_fpu_exec(MIPS_CPU *c, uint32 inst)
         return TRUE;
     }
     case 16: { /* S (single) */
-        int old_rnd = apply_fcsr_round(c->fcsr);
         float s = fpr_read_f32(c, fs);
-        float t = fpr_read_f32(c, ft);
         if (fn >= 48) {
+            float t = fpr_read_f32(c, ft);
             t_bool unord = isnan(s) || isnan(t);
             t_bool eq = !unord && (s == t);
             t_bool lt = !unord && (s < t);
             t_bool res = ((fn & 1u) && unord) || ((fn & 2u) && eq) || ((fn & 4u) && lt);
             if (res) c->fcsr |= (1u << 23);
             else     c->fcsr &= ~(1u << 23);
-            fesetround(old_rnd);
             return TRUE;
         }
         switch (fn) {
-        case 0:  fpr_write_f32(c, fd, s + t); break;
-        case 1:  fpr_write_f32(c, fd, s - t); break;
-        case 2:  fpr_write_f32(c, fd, s * t); break;
-        case 3:  fpr_write_f32(c, fd, s / t); break;
-        case 4:  fpr_write_f32(c, fd, sqrtf(s)); break;
-        case 5:  fpr_write_f32(c, fd, fabsf(s)); break;
-        case 6:  fpr_write_f32(c, fd, s); break;
-        case 7:  fpr_write_f32(c, fd, -s); break;
-        case 8:  fpr_write_u64(c, fd, (t_uint64)(t_int64)llroundf(s)); break;
-        case 9:  fpr_write_u64(c, fd, (t_uint64)(t_int64)truncf(s)); break;
-        case 10: fpr_write_u64(c, fd, (t_uint64)(t_int64)ceilf(s)); break;
-        case 11: fpr_write_u64(c, fd, (t_uint64)(t_int64)floorf(s)); break;
-        case 12: fpr_write_u32(c, fd, (uint32)(int32)lrintf(s)); break;
-        case 13: fpr_write_u32(c, fd, (uint32)(int32)truncf(s)); break;
-        case 14: fpr_write_u32(c, fd, (uint32)(int32)ceilf(s)); break;
-        case 15: fpr_write_u32(c, fd, (uint32)(int32)floorf(s)); break;
-        case 33: fpr_write_f64(c, fd, (double)s); break;
-        case 36: fpr_write_u32(c, fd, (uint32)(int32)nearbyintf(s)); break;
-        case 37: fpr_write_u64(c, fd, (t_uint64)(t_int64)nearbyintf(s)); break;
-        default:
-            fesetround(old_rnd);
-            mips_exception(c, EXC_RI, 0, FALSE, FALSE, 0);
-            return FALSE;
+        case 5:  fpr_write_f32(c, fd, fabsf(s)); return TRUE;
+        case 6:  fpr_write_f32(c, fd, s); return TRUE;
+        case 7:  fpr_write_f32(c, fd, -s); return TRUE;
+        case 8:  fpr_write_u64(c, fd, fpu_double_to_l(fpu_round_rne((double)s))); return TRUE;
+        case 9:  fpr_write_u64(c, fd, fpu_double_to_l(trunc((double)s))); return TRUE;
+        case 10: fpr_write_u64(c, fd, fpu_double_to_l(ceil((double)s))); return TRUE;
+        case 11: fpr_write_u64(c, fd, fpu_double_to_l(floor((double)s))); return TRUE;
+        case 12: fpr_write_u32(c, fd, fpu_double_to_w(fpu_round_rne((double)s))); return TRUE;
+        case 13: fpr_write_u32(c, fd, fpu_double_to_w(trunc((double)s))); return TRUE;
+        case 14: fpr_write_u32(c, fd, fpu_double_to_w(ceil((double)s))); return TRUE;
+        case 15: fpr_write_u32(c, fd, fpu_double_to_w(floor((double)s))); return TRUE;
+        case 33: fpr_write_f64(c, fd, (double)s); return TRUE;
+        default: break;
         }
-        fesetround(old_rnd);
-        return TRUE;
+        {
+            t_bool changed = FALSE;
+            int old_rnd = fpu_enter_rm(c->fcsr, &changed);
+            float t = fpr_read_f32(c, ft);
+            switch (fn) {
+            case 0:  fpr_write_f32(c, fd, s + t); break;
+            case 1:  fpr_write_f32(c, fd, s - t); break;
+            case 2:  fpr_write_f32(c, fd, s * t); break;
+            case 3:  fpr_write_f32(c, fd, s / t); break;
+            case 4:  fpr_write_f32(c, fd, sqrtf(s)); break;
+            case 36: fpr_write_u32(c, fd, fpu_double_to_w(nearbyint((double)s))); break;
+            case 37: fpr_write_u64(c, fd, fpu_double_to_l(nearbyint((double)s))); break;
+            default:
+                fpu_leave_rm(old_rnd, changed);
+                mips_exception(c, EXC_RI, 0, FALSE, FALSE, 0);
+                return FALSE;
+            }
+            fpu_leave_rm(old_rnd, changed);
+            return TRUE;
+        }
     }
     case 17: { /* D (double) */
-        int old_rnd = apply_fcsr_round(c->fcsr);
         double s = fpr_read_f64(c, fs);
-        double t = fpr_read_f64(c, ft);
         if (fn >= 48) {
+            double t = fpr_read_f64(c, ft);
             t_bool unord = isnan(s) || isnan(t);
             t_bool eq = !unord && (s == t);
             t_bool lt = !unord && (s < t);
             t_bool res = ((fn & 1u) && unord) || ((fn & 2u) && eq) || ((fn & 4u) && lt);
             if (res) c->fcsr |= (1u << 23);
             else     c->fcsr &= ~(1u << 23);
-            fesetround(old_rnd);
             return TRUE;
         }
         switch (fn) {
-        case 0:  fpr_write_f64(c, fd, s + t); break;
-        case 1:  fpr_write_f64(c, fd, s - t); break;
-        case 2:  fpr_write_f64(c, fd, s * t); break;
-        case 3:  fpr_write_f64(c, fd, s / t); break;
-        case 4:  fpr_write_f64(c, fd, sqrt(s)); break;
-        case 5:  fpr_write_f64(c, fd, fabs(s)); break;
-        case 6:  fpr_write_f64(c, fd, s); break;
-        case 7:  fpr_write_f64(c, fd, -s); break;
-        case 8:  fpr_write_u64(c, fd, (t_uint64)(t_int64)llround(s)); break;
-        case 9:  fpr_write_u64(c, fd, (t_uint64)(t_int64)trunc(s)); break;
-        case 10: fpr_write_u64(c, fd, (t_uint64)(t_int64)ceil(s)); break;
-        case 11: fpr_write_u64(c, fd, (t_uint64)(t_int64)floor(s)); break;
-        case 12: fpr_write_u32(c, fd, (uint32)(int32)lrint(s)); break;
-        case 13: fpr_write_u32(c, fd, (uint32)(int32)trunc(s)); break;
-        case 14: fpr_write_u32(c, fd, (uint32)(int32)ceil(s)); break;
-        case 15: fpr_write_u32(c, fd, (uint32)(int32)floor(s)); break;
-        case 32: fpr_write_f32(c, fd, (float)s); break;
-        case 36: fpr_write_u32(c, fd, (uint32)(int32)nearbyint(s)); break;
-        case 37: fpr_write_u64(c, fd, (t_uint64)(t_int64)nearbyint(s)); break;
-        default:
-            fesetround(old_rnd);
-            mips_exception(c, EXC_RI, 0, FALSE, FALSE, 0);
-            return FALSE;
+        case 5:  fpr_write_f64(c, fd, fabs(s)); return TRUE;
+        case 6:  fpr_write_f64(c, fd, s); return TRUE;
+        case 7:  fpr_write_f64(c, fd, -s); return TRUE;
+        case 8:  fpr_write_u64(c, fd, fpu_double_to_l(fpu_round_rne(s))); return TRUE;
+        case 9:  fpr_write_u64(c, fd, fpu_double_to_l(trunc(s))); return TRUE;
+        case 10: fpr_write_u64(c, fd, fpu_double_to_l(ceil(s))); return TRUE;
+        case 11: fpr_write_u64(c, fd, fpu_double_to_l(floor(s))); return TRUE;
+        case 12: fpr_write_u32(c, fd, fpu_double_to_w(fpu_round_rne(s))); return TRUE;
+        case 13: fpr_write_u32(c, fd, fpu_double_to_w(trunc(s))); return TRUE;
+        case 14: fpr_write_u32(c, fd, fpu_double_to_w(ceil(s))); return TRUE;
+        case 15: fpr_write_u32(c, fd, fpu_double_to_w(floor(s))); return TRUE;
+        default: break;
         }
-        fesetround(old_rnd);
-        return TRUE;
+        {
+            t_bool changed = FALSE;
+            int old_rnd = fpu_enter_rm(c->fcsr, &changed);
+            double t = fpr_read_f64(c, ft);
+            switch (fn) {
+            case 0:  fpr_write_f64(c, fd, s + t); break;
+            case 1:  fpr_write_f64(c, fd, s - t); break;
+            case 2:  fpr_write_f64(c, fd, s * t); break;
+            case 3:  fpr_write_f64(c, fd, s / t); break;
+            case 4:  fpr_write_f64(c, fd, sqrt(s)); break;
+            case 32: fpr_write_f32(c, fd, (float)s); break;
+            case 36: fpr_write_u32(c, fd, fpu_double_to_w(nearbyint(s))); break;
+            case 37: fpr_write_u64(c, fd, fpu_double_to_l(nearbyint(s))); break;
+            default:
+                fpu_leave_rm(old_rnd, changed);
+                mips_exception(c, EXC_RI, 0, FALSE, FALSE, 0);
+                return FALSE;
+            }
+            fpu_leave_rm(old_rnd, changed);
+            return TRUE;
+        }
     }
     case 20: { /* W (32-bit int) */
         int32 s = (int32)fpr_read_u32(c, fs);
         switch (fn) {
-        case 32: fpr_write_f32(c, fd, (float)s); break;
-        case 33: fpr_write_f64(c, fd, (double)s); break;
+        case 32: {
+            t_bool changed = FALSE;
+            int old_rnd = fpu_enter_rm(c->fcsr, &changed);
+            fpr_write_f32(c, fd, (float)s);
+            fpu_leave_rm(old_rnd, changed);
+            break;
+        }
+        case 33:
+            fpr_write_f64(c, fd, (double)s);
+            break;
         default:
             mips_exception(c, EXC_RI, 0, FALSE, FALSE, 0);
             return FALSE;
@@ -267,8 +331,20 @@ t_bool mips_fpu_exec(MIPS_CPU *c, uint32 inst)
     case 21: { /* L (64-bit int) */
         t_int64 s = (t_int64)fpr_read_u64(c, fs);
         switch (fn) {
-        case 32: fpr_write_f32(c, fd, (float)s); break;
-        case 33: fpr_write_f64(c, fd, (double)s); break;
+        case 32: {
+            t_bool changed = FALSE;
+            int old_rnd = fpu_enter_rm(c->fcsr, &changed);
+            fpr_write_f32(c, fd, (float)s);
+            fpu_leave_rm(old_rnd, changed);
+            break;
+        }
+        case 33: {
+            t_bool changed = FALSE;
+            int old_rnd = fpu_enter_rm(c->fcsr, &changed);
+            fpr_write_f64(c, fd, (double)s);
+            fpu_leave_rm(old_rnd, changed);
+            break;
+        }
         default:
             mips_exception(c, EXC_RI, 0, FALSE, FALSE, 0);
             return FALSE;

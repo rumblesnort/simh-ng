@@ -244,12 +244,13 @@ static t_stat ioasic_svc(UNIT *uptr)
     if (ioasic_csr & IO_SSR_SCC1_TX_DMA_EN) {
         t_uint64 pa = (t_uint64)(ioasic_scc_t2_ptr >> 3);
         if ((pa & 0xFFFu) != 0) {
-            while (pa < kn05_ram_size) {
+            t_uint64 page = pa >> 12;
+            while (pa + 4u <= kn05_ram_size) {
                 uint32 w = 0;
                 memcpy(&w, kn05_ram + pa, 4);
                 sim_putchar((uint8)((w >> 8) & 0xFFu));
-                pa += 4;
-                if ((pa & 0xFFFu) == 0)
+                pa += 4u;
+                if ((pa >> 12) != page)
                     break;
             }
             ioasic_scc_t2_ptr = (uint32)(pa << 3);
@@ -259,14 +260,15 @@ static t_stat ioasic_svc(UNIT *uptr)
     if (ioasic_csr & IO_SSR_SCC0_TX_DMA_EN) {
         t_uint64 pa = (t_uint64)(ioasic_scc_t1_ptr >> 3);
         if ((pa & 0xFFFu) != 0) {
-            while (pa < kn05_ram_size) {
+            t_uint64 page = pa >> 12;
+            while (pa + 4u <= kn05_ram_size) {
 #if defined(MIPS_MACH_MAXINE)
                 uint32 w = 0;
                 memcpy(&w, kn05_ram + pa, 4);
                 sim_putchar((uint8)((w >> 8) & 0xFFu));
 #endif
-                pa += 4;
-                if ((pa & 0xFFFu) == 0)
+                pa += 4u;
+                if ((pa >> 12) != page)
                     break;
             }
             ioasic_scc_t1_ptr = (uint32)(pa << 3);
@@ -393,15 +395,26 @@ void ioasic_scsi_dma_to_mem(const uint8 *buf, uint32 len, uint8 *odd_byte, t_boo
         pos += chunk;
         i += chunk;
         if (pos == 8u) {
-            if (pa + 8u <= kn05_ram_size) {
-                memcpy(kn05_ram + pa, blk, 8u);
-                mips_ifetch_invalidate_phys(pa, 8u);
+            t_uint64 prev_page = pa >> 12;
+            uint32 page_rem = 0x1000u - (uint32)(pa & 0xFFFu);
+            uint32 first = (page_rem < 8u) ? page_rem : 8u;
+            if (pa + first <= kn05_ram_size) {
+                memcpy(kn05_ram + pa, blk, first);
+                mips_ifetch_invalidate_phys(pa, first);
             }
-            pa += 8u;
-            if ((pa & 0xFFFu) == 0) {
+            pa += first;
+            if ((pa >> 12) != prev_page) {
                 ioasic_scsi_dmaptr = ioasic_scsi_nextptr;
                 pa = (t_uint64)(ioasic_scsi_dmaptr >> 3);
                 ioasic_irq_set(IO_INR_SCSI_DMA_PTR_LD);
+            }
+            if (first < 8u) {
+                uint32 rem8 = 8u - first;
+                if (pa + rem8 <= kn05_ram_size) {
+                    memcpy(kn05_ram + pa, blk + first, rem8);
+                    mips_ifetch_invalidate_phys(pa, rem8);
+                }
+                pa += rem8;
             }
             pos = 0;
             memset(blk, 0, sizeof(blk));

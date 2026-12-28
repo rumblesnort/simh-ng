@@ -393,15 +393,26 @@ static void rzb_cmd(uint32 cmd)
     case 0x42: /* Select with ATN */
     case 0x43: /* Select with ATN and Stop */
         rzb_msgo_len = 0;
-        if ((cmd & 0x7Fu) == 0x42 && rzb_fifo_c > 0)
+        if (((cmd & 0x7Fu) == 0x42 || (cmd & 0x7Fu) == 0x43) && rzb_fifo_c > 0)
             rzb_msgo[rzb_msgo_len++] = rzb_fifo_rd();
-        if ((cmd & 0x7Fu) == 0x43 && rzb_fifo_c > 0)
-            rzb_msgo[rzb_msgo_len++] = rzb_fifo_rd();
-        if (!scsi_arbitrate(&rzb_bus, RZB_SCSI_ID) || !scsi_select(&rzb_bus, rzb_dest)) {
+        if (!scsi_arbitrate(&rzb_bus, RZB_SCSI_ID)) {
             rzb_seq = 0;
             rzb_set_int(INT_DIS);
             break;
         }
+        /* [NCR53C94] §4.2: Assert ATN before selection for 0x42/0x43 so the
+           target enters MSGO phase to accept the IDENTIFY message byte. */
+        if ((cmd & 0x7Fu) == 0x42 || (cmd & 0x7Fu) == 0x43)
+            scsi_set_atn(&rzb_bus);
+        else
+            scsi_release_atn(&rzb_bus);
+        if (!scsi_select(&rzb_bus, rzb_dest)) {
+            rzb_seq = 0;
+            rzb_set_int(INT_DIS);
+            break;
+        }
+        if ((cmd & 0x7Fu) == 0x42)
+            scsi_release_atn(&rzb_bus);
         if (rzb_msgo_len > 0)
             scsi_write(&rzb_bus, rzb_msgo, rzb_msgo_len);
         if ((cmd & 0x7Fu) == 0x43) {
@@ -499,21 +510,25 @@ static void rzb_cmd(uint32 cmd)
             rzb_set_int(INT_DIS);
         }
         break;
-    case 0x11: /* Initiator Command Complete */
-        if (rzb_bus.phase == SCSI_STS || rzb_bus.phase == SCSI_MSGI) {
-            uint8 tmp[2];
-            xfer = scsi_read(&rzb_bus, tmp, 2);
-            for (i = 0; i < xfer; i++)
-                rzb_fifo_wr(tmp[i]);
-        }
+    case 0x11: /* Initiator Command Complete */ {
+        uint8 b = 0;
+        /* Read STATUS byte first, then MSGI byte after target transitions phase */
+        if (rzb_bus.phase == SCSI_STS && scsi_read(&rzb_bus, &b, 1) == 1)
+            rzb_fifo_wr(b);
+        if (rzb_bus.phase == SCSI_MSGI && scsi_read(&rzb_bus, &b, 1) == 1)
+            rzb_fifo_wr(b);
         rzb_set_int(INT_FC);
         break;
+    }
     case 0x12: /* Message Accepted */
         scsi_release(&rzb_bus);
         rzb_set_int(INT_DIS);
         break;
     case 0x1A: /* Set ATN */
+        scsi_set_atn(&rzb_bus);
+        break;
     case 0x1B: /* Reset ATN */
+        scsi_release_atn(&rzb_bus);
         break;
     default:
         rzb_set_int(INT_ILLCMD);

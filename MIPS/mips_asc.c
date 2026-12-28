@@ -643,6 +643,8 @@ static void rz_sw_reset(void)
     rz_seq = 0;
     rz_int = 0;
     rz_dest = 0;
+    rz_dma_cont = FALSE;
+    rz_msgo_len = 0;
     rz_fifo_reset();
     ioasic_irq_clr(IO_INR_SCSI);
     scsi_reset(&rz_bus);

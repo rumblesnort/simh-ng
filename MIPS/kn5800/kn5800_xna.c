@@ -624,7 +624,7 @@ static uint32 xna_port_read_word(uint32 reg_idx)
 
 static void xna_soft_reset(void)
 {
-    sim_cancel(&xna_unit[1]);
+    mips_event_cancel(&xna_unit[1]);
     xna_xpst = XNA_XPST_UNINIT;
     xna_cmd_idx = 0;
     xna_rx_idx = 0;
@@ -659,7 +659,7 @@ static void xna_port_write_word(uint32 reg_idx, uint32 v)
         break;
     case 5u: /* XPPD: Command/Transmit Ring Poll Doorbell */
         xna_xppd = v;
-        sim_activate(&xna_unit[1], xna_unit[1].wait);
+        mips_event_activate(&xna_unit[1], xna_unit[1].wait);
         break;
     case 6u: /* XPP: Receive Ring Poll Doorbell */
         xna_xpp = v;

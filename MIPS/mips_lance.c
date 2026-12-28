@@ -242,11 +242,12 @@ static void ln_wr16(uint32 laddr, uint16 val)
 #else
 static void ln_mem_read(uint32 baddr, uint8 *buf, uint32 len)
 {
-    t_uint64 base = ioasic_lance_dmaptr_pa() + ((t_uint64)(baddr & 0xFFFFu) << 1);
+    t_uint64 base = ioasic_lance_dmaptr_pa();
     uint32 i = 0;
     while (i < len) {
-        uint32 chunk = 16u - (i & 0xFu);
-        t_uint64 pa = base + (t_uint64)(((i & ~0xFu) << 1) | (i & 0xFu));
+        uint32 a = (baddr + i) & 0xFFFFu;
+        uint32 chunk = 16u - (a & 0xFu);
+        t_uint64 pa = base + (t_uint64)(((a & ~0xFu) << 1) | (a & 0xFu));
         if (chunk > len - i)
             chunk = len - i;
         kn05_ram_read_bytes(pa, buf + i, chunk);
@@ -256,11 +257,12 @@ static void ln_mem_read(uint32 baddr, uint8 *buf, uint32 len)
 
 static void ln_mem_write(uint32 baddr, const uint8 *buf, uint32 len)
 {
-    t_uint64 base = ioasic_lance_dmaptr_pa() + ((t_uint64)(baddr & 0xFFFFu) << 1);
+    t_uint64 base = ioasic_lance_dmaptr_pa();
     uint32 i = 0;
     while (i < len) {
-        uint32 chunk = 16u - (i & 0xFu);
-        t_uint64 pa = base + (t_uint64)(((i & ~0xFu) << 1) | (i & 0xFu));
+        uint32 a = (baddr + i) & 0xFFFFu;
+        uint32 chunk = 16u - (a & 0xFu);
+        t_uint64 pa = base + (t_uint64)(((a & ~0xFu) << 1) | (a & 0xFu));
         if (chunk > len - i)
             chunk = len - i;
         kn05_ram_write_bytes(pa, buf + i, chunk);
@@ -338,8 +340,8 @@ static void ln_do_init(void)
 
 static void ln_deliver_rx(const uint8 *data, uint32 len)
 {
-    uint32 desc, baddr, padded, total;
-    uint16 rmd0, rmd1;
+    uint32 desc, baddr, padded, total, off, used;
+    uint16 rmd0, rmd1, rmd2;
     uint8 buf[ETH_MAX_PACKET + 4];
 
     if (!(ln_csr[0] & LN_CSR0_RXON) || ln_rx_len == 0)
@@ -360,14 +362,44 @@ static void ln_deliver_rx(const uint8 *data, uint32 len)
     memset(buf + padded, 0, 4); /* 4-byte FCS */
     total = padded + 4u;
 
-    baddr = ((uint32)(rmd1 & 0xFFu) << 16) | rmd0;
     sim_debug(0x0002, &ln_dev, "RX len=%u type=%02X%02X\n",
               total, buf[12], buf[13]);
-    ln_mem_write(baddr, buf, total);
-    rmd1 = (uint16)((rmd1 & 0x00FFu) | LN_MD1_STP | LN_MD1_ENP);
-    ln_wr16(desc + 2, rmd1);
-    ln_wr16(desc + 6, (uint16)(total & 0x0FFFu));
-    ln_rx_idx = (ln_rx_idx + 1u) % ln_rx_len;
+
+    off = 0u;
+    used = 0u;
+    while (off < total && used < ln_rx_len) {
+        uint32 blen, chunk;
+        uint16 flags;
+        desc = ln_rx_ring + (ln_rx_idx * 8u);
+        rmd0 = ln_rd16(desc + 0);
+        rmd1 = ln_rd16(desc + 2);
+        rmd2 = ln_rd16(desc + 4);
+        if (!(rmd1 & LN_MD1_OWN)) {
+            ln_csr[0] |= LN_CSR0_MISS;
+            break;
+        }
+        blen = (uint32)(-(int16)rmd2) & 0x0FFFu;
+        if (blen == 0u)
+            blen = 4096u;
+        chunk = total - off;
+        if (chunk > blen)
+            chunk = blen;
+        baddr = ((uint32)(rmd1 & 0xFFu) << 16) | rmd0;
+        ln_mem_write(baddr, buf + off, chunk);
+        off += chunk;
+        flags = (uint16)(rmd1 & 0x00FFu);
+        if (used == 0u)
+            flags |= LN_MD1_STP;
+        if (off >= total) {
+            flags |= LN_MD1_ENP;
+            ln_wr16(desc + 6, (uint16)(total & 0x0FFFu));
+        } else {
+            ln_wr16(desc + 6, 0u);
+        }
+        ln_wr16(desc + 2, flags);
+        ln_rx_idx = (ln_rx_idx + 1u) % ln_rx_len;
+        used++;
+    }
     ln_csr[0] |= LN_CSR0_RINT;
 }
 
