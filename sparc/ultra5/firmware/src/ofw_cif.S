@@ -4572,10 +4572,234 @@ cif_do_halt:
     retl
     clr     %o0
 
-cif_fallback:
-    hcall   1
-    retl
+! ==================== Pure-ASM CIF boot / reset-all ====================
+! Parses optional guest bspec ("host:..." vs "cdrom"/"ide2" vs disk + bootargs),
+! writes SRAM boot descriptor, clears dynamic properties & sector cache, switches
+! safely from VA 0xF000xxxx to PA 0x1FFF000xxxx via temporary iTLB[0] identity
+! TTE, disables MMU, flushes TLBs, and transfers to ofw_boot_entry (0x1FFF0002080).
+cif_do_boot:
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o5
+    set     0xC800, %g1
+    add     %o5, %g1, %o2            ! %o2 = sram_work_pa (128 B bspec copy)
+    stba    %g0, [%o2 + %g0] 0x14    ! default empty bspec
+    ldx     [%o0 + 8], %g1           ! nargs
+    brz     %g1, cif_boot_parse
     nop
+    ldx     [%o0 + 24], %o1          ! a[0] = bspec guest VA
+    brz     %o1, cif_boot_parse
+    nop
+    clr     %o3
+1:
+    ldub    [%o1 + %o3], %g1
+    stba    %g1, [%o2 + %o3] 0x14
+    brz     %g1, cif_boot_parse
+    nop
+    add     %o3, 1, %o3
+    cmp     %o3, 127
+    blu     %xcc, 1b
+    nop
+    stba    %g0, [%o2 + %o3] 0x14
+
+cif_boot_parse:
+    ! Check "host:" prefix at sram_work_pa (%o2)
+    lduba   [%o2 + %g0] 0x14, %g1
+    cmp     %g1, 0x68                ! 'h'
+    bne     %xcc, cif_boot_dev
+    nop
+    mov     1, %g1
+    lduba   [%o2 + %g1] 0x14, %g1
+    cmp     %g1, 0x6F                ! 'o'
+    bne     %xcc, cif_boot_dev
+    nop
+    mov     2, %g1
+    lduba   [%o2 + %g1] 0x14, %g1
+    cmp     %g1, 0x73                ! 's'
+    bne     %xcc, cif_boot_dev
+    nop
+    mov     3, %g1
+    lduba   [%o2 + %g1] 0x14, %g1
+    cmp     %g1, 0x74                ! 't'
+    bne     %xcc, cif_boot_dev
+    nop
+    mov     4, %g1
+    lduba   [%o2 + %g1] 0x14, %g1
+    cmp     %g1, 0x3A                ! ':'
+    bne     %xcc, cif_boot_dev
+    nop
+    ! Copy bspec + 5 into OF_SRAM_BOOT_PATH (+0x630, max 207 B)
+    add     %o5, 0x630, %o1
+    add     %o2, 5, %o2
+    clr     %o3
+2:
+    lduba   [%o2 + %o3] 0x14, %g1
+    brz     %g1, 3f
+    nop
+    cmp     %g1, 0x20                ! stop at space
+    be      %xcc, 3f
+    nop
+    stba    %g1, [%o1 + %o3] 0x14
+    add     %o3, 1, %o3
+    cmp     %o3, 207
+    blu     %xcc, 2b
+    nop
+3:
+    stba    %g0, [%o1 + %o3] 0x14
+    mov     1, %o3
+    mov     0x624, %g1
+    stwa    %o3, [%o5 + %g1] 0x14    ! boot_mode = 1 (hostfs)
+    mov     0x62C, %g1
+    ba      cif_boot_exec
+    stwa    %o3, [%o5 + %g1] 0x14    ! boot_go = 1
+
+cif_boot_dev:
+    ! Default unit: 0 if IDE_SECTS[0] != 0 else 2
+    mov     0x40, %g1
+    ldxa    [%o5 + %g1] 0x14, %g1
+    brnz    %g1, 4f
+    clr     %o1                      ! unit = 0
+    mov     2, %o1                   ! unit = 2
+4:
+    ! Scan bspec (%o2) for "cdrom" or "ide2" (selects unit 2) and first ' ' (bootargs)
+    clr     %o3                      ! cursor
+    clr     %o4                      ! space_ptr (0 if none)
+5:
+    lduba   [%o2 + %o3] 0x14, %g1
+    brz     %g1, 9f
+    nop
+    cmp     %g1, 0x20                ! ' '
+    bne     %xcc, 6f
+    nop
+    brnz    %o4, 6f
+    nop
+    add     %o2, %o3, %o4
+    add     %o4, 1, %o4              ! bootargs start
+6:
+    ! Check "cdrom"
+    cmp     %g1, 0x63                ! 'c'
+    bne     %xcc, 7f
+    nop
+    add     %o2, %o3, %g1
+    mov     1, %o0
+    lduba   [%g1 + %o0] 0x14, %o0
+    cmp     %o0, 0x64                ! 'd'
+    bne     %xcc, 7f
+    nop
+    mov     2, %o0
+    lduba   [%g1 + %o0] 0x14, %o0
+    cmp     %o0, 0x72                ! 'r'
+    bne     %xcc, 7f
+    nop
+    mov     3, %o0
+    lduba   [%g1 + %o0] 0x14, %o0
+    cmp     %o0, 0x6F                ! 'o'
+    bne     %xcc, 7f
+    nop
+    mov     4, %o0
+    lduba   [%g1 + %o0] 0x14, %o0
+    cmp     %o0, 0x6D                ! 'm'
+    bne     %xcc, 7f
+    nop
+    mov     2, %o1
+7:
+    ! Check "ide2"
+    lduba   [%o2 + %o3] 0x14, %g1
+    cmp     %g1, 0x69                ! 'i'
+    bne     %xcc, 8f
+    nop
+    add     %o2, %o3, %g1
+    mov     1, %o0
+    lduba   [%g1 + %o0] 0x14, %o0
+    cmp     %o0, 0x64                ! 'd'
+    bne     %xcc, 8f
+    nop
+    mov     2, %o0
+    lduba   [%g1 + %o0] 0x14, %o0
+    cmp     %o0, 0x65                ! 'e'
+    bne     %xcc, 8f
+    nop
+    mov     3, %o0
+    lduba   [%g1 + %o0] 0x14, %o0
+    cmp     %o0, 0x32                ! '2'
+    bne     %xcc, 8f
+    nop
+    mov     2, %o1
+8:
+    ba      5b
+    add     %o3, 1, %o3
+9:
+    ! Write OF_SRAM_BOOT_PATH (+0x630) with optional bootargs (%o4)
+    add     %o5, 0x630, %o2
+    stba    %g0, [%o2 + %g0] 0x14
+    brz     %o4, 11f
+    clr     %o3
+10:
+    lduba   [%o4 + %o3] 0x14, %g1
+    stba    %g1, [%o2 + %o3] 0x14
+    brz     %g1, 11f
+    nop
+    add     %o3, 1, %o3
+    cmp     %o3, 207
+    blu     %xcc, 10b
+    nop
+    stba    %g0, [%o2 + %o3] 0x14
+11:
+    mov     2, %o3
+    mov     0x624, %g1
+    stwa    %o3, [%o5 + %g1] 0x14    ! boot_mode = 2 (device)
+    mov     0x628, %g1
+    stwa    %o1, [%o5 + %g1] 0x14    ! boot_unit
+    mov     1, %o3
+    mov     0x62C, %g1
+    stwa    %o3, [%o5 + %g1] 0x14    ! boot_go = 1
+
+cif_boot_exec:
+    ! Reset dynamic properties & block sector cache, mask interrupts, jump VA -> PA
+    mov     0x52C, %g1
+    stwa    %g0, [%o5 + %g1] 0x14    ! n_dyn_props = 0
+    mov     0x7B8, %g1
+    stxa    %g0, [%o5 + %g1] 0x14    ! BLK_CACHE_TAG = 0
+    wrpr    %g0, 0x14, %pstate       ! PRIV=1, PEF=1, IE=0
+    ! Temporary identity 512 KB PROM TTE in iTLB[0] for VA -> PA transition
+    sethi   %hi(0x1FFF0000), %o2
+    sllx    %o2, 12, %o2             ! PA 0x1FFF0000000
+    mov     0x30, %g1
+    stxa    %o2, [%g1] 0x50          ! IMMU TAG_ACCESS
+    setx    0xC00001FFF000000E, %g1, %o3
+    stxa    %o3, [%g0] 0x55          ! iTLB[0]
+    membar  #Sync
+    set     cif_reboot_pa - 0x1FFF0000000, %o3
+    add     %o2, %o3, %o3
+    jmpl    [%o3 + %g0], %g0
+    nop
+
+cif_reboot_pa:
+    ! Now executing at physical address 0x1FFF000xxxx -> disable IMMU/DMMU & flush TLBs
+    stxa    %g0, [%g0] 0x45
+    membar  #Sync
+    clr     %o4
+1:
+    stxa    %g0, [%o4] 0x55
+    stxa    %g0, [%o4] 0x5D
+    add     %o4, 8, %o4
+    cmp     %o4, 512
+    blu     %xcc, 1b
+    nop
+    ba,a    ofw_boot_entry
+
+! Pure-ASM fallback for unrecognized CIF services / methods (zero hcall 1):
+! sets ret[0] = 0 when nrets >= 1 and returns 0.
+cif_fallback:
+    ldx     [%o0 + 16], %o3          ! nrets
+    cmp     %o3, 1
+    bl      %xcc, 1f
+    nop
+    ldx     [%o0 + 8], %o2           ! nargs
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    stx     %g0, [%o0 + %o2]
+1:
+    retl
+    clr     %o0
 
 ! ==================== Native CIF Service Dispatch Tables ====================
 ! All string & handler offsets are relative to cif_pc_ref (O1).
@@ -4614,6 +4838,8 @@ cif_svc_table:
     .word s_svc_poweroff - cif_pc_ref,    cif_do_halt - cif_pc_ref,         0, 0
     .word s_svc_exit - cif_pc_ref,        cif_do_halt - cif_pc_ref,         0, 0
     .word s_svc_enter - cif_pc_ref,       cif_do_halt - cif_pc_ref,         0, 0
+    .word s_svc_boot - cif_pc_ref,        cif_do_boot - cif_pc_ref,         0, 0
+    .word s_svc_reset_all - cif_pc_ref,   cif_do_boot - cif_pc_ref,         0, 0
     .word 0, 0, 0, 0
 
 cif_k64_kw_table:
@@ -4641,6 +4867,12 @@ cif_cm_table:
     .word s_svc_claim - cif_pc_ref,       cif_cm_claim - cif_pc_ref
     .word s_svc_release - cif_pc_ref,     cif_cm_release - cif_pc_ref
     .word s_cm_retain - cif_pc_ref,       cif_cm_retain - cif_pc_ref
+    .word s_cm_bf_open - cif_pc_ref,      cif_cm_bf_open - cif_pc_ref
+    .word s_cm_bf_close - cif_pc_ref,     cif_cm_bf_close - cif_pc_ref
+    .word s_cm_bf_size - cif_pc_ref,      cif_cm_bf_size - cif_pc_ref
+    .word s_cm_bf_cinfo - cif_pc_ref,     cif_cm_bf_cinfo - cif_pc_ref
+    .word s_cm_bf_seek - cif_pc_ref,      cif_cm_bf_seek - cif_pc_ref
+    .word s_cm_bf_read - cif_pc_ref,      cif_cm_bf_read - cif_pc_ref
     .word 0, 0
 
 s_svc_peer:        .asciz "peer"
@@ -4675,6 +4907,8 @@ s_svc_seek:        .asciz "seek"
 s_svc_poweroff:    .asciz "SUNW,power-off"
 s_svc_exit:        .asciz "exit"
 s_svc_enter:       .asciz "enter"
+s_svc_boot:        .asciz "boot"
+s_svc_reset_all:   .asciz "reset-all"
 
 s_k64_kw0:         .asciz "constant kmem64-base"
 s_k64_kw1:         .asciz "constant kmem64-end"
@@ -4696,6 +4930,12 @@ s_cm_translate:    .asciz "translate"
 s_cm_map:          .asciz "map"
 s_cm_unmap:        .asciz "unmap"
 s_cm_retain:       .asciz "SUNW,retain"
+s_cm_bf_open:      .asciz "open-file"
+s_cm_bf_close:     .asciz "close-file"
+s_cm_bf_size:      .asciz "size-file"
+s_cm_bf_cinfo:     .asciz "cinfo-file"
+s_cm_bf_seek:      .asciz "seek-file"
+s_cm_bf_read:      .asciz "read-file"
 s_prop_avail:      .asciz "available"
 s_prop_trans:      .asciz "translations"
 

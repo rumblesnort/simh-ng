@@ -55,7 +55,7 @@ All source files, definitions, Open Firmware PROM, assembler tooling, and tests 
     - Zilog Z8530 ESCC (`zs` serial on Ultra 1/1E/2), ALi M1533/M5229 Southbridge & IDE (Blade 100/150), QLogic FAS366 / NCR 53C9X SCSI (Ultra 1/1E/2), Sun STP2000QFP SBus DMA2+ / LEDMA (`espdma`/`ledma`, Ultra 1), and AMD Am7990 Local Area Network Controller for Ethernet (`le@e,8c00000`, Ultra 1).
 
 14. **`[ECMA119]` & `[RRIP]` — _ECMA-119 / ISO-9660_ & _IEEE P1282 Rock Ridge Interchange Protocol (Rev. 1.12)_**
-    - Volume descriptors, directory records, and SUSP `NM` / `SL` / `CE` extensions for clean-room HSFS `boot_archive` loading in SPARC Newboot (`ultra5_prom.c`).
+    - Volume descriptors, directory records, and SUSP `NM` / `SL` / `CE` extensions implemented cleanly in SPARC v9 assembler (`ofw_fs.S`) for HSFS `boot_archive`, BSD ISO, and Linux ISO loading.
 
 15. **`[ATYM64]` — _ATI 3D RAGE II+ / Mach64 Register Reference_**
     - ATI Technologies (`1002:4754` Mach64 PCI framebuffer BAR0/MMIO registers at `0xE0000000`, `SUNW,m64B` OFW display properties, 64×64 2-bpp hardware cursor).
@@ -78,10 +78,19 @@ All source files, definitions, Open Firmware PROM, assembler tooling, and tests 
 21. **`[RFC1833]` — _Binding Protocols for ONC RPC Version 2 (Portmap)_**
     - R. Srinivasan (August 1995) — Portmap v2 (`prog=100000`, `vers=2`, UDP port `111`) `NULL`, `GETPORT`, and `DUMP` procedures used in `sparc/ultra5/ultra5_nfsd.inc`.
 
+22. **`[ATA4]`, `[SPC-3]`, `[SBC-2]` — _ATA/ATAPI-4_ (`INCITS 317-1998`), _SCSI Primary Commands - 3_ (`INCITS 408-2005`), & _SCSI Block Commands - 2_ (`INCITS 405-2005`)**
+    - Polled PIO ATA `READ SECTORS` (`0x20`), ATAPI `PACKET` (`0xA0`), and SCSI `READ(10)` (`0x28`) / `READ CAPACITY(10)` (`0x25`) implemented in `ofw_blk.S`.
+
+23. **`[SUNVTOC]`, `[UFS]`, `[ELF]` — _SunOS Disk Label / VTOC (`0xDABE`)_, _BSD FFS / Solaris UFS1 (`0x011954`) / UFS2 (`0x19540119`) / NetBSD FFSv2ea (`0x19012038`)_, & _System V ABI / SPARC Compliance Definition 2.4.1 (ELF32/ELF64 & Sun `a.out` `0x01030107`)_**
+    - Partition table parsing, read-only filesystem traversal, and executable segment loading implemented cleanly in SPARC v9 assembler (`ofw_blk.S`, `ofw_fs.S`, `ofw_boot.S`, `ofw_devboot.S`).
+
+24. **`[RFC1950]` & `[RFC1951]` — _ZLIB Compressed Data Format Specification v3.3_ & _DEFLATE Compressed Data Format Specification v1.3_**
+    - P. Deutsch & J-L. Gailly (May 1996) — clean-room SPARC v9 canonical Huffman / LZ77 DEFLATE decompressor (`ofw_inflate.S`) supporting stored, fixed-Huffman, and dynamic-Huffman blocks for transparent Solaris `fiocompress`/`DCFS` (`'Zcmp'` v1) decompression inside `OF_IH_BOOTFS` (`ofw_bootfs.S`).
+
 ## Clean-Room SPARC v9 Assembler Firmware (`sparc/ultra5/firmware/`)
 
-- **`src/ultra5_prom.S`**, **`src/ofw_cif.S`**, **`src/ofw_tree.S`**, **`src/ofw_hostfs.S`**, assembled by **`tools/sparc_asm.py`** into **`build/ultra5_prom.bin`**:
-  - Implements the SPARC v9 reset/trap table (`POR`, `clean_window`, `spill_*`/`fill_*`, `fast_immu_miss`/`fast_dmmu_miss`), the static fallback IEEE 1275 tree, a position-independent leaf SPARC v9 CIF dispatcher running unconditionally across all 6 sun4u boards (`peer`, `child`, `parent`, full `finddevice` with aliases/`:slice`/`@unit`, `package-to-path`, `getproplen`, `getprop`, `nextprop`, `setprop`, `claim`, `release`, `close`, `seek`, `test`, `test-method`, `set-symbol-lookup`, `canon`, `milliseconds`, `SUNW,set-trap-table`, `SUNW,itlb-load`, `SUNW,dtlb-load`, `SUNW,kmem64-*`, `call-method` for `map`/`unmap`/`translate`/`claim`/`release`/`SUNW,retain`, and dynamic `/memory` `available` + `/virtual-memory` `available`/`translations` synthesized from 64 KB scratch SRAM), and the clean-room Tier 1 HostFS SPARC v9 MMIO doorbell driver (`ofw_hostfs.S`, vector table at `0x1FFF0002030`, driving `0x1FFF1500000` per `[HOSTFS]` `HOSTFS_FIRMWARE_SPEC.md` §2). Host `hcall 1` is reserved strictly for console/disk `open`/`read`/`write`, HostFS `interpret`, `OF_IH_BOOTFS` methods, `boot`/`reset-all`, and `SUNW,power-off`/`exit`/`enter`.
+- **`src/ultra5_prom.S`**, **`src/ofw_cif.S`**, **`src/ofw_tree.S`**, **`src/ofw_hostfs.S`**, **`src/ofw_blk.S`**, **`src/ofw_fs.S`**, **`src/ofw_boot.S`**, **`src/ofw_devboot.S`**, **`src/ofw_inflate.S`**, **`src/ofw_bootfs.S`**, assembled by **`tools/sparc_asm.py`** into **`build/ultra5_prom.bin`**:
+  - Implements 100% pure target-architecture SPARC v9 Open Firmware across all 6 sun4u boards (`ultra1`, `ultra1e`, `ultra2`, `ultra5`, `blade100`, `blade150`) with **zero host-side C CIF dispatcher (`hcall 1`)** and **zero host-side C boot/filesystem loaders**: reset/trap table (`POR` banner, `clean_window`, `spill_*`/`fill_*`, `fast_immu_miss`/`fast_dmmu_miss`), complete IEEE 1275 CIF (`peer`, `child`, `parent`, `finddevice`, `package-to-path`, `getproplen`, `getprop`, `nextprop`, `setprop`, `claim`, `release`, `open`, `close`, `read`, `write`, `seek`, `test`, `test-method`, `set-symbol-lookup`, `canon`, `milliseconds`, `SUNW,set-trap-table`, `SUNW,itlb-load`, `SUNW,dtlb-load`, `SUNW,kmem64-*`, `interpret` incl. `host:`, `call-method` incl. MMU/memory/block and Solaris Newboot `OF_IH_BOOTFS`, `boot`/`reset-all`, `SUNW,power-off`/`exit`/`enter`), polled UART (`SAB82532` + `Z8530`) and block (`PCI0646` IDE/ATAPI + `SBus ESP/FAS`) drivers, Sun VTOC, read-only UFS1/UFS2/FFSv2ea & ISO-9660/Rock Ridge, clean-room `[RFC1950]`/`[RFC1951]` DEFLATE + `'Zcmp'` inflate, Sun `a.out`/ELF32/ELF64/Linux `HdrS`/Solaris Newboot bootloaders, and Tier 1 HostFS MMIO doorbell driver (`0x1FFF1500000`). `ultra5_prom.c` retains strictly the static `"OFWT"` board hardware device-tree serializer, thin SIMH `BOOT` wrappers, and minimal halt/TLB-diagnostic hypercalls (`hcall 2/3/4`).
 
 ## Open-Source OS & Emulator Hardware Cross-References (Factual Register/Bitmask/Device-Tree Verification Only — No Code Copied)
 

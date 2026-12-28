@@ -29,6 +29,7 @@
     .equ DB_BOOTFS_SIZE,     0x710
     .equ DB_BOOTFS_FB_OFF,   0x718
     .equ DB_BOOTFS_FB_TYPE,  0x720
+    .equ DB_BOOTFS_POOL,     0x728          ! 24 MB reserved physical pool for ofw_bootfs.S
 
     ! Cold-boot workspace sub-offsets (relative to ws_pa, 8 MB total)
     .equ DB_WS_UFS0,         0x046000       ! 128 B primary UFS_FS
@@ -608,14 +609,42 @@ db_finish_newboot:
     blu     %xcc, 1b
     nop
 
-    ! phys_limit = is_ramdisk_root ? rd_pa : 0
+    ! Reserve 24 MB dedicated BootFS pool (below rd_pa on CD, or at top of RAM on HDD)
+    ! so ofw_bootfs.S has zero collision with Solaris /memory 'available' or phys_next.
+    ldxa    [%l1 + %g0] 0x14, %l2           ! %l2 = mem_size
+    brz     %i2, 20f
+    mov     %l2, %l3                        ! top_pa = mem_size (HDD)
+    mov     %i3, %l3                        ! top_pa = rd_pa (CD ramdisk-root)
+20:
+    set     0x05800000, %g1                 ! require top_pa >= 88 MB
+    cmp     %l3, %g1
+    blu     %xcc, 21f
+    nop
+    set     0x01800000, %g1                 ! 24 MB pool
+    sub     %l3, %g1, %l4
+    set     0x3FFFFF, %g1
+    andn    %l4, %g1, %l4                   ! %l4 = pool_pa (4 MB aligned)
+    mov     DB_BOOTFS_POOL, %g1
+    stxa    %l4, [%l1 + %g1] 0x14
+    mov     0x510, %g1
+    stxa    %l4, [%l1 + %g1] 0x14           ! phys_limit = pool_pa
+    ! Zero 4 KB BootFS pool header (BF_INITED..BF_PATH_BUF)
+    mov     %l4, %o0
+    set     4096, %o1
+    call    ofw_pa_memset_zero
+    nop
+    ba,a    22f
+21:
+    mov     DB_BOOTFS_POOL, %g1
+    stxa    %g0, [%l1 + %g1] 0x14
     clr     %g1
-    brz     %i2, 2f
+    brz     %i2, 211f
     nop
     mov     %i3, %g1
-2:
+211:
     mov     0x510, %o0
     stxa    %g1, [%l1 + %o0] 0x14
+22:
 
     ! Map initial boot stack: 0xF00E0000 -> 0xE0000 (128 KB, mode 0x36)
     set     0xF00E0000, %o0
@@ -725,7 +754,11 @@ dnb_ph_done:
     call    db_install_board_locked_ttes
     nop
 
-    ! Record ramdisk in OF_SRAM_PHYS_USED (+0x8800) if is_ramdisk_root
+    ! Record BootFS pool (+ ramdisk-root if CD) in OF_SRAM_PHYS_USED (+0x8800)
+    mov     DB_BOOTFS_POOL, %g1
+    ldxa    [%l1 + %g1] 0x14, %l3           ! pool_pa
+    brnz    %l3, 60f
+    nop
     brz     %i2, 6f
     nop
     set     0x8800, %g1
@@ -734,6 +767,21 @@ dnb_ph_done:
     add     %i3, %i4, %g1
     mov     8, %o0
     stxa    %g1, [%l2 + %o0] 0x14           ! end = rd_pa + rd_sz_aligned
+    mov     0x524, %g1
+    mov     1, %o0
+    ba      6f
+    stwa    %o0, [%l1 + %g1] 0x14           ! n_phys_used = 1
+60:
+    set     0x8800, %g1
+    add     %l1, %g1, %l2
+    stxa    %l3, [%l2 + %g0] 0x14           ! start = pool_pa
+    ldxa    [%l1 + %g0] 0x14, %g1           ! end = mem_size (covers pool + ramdisk)
+    brz     %i2, 61f
+    nop
+    add     %i3, %i4, %g1                   ! end = rd_pa + rd_sz_aligned
+61:
+    mov     8, %o0
+    stxa    %g1, [%l2 + %o0] 0x14
     mov     0x524, %g1
     mov     1, %o0
     stwa    %o0, [%l1 + %g1] 0x14           ! n_phys_used = 1

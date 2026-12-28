@@ -478,3 +478,5 @@ fill_32:
     .include "ofw_fs.S"
     .include "ofw_boot.S"
     .include "ofw_devboot.S"
+    .include "ofw_inflate.S"
+    .include "ofw_bootfs.S"
