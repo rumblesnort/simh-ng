@@ -314,39 +314,50 @@ base_case:
 
     run_asm_test(args.simh, "mmu_tlb", mmu_src, check_mmu)
 
-    # 7. CIF finddevice("/") + getprop("name")
+    # 7. CIF finddevice("/") via PROM CIF entry (0x1FFF0002000)
     cif_src = """
-    .org 0x1FFF0000020
-    wrpr    %g0, 0x14, %pstate
-    set     0x00300000, %o0         ! args_va
-    ! Build CIF args for finddevice("/")
-    sethi   %hi(0x1FFF0000), %g6
-    sllx    %g6, 12, %g6
-    set     svc_finddev & 0xFFFFFFFF, %g5
-    or      %g5, %g6, %g5
+    .org 0x400000
+    sethi   %hi(0x1FFF0000), %l0
+    sllx    %l0, 12, %l0
+    sethi   %hi(0x2000), %g5
+    or      %l0, %g5, %l0           ! CIF entry (0x1FFF0002000)
+    set     0x00410000, %o0         ! args_va
+    set     svc_finddev, %g5
     stx     %g5, [%o0 + 0]
     mov     1, %g5
     stx     %g5, [%o0 + 8]          ! nargs = 1
     stx     %g5, [%o0 + 16]         ! nrets = 1
-    set     str_root & 0xFFFFFFFF, %g5
-    or      %g5, %g6, %g5
+    set     str_root, %g5
     stx     %g5, [%o0 + 24]         ! arg0 = "/"
-    mov     %o0, %g7
-    hcall   1
-    ldx     [%g7 + 32], %g1         ! phandle
+    mov     %o0, %l1
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 32], %g1         ! phandle
     hcall   2
 svc_finddev:
     .asciz "finddevice"
 str_root:
     .asciz "/"
 """
-    def check_cif(name, rc, out, err):
-        assert rc == 0
+    with tempfile.TemporaryDirectory() as td_fd:
+        fdbin = os.path.join(td_fd, "cif_fd.bin")
+        with open(fdbin, "wb") as f:
+            f.write(sparc_asm.assemble(cif_src.splitlines(), 0x400000))
+        rc, out, err = run_simh(args.simh, [
+            f"attach rom {args.prom_bin}",
+            "reset all",
+            "run",
+            f"load {fdbin} 400000",
+            "dep pc 400000",
+            "dep npc 400004",
+            "cont",
+            "ex g1",
+            "quit",
+        ])
+        assert rc == 0, f"cif_finddevice rc={rc} err={err}"
         g1 = parse_reg(out, "G1")
         assert g1 == 0xF0000000, f"phandle={g1:#x}"
-        print(f"[PASS] {name}")
-
-    run_asm_test(args.simh, "cif_finddevice", cif_src, check_cif)
+        print("[PASS] cif_finddevice")
 
     # 7b. Native SPARC v9 assembler OFW device tree & CIF C-vs-ASM parity test
     ofw_parity_src = """
@@ -740,13 +751,9 @@ s_pci:        .asciz "/pci@1f,0"
         pbin = os.path.join(td, "ofw_parity.bin")
         with open(pbin, "wb") as f:
             f.write(sparc_asm.assemble(ofw_parity_src.splitlines(), 0x400000))
-        def run_ofw_parity(simh_exe, no_asm):
+        def run_ofw_asm(simh_exe):
             env = os.environ.copy()
-            if no_asm:
-                env["SPARC_NO_ASM_OFW"] = "1"
-            else:
-                env.pop("SPARC_NO_ASM_OFW", None)
-                env.pop("SPARC_OFW_TRACE", None)
+            env.pop("SPARC_OFW_TRACE", None)
             proc = subprocess.run(
                 [simh_exe],
                 input="\n".join([
@@ -765,17 +772,277 @@ s_pci:        .asciz "/pci@1f,0"
                 env=env,
                 timeout=30,
             )
-            assert proc.returncode == 0, f"ofw_parity rc={proc.returncode} err={proc.stderr}"
+            assert proc.returncode == 0, f"ofw_asm rc={proc.returncode} err={proc.stderr}"
+            assert "[OFW] unhandled" not in proc.stderr, f"Unexpected host fallback in {simh_exe}:\n{proc.stderr}"
             return {r: parse_reg(proc.stdout, r) for r in ("G1", "G2", "G3", "G4", "G5", "G6", "G7")}
-        r_asm = run_ofw_parity(args.simh, False)
-        r_c = run_ofw_parity(args.simh, True)
-        assert r_asm == r_c, f"C-vs-ASM OFW parity mismatch: ASM={r_asm} C={r_c}"
+        r_asm = run_ofw_asm(args.simh)
         assert r_asm["G2"] == 22, f"Expected 22 nodes, got {r_asm['G2']}"
+        assert r_asm["G3"] >= 180, f"Expected >= 180 props, got {r_asm['G3']}"
         assert r_asm["G4"] == 0x11223344 and r_asm["G5"] == 0x55667788
         assert r_asm["G6"] == 0x99AABBCC and r_asm["G7"] == 0xDDEEFF01
-        print(f"[PASS] cif_asm_ofw_parity ({r_asm['G2']} nodes, {r_asm['G3']} props, hash={r_asm['G1']:#x})")
+        print(f"[PASS] cif_asm_ofw ({r_asm['G2']} nodes, {r_asm['G3']} props, hash={r_asm['G1']:#x})")
 
-        # 8. Multi-machine profile + all-6-board ASM-vs-C OFW parity checks
+        # 7b. Wave 5 stateful ASM CIF test: claim/release, call-method(claim/release/SUNW,retain/translate),
+        #     setprop (update + new + nextprop), dynamic /memory available & /virtual-memory available/translations,
+        #     and finddevice (:slice / @unit / missing).
+        stateful_src = """
+    .org 0x400000
+    sethi   %hi(0x1FFF0000), %l0
+    sllx    %l0, 12, %l0
+    sethi   %hi(0x2000), %g1
+    or      %l0, %g1, %l0            ! CIF entry (0x1FFF0002000)
+    set     0x00410000, %l1          ! CIF args
+    set     0x00411000, %l2          ! buf1
+    set     0x00412000, %l3          ! buf2
+    set     0x11223344, %g4
+    set     0x55667788, %g5
+    set     0x99AABBCC, %g6
+    set     0xDDEEFF01, %g7
+
+    ! 1. finddevice("/memory") -> %l4, finddevice("/virtual-memory") -> %l5
+    set     sf_finddev, %o1
+    stx     %o1, [%l1 + 0]
+    mov     1, %o1
+    stx     %o1, [%l1 + 8]
+    stx     %o1, [%l1 + 16]
+    set     sf_mem_path, %o1
+    stx     %o1, [%l1 + 24]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 32], %l4          ! mem_ph
+
+    set     sf_vmem_path, %o1
+    stx     %o1, [%l1 + 24]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 32], %l5          ! vmem_ph
+
+    ! finddevice with :slice and @unit suffix + missing path (-1)
+    set     sf_disk_slice, %o1
+    stx     %o1, [%l1 + 24]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 32], %i0          ! disk phandle (> 0)
+
+    set     sf_bad_path, %o1
+    stx     %o1, [%l1 + 24]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 32], %i1          ! must be -1
+
+    ! 2. claim(0, 0x4000, 0x2000) -> returns VA in %i2
+    set     sf_claim, %o1
+    stx     %o1, [%l1 + 0]
+    mov     3, %o1
+    stx     %o1, [%l1 + 8]
+    mov     1, %o1
+    stx     %o1, [%l1 + 16]
+    stx     %g0, [%l1 + 24]          ! va = 0
+    set     0x4000, %o1
+    stx     %o1, [%l1 + 32]          ! size = 16 KB
+    set     0x2000, %o1
+    stx     %o1, [%l1 + 40]          ! align = 8 KB
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 48], %i2          ! claimed VA (expected 0x02000000)
+
+    ! 3. call-method("translate", mmu_ih, %i2) -> ok=-1
+    set     sf_cm, %o1
+    stx     %o1, [%l1 + 0]
+    mov     3, %o1
+    stx     %o1, [%l1 + 8]
+    mov     5, %o1
+    stx     %o1, [%l1 + 16]
+    set     sf_translate, %o1
+    stx     %o1, [%l1 + 24]
+    set     0xE0000004, %o1
+    stx     %o1, [%l1 + 32]
+    stx     %i2, [%l1 + 40]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 56], %i3          ! ok (must be -1)
+
+    ! 4. getprop(/memory, "available") -> check start == 0x02004000
+    set     sf_getprop, %o1
+    stx     %o1, [%l1 + 0]
+    mov     4, %o1
+    stx     %o1, [%l1 + 8]
+    mov     1, %o1
+    stx     %o1, [%l1 + 16]
+    stx     %l4, [%l1 + 24]
+    set     sf_avail, %o1
+    stx     %o1, [%l1 + 32]
+    stx     %l2, [%l1 + 40]
+    mov     256, %o1
+    stx     %o1, [%l1 + 48]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l2 + 0], %i4           ! first avail phys start (0x02004000)
+
+    ! 5. getproplen(/virtual-memory, "translations") -> must be >= 24
+    set     sf_getproplen, %o1
+    stx     %o1, [%l1 + 0]
+    mov     2, %o1
+    stx     %o1, [%l1 + 8]
+    mov     1, %o1
+    stx     %o1, [%l1 + 16]
+    stx     %l5, [%l1 + 24]
+    set     sf_trans, %o1
+    stx     %o1, [%l1 + 32]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 40], %i5          ! translations len (24)
+
+    ! 6. release(%i2, 0x4000), then translate(%i2) -> ok == 0
+    set     sf_release, %o1
+    stx     %o1, [%l1 + 0]
+    mov     2, %o1
+    stx     %o1, [%l1 + 8]
+    stx     %g0, [%l1 + 16]
+    stx     %i2, [%l1 + 24]
+    set     0x4000, %o1
+    stx     %o1, [%l1 + 32]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+
+    set     sf_cm, %o1
+    stx     %o1, [%l1 + 0]
+    mov     3, %o1
+    stx     %o1, [%l1 + 8]
+    mov     5, %o1
+    stx     %o1, [%l1 + 16]
+    set     sf_translate, %o1
+    stx     %o1, [%l1 + 24]
+    set     0xE0000004, %o1
+    stx     %o1, [%l1 + 32]
+    stx     %i2, [%l1 + 40]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    ldx     [%l1 + 56], %l6          ! ok after release (must be 0)
+
+    ! 7. setprop(root, "w5-test", "OK5\0", 4), then getprop(root, "w5-test") -> "OK5\0"
+    set     sf_setprop, %o1
+    stx     %o1, [%l1 + 0]
+    mov     4, %o1
+    stx     %o1, [%l1 + 8]
+    mov     1, %o1
+    stx     %o1, [%l1 + 16]
+    set     0xF0000000, %o1
+    stx     %o1, [%l1 + 24]
+    set     sf_newprop, %o1
+    stx     %o1, [%l1 + 32]
+    set     sf_newval, %o1
+    stx     %o1, [%l1 + 40]
+    mov     4, %o1
+    stx     %o1, [%l1 + 48]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+
+    set     sf_getprop, %o1
+    stx     %o1, [%l1 + 0]
+    mov     4, %o1
+    stx     %o1, [%l1 + 8]
+    mov     1, %o1
+    stx     %o1, [%l1 + 16]
+    set     0xF0000000, %o1
+    stx     %o1, [%l1 + 24]
+    set     sf_newprop, %o1
+    stx     %o1, [%l1 + 32]
+    stx     %l3, [%l1 + 40]
+    mov     16, %o1
+    stx     %o1, [%l1 + 48]
+    mov     %l1, %o0
+    jmpl    [%l0 + 0], %o7
+    nop
+    lduw    [%l3 + 0], %l7           ! 0x4F4B3500 ("OK5\0")
+
+    ! Pack check flags into %g1, %g2, %g3
+    mov     %i4, %g1                 ! 0x02004000
+    mov     %l7, %g2                 ! 0x4F4B3500
+    clr     %g3
+    brgz    %i0, 1f
+    nop
+    or      %g3, 1, %g3              ! fail bit 0: finddevice slice
+1:
+    cmp     %i1, -1
+    be      %xcc, 2f
+    nop
+    or      %g3, 2, %g3              ! fail bit 1: finddevice missing
+2:
+    cmp     %i3, -1
+    be      %xcc, 3f
+    nop
+    or      %g3, 4, %g3              ! fail bit 2: translate hit
+3:
+    cmp     %i5, 24
+    be      %xcc, 4f
+    nop
+    or      %g3, 8, %g3              ! fail bit 3: translations len
+4:
+    brz     %l6, 5f
+    nop
+    or      %g3, 16, %g3             ! fail bit 4: translate miss after release
+5:
+    hcall   2
+sf_finddev:    .asciz "finddevice"
+sf_mem_path:   .asciz "/memory"
+sf_vmem_path:  .asciz "/virtual-memory"
+sf_disk_slice: .asciz "/pci@1f,0/pci@1,1/ide@3/disk@0,0:a"
+sf_bad_path:   .asciz "/no/such/node"
+sf_claim:      .asciz "claim"
+sf_release:    .asciz "release"
+sf_cm:         .asciz "call-method"
+sf_translate:  .asciz "translate"
+sf_getprop:    .asciz "getprop"
+sf_getproplen: .asciz "getproplen"
+sf_setprop:    .asciz "setprop"
+sf_avail:      .asciz "available"
+sf_trans:      .asciz "translations"
+sf_newprop:    .asciz "w5-test"
+sf_newval:     .asciz "OK5"
+"""
+        sfb = os.path.join(td, "ofw_stateful.bin")
+        with open(sfb, "wb") as f:
+            f.write(sparc_asm.assemble(stateful_src.splitlines(), 0x400000))
+        proc = subprocess.run(
+            [args.simh],
+            input="\n".join([
+                f"attach rom {args.prom_bin}",
+                "reset all",
+                "run",
+                f"load {sfb} 400000",
+                "dep pc 400000",
+                "dep npc 400004",
+                "cont",
+                "ex g1", "ex g2", "ex g3", "ex g4", "ex g5", "ex g6", "ex g7",
+                "quit",
+            ]) + "\n",
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"ofw_stateful rc={proc.returncode} err={proc.stderr}"
+        assert "[OFW] unhandled" not in proc.stderr, f"Unexpected host fallback:\n{proc.stderr}"
+        rs = {r: parse_reg(proc.stdout, r) for r in ("G1", "G2", "G3", "G4", "G5", "G6", "G7")}
+        assert rs["G3"] == 0, f"ofw_stateful check bits failed: {rs}"
+        assert rs["G1"] == 0x02004000, f"Expected avail start 0x02004000, got {rs['G1']:#x}"
+        assert rs["G2"] == 0x4F4B3500, f"Expected setprop 'OK5\\0', got {rs['G2']:#x}"
+        assert rs["G4"] == 0x11223344 and rs["G5"] == 0x55667788
+        assert rs["G6"] == 0x99AABBCC and rs["G7"] == 0xDDEEFF01
+        print("[PASS] cif_asm_stateful (claim/release/translate/setprop/mem-avail/translations)")
+
+        # 8. Multi-machine profile + all-6-board ASM OFW checks
         bin_dir = os.path.dirname(args.simh)
         machines = [
             ("ultra1",   "Sun Ultra 1 (sun4u)",   0x10, "501-3082", "S/N 735F1001"),
@@ -804,7 +1071,7 @@ s_pci:        .asciz "/pci@1f,0"
                 "run",
                 "quit",
             ])
-            assert rc == 0 and f"{banner} Clean-Room Open Firmware" in out, f"{exe} banner failed:\n{out}"
+            assert rc == 0 and f"simh-ng {banner} Clean-Room Open Firmware" in out, f"{exe} banner failed:\n{out}"
             assert pn in out and sn in out, f"{exe} missing {pn}/{sn} in show devices:\n{out}"
             def check_ver(name, rc, out, err, exp=expected_impl):
                 assert rc == 0
@@ -812,12 +1079,11 @@ s_pci:        .asciz "/pci@1f,0"
                 print(f"[PASS] {name}")
             run_asm_test(m_bin, f"machine_{exe}", ver_src, check_ver)
             if exe != "ultra5":
-                m_asm = run_ofw_parity(m_bin, False)
-                m_c = run_ofw_parity(m_bin, True)
-                assert m_asm == m_c, f"{exe} C-vs-ASM OFW parity mismatch: ASM={m_asm} C={m_c}"
+                m_asm = run_ofw_asm(m_bin)
+                assert m_asm["G2"] >= 14 and m_asm["G3"] >= 100
                 assert m_asm["G4"] == 0x11223344 and m_asm["G5"] == 0x55667788
                 assert m_asm["G6"] == 0x99AABBCC and m_asm["G7"] == 0xDDEEFF01
-                print(f"[PASS] cif_asm_ofw_parity_{exe} ({m_asm['G2']} nodes, {m_asm['G3']} props, hash={m_asm['G1']:#x})")
+                print(f"[PASS] cif_asm_ofw_{exe} ({m_asm['G2']} nodes, {m_asm['G3']} props, hash={m_asm['G1']:#x})")
 
     print("All SPARC / sun4u tests PASSED.")
 

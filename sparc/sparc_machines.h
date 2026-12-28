@@ -71,7 +71,7 @@
 #define SPARC_MACH_RTC_DESC     "ST M48T59 P/N 525-1430 Timekeeper SRAM & IDPROM (MAC 08:00:20:AA:55:01, HostID 80AA5501)"
 #define SPARC_MACH_SER_DESC     "Zilog Z8530 Dual ESCC (zs@f,1100000, ttya/ttyb console)"
 #define SPARC_MACH_STOR_DESC    "NCR 53C9X SUNW,esp Fast SCSI-2 Controller (sbus@1f,0/SUNW,esp@e,8800000)"
-#define SPARC_MACH_NET_DESC     "AMD Am7990 LANCE 10Mb Ethernet (sbus@1f,0/le@e,c00000)"
+#define SPARC_MACH_NET_DESC     "AMD Am7990 LANCE 10Mb Ethernet (sbus@1f,0/ledma@e,8400010/le@e,8c00000)"
 
 #elif defined(SPARC_MACH_ULTRA1E)
 #define SPARC_MACH_SIM_NAME     "ULTRA1E"

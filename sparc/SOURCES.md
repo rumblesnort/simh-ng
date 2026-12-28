@@ -51,8 +51,8 @@ All source files, definitions, Open Firmware PROM, assembler tooling, and tests 
 12. **`[SB100SM]` & `[SB150SM]` — _Sun Blade 100 Service Manual_ (`806-3416-10`) & _Sun Blade 150 Service Manual_ (`816-4379-10`)**
     - Sun Microsystems, Inc. — Hummingbird (`108e:a001`), ALi M1533/M5229, RIO EBus3 (`108e:1100`), ERI (`108e:1101`).
 
-13. **`[Z8530]`, `[ALI1535]`, `[FAS366]` — Peripheral Data Sheets**
-    - Zilog Z8530 ESCC (`zs` serial on Ultra 1/1E/2), ALi M1533/M5229 Southbridge & IDE (Blade 100/150), QLogic FAS366 / NCR 53C9X SCSI (Ultra 1/1E/2).
+13. **`[Z8530]`, `[ALI1535]`, `[FAS366]`, `[STP2000]`, `[LANCE]` — Peripheral Data Sheets**
+    - Zilog Z8530 ESCC (`zs` serial on Ultra 1/1E/2), ALi M1533/M5229 Southbridge & IDE (Blade 100/150), QLogic FAS366 / NCR 53C9X SCSI (Ultra 1/1E/2), Sun STP2000QFP SBus DMA2+ / LEDMA (`espdma`/`ledma`, Ultra 1), and AMD Am7990 Local Area Network Controller for Ethernet (`le@e,8c00000`, Ultra 1).
 
 14. **`[ECMA119]` & `[RRIP]` — _ECMA-119 / ISO-9660_ & _IEEE P1282 Rock Ridge Interchange Protocol (Rev. 1.12)_**
     - Volume descriptors, directory records, and SUSP `NM` / `SL` / `CE` extensions for clean-room HSFS `boot_archive` loading in SPARC Newboot (`ultra5_prom.c`).
@@ -81,7 +81,7 @@ All source files, definitions, Open Firmware PROM, assembler tooling, and tests 
 ## Clean-Room SPARC v9 Assembler Firmware (`sparc/ultra5/firmware/`)
 
 - **`src/ultra5_prom.S`**, **`src/ofw_cif.S`**, **`src/ofw_tree.S`**, **`src/ofw_hostfs.S`**, assembled by **`tools/sparc_asm.py`** into **`build/ultra5_prom.bin`**:
-  - Implements the SPARC v9 reset/trap table (`POR`, `clean_window`, `spill_*`/`fill_*`, `fast_immu_miss`/`fast_dmmu_miss`), the complete static Ultra 5 Sabre IEEE 1275 device tree (15 static nodes, 156 properties), a position-independent leaf SPARC v9 CIF dispatcher (`peer`, `child`, `parent`, `finddevice`, `package-to-path`, `getproplen`, `getprop`, `nextprop`, `test`, `test-method`, `set-symbol-lookup`, `canon`, `milliseconds`, `SUNW,set-trap-table`, `SUNW,itlb-load`, `SUNW,dtlb-load`), and the clean-room Tier 1 HostFS SPARC v9 MMIO doorbell driver (`ofw_hostfs.S`, vector table at `0x1FFF0002030`, driving `0x1FFF1500000` per `[HOSTFS]` `HOSTFS_FIRMWARE_SPEC.md` §2), with clean fallback to host `hcall 1` for dynamic nodes (`/memory`, `/virtual-memory`, `/chosen`, `/options`, `/ramdisk-root`, `/hostfs`) and stateful device/MMU/storage services.
+  - Implements the SPARC v9 reset/trap table (`POR`, `clean_window`, `spill_*`/`fill_*`, `fast_immu_miss`/`fast_dmmu_miss`), the static fallback IEEE 1275 tree, a position-independent leaf SPARC v9 CIF dispatcher running unconditionally across all 6 sun4u boards (`peer`, `child`, `parent`, full `finddevice` with aliases/`:slice`/`@unit`, `package-to-path`, `getproplen`, `getprop`, `nextprop`, `setprop`, `claim`, `release`, `close`, `seek`, `test`, `test-method`, `set-symbol-lookup`, `canon`, `milliseconds`, `SUNW,set-trap-table`, `SUNW,itlb-load`, `SUNW,dtlb-load`, `SUNW,kmem64-*`, `call-method` for `map`/`unmap`/`translate`/`claim`/`release`/`SUNW,retain`, and dynamic `/memory` `available` + `/virtual-memory` `available`/`translations` synthesized from 64 KB scratch SRAM), and the clean-room Tier 1 HostFS SPARC v9 MMIO doorbell driver (`ofw_hostfs.S`, vector table at `0x1FFF0002030`, driving `0x1FFF1500000` per `[HOSTFS]` `HOSTFS_FIRMWARE_SPEC.md` §2). Host `hcall 1` is reserved strictly for console/disk `open`/`read`/`write`, HostFS `interpret`, `OF_IH_BOOTFS` methods, `boot`/`reset-all`, and `SUNW,power-off`/`exit`/`enter`.
 
 ## Open-Source OS & Emulator Hardware Cross-References (Factual Register/Bitmask/Device-Tree Verification Only — No Code Copied)
 

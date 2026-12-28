@@ -36,6 +36,19 @@
     .equ OFW_TREE_MAGIC, 0x4F465754     ! "OFWT"
     .equ OFW_TREE_PA,    0x1FFF0050000
     .equ OFW_SRAM_PA,    0x1FFF0070000
+    .equ OFW_IH_MEMORY,  0xE0000003
+    .equ OFW_IH_MMU,     0xE0000004
+    ! Wave 5 SRAM layout extensions (within 64 KB scratch SRAM 0x1FFF0070000..0x1FFF007FFFF):
+    !   +0x0500 phys_next (u64), +0x0508 virt_next (u64), +0x0510 phys_limit (u64)
+    !   +0x0518 align_4m (u32),  +0x051C mem_ph (u32),    +0x0520 vmem_ph (u32)
+    !   +0x0524 n_phys_used (u32), +0x0528 n_virt_used (u32), +0x052C n_dyn_props (u32)
+    !   +0x0538 saved_o7 (u64),  +0x0540 saved_o7_2 (u64), +0x0548 saved_pcref (u64)
+    !   +0x0550..+0x05F8 tmp scratch (176 B)
+    !   +0x8800 phys_used[128] (16 B each: start, end)
+    !   +0x9000 virt_used[256] (16 B each: start, end)
+    !   +0xA000 dyn_props[32]  (64 B each: phandle, val_off, val_len, hash, name[32])
+    !   +0xA800 dyn_vals[32]   (256 B fixed buffer per dyn_prop)
+    !   +0xC800 work_buf       (14 KB scratch for available/translations/finddevice)
 
     .align 8
 cif_dispatch:
@@ -114,21 +127,24 @@ cif_do_peer:
     lduw    [%o4 + 0], %o5           ! magic
     set     OFW_TREE_MAGIC, %g1
     cmp     %o5, %g1
-    bne     cif_fallback
+    bne     cif_peer_zero
     nop
     ldx     [%o0 + 24], %o2          ! a[0] = phandle
+    srl     %o2, 0, %o2
     brnz    %o2, cif_peer_lookup
     nop
     set     OFW_PH_BASE, %o3
+    srl     %o3, 0, %o3
     stx     %o3, [%o0 + 32]          ! peer(0) = root phandle
     retl
     clr     %o0
 cif_peer_lookup:
     set     OFW_PH_BASE, %o5
+    srl     %o5, 0, %o5
     sub     %o2, %o5, %o2            ! id = phandle - 0xF0000000
     lduw    [%o4 + 4], %o5           ! nnodes
     cmp     %o2, %o5
-    bgeu    %xcc, cif_fallback
+    bgeu    %xcc, cif_peer_zero
     nop
     lduw    [%o4 + 8], %o5           ! nodes_off
     add     %o4, %o5, %o5
@@ -136,6 +152,10 @@ cif_peer_lookup:
     add     %o5, %o2, %o5
     lduw    [%o5 + 12], %o3          ! peer_phandle
     stx     %o3, [%o0 + 32]
+    retl
+    clr     %o0
+cif_peer_zero:
+    stx     %g0, [%o0 + 32]
     retl
     clr     %o0
 
@@ -146,14 +166,16 @@ cif_do_child:
     lduw    [%o4 + 0], %o5
     set     OFW_TREE_MAGIC, %g1
     cmp     %o5, %g1
-    bne     cif_fallback
+    bne     cif_peer_zero
     nop
     ldx     [%o0 + 24], %o2
+    srl     %o2, 0, %o2
     set     OFW_PH_BASE, %o5
+    srl     %o5, 0, %o5
     sub     %o2, %o5, %o2
     lduw    [%o4 + 4], %o5           ! nnodes
     cmp     %o2, %o5
-    bgeu    %xcc, cif_fallback
+    bgeu    %xcc, cif_peer_zero
     nop
     lduw    [%o4 + 8], %o5           ! nodes_off
     add     %o4, %o5, %o5
@@ -171,14 +193,16 @@ cif_do_parent:
     lduw    [%o4 + 0], %o5
     set     OFW_TREE_MAGIC, %g1
     cmp     %o5, %g1
-    bne     cif_fallback
+    bne     cif_peer_zero
     nop
     ldx     [%o0 + 24], %o2
+    srl     %o2, 0, %o2
     set     OFW_PH_BASE, %o5
+    srl     %o5, 0, %o5
     sub     %o2, %o5, %o2
     lduw    [%o4 + 4], %o5           ! nnodes
     cmp     %o2, %o5
-    bgeu    %xcc, cif_fallback
+    bgeu    %xcc, cif_peer_zero
     nop
     lduw    [%o4 + 8], %o5           ! nodes_off
     add     %o4, %o5, %o5
@@ -190,33 +214,90 @@ cif_do_parent:
     clr     %o0
 
 ! ==================== finddevice(path) ====================
+! Fully native in SPARC v9 ASM: resolves aliases, exact paths, :slice suffixes,
+! trailing '/', and @unit fallbacks; returns -1 when not found (zero C fallback).
 cif_do_finddev:
+    ldx     [%o0 + 24], %o1          ! %o1 = guest path ptr
+    brz     %o1, cif_fd_notfound
+    nop
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o2
+    set     0xC800, %g1
+    add     %o2, %g1, %o2            ! %o2 = sram_work_pa (128 B scratch)
+    clr     %o3                      ! %o3 = length
+cif_fd_copy:
+    ldub    [%o1 + %o3], %g1
+    stba    %g1, [%o2 + %o3] 0x14
+    brz     %g1, cif_fd_copied
+    nop
+    add     %o3, 1, %o3
+    cmp     %o3, 127
+    blu     %xcc, cif_fd_copy
+    nop
+    stba    %g0, [%o2 + %o3] 0x14
+cif_fd_copied:
+    brz     %o3, cif_fd_notfound
+    nop
+    ! Load tree_base into %o4
     ldx     [%o4 + (cif_tree_rel - cif_pc_ref)], %g1
     add     %o4, %g1, %o4            ! %o4 = tree_base
     lduw    [%o4 + 0], %o5
     set     OFW_TREE_MAGIC, %g1
     cmp     %o5, %g1
-    bne     cif_fallback
+    bne     cif_fd_notfound
     nop
-    ldx     [%o0 + 24], %o1          ! %o1 = path ptr
-    brz     %o1, cif_fallback
-    nop
-    ldub    [%o1], %o5
+    ! Check if path starts with '/'
+    lduba   [%o2] 0x14, %o5
     cmp     %o5, 0x2F                ! '/'
-    bne     cif_find_alias
+    bne     cif_fd_alias_try
     nop
-    ! Scan serialized board node table (nodes_off, nodes_bytes)
+    ! Strip ':...' suffix from SRAM copy
+    clr     %o5
+cif_fd_strip_colon:
+    lduba   [%o2 + %o5] 0x14, %g1
+    brz     %g1, cif_fd_strip_slash
+    nop
+    cmp     %g1, 0x3A                ! ':'
+    be      %xcc, cif_fd_cut_colon
+    nop
+    ba      cif_fd_strip_colon
+    add     %o5, 1, %o5
+cif_fd_cut_colon:
+    stba    %g0, [%o2 + %o5] 0x14
+    mov     %o5, %o3                 ! updated len
+cif_fd_strip_slash:
+    cmp     %o3, 1
+    bleu    %xcc, cif_fd_scan_exact
+    nop
+    sub     %o3, 1, %o5
+    lduba   [%o2 + %o5] 0x14, %g1
+    cmp     %g1, 0x2F                ! trailing '/'
+    bne     %xcc, cif_fd_scan_exact
+    nop
+    stba    %g0, [%o2 + %o5] 0x14
+    mov     %o5, %o3
+cif_fd_scan_exact:
+    ! Stash pass=0 (+0x550) and len (+0x558) in SRAM (sram_pa = %o2 - 0xC800)
+    set     0xC800, %g1
+    sub     %o2, %g1, %o1            ! %o1 = sram_pa
+    mov     0x550, %g1
+    stxa    %g0, [%o1 + %g1] 0x14    ! pass = 0
+    mov     0x558, %g1
+    stxa    %o3, [%o1 + %g1] 0x14    ! len
+cif_fd_scan_nodes:
     lduw    [%o4 + 20], %o5          ! nodes_bytes
-    brz     %o5, cif_fallback
+    brz     %o5, cif_fd_notfound
     nop
     lduw    [%o4 + 8], %o2           ! nodes_off
     add     %o4, %o2, %o2            ! %o2 = current node entry
 cif_fd_loop:
+    sethi   %hi(0x1FFF0000), %o3
+    sllx    %o3, 12, %o3
+    set     0x7C800, %g1
+    or      %o3, %g1, %o3            ! %o3 = sram_work_pa
     lduw    [%o2 + 20], %o5          ! path_off (relative to tree_base)
     add     %o4, %o5, %o5            ! %o5 = node->path string
-    mov     %o1, %o3                 ! %o3 = guest path cursor
 cif_fd_cmp:
-    ldub    [%o3], %g1
+    lduba   [%o3] 0x14, %g1
     ldub    [%o5], %o1
     cmp     %g1, %o1
     bne     cif_fd_next
@@ -227,7 +308,6 @@ cif_fd_cmp:
     ba      cif_fd_cmp
     add     %o5, 1, %o5
 cif_fd_next:
-    ldx     [%o0 + 24], %o1          ! restore guest path ptr
     add     %o2, OFW_NODE_SZ, %o2
     lduw    [%o4 + 8], %o5           ! nodes_off
     lduw    [%o4 + 20], %g1          ! nodes_bytes
@@ -236,27 +316,59 @@ cif_fd_next:
     cmp     %o2, %o5
     blu     %xcc, cif_fd_loop
     nop
-    ! Not an exact static match (e.g. :slice or @unit suffix) -> host fallback
-    ba,a    cif_fallback
+    ! Pass 0 failed -> try stripping last '@unit' once (pass 1)
+    sethi   %hi(0x1FFF0000), %o1
+    sllx    %o1, 12, %o1
+    set     0x70000, %g1
+    or      %o1, %g1, %o1            ! %o1 = sram_pa
+    mov     0x550, %g1
+    ldxa    [%o1 + %g1] 0x14, %o5
+    brnz    %o5, cif_fd_notfound     ! already tried pass 1
+    nop
+    mov     1, %o5
+    stxa    %o5, [%o1 + %g1] 0x14    ! pass = 1
+    mov     0x558, %g1
+    ldxa    [%o1 + %g1] 0x14, %o3    ! %o3 = len
+    set     0xC800, %g1
+    add     %o1, %g1, %o2            ! %o2 = sram_work_pa
+cif_fd_find_at:
+    brz     %o3, cif_fd_notfound
+    nop
+    sub     %o3, 1, %o3
+    lduba   [%o2 + %o3] 0x14, %g1
+    cmp     %g1, 0x40                ! '@'
+    bne     %xcc, cif_fd_find_at
+    nop
+    stba    %g0, [%o2 + %o3] 0x14    ! truncate at '@'
+    ba,a    cif_fd_scan_nodes
 cif_fd_found:
     lduw    [%o2 + 0], %o3           ! node->phandle
     stx     %o3, [%o0 + 32]
     retl
     clr     %o0
 
-cif_find_alias:
+cif_fd_alias_try:
     ! Scan serialized board alias table (aliases_off, aliases_bytes, 8 B each)
+    ! Try exact first, then strip ':...' if present and retry.
+    set     0xC800, %g1
+    sub     %o2, %g1, %o1            ! %o1 = sram_pa
+    mov     0x550, %g1
+    stxa    %g0, [%o1 + %g1] 0x14    ! alias pass = 0
+cif_al_scan:
     lduw    [%o4 + 24], %o5          ! aliases_bytes
-    brz     %o5, cif_fallback
+    brz     %o5, cif_fd_notfound
     nop
     lduw    [%o4 + 16], %o2          ! aliases_off
     add     %o4, %o2, %o2
 cif_al_loop:
+    sethi   %hi(0x1FFF0000), %o3
+    sllx    %o3, 12, %o3
+    set     0x7C800, %g1
+    or      %o3, %g1, %o3            ! %o3 = sram_work_pa
     lduw    [%o2 + 0], %o5           ! alias_name_off
     add     %o4, %o5, %o5
-    mov     %o1, %o3
 cif_al_cmp:
-    ldub    [%o3], %g1
+    lduba   [%o3] 0x14, %g1
     ldub    [%o5], %o1
     cmp     %g1, %o1
     bne     cif_al_next
@@ -267,7 +379,6 @@ cif_al_cmp:
     ba      cif_al_cmp
     add     %o5, 1, %o5
 cif_al_next:
-    ldx     [%o0 + 24], %o1
     add     %o2, 8, %o2
     lduw    [%o4 + 16], %o5          ! aliases_off
     lduw    [%o4 + 24], %g1          ! aliases_bytes
@@ -276,9 +387,39 @@ cif_al_next:
     cmp     %o2, %o5
     blu     %xcc, cif_al_loop
     nop
-    ba,a    cif_fallback
+    ! Retry alias after stripping ':...' once (e.g. "disk:a")
+    sethi   %hi(0x1FFF0000), %o1
+    sllx    %o1, 12, %o1
+    set     0x70000, %g1
+    or      %o1, %g1, %o1
+    mov     0x550, %g1
+    ldxa    [%o1 + %g1] 0x14, %o5
+    brnz    %o5, cif_fd_notfound
+    nop
+    mov     1, %o5
+    stxa    %o5, [%o1 + %g1] 0x14
+    set     0xC800, %g1
+    add     %o1, %g1, %o2
+    clr     %o5
+cif_al_colon:
+    lduba   [%o2 + %o5] 0x14, %g1
+    brz     %g1, cif_fd_notfound
+    nop
+    cmp     %g1, 0x3A                ! ':'
+    be      %xcc, cif_al_cut
+    nop
+    ba      cif_al_colon
+    add     %o5, 1, %o5
+cif_al_cut:
+    stba    %g0, [%o2 + %o5] 0x14
+    ba,a    cif_al_scan
 cif_al_found:
     lduw    [%o2 + 4], %o3           ! target_phandle
+    stx     %o3, [%o0 + 32]
+    retl
+    clr     %o0
+cif_fd_notfound:
+    mov     -1, %o3
     stx     %o3, [%o0 + 32]
     retl
     clr     %o0
@@ -290,14 +431,16 @@ cif_do_pkg2path:
     lduw    [%o4 + 0], %o5
     set     OFW_TREE_MAGIC, %g1
     cmp     %o5, %g1
-    bne     cif_fallback
+    bne     cif_p2p_err
     nop
     ldx     [%o0 + 24], %o2          ! a[0] = phandle
+    srl     %o2, 0, %o2
     set     OFW_PH_BASE, %o5
+    srl     %o5, 0, %o5
     sub     %o2, %o5, %o2
     lduw    [%o4 + 4], %o5           ! nnodes
     cmp     %o2, %o5
-    bgeu    %xcc, cif_fallback
+    bgeu    %xcc, cif_p2p_err
     nop
     lduw    [%o4 + 8], %o5           ! nodes_off
     add     %o4, %o5, %o5
@@ -323,60 +466,125 @@ cif_p2p_done:
     stx     %o5, [%o0 + 48]          ! ret[0] = length excluding NUL
     retl
     clr     %o0
+cif_p2p_err:
+    mov     -1, %o3
+    stx     %o3, [%o0 + 48]
+    retl
+    clr     %o0
 
 ! ==================== getproplen(phandle, name) ====================
+! Fully native in SPARC v9 ASM: handles dynamic /memory & /virtual-memory
+! properties, setprop SRAM overlay, and static OFWT tree with O4 FNV-1a hash.
 cif_do_getproplen:
+    ldx     [%o0 + 32], %o1          ! a[1] = name ptr
+    brz     %o1, cif_gpl_notfound
+    nop
+    ! Save cif_pc_ref & %o7 into SRAM so we can call dynamic helpers
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o5
+    mov     0x538, %g1
+    stxa    %o7, [%o5 + %g1] 0x14
+    mov     0x548, %g1
+    stxa    %o4, [%o5 + %g1] 0x14
+    mov     %o5, %o4                 ! %o4 = sram_pa
+    ! Check dynamic /memory and /virtual-memory properties first
     ldx     [%o0 + 24], %o2          ! a[0] = phandle
-    set     OFW_PH_BASE, %o5
-    sub     %o2, %o5, %o2
-    cmp     %o2, 64
-    bgeu    %xcc, cif_fallback
+    srl     %o2, 0, %o2
+    mov     0x51C, %g1
+    lduwa   [%o4 + %g1] 0x14, %o5    ! mem_ph
+    cmp     %o2, %o5
+    bne     %xcc, cif_gpl_chk_vmem
     nop
-    ! Fall back if node was mutated via setprop (64-bit dirty mask)
-    set     cif_dirty_mask - cif_pc_ref, %o5
-    sra     %o5, 0, %o5
-    ldx     [%o4 + %o5], %o5
-    mov     1, %g1
-    sllx    %g1, %o2, %g1
-    andcc   %o5, %g1, %g0
-    bne     %xcc, cif_fallback
+    call    sram_is_avail_name
+    ldx     [%o0 + 32], %o1
+    brz     %o1, cif_gpl_chk_dyn
     nop
+    call    sram_build_mem_avail     ! returns nr in %o1
+    nop
+    sllx    %o1, 4, %o1              ! nr * 16 bytes
+    ba,a    cif_gpl_ret_o1
+cif_gpl_chk_vmem:
+    mov     0x520, %g1
+    lduwa   [%o4 + %g1] 0x14, %o5    ! vmem_ph
+    cmp     %o2, %o5
+    bne     %xcc, cif_gpl_chk_dyn
+    nop
+    call    sram_is_avail_name
+    ldx     [%o0 + 32], %o1
+    brz     %o1, cif_gpl_chk_trans
+    nop
+    call    sram_build_vmem_avail    ! returns nr in %o1
+    nop
+    sllx    %o1, 4, %o1              ! nr * 16 bytes
+    ba,a    cif_gpl_ret_o1
+cif_gpl_chk_trans:
+    call    sram_is_trans_name
+    ldx     [%o0 + 32], %o1
+    brz     %o1, cif_gpl_chk_dyn
+    nop
+    call    sram_count_vmem_trans    ! returns n in %o1
+    nop
+    sllx    %o1, 4, %o2              ! n * 16
+    sllx    %o1, 3, %o1              ! n * 8
+    add     %o1, %o2, %o1            ! n * 24 bytes
+    ba,a    cif_gpl_ret_o1
+cif_gpl_chk_dyn:
+    ! O4: compute 32-bit FNV-1a hash of guest property name once into %o3
+    call    sram_fnv1a_guest
+    ldx     [%o0 + 32], %o1          ! returns hash in %o3
+    mov     0x590, %g1
+    stxa    %o3, [%o4 + %g1] 0x14    ! stash hash
+    ! Check setprop SRAM overlay table (fast-skip when n_dyn_props == 0)
+    mov     0x52C, %g1
+    lduwa   [%o4 + %g1] 0x14, %o5
+    brz     %o5, cif_gpl_static
+    nop
+    ldx     [%o0 + 24], %o1
+    srl     %o1, 0, %o1              ! phandle
+    call    sram_dynprop_find        ! (%o1=ph, %o3=hash, %o4=sram_pa) -> %o1=entry_pa or 0
+    nop
+    brz     %o1, cif_gpl_static
+    nop
+    mov     8, %g1
+    lduwa   [%o1 + %g1] 0x14, %o1    ! entry.val_len
+cif_gpl_ret_o1:
+    stx     %o1, [%o0 + 40]
+    mov     0x538, %g1
+    ldxa    [%o4 + %g1] 0x14, %o7
+    retl
+    clr     %o0
+cif_gpl_static:
+    ! Restore %o7, hash (%o3), and cif_pc_ref (%o4) for static OFWT lookup
+    mov     0x538, %g1
+    ldxa    [%o4 + %g1] 0x14, %o7
+    mov     0x590, %g1
+    ldxa    [%o4 + %g1] 0x14, %o3    ! %o3 = FNV-1a hash
+    mov     0x548, %g1
+    ldxa    [%o4 + %g1] 0x14, %o4    ! %o4 = cif_pc_ref
     ldx     [%o4 + (cif_tree_rel - cif_pc_ref)], %g1
     add     %o4, %g1, %o4            ! %o4 = tree_base
     lduw    [%o4 + 0], %o5
     set     OFW_TREE_MAGIC, %g1
     cmp     %o5, %g1
-    bne     cif_fallback
+    bne     cif_gpl_notfound
     nop
+    ldx     [%o0 + 24], %o2          ! a[0] = phandle
+    srl     %o2, 0, %o2
+    set     OFW_PH_BASE, %o5
+    srl     %o5, 0, %o5
+    sub     %o2, %o5, %o2
     lduw    [%o4 + 4], %o5           ! nnodes
     cmp     %o2, %o5
-    bgeu    %xcc, cif_fallback
+    bgeu    %xcc, cif_gpl_notfound
     nop
     lduw    [%o4 + 8], %o5           ! nodes_off
     add     %o4, %o5, %o5
     sllx    %o2, 5, %o2
     add     %o5, %o2, %o5
-    lduw    [%o5 + 28], %o3          ! nprops (0 = dynamic host fallback)
-    brz     %o3, cif_fallback
-    nop
-    ldx     [%o0 + 32], %o1          ! a[1] = name ptr
-    brz     %o1, cif_gpl_notfound
+    lduw    [%o5 + 28], %g1          ! nprops
+    brz     %g1, cif_gpl_notfound
     nop
     lduw    [%o5 + 24], %o2          ! props_off
     add     %o4, %o2, %o2            ! %o2 = current prop entry
-    ! O4: compute 32-bit FNV-1a hash of guest property name once into %o3
-    set     0x811c9dc5, %o3
-    srl     %o3, 0, %o3
-    set     0x01000193, %o5
-    srl     %o5, 0, %o5
-1:
-    ldub    [%o1], %g1
-    brz     %g1, cif_gpl_loop
-    add     %o1, 1, %o1
-    xor     %o3, %g1, %o3
-    mulx    %o3, %o5, %o3
-    ba      1b
-    srl     %o3, 0, %o3
 cif_gpl_loop:
     lduw    [%o2 + 0], %o5           ! prop->name_off (0 = end sentinel)
     brz     %o5, cif_gpl_notfound
@@ -415,57 +623,148 @@ cif_gpl_notfound:
     clr     %o0
 
 ! ==================== getprop(phandle, name, buf, buflen) ====================
+! Fully native in SPARC v9 ASM: dynamic /memory & /virtual-memory synthesis,
+! setprop SRAM overlay, and static OFWT tree with O4 FNV-1a + O5 8-byte copy.
 cif_do_getprop:
+    ldx     [%o0 + 32], %o1          ! a[1] = name ptr
+    brz     %o1, cif_gp_notfound
+    nop
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o5
+    mov     0x538, %g1
+    stxa    %o7, [%o5 + %g1] 0x14
+    mov     0x548, %g1
+    stxa    %o4, [%o5 + %g1] 0x14
+    mov     %o5, %o4                 ! %o4 = sram_pa
     ldx     [%o0 + 24], %o2          ! a[0] = phandle
-    set     OFW_PH_BASE, %o5
-    sub     %o2, %o5, %o2
-    cmp     %o2, 64
-    bgeu    %xcc, cif_fallback
+    srl     %o2, 0, %o2
+    mov     0x51C, %g1
+    lduwa   [%o4 + %g1] 0x14, %o5    ! mem_ph
+    cmp     %o2, %o5
+    bne     %xcc, cif_gp_chk_vmem
     nop
-    set     cif_dirty_mask - cif_pc_ref, %o5
-    sra     %o5, 0, %o5
-    ldx     [%o4 + %o5], %o5
-    mov     1, %g1
-    sllx    %g1, %o2, %g1
-    andcc   %o5, %g1, %g0
-    bne     %xcc, cif_fallback
+    call    sram_is_avail_name
+    ldx     [%o0 + 32], %o1
+    brz     %o1, cif_gp_chk_dyn
     nop
+    call    sram_build_mem_avail     ! builds OF_RANGE[0..nr-1] in OF_SRAM_WORK
+    nop
+    ba,a    cif_gp_emit_ranges
+cif_gp_chk_vmem:
+    mov     0x520, %g1
+    lduwa   [%o4 + %g1] 0x14, %o5    ! vmem_ph
+    cmp     %o2, %o5
+    bne     %xcc, cif_gp_chk_dyn
+    nop
+    call    sram_is_avail_name
+    ldx     [%o0 + 32], %o1
+    brz     %o1, cif_gp_chk_trans
+    nop
+    call    sram_build_vmem_avail
+    nop
+cif_gp_emit_ranges:
+    ! %o1 = nr; sort ranges & convert end -> size in-place in OF_SRAM_WORK
+    call    sram_sort_and_size_ranges
+    nop
+    mov     0x558, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! nr
+    sllx    %o5, 4, %o5              ! val_len = nr * 16
+    set     0xC800, %g1
+    add     %o4, %g1, %o1            ! src_pa = sram_work_pa
+    ba,a    cif_gp_copy_sram_ret
+cif_gp_chk_trans:
+    call    sram_is_trans_name
+    ldx     [%o0 + 32], %o1
+    brz     %o1, cif_gp_chk_dyn
+    nop
+    call    sram_emit_vmem_trans     ! writes ret[0] and copies sorted entries to guest buf
+    nop
+    mov     0x538, %g1
+    ldxa    [%o4 + %g1] 0x14, %o7
+    retl
+    clr     %o0
+cif_gp_chk_dyn:
+    call    sram_fnv1a_guest
+    ldx     [%o0 + 32], %o1          ! returns hash in %o3
+    mov     0x590, %g1
+    stxa    %o3, [%o4 + %g1] 0x14
+    mov     0x52C, %g1
+    lduwa   [%o4 + %g1] 0x14, %o5
+    brz     %o5, cif_gp_static
+    nop
+    ldx     [%o0 + 24], %o1
+    srl     %o1, 0, %o1
+    call    sram_dynprop_find
+    nop
+    brz     %o1, cif_gp_static
+    nop
+    mov     8, %g1
+    lduwa   [%o1 + %g1] 0x14, %o5    ! val_len
+    mov     4, %g1
+    lduwa   [%o1 + %g1] 0x14, %o2    ! val_off
+    set     0xA800, %g1
+    add     %o4, %g1, %o1
+    add     %o1, %o2, %o1            ! src_pa = OF_SRAM_DYN_VALS + val_off
+cif_gp_copy_sram_ret:
+    ! %o1 = src_pa, %o5 = val_len, %o4 = sram_pa (guard ret[0] against nrets == 0)
+    ldx     [%o0 + 16], %g1
+    cmp     %g1, 1
+    bl      %xcc, 8f
+    nop
+    stx     %o5, [%o0 + 56]          ! ret[0] = full val_len
+8:
+    brz     %o5, cif_gp_sram_done
+    nop
+    ldx     [%o0 + 48], %o3          ! buflen
+    srlx    %o3, 32, %g1
+    brnz    %g1, 1f
+    nop
+    cmp     %o3, %o5
+    bgeu    %xcc, 1f
+    nop
+    mov     %o3, %o5                 ! cpy = min(val_len, buflen)
+1:
+    brz     %o5, cif_gp_sram_done
+    nop
+    ldx     [%o0 + 40], %o2          ! dst_va
+    call    sram_copy_to_guest       ! (%o1=src_pa, %o2=dst_va, %o3=len)
+    mov     %o5, %o3
+cif_gp_sram_done:
+    mov     0x538, %g1
+    ldxa    [%o4 + %g1] 0x14, %o7
+    retl
+    clr     %o0
+cif_gp_static:
+    mov     0x538, %g1
+    ldxa    [%o4 + %g1] 0x14, %o7
+    mov     0x590, %g1
+    ldxa    [%o4 + %g1] 0x14, %o3    ! hash
+    mov     0x548, %g1
+    ldxa    [%o4 + %g1] 0x14, %o4    ! cif_pc_ref
     ldx     [%o4 + (cif_tree_rel - cif_pc_ref)], %g1
     add     %o4, %g1, %o4            ! %o4 = tree_base
     lduw    [%o4 + 0], %o5
     set     OFW_TREE_MAGIC, %g1
     cmp     %o5, %g1
-    bne     cif_fallback
+    bne     cif_gp_notfound
     nop
+    ldx     [%o0 + 24], %o2          ! a[0] = phandle
+    srl     %o2, 0, %o2
+    set     OFW_PH_BASE, %o5
+    srl     %o5, 0, %o5
+    sub     %o2, %o5, %o2
     lduw    [%o4 + 4], %o5           ! nnodes
     cmp     %o2, %o5
-    bgeu    %xcc, cif_fallback
+    bgeu    %xcc, cif_gp_notfound
     nop
     lduw    [%o4 + 8], %o5           ! nodes_off
     add     %o4, %o5, %o5
     sllx    %o2, 5, %o2
     add     %o5, %o2, %o5
-    lduw    [%o5 + 28], %o3          ! nprops
-    brz     %o3, cif_fallback
-    nop
-    ldx     [%o0 + 32], %o1          ! a[1] = name ptr
-    brz     %o1, cif_gp_notfound
+    lduw    [%o5 + 28], %g1          ! nprops
+    brz     %g1, cif_gp_notfound
     nop
     lduw    [%o5 + 24], %o2          ! props_off
     add     %o4, %o2, %o2            ! %o2 = current prop entry
-    ! O4: compute 32-bit FNV-1a hash of guest property name once into %o3
-    set     0x811c9dc5, %o3
-    srl     %o3, 0, %o3
-    set     0x01000193, %o5
-    srl     %o5, 0, %o5
-1:
-    ldub    [%o1], %g1
-    brz     %g1, cif_gp_loop
-    add     %o1, 1, %o1
-    xor     %o3, %g1, %o3
-    mulx    %o3, %o5, %o3
-    ba      1b
-    srl     %o3, 0, %o3
 cif_gp_loop:
     lduw    [%o2 + 0], %o5           ! prop->name_off (0 = end sentinel)
     brz     %o5, cif_gp_notfound
@@ -494,7 +793,12 @@ cif_gp_next:
     add     %o2, OFW_PROP_SZ, %o2
 cif_gp_found:
     lduw    [%o2 + 8], %o5           ! %o5 = val_len
+    ldx     [%o0 + 16], %g1
+    cmp     %g1, 1
+    bl      %xcc, 9f
+    nop
     stx     %o5, [%o0 + 56]          ! ret[0] = full val_len
+9:
     brz     %o5, cif_gp_done
     nop
     ldx     [%o0 + 48], %o3          ! %o3 = buflen (uint32-clamped per IEEE 1275)
@@ -541,53 +845,71 @@ cif_gp_done:
     retl
     clr     %o0
 cif_gp_notfound:
+    ldx     [%o0 + 16], %g1
+    cmp     %g1, 1
+    bl      %xcc, 9f
+    nop
     mov     -1, %o3
     stx     %o3, [%o0 + 56]
+9:
     retl
     clr     %o0
 
 ! ==================== nextprop(phandle, prev, buf) ====================
 ! [IEEE1275] returns 1 (next written), 0 (end of list), or -1 (prev not found).
+! Enumerates static OFWT properties followed by any brand-new setprop entries.
 cif_do_nextprop:
-    ldx     [%o0 + 24], %o2          ! a[0] = phandle
-    set     OFW_PH_BASE, %o5
-    sub     %o2, %o5, %o2
-    cmp     %o2, 64
-    bgeu    %xcc, cif_fallback
-    nop
-    set     cif_dirty_mask - cif_pc_ref, %o5
-    sra     %o5, 0, %o5
-    ldx     [%o4 + %o5], %o5
-    mov     1, %g1
-    sllx    %g1, %o2, %g1
-    andcc   %o5, %g1, %g0
-    bne     %xcc, cif_fallback
-    nop
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o5
+    mov     0x538, %g1
+    stxa    %o7, [%o5 + %g1] 0x14
+    mov     0x548, %g1
+    stxa    %o4, [%o5 + %g1] 0x14
     ldx     [%o4 + (cif_tree_rel - cif_pc_ref)], %g1
     add     %o4, %g1, %o4            ! %o4 = tree_base
     lduw    [%o4 + 0], %o5
     set     OFW_TREE_MAGIC, %g1
     cmp     %o5, %g1
-    bne     cif_fallback
+    bne     cif_np_bad
     nop
+    ldx     [%o0 + 24], %o2          ! a[0] = phandle
+    srl     %o2, 0, %o2
+    set     OFW_PH_BASE, %o5
+    srl     %o5, 0, %o5
+    sub     %o2, %o5, %o2
     lduw    [%o4 + 4], %o5           ! nnodes
     cmp     %o2, %o5
-    bgeu    %xcc, cif_fallback
+    bgeu    %xcc, cif_np_bad
     nop
     lduw    [%o4 + 8], %o5           ! nodes_off
     add     %o4, %o5, %o5
     sllx    %o2, 5, %o2
     add     %o5, %o2, %o5
+    lduw    [%o5 + 24], %o2          ! props_off (0 if nprops == 0)
     lduw    [%o5 + 28], %o3          ! nprops
-    brz     %o3, cif_fallback
+    brnz    %o3, cif_np_has_static
     nop
-    lduw    [%o5 + 24], %o2          ! props_off
+    ! Node has 0 static props: check setprop overlay directly
+    clr     %o2                      ! props_base = 0
+    ba,a    cif_np_no_static
+cif_np_has_static:
     add     %o4, %o2, %o2            ! %o2 = props[0]
+cif_np_no_static:
+    ! Stash props[0] ptr (0 if none) and tree_base in SRAM for dyn continuation
+    sethi   %hi(0x1FFF0000), %o5
+    sllx    %o5, 12, %o5
+    set     0x70000, %g1
+    or      %o5, %g1, %o5            ! %o5 = sram_pa
+    mov     0x5A0, %g1
+    stxa    %o2, [%o5 + %g1] 0x14    ! static props_ptr
+    mov     0x5A8, %g1
+    stxa    %o4, [%o5 + %g1] 0x14    ! tree_base
     ldx     [%o0 + 32], %o1          ! a[1] = prev ptr
-    brz     %o1, cif_np_emit         ! prev == NULL -> return first property
+    brz     %o1, cif_np_first        ! prev == NULL -> return first property
     nop
     ldub    [%o1], %g1
-    brz     %g1, cif_np_emit         ! prev == "" -> return first property
+    brz     %g1, cif_np_first        ! prev == "" -> return first property
+    nop
+    brz     %o2, cif_np_prev_in_dyn  ! no static props -> look for prev in dyn table
     nop
     ! O4: compute 32-bit FNV-1a hash of prev name once into %o3
     set     0x811c9dc5, %o3
@@ -603,8 +925,8 @@ cif_do_nextprop:
     ba      1b
     srl     %o3, 0, %o3
 cif_np_loop:
-    lduw    [%o2 + 0], %o5           ! prop->name_off (0 = end sentinel -> prev not found)
-    brz     %o5, cif_np_bad
+    lduw    [%o2 + 0], %o5           ! prop->name_off (0 = end sentinel -> check dyn)
+    brz     %o5, cif_np_prev_in_dyn
     nop
     lduw    [%o2 + 12], %g1          ! O4: precomputed FNV-1a hash
     cmp     %g1, %o3
@@ -629,10 +951,12 @@ cif_np_next:
     ba      cif_np_loop
     add     %o2, OFW_PROP_SZ, %o2
 cif_np_matched:
-    add     %o2, OFW_PROP_SZ, %o2    ! advance to next property entry
-cif_np_emit:
-    lduw    [%o2 + 0], %o5           ! next->name_off (0 = no more properties)
-    brz     %o5, cif_np_end
+    add     %o2, OFW_PROP_SZ, %o2    ! advance to next static property entry
+cif_np_first:
+    brz     %o2, cif_np_dyn_from0
+    nop
+    lduw    [%o2 + 0], %o5           ! next->name_off (0 = end of static -> check dyn)
+    brz     %o5, cif_np_dyn_from0
     nop
     add     %o4, %o5, %o1            ! %o1 = src name string
     ldx     [%o0 + 40], %o2          ! %o2 = dst buf
@@ -645,17 +969,123 @@ cif_np_copy:
     ba      cif_np_copy
     add     %o3, 1, %o3
 cif_np_copied:
+    ldx     [%o0 + 16], %g1
+    cmp     %g1, 1
+    bl      %xcc, cif_np_ret
+    nop
     mov     1, %o3
     stx     %o3, [%o0 + 48]          ! ret[0] = 1 (next property written)
-    retl
-    clr     %o0
+    ba,a    cif_np_ret
+cif_np_prev_in_dyn:
+    ! prev was not in static props: search setprop SRAM overlay for prev
+    sethi   %hi(0x1FFF0000), %o4
+    sllx    %o4, 12, %o4
+    set     0x70000, %g1
+    or      %o4, %g1, %o4            ! %o4 = sram_pa
+    mov     0x52C, %g1
+    lduwa   [%o4 + %g1] 0x14, %o5
+    brz     %o5, cif_np_bad
+    nop
+    call    sram_fnv1a_guest
+    ldx     [%o0 + 32], %o1          ! %o3 = hash
+    ldx     [%o0 + 24], %o1
+    srl     %o1, 0, %o1              ! phandle
+    call    sram_dynprop_find        ! %o1 = entry_pa or 0
+    nop
+    brz     %o1, cif_np_bad
+    nop
+    ! Compute start index = ((entry_pa - (sram_pa + 0xA000)) >> 6) + 1
+    set     0xA000, %g1
+    add     %o4, %g1, %o2
+    sub     %o1, %o2, %o1
+    srlx    %o1, 6, %o1
+    ba      cif_np_dyn_scan
+    add     %o1, 1, %o1
+cif_np_dyn_from0:
+    sethi   %hi(0x1FFF0000), %o4
+    sllx    %o4, 12, %o4
+    set     0x70000, %g1
+    or      %o4, %g1, %o4            ! %o4 = sram_pa
+    clr     %o1                      ! start index = 0
+cif_np_dyn_scan:
+    ! Scan OF_SRAM_DYN_PROPS[%o1 .. n_dyn_props-1] for matching phandle not in static list
+    mov     0x52C, %g1
+    lduwa   [%o4 + %g1] 0x14, %o5    ! n_dyn_props
+cif_np_dyn_loop:
+    cmp     %o1, %o5
+    bgeu    %xcc, cif_np_end
+    nop
+    set     0xA000, %g1
+    add     %o4, %g1, %o2
+    sllx    %o1, 6, %g1
+    add     %o2, %g1, %o2            ! %o2 = &dyn_props[idx]
+    lduwa   [%o2] 0x14, %g1          ! entry.phandle
+    ldx     [%o0 + 24], %o3
+    srl     %o3, 0, %o3
+    cmp     %g1, %o3
+    bne     %xcc, cif_np_dyn_next
+    nop
+    ! Check if entry.name already exists in static props (if so, already enumerated)
+    mov     0x5B0, %g1
+    stxa    %o1, [%o4 + %g1] 0x14    ! save idx
+    mov     0x5B8, %g1
+    stxa    %o2, [%o4 + %g1] 0x14    ! save entry_pa
+    call    sram_dyn_in_static       ! returns %o1 = 1 if duplicate, 0 if brand-new
+    nop
+    mov     %o1, %o3
+    mov     0x5B0, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! restore idx
+    mov     0x5B8, %g1
+    ldxa    [%o4 + %g1] 0x14, %o2    ! restore entry_pa
+    mov     0x52C, %g1
+    lduwa   [%o4 + %g1] 0x14, %o5    ! reload n_dyn_props
+    brnz    %o3, cif_np_dyn_next
+    nop
+    ! Emit entry.name (+16) from SRAM to guest dst buf (a[2])
+    add     %o2, 16, %o1
+    ldx     [%o0 + 40], %o2
+    clr     %o3
+cif_np_dyn_copy:
+    lduba   [%o1 + %o3] 0x14, %g1
+    stb     %g1, [%o2 + %o3]
+    brz     %g1, cif_np_copied
+    nop
+    ba      cif_np_dyn_copy
+    add     %o3, 1, %o3
+cif_np_dyn_next:
+    ba      cif_np_dyn_loop
+    add     %o1, 1, %o1
 cif_np_end:
+    ldx     [%o0 + 40], %o2          ! buf
+    brz     %o2, 8f
+    nop
+    stb     %g0, [%o2]               ! write "" for callers using nrets=0 (Solaris)
+8:
+    ldx     [%o0 + 16], %g1
+    cmp     %g1, 1
+    bl      %xcc, cif_np_ret
+    nop
     stx     %g0, [%o0 + 48]          ! ret[0] = 0 (end of property list)
-    retl
-    clr     %o0
+    ba,a    cif_np_ret
 cif_np_bad:
+    ldx     [%o0 + 40], %o2          ! buf
+    brz     %o2, 9f
+    nop
+    stb     %g0, [%o2]
+9:
+    ldx     [%o0 + 16], %g1
+    cmp     %g1, 1
+    bl      %xcc, cif_np_ret
+    nop
     mov     -1, %o3
     stx     %o3, [%o0 + 48]          ! ret[0] = -1 (prev not found)
+cif_np_ret:
+    sethi   %hi(0x1FFF0000), %o4
+    sllx    %o4, 12, %o4
+    set     0x70000, %g1
+    or      %o4, %g1, %o4
+    mov     0x538, %g1
+    ldxa    [%o4 + %g1] 0x14, %o7
     retl
     clr     %o0
 
@@ -816,14 +1246,14 @@ cif_do_inst2path:
     lduw    [%o4 + 0], %o5
     set     OFW_TREE_MAGIC, %g1
     cmp     %o5, %g1
-    bne     cif_fallback
+    bne     cif_p2p_err
     nop
     set     OFW_PH_BASE, %o5
     srl     %o5, 0, %o5
     sub     %o2, %o5, %o2            ! id = phandle - OFW_PH_BASE
     lduw    [%o4 + 4], %o5           ! nnodes
     cmp     %o2, %o5
-    bgeu    %xcc, cif_fallback
+    bgeu    %xcc, cif_p2p_err
     nop
     lduw    [%o4 + 8], %o5           ! nodes_off
     add     %o4, %o5, %o5
@@ -1493,13 +1923,13 @@ cif_cmt_kmem64:
     mov     0x18, %g1
     ldxa    [%o4 + %g1] 0x14, %o3    ! %o3 = kmem64_end
     cmp     %o3, %o2
-    bleu    %xcc, cif_fallback
+    bleu    %xcc, cif_cmt_dtlb
     nop
     cmp     %o1, %o2
-    blu     %xcc, cif_fallback
+    blu     %xcc, cif_cmt_dtlb
     nop
     cmp     %o1, %o3
-    bgeu    %xcc, cif_fallback
+    bgeu    %xcc, cif_cmt_dtlb
     nop
     mov     0x20, %g1
     ldxa    [%o4 + %g1] 0x14, %o5    ! %o5 = kmem64_pagemask
@@ -1512,7 +1942,78 @@ cif_cmt_kmem64:
     sllx    %o3, 23, %o1
     srlx    %o1, 36, %o1
     sllx    %o1, 13, %o1
+    ba      cif_cmt_ret_ok
     or      %o1, %o2, %o1            ! %o1 = pa
+
+cif_cmt_dtlb:
+    ! Scan 64-entry DTLB (ASI 0x5D data, 0x5E tag) for live mapping of %o1 (va)
+    mov     0x08, %g1
+    ldxa    [%g1] 0x58, %o4          ! %o4 = DMMU primary_ctx & 0x1FFF
+    set     0x1FFF, %g1
+    and     %o4, %g1, %o4
+    clr     %o3                      ! slot << 3
+cif_cmt_dtlb_loop:
+    ldxa    [%o3] 0x5D, %o5          ! DTLB data (TTE)
+    brgez   %o5, cif_cmt_dtlb_next   ! V=0
+    nop
+    ldxa    [%o3] 0x5E, %o2          ! DTLB tag (VA[63:13] | ctx[12:0])
+    andcc   %o5, 1, %g0              ! Global bit (bit 0)
+    bne     %xcc, 1f
+    nop
+    set     0x1FFF, %g1
+    and     %o2, %g1, %g1            ! entry ctx
+    cmp     %g1, %o4
+    bne     %xcc, cif_cmt_dtlb_next
+    nop
+1:
+    mov     13, %g1
+    srlx    %o5, 61, %o2
+    and     %o2, 3, %o2
+    add     %g1, %o2, %g1
+    add     %g1, %o2, %g1
+    add     %g1, %o2, %g1            ! 13 + 3*sz_bits
+    mov     1, %o2
+    sllx    %o2, %g1, %o2
+    sub     %o2, 1, %g1              ! %g1 = page_mask
+    ldxa    [%o3] 0x5E, %o2          ! reload DTLB tag
+    andn    %o2, %g1, %o2            ! tag & ~mask
+    andn    %o1, %g1, %o4
+    cmp     %o2, %o4
+    be      %xcc, cif_cmt_dtlb_hit
+    nop
+    mov     0x08, %g1
+    ldxa    [%g1] 0x58, %o4
+    set     0x1FFF, %g1
+    and     %o4, %g1, %o4
+cif_cmt_dtlb_next:
+    add     %o3, 8, %o3
+    cmp     %o3, 512
+    blu     %xcc, cif_cmt_dtlb_loop
+    nop
+    ! Not mapped -> return catch=0, ok=0, tte_mode=(1<<63)|0x36, pa_hi=0, pa_lo=0
+    ldx     [%o0 + 8], %o2
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    add     %o0, %o2, %o2
+    stx     %g0, [%o2 + 0]           ! catch = 0
+    stx     %g0, [%o2 + 8]           ! ok = 0
+    mov     1, %g1
+    sllx    %g1, 63, %g1
+    or      %g1, 0x36, %g1
+    stx     %g1, [%o2 + 16]          ! tte_mode
+    stx     %g0, [%o2 + 24]          ! pa_hi = 0
+    stx     %g0, [%o2 + 32]          ! pa_lo = 0
+    retl
+    clr     %o0
+cif_cmt_dtlb_hit:
+    ! %o5 = TTE, %g1 = page_mask, %o1 = va
+    sllx    %o5, 23, %o2
+    srlx    %o2, 36, %o2
+    sllx    %o2, 13, %o2             ! tte_pa = TTE & 0x000001FFFFFFE000
+    andn    %o2, %g1, %o2
+    and     %o1, %g1, %o1
+    or      %o2, %o1, %o1            ! %o1 = pa
+    mov     %o5, %o3                 ! %o3 = tte_mode
 
 cif_cmt_ret_ok:
     ! %o1 = pa, %o3 = tte_mode; store catch=0, ok=-1, tte_mode, pa_hi, pa_lo
@@ -1632,37 +2133,51 @@ cif_cm_map:
     srl     %o5, 0, %o5
     or      %o2, %o5, %o2
     andn    %o2, %g1, %o2            ! pa = page-aligned pa
-    ! Stash va (+0x80), pa (+0x88), sz (+0x90) in SRAM scratch
     ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o4
+    mov     0x538, %g1
+    stxa    %o7, [%o4 + %g1] 0x14    ! save guest %o7
     mov     0x80, %g1
-    stxa    %o1, [%o4 + %g1] 0x14
+    stxa    %o1, [%o4 + %g1] 0x14    ! va
     mov     0x88, %g1
-    stxa    %o2, [%o4 + %g1] 0x14
+    stxa    %o2, [%o4 + %g1] 0x14    ! pa
     mov     0x90, %g1
-    stxa    %o3, [%o4 + %g1] 0x14
-    ! Default mode if 0 or -1: (pa >= mem_size) ? 0x0E : 0x36
+    stxa    %o3, [%o4 + %g1] 0x14    ! sz
     ldx     [%o0 + 40], %o5          ! a[2] = mode
+    call    cif_map_core
+    nop
+    mov     0x538, %g1
+    ldxa    [%o4 + %g1] 0x14, %o7
+    retl
+    clr     %o0
+
+! Internal subroutine: inserts/updates (va=+0x80, pa=+0x88, sz=+0x90, mode=%o5)
+! into SRAM of_maps[] and demaps overlapping ITLB/DTLB entries.
+! Preserves %o0, %o4 (sram_pa), %o7.
+cif_map_core:
+    ! Default mode if 0 or -1: (pa >= mem_size) ? 0x0E : 0x36
     brz     %o5, cif_map_def_mode
     nop
     cmp     %o5, -1
     bne     %xcc, cif_map_mode_ok
     nop
 cif_map_def_mode:
+    mov     0x88, %g1
+    ldxa    [%o4 + %g1] 0x14, %o2    ! pa
     ldxa    [%o4] 0x14, %g1          ! OF_SRAM_MEM_SIZE
     cmp     %o2, %g1
     bgeu    %xcc, 2f
     mov     0x0E, %o5
     mov     0x36, %o5
 2:
-    mov     0x98, %g1
-    stxa    %o5, [%o4 + %g1] 0x14    ! stash mode
-    ba      cif_map_pass1
-    nop
 cif_map_mode_ok:
     mov     0x98, %g1
-    stxa    %o5, [%o4 + %g1] 0x14
+    stxa    %o5, [%o4 + %g1] 0x14    ! stash mode
+    mov     0x80, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! reload va
+    mov     0x90, %g1
+    ldxa    [%o4 + %g1] 0x14, %o3    ! reload sz
 cif_map_pass1:
-    ! Pass 1: update existing entry matching (va, sz)
+    ! Pass 1: update existing entry matching (va, sz) or preserve identical-PA superset
     mov     0x30, %g1
     lduwa   [%o4 + %g1] 0x14, %o5    ! cnt = of_map_count
     brz     %o5, cif_map_pass2
@@ -1730,7 +2245,6 @@ cif_map_p1_next:
     blu     %xcc, cif_map_p1_loop
     nop
     ! Trim/split/clear any overlapping old mappings covering [va, va + sz)
-    ! so of_maps[] never holds conflicting translations for the same VA.
     add     %o1, %o3, %o2            ! end = va + sz
     cmp     %o2, %o1
     bgeu    %xcc, 3f
@@ -1761,7 +2275,8 @@ cif_map_p2_loop:
     cmp     %o5, 1024
     blu     %xcc, cif_map_p2_loop
     nop
-    ba,a    cif_cm_done              ! table full (1024)
+    retl                             ! table full (1024)
+    nop
 cif_map_write_slot:
     mov     0x80, %g1
     ldxa    [%o4 + %g1] 0x14, %o1    ! va
@@ -1844,7 +2359,7 @@ cif_md_next:
     nop
     membar  #Sync
     retl
-    clr     %o0
+    nop
 
 ! ==================== call-method("unmap", ih, size, virt) ====================
 cif_cm_unmap:
@@ -1860,13 +2375,26 @@ cif_cm_unmap:
     add     %o5, 24, %o5
     stx     %g0, [%o0 + %o5]
 1:
-    set     0x1FFF, %g1
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o4
+    mov     0x538, %g1
+    stxa    %o7, [%o4 + %g1] 0x14
+    ldx     [%o0 + 48], %o1          ! a[3] = virt
     ldx     [%o0 + 40], %o2          ! a[2] = size
+    call    cif_unmap_core
+    nop
+    mov     0x538, %g1
+    ldxa    [%o4 + %g1] 0x14, %o7
+    retl
+    clr     %o0
+
+! Internal subroutine: removes [va=%o1, va+sz=%o2) from SRAM of_maps[] and demaps TLB.
+! Preserves %o0, %o4 (sram_pa), %o7.
+cif_unmap_core:
+    set     0x1FFF, %g1
     add     %o2, %g1, %o2
     andn    %o2, %g1, %o2            ! sz = page-aligned
-    brz     %o2, cif_cm_done
+    brz     %o2, 4f
     nop
-    ldx     [%o0 + 48], %o1          ! a[3] = virt
     andn    %o1, %g1, %o1            ! va
     add     %o1, %o2, %o2            ! end = va + sz
     cmp     %o2, %o1
@@ -1875,7 +2403,6 @@ cif_cm_unmap:
     mov     -1, %o2
     andn    %o2, %g1, %o2            ! saturate on wrap
 2:
-    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o4
     mov     0x80, %g1
     stxa    %o1, [%o4 + %g1] 0x14    ! stash va
     mov     0xB8, %g1
@@ -2028,6 +2555,1467 @@ cif_unmap_demap:
     sub     %o2, 1, %o2              ! inclusive end
     clr     %o3
     ba,a    cif_md_tlb_loop
+4:
+    retl
+    nop
+
+! ==================== claim(va, size, align) ====================
+! [IEEE1275] Allocates virtual + physical memory and maps into SRAM of_maps[].
+cif_do_claim:
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o4
+    mov     0x538, %g1
+    stxa    %o7, [%o4 + %g1] 0x14
+    ldx     [%o0 + 24], %o1          ! va
+    ldx     [%o0 + 32], %o2          ! sz
+    ldx     [%o0 + 40], %o3          ! align
+    brnz    %o3, cif_cl_alloc_va
+    nop
+    brz     %o1, cif_cl_alloc_va
+    nop
+    ! Fixed VA (align == 0 && va != 0): al = 4M if sz >= 4M && (va & 0x3FFFFF) == 0 else 8K
+    mov     0x5D8, %g1
+    stxa    %o1, [%o4 + %g1] 0x14    ! stash va
+    set     0x400000, %o5
+    cmp     %o2, %o5
+    blu     %xcc, 1f
+    nop
+    sub     %o5, 1, %g1
+    andcc   %o1, %g1, %g0
+    be      %xcc, 2f
+    nop
+1:
+    set     0x2000, %o5
+2:
+    mov     %o2, %o1                 ! sz
+    call    sram_phys_alloc          ! (%o1=sz, %o2=al) -> %o1=pa
+    mov     %o5, %o2
+    ba,a    cif_cl_have_pa
+cif_cl_alloc_va:
+    ! align != 0 || va == 0: al = max(align, 8192)
+    set     0x2000, %o5
+    cmp     %o3, %o5
+    bgeu    %xcc, 3f
+    nop
+    mov     %o5, %o3
+3:
+    mov     0x508, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! virt_next
+    sub     %o3, 1, %g1
+    add     %o1, %g1, %o1
+    andn    %o1, %g1, %o1            ! aligned va
+    mov     0x5D8, %g1
+    stxa    %o1, [%o4 + %g1] 0x14    ! stash va
+    set     0x1FFF, %g1
+    add     %o2, %g1, %o5
+    andn    %o5, %g1, %o5            ! aligned sz
+    add     %o1, %o5, %o1            ! new virt_next
+    mov     0x508, %g1
+    stxa    %o1, [%o4 + %g1] 0x14
+    mov     %o2, %o1                 ! sz
+    call    sram_phys_alloc          ! (%o1=sz, %o2=al) -> %o1=pa
+    mov     %o3, %o2
+cif_cl_have_pa:
+    brz     %o1, cif_cl_fail
+    nop
+    ! Map (va, pa, sz, 0x36) via cif_map_core
+    set     0x1FFF, %g1
+    andn    %o1, %g1, %o2            ! aligned pa
+    mov     0x88, %g1
+    stxa    %o2, [%o4 + %g1] 0x14
+    mov     0x5D8, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! va
+    set     0x1FFF, %g1
+    andn    %o1, %g1, %o2
+    mov     0x80, %g1
+    stxa    %o2, [%o4 + %g1] 0x14
+    ldx     [%o0 + 32], %o3          ! sz
+    set     0x1FFF, %g1
+    add     %o3, %g1, %o3
+    andn    %o3, %g1, %o3
+    brz     %o3, 4f
+    nop
+    mov     0x90, %g1
+    stxa    %o3, [%o4 + %g1] 0x14
+    call    cif_map_core
+    mov     0x36, %o5
+4:
+    mov     0x5D8, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! return va
+    ba,a    cif_cl_ret
+cif_cl_fail:
+    mov     -1, %o1
+cif_cl_ret:
+    ldx     [%o0 + 8], %o2
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    stx     %o1, [%o0 + %o2]
+    mov     0x538, %g1
+    ldxa    [%o4 + %g1] 0x14, %o7
+    retl
+    clr     %o0
+
+! ==================== release(va, size) ====================
+cif_do_release:
+    ldx     [%o0 + 32], %o2          ! a[1] = size
+    brz     %o2, cif_rel_noop
+    nop
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o4
+    mov     0x538, %g1
+    stxa    %o7, [%o4 + %g1] 0x14
+    ldx     [%o0 + 24], %o1          ! a[0] = va
+    call    cif_unmap_core
+    nop
+    ldx     [%o0 + 24], %o1
+    call    sram_virt_release
+    ldx     [%o0 + 32], %o2
+    mov     0x538, %g1
+    ldxa    [%o4 + %g1] 0x14, %o7
+cif_rel_noop:
+    retl
+    clr     %o0
+
+! ==================== call-method("claim", ih, ...) ====================
+cif_cm_claim:
+    ldx     [%o0 + 8], %o5           ! nargs
+    cmp     %o5, 4
+    bl      %xcc, cif_fallback
+    nop
+    ldx     [%o0 + 16], %o3          ! nrets
+    cmp     %o3, 1
+    bl      %xcc, 1f
+    nop
+    sllx    %o5, 3, %o2
+    add     %o2, 24, %o2
+    stx     %g0, [%o0 + %o2]         ! catch = 0
+1:
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o4
+    mov     0x538, %g1
+    stxa    %o7, [%o4 + %g1] 0x14
+    ldx     [%o0 + 32], %o1          ! a[1] = ih
+    srl     %o1, 0, %o1
+    set     OFW_IH_MEMORY, %o2
+    srl     %o2, 0, %o2
+    cmp     %o1, %o2
+    bne     %xcc, cif_cmc_mmu
+    nop
+    ! Memory claim: a[2] = align
+    ldx     [%o0 + 40], %o2          ! align
+    brz     %o2, cif_cmc_mem_fixed
+    nop
+    ! align != 0: sz = (nargs >= 5) ? ((a[3]<<32)|(a[4]&0xFFFFFFFF)) : a[3]
+    ldx     [%o0 + 48], %o1          ! a[3]
+    cmp     %o5, 5
+    bl      %xcc, 2f
+    nop
+    sllx    %o1, 32, %o1
+    ldx     [%o0 + 56], %o3          ! a[4]
+    srl     %o3, 0, %o3
+    or      %o1, %o3, %o1
+2:
+    call    sram_phys_alloc          ! (%o1=sz, %o2=align) -> %o1=pa
+    nop
+    ba,a    cif_cmc_mem_ret
+cif_cmc_mem_fixed:
+    ! align == 0:
+    !   sz = (nargs >= 7) ? ((a[3]<<32)|a[4]) : a[3]
+    !   pa = (nargs >= 7) ? ((a[5]<<32)|a[6]) : (nargs >= 6) ? ((a[4]<<32)|a[5]) : a[4]
+    ldx     [%o0 + 48], %o2          ! sz = a[3]
+    cmp     %o5, 7
+    bl      %xcc, 3f
+    nop
+    sllx    %o2, 32, %o2
+    ldx     [%o0 + 56], %o3
+    srl     %o3, 0, %o3
+    or      %o2, %o3, %o2            ! 64-bit sz
+    ldx     [%o0 + 64], %o1          ! a[5]
+    sllx    %o1, 32, %o1
+    ldx     [%o0 + 72], %o3          ! a[6]
+    srl     %o3, 0, %o3
+    ba      4f
+    or      %o1, %o3, %o1            ! 64-bit pa
+3:
+    ldx     [%o0 + 56], %o1          ! a[4]
+    cmp     %o5, 6
+    bl      %xcc, 4f
+    nop
+    sllx    %o1, 32, %o1
+    ldx     [%o0 + 64], %o3          ! a[5]
+    srl     %o3, 0, %o3
+    or      %o1, %o3, %o1
+4:
+    mov     0x5D8, %g1
+    stxa    %o1, [%o4 + %g1] 0x14    ! preserve pa across record_used
+    call    sram_phys_record_used    ! (%o1=pa, %o2=sz)
+    nop
+    mov     0x5D8, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! reload pa
+cif_cmc_mem_ret:
+    ! Store pa_hi, pa_lo into ret[1], ret[2]
+    ldx     [%o0 + 8], %o2
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    add     %o0, %o2, %o2            ! %o2 = ret_va
+    ldx     [%o0 + 16], %o3          ! nrets
+    cmp     %o3, 2
+    bl      %xcc, cif_cmc_done
+    nop
+    srlx    %o1, 32, %o5
+    stx     %o5, [%o2 + 8]           ! ret[1] = pa_hi
+    cmp     %o3, 3
+    bl      %xcc, cif_cmc_done
+    nop
+    srl     %o1, 0, %o5
+    stx     %o5, [%o2 + 16]          ! ret[2] = pa_lo
+    ba,a    cif_cmc_done
+cif_cmc_mmu:
+    ! MMU claim: a[2] = align, a[3] = sz, a[4] = va (if nargs >= 5)
+    ldx     [%o0 + 40], %o2          ! align
+    ldx     [%o0 + 48], %o3          ! sz
+    clr     %o1                      ! va = 0
+    cmp     %o5, 5
+    bl      %xcc, 5f
+    nop
+    ldx     [%o0 + 56], %o1          ! a[4] = va
+5:
+    brz     %o2, 6f
+    nop
+    ! align != 0: va = align_up(virt_next, align); virt_next = va + page_align(sz)
+    mov     0x508, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! virt_next
+    sub     %o2, 1, %g1
+    add     %o1, %g1, %o1
+    andn    %o1, %g1, %o1            ! aligned va
+    set     0x1FFF, %g1
+    add     %o3, %g1, %o5
+    andn    %o5, %g1, %o5            ! page-aligned sz
+    add     %o1, %o5, %o5
+    mov     0x508, %g1
+    stxa    %o5, [%o4 + %g1] 0x14    ! update virt_next
+6:
+    mov     0x5D8, %g1
+    stxa    %o1, [%o4 + %g1] 0x14    ! stash va
+    call    sram_virt_record_used    ! (%o1=va, %o2=sz)
+    mov     %o3, %o2
+    mov     0x5D8, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! reload va
+    ldx     [%o0 + 16], %o3
+    cmp     %o3, 2
+    bl      %xcc, cif_cmc_done
+    nop
+    ldx     [%o0 + 8], %o2
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    add     %o0, %o2, %o2
+    stx     %o1, [%o2 + 8]           ! ret[1] = va
+cif_cmc_done:
+    mov     0x538, %g1
+    ldxa    [%o4 + %g1] 0x14, %o7
+    retl
+    clr     %o0
+
+! ==================== call-method("SUNW,retain", ih, align, sz, ...) ====================
+cif_cm_retain:
+    ldx     [%o0 + 8], %o5
+    cmp     %o5, 4
+    bl      %xcc, cif_fallback
+    nop
+    ldx     [%o0 + 16], %o3
+    cmp     %o3, 1
+    bl      %xcc, 1f
+    nop
+    sllx    %o5, 3, %o2
+    add     %o2, 24, %o2
+    stx     %g0, [%o0 + %o2]         ! catch = 0
+1:
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o4
+    mov     0x538, %g1
+    stxa    %o7, [%o4 + %g1] 0x14
+    ldx     [%o0 + 48], %o1          ! a[3] = sz
+    call    sram_phys_alloc          ! (%o1=sz, %o2=align) -> %o1=pa
+    ldx     [%o0 + 40], %o2          ! a[2] = align
+    ba,a    cif_cmc_mem_ret
+
+! ==================== call-method("release", ih, sz, va) ====================
+cif_cm_release:
+    ldx     [%o0 + 8], %o5
+    cmp     %o5, 2
+    bl      %xcc, cif_fallback
+    nop
+    ldx     [%o0 + 16], %o3
+    cmp     %o3, 1
+    bl      %xcc, 1f
+    nop
+    sllx    %o5, 3, %o2
+    add     %o2, 24, %o2
+    stx     %g0, [%o0 + %o2]         ! catch = 0
+1:
+    cmp     %o5, 4
+    bl      %xcc, cif_cm_done
+    nop
+    ldx     [%o0 + 32], %o1          ! a[1] = ih
+    srl     %o1, 0, %o1
+    set     OFW_IH_MMU, %o2
+    srl     %o2, 0, %o2
+    cmp     %o1, %o2
+    bne     %xcc, cif_cm_done
+    nop
+    ldx     [%o0 + 40], %o2          ! a[2] = sz
+    brz     %o2, cif_cm_done
+    nop
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o4
+    mov     0x538, %g1
+    stxa    %o7, [%o4 + %g1] 0x14
+    ldx     [%o0 + 48], %o1          ! a[3] = va
+    call    cif_unmap_core
+    nop
+    ldx     [%o0 + 48], %o1
+    call    sram_virt_release
+    ldx     [%o0 + 40], %o2
+    mov     0x538, %g1
+    ldxa    [%o4 + %g1] 0x14, %o7
+    retl
+    clr     %o0
+
+! ==================== setprop(phandle, name, buf, len) ====================
+! Stores/updates mutated property in SRAM overlay table (OF_SRAM_DYN_PROPS / VALS).
+cif_do_setprop:
+    ldx     [%o0 + 32], %o1          ! a[1] = name ptr
+    brz     %o1, cif_sp_err_direct
+    nop
+    ! Validate phandle against OFWT tree nnodes
+    ldx     [%o4 + (cif_tree_rel - cif_pc_ref)], %g1
+    add     %o4, %g1, %o5            ! tree_base
+    lduw    [%o5 + 0], %o3
+    set     OFW_TREE_MAGIC, %g1
+    cmp     %o3, %g1
+    bne     cif_sp_err_direct
+    nop
+    ldx     [%o0 + 24], %o2          ! a[0] = phandle
+    srl     %o2, 0, %o2
+    set     OFW_PH_BASE, %o3
+    srl     %o3, 0, %o3
+    sub     %o2, %o3, %o2
+    lduw    [%o5 + 4], %o3           ! nnodes
+    cmp     %o2, %o3
+    bgeu    %xcc, cif_sp_err_direct
+    nop
+    ! Valid phandle -> switch to SRAM and save %o7
+    ldx     [%o4 + (cif_sram_pa - cif_pc_ref)], %o4
+    mov     0x538, %g1
+    stxa    %o7, [%o4 + %g1] 0x14
+    call    sram_fnv1a_guest         ! (%o1=name) -> %o3=hash
+    nop
+    mov     0x590, %g1
+    stxa    %o3, [%o4 + %g1] 0x14    ! stash hash
+    ldx     [%o0 + 24], %o1
+    srl     %o1, 0, %o1              ! phandle
+    call    sram_dynprop_find        ! (%o1=ph, %o3=hash, %o4=sram_pa) -> %o1=entry_pa or 0
+    nop
+    brnz    %o1, cif_sp_have_slot
+    nop
+    ! Allocate new overlay slot (max 32)
+    mov     0x52C, %g1
+    lduwa   [%o4 + %g1] 0x14, %o2    ! idx = n_dyn_props
+    cmp     %o2, 32
+    bgeu    %xcc, cif_sp_err
+    nop
+    add     %o2, 1, %o3
+    stwa    %o3, [%o4 + %g1] 0x14    ! n_dyn_props++
+    set     0xA000, %g1
+    add     %o4, %g1, %o1
+    sllx    %o2, 6, %g1              ! idx * 64
+    add     %o1, %g1, %o1            ! %o1 = entry_pa
+    ldx     [%o0 + 24], %o3
+    srl     %o3, 0, %o3
+    stwa    %o3, [%o1] 0x14          ! +0: phandle
+    sllx    %o2, 8, %o3              ! val_off = idx * 256
+    mov     4, %g1
+    stwa    %o3, [%o1 + %g1] 0x14    ! +4: val_off
+    mov     0x590, %g1
+    ldxa    [%o4 + %g1] 0x14, %o3    ! hash
+    mov     12, %g1
+    stwa    %o3, [%o1 + %g1] 0x14    ! +12: name_hash
+    ! Copy property name (max 31 bytes + NUL) to entry + 16
+    ldx     [%o0 + 32], %o2          ! guest name ptr
+    add     %o1, 16, %o5             ! dst = entry.name
+    clr     %o3
+cif_sp_copy_name:
+    ldub    [%o2 + %o3], %g1
+    stba    %g1, [%o5 + %o3] 0x14
+    brz     %g1, cif_sp_have_slot
+    nop
+    add     %o3, 1, %o3
+    cmp     %o3, 31
+    blu     %xcc, cif_sp_copy_name
+    nop
+    stba    %g0, [%o5 + %o3] 0x14
+cif_sp_have_slot:
+    ! %o1 = entry_pa; clamp plen = (uint32)a[3] to <= 256
+    ldx     [%o0 + 48], %o2          ! a[3] = len
+    srl     %o2, 0, %o2
+    cmp     %o2, 256
+    bleu    %xcc, 1f
+    nop
+    mov     256, %o2
+1:
+    mov     8, %g1
+    stwa    %o2, [%o1 + %g1] 0x14    ! +8: val_len = plen
+    mov     4, %g1
+    lduwa   [%o1 + %g1] 0x14, %o3    ! val_off
+    set     0xA800, %g1
+    add     %o4, %g1, %o5
+    add     %o5, %o3, %o5            ! dst_pa = OF_SRAM_DYN_VALS + val_off
+    ldx     [%o0 + 40], %o1          ! a[2] = guest src buf
+    clr     %o3
+cif_sp_copy_val:
+    cmp     %o3, %o2
+    bgeu    %xcc, cif_sp_done
+    nop
+    ldub    [%o1 + %o3], %g1
+    stba    %g1, [%o5 + %o3] 0x14
+    ba      cif_sp_copy_val
+    add     %o3, 1, %o3
+cif_sp_done:
+    ldx     [%o0 + 16], %g1
+    cmp     %g1, 1
+    bl      %xcc, 9f
+    nop
+    stx     %o2, [%o0 + 56]          ! ret[0] = plen
+9:
+    mov     0x538, %g1
+    ldxa    [%o4 + %g1] 0x14, %o7
+    retl
+    clr     %o0
+cif_sp_err:
+    mov     0x538, %g1
+    ldxa    [%o4 + %g1] 0x14, %o7
+cif_sp_err_direct:
+    ldx     [%o0 + 16], %g1
+    cmp     %g1, 1
+    bl      %xcc, 9f
+    nop
+    mov     -1, %o3
+    stx     %o3, [%o0 + 56]
+9:
+    retl
+    clr     %o0
+
+! ==================== Wave 5 SRAM Allocator & Dynamic Property Helpers ====================
+! All helpers preserve %o0 (CIF args_va) and %o4 (sram_pa = 0x1FFF0070000).
+
+! sram_phys_alloc(%o1=sz, %o2=align, %o4=sram_pa) -> %o1=pa (0 on failure)
+sram_phys_alloc:
+    set     0x2000, %o5
+    cmp     %o2, %o5
+    bgeu    %xcc, 1f
+    nop
+    mov     %o5, %o2                 ! al = max(align, 8192)
+1:
+    set     0x1FFF, %g1
+    add     %o1, %g1, %o1
+    andn    %o1, %g1, %o1            ! rsz = page-aligned sz
+    brnz    %o1, 2f
+    nop
+    mov     %o5, %o1                 ! rsz == 0 -> 8192
+2:
+    ldxa    [%o4] 0x14, %o5          ! mem_size
+    mov     0x510, %g1
+    ldxa    [%o4 + %g1] 0x14, %o3    ! phys_limit
+    brz     %o3, 3f
+    nop
+    cmp     %o3, %o5
+    bgu     %xcc, 3f
+    nop
+    mov     %o3, %o5                 ! lim = phys_limit
+3:
+    mov     0x500, %g1
+    ldxa    [%o4 + %g1] 0x14, %o3    ! phys_next
+    sub     %o2, 1, %g1
+    add     %o3, %g1, %o3
+    andn    %o3, %g1, %o3            ! aligned pa
+    add     %o3, %o1, %o2            ! end = pa + rsz
+    cmp     %o2, %o3
+    blu     %xcc, 4f                 ! wrap overflow
+    nop
+    cmp     %o2, %o5
+    bgu     %xcc, 4f                 ! end > lim
+    nop
+    mov     0x500, %g1
+    stxa    %o2, [%o4 + %g1] 0x14    ! phys_next = end
+    retl
+    mov     %o3, %o1
+4:
+    retl
+    clr     %o1
+
+! sram_phys_record_used(%o1=start, %o2=sz, %o4=sram_pa)
+sram_phys_record_used:
+    set     0x1FFF, %g1
+    add     %o2, %g1, %o2
+    andn    %o2, %g1, %o2
+    brnz    %o2, 1f
+    nop
+    set     0x2000, %o2
+1:
+    andn    %o1, %g1, %o1
+    add     %o1, %o2, %o2            ! end = start + rsz
+    cmp     %o2, %o1
+    bleu    %xcc, 2f
+    nop
+    mov     0x524, %g1
+    lduwa   [%o4 + %g1] 0x14, %o3    ! n_phys_used
+    cmp     %o3, 128
+    bgeu    %xcc, 2f
+    nop
+    set     0x8800, %o5
+    add     %o4, %o5, %o5
+    sllx    %o3, 4, %g1
+    add     %o5, %g1, %o5
+    stxa    %o1, [%o5] 0x14
+    mov     8, %g1
+    stxa    %o2, [%o5 + %g1] 0x14
+    add     %o3, 1, %o3
+    mov     0x524, %g1
+    stwa    %o3, [%o4 + %g1] 0x14
+2:
+    retl
+    nop
+
+! sram_virt_record_used(%o1=start, %o2=sz, %o4=sram_pa)
+sram_virt_record_used:
+    set     0x1FFF, %g1
+    add     %o2, %g1, %o2
+    andn    %o2, %g1, %o2
+    brnz    %o2, 1f
+    nop
+    set     0x2000, %o2
+1:
+    andn    %o1, %g1, %o1
+    add     %o1, %o2, %o2
+    cmp     %o2, %o1
+    bgeu    %xcc, 2f
+    nop
+    mov     -1, %o2
+    andn    %o2, %g1, %o2            ! saturate 0xFFFFFFFFFFFFE000
+2:
+    cmp     %o2, %o1
+    bleu    %xcc, 6f
+    nop
+    mov     0x528, %g1
+    lduwa   [%o4 + %g1] 0x14, %o3    ! n_virt_used
+    set     0x9000, %o5
+    add     %o4, %o5, %o5
+    brz     %o3, 5f
+    nop
+    sllx    %o3, 4, %g1
+    add     %o5, %g1, %g1
+    mov     0x550, %o3
+    stxa    %g1, [%o4 + %o3] 0x14    ! loop_end
+3:
+    mov     8, %g1
+    ldxa    [%o5 + %g1] 0x14, %o3    ! cur.end
+    cmp     %o3, %o1
+    blu     %xcc, 4f
+    nop
+    ldxa    [%o5] 0x14, %g1          ! cur.start
+    cmp     %g1, %o2
+    bgu     %xcc, 4f
+    nop
+    ! Coalesce overlapping/adjacent range
+    cmp     %o1, %g1
+    bgeu    %xcc, 7f
+    nop
+    stxa    %o1, [%o5] 0x14
+7:
+    cmp     %o2, %o3
+    bleu    %xcc, 6f
+    nop
+    mov     8, %g1
+    stxa    %o2, [%o5 + %g1] 0x14
+    retl
+    nop
+4:
+    add     %o5, 16, %o5
+    mov     0x550, %g1
+    ldxa    [%o4 + %g1] 0x14, %o3
+    cmp     %o5, %o3
+    blu     %xcc, 3b
+    nop
+5:
+    mov     0x528, %g1
+    lduwa   [%o4 + %g1] 0x14, %o3
+    cmp     %o3, 256
+    bgeu    %xcc, 6f
+    nop
+    set     0x9000, %o5
+    add     %o4, %o5, %o5
+    sllx    %o3, 4, %g1
+    add     %o5, %g1, %o5
+    stxa    %o1, [%o5] 0x14
+    mov     8, %g1
+    stxa    %o2, [%o5 + %g1] 0x14
+    add     %o3, 1, %o3
+    mov     0x528, %g1
+    stwa    %o3, [%o4 + %g1] 0x14
+6:
+    retl
+    nop
+
+! sram_virt_release(%o1=start, %o2=sz, %o4=sram_pa)
+! Uses level-2 saved %o7 at +0x540 to call sram_range_subtract.
+sram_virt_release:
+    set     0x1FFF, %g1
+    add     %o2, %g1, %o2
+    andn    %o2, %g1, %o2
+    brz     %o2, 2f
+    nop
+    andn    %o1, %g1, %o1
+    add     %o1, %o2, %o2
+    cmp     %o2, %o1
+    bgeu    %xcc, 1f
+    nop
+    mov     -1, %o2
+    andn    %o2, %g1, %o2
+1:
+    mov     0x540, %g1
+    stxa    %o7, [%o4 + %g1] 0x14
+    set     0x9000, %o5
+    add     %o4, %o5, %o5
+    mov     0x550, %g1
+    stxa    %o5, [%o4 + %g1] 0x14    ! arr_pa = OF_SRAM_VIRT_USED
+    mov     0x528, %g1
+    lduwa   [%o4 + %g1] 0x14, %o5
+    mov     0x558, %g1
+    stxa    %o5, [%o4 + %g1] 0x14    ! nr
+    mov     256, %o5
+    mov     0x560, %g1
+    stxa    %o5, [%o4 + %g1] 0x14    ! max_r = 256
+    mov     0x568, %g1
+    stxa    %o1, [%o4 + %g1] 0x14    ! s
+    mov     0x570, %g1
+    stxa    %o2, [%o4 + %g1] 0x14    ! e
+    call    sram_range_subtract
+    nop
+    mov     0x528, %g1
+    stwa    %o1, [%o4 + %g1] 0x14    ! store updated n_virt_used
+    mov     0x540, %g1
+    ldxa    [%o4 + %g1] 0x14, %o7
+2:
+    retl
+    nop
+
+! sram_range_subtract: subtracts [s=+0x568, e=+0x570) from OF_RANGE array at
+! [arr_pa=+0x550, nr=+0x558, max_r=+0x560]. Returns updated nr in %o1 & +0x558.
+sram_range_subtract:
+    mov     0x568, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! s
+    mov     0x570, %g1
+    ldxa    [%o4 + %g1] 0x14, %o2    ! e
+    cmp     %o2, %o1
+    bleu    %xcc, srs_done
+    nop
+    clr     %o3                      ! i = 0
+srs_loop:
+    mov     0x558, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! nr
+    cmp     %o3, %o5
+    bgeu    %xcc, srs_done
+    nop
+    mov     0x550, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! arr_pa
+    sllx    %o3, 4, %g1
+    add     %o5, %g1, %o5            ! elem_pa = &arr[i]
+    ldxa    [%o5] 0x14, %o1          ! rs
+    mov     8, %g1
+    ldxa    [%o5 + %g1] 0x14, %o2    ! re
+    mov     0x568, %g1
+    ldxa    [%o4 + %g1] 0x14, %g1    ! s
+    cmp     %o2, %g1
+    bleu    %xcc, srs_inc            ! re <= s
+    nop
+    mov     0x570, %g1
+    ldxa    [%o4 + %g1] 0x14, %g1    ! e
+    cmp     %o1, %g1
+    bgeu    %xcc, srs_inc            ! rs >= e
+    nop
+    ! Overlap! Check rs >= s
+    mov     0x568, %g1
+    ldxa    [%o4 + %g1] 0x14, %g1    ! s
+    cmp     %o1, %g1
+    blu     %xcc, srs_rs_lt_s
+    nop
+    ! rs >= s: check re <= e
+    mov     0x570, %g1
+    ldxa    [%o4 + %g1] 0x14, %g1    ! e
+    cmp     %o2, %g1
+    bgu     %xcc, srs_trim_start
+    nop
+    ! Fully covered: arr[i] = arr[--nr] (do NOT increment i)
+    mov     0x558, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! nr
+    sub     %o1, 1, %o1
+    stxa    %o1, [%o4 + %g1] 0x14    ! nr--
+    mov     0x550, %g1
+    ldxa    [%o4 + %g1] 0x14, %o2    ! arr_pa
+    sllx    %o1, 4, %g1
+    add     %o2, %g1, %o2            ! last_pa = &arr[nr]
+    ldxa    [%o2] 0x14, %g1
+    stxa    %g1, [%o5] 0x14
+    mov     8, %o1
+    ldxa    [%o2 + %o1] 0x14, %g1
+    ba      srs_loop
+    stxa    %g1, [%o5 + %o1] 0x14
+srs_trim_start:
+    ! rs >= s && re > e -> arr[i].start = e
+    stxa    %g1, [%o5] 0x14
+    ba,a    srs_inc
+srs_rs_lt_s:
+    ! rs < s -> arr[i].end = s (%g1 already holds s)
+    mov     8, %o1
+    stxa    %g1, [%o5 + %o1] 0x14
+    mov     0x570, %g1
+    ldxa    [%o4 + %g1] 0x14, %g1    ! e
+    cmp     %o2, %g1
+    bleu    %xcc, srs_inc            ! re <= e
+    nop
+    ! Split (rs < s && re > e): append {e, re} if nr < max_r
+    mov     0x558, %o1
+    ldxa    [%o4 + %o1] 0x14, %o1    ! nr
+    mov     0x560, %o5
+    ldxa    [%o4 + %o5] 0x14, %o5    ! max_r
+    cmp     %o1, %o5
+    bgeu    %xcc, srs_inc
+    nop
+    mov     0x550, %o5
+    ldxa    [%o4 + %o5] 0x14, %o5    ! arr_pa
+    sllx    %o1, 4, %o1
+    add     %o5, %o1, %o5            ! &arr[nr]
+    stxa    %g1, [%o5] 0x14          ! start = e
+    mov     8, %g1
+    stxa    %o2, [%o5 + %g1] 0x14    ! end = re
+    mov     0x558, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1
+    add     %o1, 1, %o1
+    stxa    %o1, [%o4 + %g1] 0x14    ! nr++
+srs_inc:
+    ba      srs_loop
+    add     %o3, 1, %o3
+srs_done:
+    mov     0x558, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1
+    retl
+    nop
+
+! sram_build_mem_avail(%o4=sram_pa) -> builds OF_RANGE[0..nr-1] in OF_SRAM_WORK, returns nr in %o1
+sram_build_mem_avail:
+    mov     0x540, %g1
+    stxa    %o7, [%o4 + %g1] 0x14
+    set     0xC800, %o5
+    add     %o4, %o5, %o5            ! work_pa
+    mov     0x550, %g1
+    stxa    %o5, [%o4 + %g1] 0x14    ! arr_pa
+    stxa    %g0, [%o5] 0x14          ! r[0].start = 0
+    ldxa    [%o4] 0x14, %o1          ! mem_size
+    mov     8, %g1
+    stxa    %o1, [%o5 + %g1] 0x14    ! r[0].end = mem_size
+    mov     1, %o1
+    mov     0x558, %g1
+    stxa    %o1, [%o4 + %g1] 0x14    ! nr = 1
+    mov     128, %o1
+    mov     0x560, %g1
+    stxa    %o1, [%o4 + %g1] 0x14    ! max_r = 128
+    ! Subtract [0, phys_lo_end)
+    mov     0x500, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! phys_next
+    mov     0x518, %g1
+    lduwa   [%o4 + %g1] 0x14, %o2    ! align_4m
+    brz     %o2, 1f
+    nop
+    set     0x3FFFFF, %g1
+    add     %o1, %g1, %o1
+    andn    %o1, %g1, %o1
+1:
+    mov     0x568, %g1
+    stxa    %g0, [%o4 + %g1] 0x14    ! s = 0
+    mov     0x570, %g1
+    stxa    %o1, [%o4 + %g1] 0x14    ! e = phys_lo_end
+    call    sram_range_subtract
+    nop
+    ! Subtract each entry in OF_SRAM_PHYS_USED[0..n_phys_used-1]
+    clr     %o1
+    mov     0x578, %g1
+    stxa    %o1, [%o4 + %g1] 0x14    ! loop idx = 0
+2:
+    mov     0x578, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1
+    mov     0x524, %g1
+    lduwa   [%o4 + %g1] 0x14, %o2    ! n_phys_used
+    cmp     %o1, %o2
+    bgeu    %xcc, 3f
+    nop
+    set     0x8800, %o5
+    add     %o4, %o5, %o5
+    sllx    %o1, 4, %g1
+    add     %o5, %g1, %o5
+    ldxa    [%o5] 0x14, %o2          ! start
+    mov     8, %g1
+    ldxa    [%o5 + %g1] 0x14, %o3    ! end
+    mov     0x568, %g1
+    stxa    %o2, [%o4 + %g1] 0x14
+    mov     0x570, %g1
+    stxa    %o3, [%o4 + %g1] 0x14
+    add     %o1, 1, %o1
+    mov     0x578, %g1
+    stxa    %o1, [%o4 + %g1] 0x14
+    call    sram_range_subtract
+    nop
+    ba,a    2b
+3:
+    mov     0x558, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! return nr
+    mov     0x540, %g1
+    ldxa    [%o4 + %g1] 0x14, %o7
+    retl
+    nop
+
+! sram_build_vmem_avail(%o4=sram_pa) -> builds OF_RANGE[0..nr-1] in OF_SRAM_WORK, returns nr in %o1
+sram_build_vmem_avail:
+    mov     0x540, %g1
+    stxa    %o7, [%o4 + %g1] 0x14
+    set     0xC800, %o5
+    add     %o4, %o5, %o5            ! work_pa
+    mov     0x550, %g1
+    stxa    %o5, [%o4 + %g1] 0x14    ! arr_pa
+    ! r[0] = { 0x0, 0x0000080000000000 }
+    stxa    %g0, [%o5] 0x14
+    mov     1, %o1
+    sllx    %o1, 43, %o1             ! 0x0000080000000000
+    mov     8, %g1
+    stxa    %o1, [%o5 + %g1] 0x14
+    ! r[1] = { 0xFFFFF80000000000, 0xFFFFFFFFFFFFE000 }
+    sub     %g0, %o1, %o1            ! 0xFFFFF80000000000
+    mov     16, %g1
+    stxa    %o1, [%o5 + %g1] 0x14
+    set     0x1FFF, %g1
+    mov     -1, %o1
+    andn    %o1, %g1, %o1            ! 0xFFFFFFFFFFFFE000
+    mov     24, %g1
+    stxa    %o1, [%o5 + %g1] 0x14
+    mov     2, %o1
+    mov     0x558, %g1
+    stxa    %o1, [%o4 + %g1] 0x14    ! nr = 2
+    mov     256, %o1
+    mov     0x560, %g1
+    stxa    %o1, [%o4 + %g1] 0x14    ! max_r = 256
+    ! Subtract each active entry in OF_SRAM_MAPS[0..of_map_count-1]
+    mov     0x578, %g1
+    stxa    %g0, [%o4 + %g1] 0x14    ! loop idx = 0
+1:
+    mov     0x578, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1
+    mov     0x30, %g1
+    lduwa   [%o4 + %g1] 0x14, %o2    ! of_map_count
+    cmp     %o1, %o2
+    bgeu    %xcc, 3f
+    nop
+    add     %o1, 1, %o3
+    mov     0x578, %g1
+    stxa    %o3, [%o4 + %g1] 0x14
+    add     %o4, 0x800, %o5
+    sllx    %o1, 5, %g1
+    add     %o5, %g1, %o5
+    mov     16, %g1
+    ldxa    [%o5 + %g1] 0x14, %o3    ! msz
+    brz     %o3, 1b
+    nop
+    ldxa    [%o5] 0x14, %o2          ! mva
+    add     %o2, %o3, %o3            ! mend
+    cmp     %o3, %o2
+    bgeu    %xcc, 2f
+    nop
+    set     0x1FFF, %g1
+    mov     -1, %o3
+    andn    %o3, %g1, %o3
+2:
+    mov     0x568, %g1
+    stxa    %o2, [%o4 + %g1] 0x14
+    mov     0x570, %g1
+    stxa    %o3, [%o4 + %g1] 0x14
+    call    sram_range_subtract
+    nop
+    ba,a    1b
+3:
+    ! Subtract each entry in OF_SRAM_VIRT_USED[0..n_virt_used-1]
+    mov     0x578, %g1
+    stxa    %g0, [%o4 + %g1] 0x14
+4:
+    mov     0x578, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1
+    mov     0x528, %g1
+    lduwa   [%o4 + %g1] 0x14, %o2    ! n_virt_used
+    cmp     %o1, %o2
+    bgeu    %xcc, 5f
+    nop
+    set     0x9000, %o5
+    add     %o4, %o5, %o5
+    sllx    %o1, 4, %g1
+    add     %o5, %g1, %o5
+    ldxa    [%o5] 0x14, %o2
+    mov     8, %g1
+    ldxa    [%o5 + %g1] 0x14, %o3
+    mov     0x568, %g1
+    stxa    %o2, [%o4 + %g1] 0x14
+    mov     0x570, %g1
+    stxa    %o3, [%o4 + %g1] 0x14
+    add     %o1, 1, %o1
+    mov     0x578, %g1
+    stxa    %o1, [%o4 + %g1] 0x14
+    call    sram_range_subtract
+    nop
+    ba,a    4b
+5:
+    mov     0x558, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1
+    mov     0x540, %g1
+    ldxa    [%o4 + %g1] 0x14, %o7
+    retl
+    nop
+
+! sram_sort_and_size_ranges(%o4=sram_pa): sorts OF_RANGE[0..nr-1] in OF_SRAM_WORK
+! by unsigned start, then converts end -> size = end - start in-place.
+sram_sort_and_size_ranges:
+    mov     0x558, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! nr
+    cmp     %o5, 2
+    blu     %xcc, ssr_to_size
+    nop
+    mov     1, %o3                   ! i = 1
+ssr_outer:
+    cmp     %o3, %o5
+    bgeu    %xcc, ssr_to_size
+    nop
+    set     0xC800, %o1
+    add     %o4, %o1, %o1            ! base = work_pa
+    sllx    %o3, 4, %g1
+    add     %o1, %g1, %o2            ! &r[i]
+    ldxa    [%o2] 0x14, %g1          ! key.start
+    mov     0x580, %o1
+    stxa    %g1, [%o4 + %o1] 0x14
+    mov     8, %o1
+    ldxa    [%o2 + %o1] 0x14, %g1    ! key.end
+    mov     0x588, %o1
+    stxa    %g1, [%o4 + %o1] 0x14
+    mov     %o3, %o2                 ! j = i
+ssr_inner:
+    brz     %o2, ssr_place
+    nop
+    sub     %o2, 1, %o1              ! j - 1
+    set     0xC800, %g1
+    add     %o4, %g1, %g1
+    sllx    %o1, 4, %o1
+    add     %g1, %o1, %o1            ! &r[j - 1]
+    ldxa    [%o1] 0x14, %o5          ! r[j-1].start
+    mov     0x580, %g1
+    ldxa    [%o4 + %g1] 0x14, %g1    ! key.start
+    cmp     %o5, %g1
+    bleu    %xcc, ssr_place
+    nop
+    ! r[j] = r[j - 1]
+    mov     16, %g1
+    stxa    %o5, [%o1 + %g1] 0x14    ! r[j].start = r[j-1].start
+    mov     8, %g1
+    ldxa    [%o1 + %g1] 0x14, %o5    ! r[j-1].end
+    mov     24, %g1
+    stxa    %o5, [%o1 + %g1] 0x14    ! r[j].end = r[j-1].end
+    ba      ssr_inner
+    sub     %o2, 1, %o2
+ssr_place:
+    set     0xC800, %o1
+    add     %o4, %o1, %o1
+    sllx    %o2, 4, %g1
+    add     %o1, %g1, %o1            ! &r[j]
+    mov     0x580, %g1
+    ldxa    [%o4 + %g1] 0x14, %o2
+    stxa    %o2, [%o1] 0x14
+    mov     0x588, %g1
+    ldxa    [%o4 + %g1] 0x14, %o2
+    mov     8, %g1
+    stxa    %o2, [%o1 + %g1] 0x14
+    mov     0x558, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! reload nr
+    ba      ssr_outer
+    add     %o3, 1, %o3
+ssr_to_size:
+    mov     0x558, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! nr
+    set     0xC800, %o1
+    add     %o4, %o1, %o1
+    clr     %o2
+ssr_sz_loop:
+    cmp     %o2, %o5
+    bgeu    %xcc, 1f
+    nop
+    ldxa    [%o1] 0x14, %o3          ! start
+    mov     8, %g1
+    ldxa    [%o1 + %g1] 0x14, %g1    ! end
+    sub     %g1, %o3, %g1            ! size = end - start
+    mov     8, %o3
+    stxa    %g1, [%o1 + %o3] 0x14
+    add     %o1, 16, %o1
+    ba      ssr_sz_loop
+    add     %o2, 1, %o2
+1:
+    retl
+    nop
+
+! sram_count_vmem_trans(%o4=sram_pa) -> returns active of_maps[] count in %o1
+sram_count_vmem_trans:
+    mov     0x30, %g1
+    lduwa   [%o4 + %g1] 0x14, %o2    ! of_map_count
+    add     %o4, 0x800, %o3
+    clr     %o1                      ! active count
+    clr     %o5                      ! idx
+1:
+    cmp     %o5, %o2
+    bgeu    %xcc, 2f
+    nop
+    mov     16, %g1
+    ldxa    [%o3 + %g1] 0x14, %g1
+    brz     %g1, 3f
+    nop
+    add     %o1, 1, %o1
+3:
+    add     %o3, 32, %o3
+    ba      1b
+    add     %o5, 1, %o5
+2:
+    retl
+    nop
+
+! sram_emit_vmem_trans(%o0=args_va, %o4=sram_pa): collects active of_maps[]
+! indices into OF_SRAM_WORK, sorts by VA, writes ret[0]=n*24, copies min(n*24,buflen).
+sram_emit_vmem_trans:
+    mov     0x540, %g1
+    stxa    %o7, [%o4 + %g1] 0x14
+    ! 1. Collect active slot indices as uint32 into OF_SRAM_WORK (+0xC800)
+    mov     0x30, %g1
+    lduwa   [%o4 + %g1] 0x14, %o2    ! of_map_count
+    add     %o4, 0x800, %o3          ! map_cur
+    set     0xC800, %o1
+    add     %o4, %o1, %o1            ! work_cur
+    clr     %o5                      ! slot idx
+    clr     %g1
+    mov     0x558, %g1
+    stxa    %g0, [%o4 + %g1] 0x14    ! n = 0
+svt_collect:
+    cmp     %o5, %o2
+    bgeu    %xcc, svt_sort
+    nop
+    mov     16, %g1
+    ldxa    [%o3 + %g1] 0x14, %g1
+    brz     %g1, svt_cnext
+    nop
+    stwa    %o5, [%o1] 0x14          ! work[n] = slot idx
+    add     %o1, 4, %o1
+    mov     0x558, %g1
+    ldxa    [%o4 + %g1] 0x14, %g1
+    add     %g1, 1, %g1
+    mov     0x558, %o1
+    stxa    %g1, [%o4 + %o1] 0x14
+    ! Recompute work_cur = sram_pa + 0xC800 + n * 4
+    set     0xC800, %o1
+    add     %o4, %o1, %o1
+    sllx    %g1, 2, %g1
+    add     %o1, %g1, %o1
+svt_cnext:
+    add     %o3, 32, %o3
+    ba      svt_collect
+    add     %o5, 1, %o5
+svt_sort:
+    ! 2. Insertion-sort n uint32 indices in OF_SRAM_WORK by of_maps[idx].va
+    mov     0x558, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! n
+    cmp     %o5, 2
+    blu     %xcc, svt_emit
+    nop
+    mov     1, %o3                   ! i = 1
+svt_souter:
+    cmp     %o3, %o5
+    bgeu    %xcc, svt_emit
+    nop
+    set     0xC800, %o1
+    add     %o4, %o1, %o1
+    sllx    %o3, 2, %g1
+    lduwa   [%o1 + %g1] 0x14, %o2    ! key_idx = work[i]
+    mov     0x578, %g1
+    stxa    %o2, [%o4 + %g1] 0x14
+    add     %o4, 0x800, %o1
+    sllx    %o2, 5, %g1
+    ldxa    [%o1 + %g1] 0x14, %o2    ! key_va = of_maps[key_idx].va
+    mov     0x580, %g1
+    stxa    %o2, [%o4 + %g1] 0x14
+    mov     %o3, %o2                 ! j = i
+svt_sinner:
+    brz     %o2, svt_splace
+    nop
+    sub     %o2, 1, %o1              ! j - 1
+    set     0xC800, %g1
+    add     %o4, %g1, %g1
+    sllx    %o1, 2, %o1
+    add     %g1, %o1, %o1            ! &work[j - 1]
+    lduwa   [%o1] 0x14, %o5          ! prev_idx
+    add     %o4, 0x800, %g1
+    sllx    %o5, 5, %o5
+    ldxa    [%g1 + %o5] 0x14, %o5    ! prev_va
+    mov     0x580, %g1
+    ldxa    [%o4 + %g1] 0x14, %g1    ! key_va
+    cmp     %o5, %g1
+    bleu    %xcc, svt_splace
+    nop
+    lduwa   [%o1] 0x14, %o5          ! reload prev_idx
+    mov     4, %g1
+    stwa    %o5, [%o1 + %g1] 0x14    ! work[j] = prev_idx
+    ba      svt_sinner
+    sub     %o2, 1, %o2
+svt_splace:
+    set     0xC800, %o1
+    add     %o4, %o1, %o1
+    sllx    %o2, 2, %g1
+    mov     0x578, %o2
+    ldxa    [%o4 + %o2] 0x14, %o2    ! key_idx
+    stwa    %o2, [%o1 + %g1] 0x14
+    mov     0x558, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! reload n
+    ba      svt_souter
+    add     %o3, 1, %o3
+svt_emit:
+    ! 3. Compute val_len = n * 24, store ret[0] (if nrets >= 1), clamp cpy to buflen
+    mov     0x558, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! n
+    sllx    %o1, 4, %o2              ! n * 16
+    sllx    %o1, 3, %o5              ! n * 8
+    add     %o2, %o5, %o5            ! val_len = n * 24
+    ldx     [%o0 + 16], %g1
+    cmp     %g1, 1
+    bl      %xcc, 8f
+    nop
+    stx     %o5, [%o0 + 56]          ! ret[0] = val_len
+8:
+    brz     %o5, svt_done
+    nop
+    ldx     [%o0 + 48], %o3          ! buflen
+    srlx    %o3, 32, %g1
+    brnz    %g1, 1f
+    nop
+    cmp     %o3, %o5
+    bgeu    %xcc, 1f
+    nop
+    mov     %o3, %o5                 ! rem = min(val_len, buflen)
+1:
+    brz     %o5, svt_done
+    nop
+    mov     0x568, %g1
+    stxa    %o5, [%o4 + %g1] 0x14    ! rem
+    ldx     [%o0 + 40], %o2          ! guest dst_va
+    mov     0x560, %g1
+    stxa    %o2, [%o4 + %g1] 0x14    ! dst_va
+    mov     0x570, %g1
+    stxa    %g0, [%o4 + %g1] 0x14    ! k = 0
+svt_eloop:
+    mov     0x568, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5    ! rem
+    brz     %o5, svt_done
+    nop
+    mov     0x570, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! k
+    mov     0x558, %g1
+    ldxa    [%o4 + %g1] 0x14, %o2    ! n
+    cmp     %o1, %o2
+    bgeu    %xcc, svt_done
+    nop
+    set     0xC800, %o2
+    add     %o4, %o2, %o2
+    sllx    %o1, 2, %g1
+    lduwa   [%o2 + %g1] 0x14, %o2    ! idx = work[k]
+    add     %o1, 1, %o1
+    mov     0x570, %g1
+    stxa    %o1, [%o4 + %g1] 0x14    ! k++
+    add     %o4, 0x800, %o1
+    sllx    %o2, 5, %g1
+    add     %o1, %g1, %o2            ! %o2 = &of_maps[idx]
+    ldxa    [%o2] 0x14, %o1          ! va
+    mov     0x5C0, %g1
+    stxa    %o1, [%o4 + %g1] 0x14    ! tmp[0] = va
+    mov     8, %g1
+    ldxa    [%o2 + %g1] 0x14, %o3    ! pa
+    or      %o1, %o3, %o1            ! %o1 = va | pa
+    mov     16, %g1
+    ldxa    [%o2 + %g1] 0x14, %o5    ! size
+    mov     0x5C8, %g1
+    stxa    %o5, [%o4 + %g1] 0x14    ! tmp[1] = size
+    ! Compute sz_bits (0=8K, 1=64K, 2=512K, 3=4M)
+    clr     %g1                      ! sb = 0 (use temp %o2? preserve &of_maps[idx] in +0x578)
+    mov     0x578, %g1
+    stxa    %o2, [%o4 + %g1] 0x14
+    clr     %o2                      ! sb = 0
+    sethi   %hi(0x400000), %g1
+    cmp     %o5, %g1
+    blu     %xcc, svt_sb2
+    nop
+    sub     %g1, 1, %g1
+    andcc   %o1, %g1, %g0
+    bne     %xcc, svt_sb2
+    nop
+    ba      svt_sb_done
+    mov     3, %o2
+svt_sb2:
+    sethi   %hi(0x80000), %g1
+    cmp     %o5, %g1
+    blu     %xcc, svt_sb1
+    nop
+    sub     %g1, 1, %g1
+    andcc   %o1, %g1, %g0
+    bne     %xcc, svt_sb1
+    nop
+    ba      svt_sb_done
+    mov     2, %o2
+svt_sb1:
+    sethi   %hi(0x10000), %g1
+    cmp     %o5, %g1
+    blu     %xcc, svt_sb_done
+    nop
+    sub     %g1, 1, %g1
+    andcc   %o1, %g1, %g0
+    bne     %xcc, svt_sb_done
+    nop
+    mov     1, %o2
+svt_sb_done:
+    ! Build tte = (1<<63) | (sb<<61) | (pa & 0x000001FFFFFFE000) | (mode & 0x3FF)
+    mov     0x578, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! &of_maps[idx]
+    mov     24, %g1
+    ldxa    [%o1 + %g1] 0x14, %o5    ! mode
+    and     %o5, 0x3FF, %o5
+    sllx    %o3, 23, %o3
+    srlx    %o3, 36, %o3
+    sllx    %o3, 13, %o3             ! pa & 0x000001FFFFFFE000
+    or      %o3, %o5, %o3
+    sllx    %o2, 61, %o2
+    or      %o3, %o2, %o3
+    mov     1, %g1
+    sllx    %g1, 63, %g1
+    or      %o3, %g1, %o3
+    mov     0x5D0, %g1
+    stxa    %o3, [%o4 + %g1] 0x14    ! tmp[2] = tte
+    ! Copy chunk = min(rem, 24) bytes from +0x5C0 to dst_va
+    mov     0x568, %g1
+    ldxa    [%o4 + %g1] 0x14, %o3    ! rem
+    cmp     %o3, 24
+    bleu    %xcc, 2f
+    nop
+    mov     24, %o3
+2:
+    mov     0x560, %g1
+    ldxa    [%o4 + %g1] 0x14, %o2    ! dst_va
+    add     %o4, 0x5C0, %o1          ! src_pa
+    ! Update dst_va & rem before copy
+    add     %o2, %o3, %o5
+    stxa    %o5, [%o4 + %g1] 0x14
+    mov     0x568, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5
+    sub     %o5, %o3, %o5
+    stxa    %o5, [%o4 + %g1] 0x14
+    call    sram_copy_to_guest       ! (%o1=src_pa, %o2=dst_va, %o3=chunk)
+    nop
+    ba,a    svt_eloop
+svt_done:
+    mov     0x540, %g1
+    ldxa    [%o4 + %g1] 0x14, %o7
+    retl
+    nop
+
+! sram_copy_to_guest(%o1=src_pa, %o2=dst_va, %o3=len): preserves %o0, %o4.
+sram_copy_to_guest:
+    clr     %o5
+    or      %o1, %o2, %g1
+    andcc   %g1, 7, %g0
+    bne     %xcc, 2f
+    nop
+    andn    %o3, 7, %g1
+    brz     %g1, 2f
+    nop
+1:
+    ldxa    [%o1 + %o5] 0x14, %g1
+    stx     %g1, [%o2 + %o5]
+    add     %o5, 8, %o5
+    andn    %o3, 7, %g1
+    cmp     %o5, %g1
+    blu     %xcc, 1b
+    nop
+2:
+    cmp     %o5, %o3
+    bgeu    %xcc, 3f
+    nop
+    lduba   [%o1 + %o5] 0x14, %g1
+    stb     %g1, [%o2 + %o5]
+    ba      2b
+    add     %o5, 1, %o5
+3:
+    retl
+    nop
+
+! sram_fnv1a_guest(%o1=guest_str) -> %o3=32-bit FNV-1a hash (preserves %o0, %o4)
+sram_fnv1a_guest:
+    set     0x811c9dc5, %o3
+    srl     %o3, 0, %o3
+    set     0x01000193, %o5
+    srl     %o5, 0, %o5
+1:
+    ldub    [%o1], %g1
+    brz     %g1, 2f
+    add     %o1, 1, %o1
+    xor     %o3, %g1, %o3
+    mulx    %o3, %o5, %o3
+    ba      1b
+    srl     %o3, 0, %o3
+2:
+    retl
+    nop
+
+! sram_is_avail_name(%o1=guest_str, %o4=sram_pa) -> %o1=1 if "available", else 0
+sram_is_avail_name:
+    mov     0x548, %g1
+    ldxa    [%o4 + %g1] 0x14, %o2    ! cif_pc_ref
+    set     s_prop_avail - cif_pc_ref, %o5
+    ba      sram_cmp_rom_str
+    add     %o2, %o5, %o2
+
+! sram_is_trans_name(%o1=guest_str, %o4=sram_pa) -> %o1=1 if "translations", else 0
+sram_is_trans_name:
+    mov     0x548, %g1
+    ldxa    [%o4 + %g1] 0x14, %o2    ! cif_pc_ref
+    set     s_prop_trans - cif_pc_ref, %o5
+    add     %o2, %o5, %o2
+sram_cmp_rom_str:
+    ldub    [%o1], %g1
+    ldub    [%o2], %o5
+    cmp     %g1, %o5
+    bne     %xcc, 1f
+    nop
+    brz     %g1, 2f
+    nop
+    add     %o1, 1, %o1
+    ba      sram_cmp_rom_str
+    add     %o2, 1, %o2
+1:
+    retl
+    clr     %o1
+2:
+    retl
+    mov     1, %o1
+
+! sram_dynprop_find(%o1=phandle, %o3=hash, %o4=sram_pa, a[1]=guest name)
+! -> %o1=entry_pa or 0 (preserves %o0, %o4)
+sram_dynprop_find:
+    mov     0x52C, %g1
+    lduwa   [%o4 + %g1] 0x14, %o5    ! n_dyn_props
+    brz     %o5, sdf_none
+    nop
+    set     0xA000, %o2
+    add     %o4, %o2, %o2            ! cur = &dyn_props[0]
+    sllx    %o5, 6, %o5
+    add     %o2, %o5, %o5            ! end
+    mov     0x598, %g1
+    stxa    %o5, [%o4 + %g1] 0x14    ! stash end
+sdf_loop:
+    lduwa   [%o2] 0x14, %g1          ! entry.phandle
+    cmp     %g1, %o1
+    bne     %xcc, sdf_next
+    nop
+    mov     12, %g1
+    lduwa   [%o2 + %g1] 0x14, %g1    ! entry.name_hash
+    cmp     %g1, %o3
+    bne     %xcc, sdf_next
+    nop
+    ! Compare entry.name (+16) vs guest a[1]
+    ldx     [%o0 + 32], %o5
+    add     %o2, 16, %o3
+sdf_cmp:
+    lduba   [%o3] 0x14, %g1
+    ldub    [%o5], %o1
+    cmp     %g1, %o1
+    bne     %xcc, sdf_mismatch
+    nop
+    brz     %g1, sdf_hit
+    nop
+    add     %o3, 1, %o3
+    ba      sdf_cmp
+    add     %o5, 1, %o5
+sdf_mismatch:
+    ldx     [%o0 + 24], %o1
+    srl     %o1, 0, %o1              ! restore phandle
+    mov     0x590, %g1
+    ldxa    [%o4 + %g1] 0x14, %o3    ! restore hash
+sdf_next:
+    add     %o2, 64, %o2
+    mov     0x598, %g1
+    ldxa    [%o4 + %g1] 0x14, %o5
+    cmp     %o2, %o5
+    blu     %xcc, sdf_loop
+    nop
+sdf_none:
+    retl
+    clr     %o1
+sdf_hit:
+    retl
+    mov     %o2, %o1
+
+! sram_dyn_in_static(%o2=dyn_entry_pa, %o4=sram_pa; +0x5A0=static_props, +0x5A8=tree_base)
+! -> %o1 = 1 if dyn_entry.name exists in static props, else 0.
+sram_dyn_in_static:
+    mov     0x5A0, %g1
+    ldxa    [%o4 + %g1] 0x14, %o1    ! static props[0] ptr
+    brz     %o1, sdis_no
+    nop
+    mov     12, %g1
+    lduwa   [%o2 + %g1] 0x14, %o3    ! target hash
+sdis_loop:
+    lduw    [%o1 + 0], %o5           ! prop->name_off
+    brz     %o5, sdis_no
+    nop
+    lduw    [%o1 + 12], %g1          ! prop->hash
+    cmp     %g1, %o3
+    bne     %xcc, sdis_next
+    nop
+    mov     0x5A8, %g1
+    ldxa    [%o4 + %g1] 0x14, %g1    ! tree_base
+    add     %g1, %o5, %o5            ! ROM name str
+    add     %o2, 16, %o3             ! SRAM dyn name str
+sdis_cmp:
+    lduba   [%o3] 0x14, %g1
+    ldub    [%o5], %o2
+    cmp     %g1, %o2
+    bne     %xcc, sdis_col
+    nop
+    brz     %g1, sdis_yes
+    nop
+    add     %o3, 1, %o3
+    ba      sdis_cmp
+    add     %o5, 1, %o5
+sdis_col:
+    mov     0x5B8, %g1
+    ldxa    [%o4 + %g1] 0x14, %o2    ! restore dyn_entry_pa
+    mov     12, %g1
+    lduwa   [%o2 + %g1] 0x14, %o3    ! restore target hash
+sdis_next:
+    ba      sdis_loop
+    add     %o1, OFW_PROP_SZ, %o1
+sdis_no:
+    retl
+    clr     %o1
+sdis_yes:
+    retl
+    mov     1, %o1
 
 cif_fallback:
     hcall   1
@@ -2045,8 +4033,11 @@ cif_svc_table:
     .word s_svc_finddevice - cif_pc_ref,  cif_do_finddev - cif_pc_ref,      1, 1
     .word s_svc_pkg2path - cif_pc_ref,    cif_do_pkg2path - cif_pc_ref,     3, 1
     .word s_svc_getproplen - cif_pc_ref,  cif_do_getproplen - cif_pc_ref,   2, 1
-    .word s_svc_getprop - cif_pc_ref,     cif_do_getprop - cif_pc_ref,      4, 1
-    .word s_svc_nextprop - cif_pc_ref,    cif_do_nextprop - cif_pc_ref,     3, 1
+    .word s_svc_getprop - cif_pc_ref,     cif_do_getprop - cif_pc_ref,      4, 0
+    .word s_svc_nextprop - cif_pc_ref,    cif_do_nextprop - cif_pc_ref,     3, 0
+    .word s_svc_setprop - cif_pc_ref,     cif_do_setprop - cif_pc_ref,      4, 0
+    .word s_svc_claim - cif_pc_ref,       cif_do_claim - cif_pc_ref,        3, 1
+    .word s_svc_release - cif_pc_ref,     cif_do_release - cif_pc_ref,      2, 0
     .word s_svc_test - cif_pc_ref,        cif_do_test - cif_pc_ref,         1, 1
     .word s_svc_test_method - cif_pc_ref, cif_do_test_method - cif_pc_ref,  2, 1
     .word s_svc_set_symlook - cif_pc_ref, cif_do_noop - cif_pc_ref,         0, 0
@@ -2086,6 +4077,9 @@ cif_cm_table:
     .word s_cm_translate - cif_pc_ref,    cif_cm_translate - cif_pc_ref
     .word s_cm_map - cif_pc_ref,          cif_cm_map - cif_pc_ref
     .word s_cm_unmap - cif_pc_ref,        cif_cm_unmap - cif_pc_ref
+    .word s_svc_claim - cif_pc_ref,       cif_cm_claim - cif_pc_ref
+    .word s_svc_release - cif_pc_ref,     cif_cm_release - cif_pc_ref
+    .word s_cm_retain - cif_pc_ref,       cif_cm_retain - cif_pc_ref
     .word 0, 0
 
 s_svc_peer:        .asciz "peer"
@@ -2096,6 +4090,9 @@ s_svc_pkg2path:    .asciz "package-to-path"
 s_svc_getproplen:  .asciz "getproplen"
 s_svc_getprop:     .asciz "getprop"
 s_svc_nextprop:    .asciz "nextprop"
+s_svc_setprop:     .asciz "setprop"
+s_svc_claim:       .asciz "claim"
+s_svc_release:     .asciz "release"
 s_svc_test:        .asciz "test"
 s_svc_test_method: .asciz "test-method"
 s_svc_set_symlook: .asciz "set-symbol-lookup"
@@ -2127,5 +4124,8 @@ s_cm_nblocks64:    .asciz "#blocks64"
 s_cm_translate:    .asciz "translate"
 s_cm_map:          .asciz "map"
 s_cm_unmap:        .asciz "unmap"
+s_cm_retain:       .asciz "SUNW,retain"
+s_prop_avail:      .asciz "available"
+s_prop_trans:      .asciz "translations"
 
     .align 4

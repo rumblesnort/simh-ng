@@ -60,6 +60,7 @@ static int u5_tr_esp = 0;
 static int u5_tr_ide = 0;
 static int u5_tr_se = 0;    /* 0=off, 1/2/3=mode digit */
 static int u5_tr_sysio = 0;
+static int u5_tr_le = 0;
 
 static void ultra5_init_trace_flags(void)
 {
@@ -76,6 +77,8 @@ static void ultra5_init_trace_flags(void)
         u5_tr_se = 1;
     e = getenv("SPARC_SYSIO_TRACE");
     u5_tr_sysio = (e && e[0] && e[0] != '0') ? 1 : 0;
+    e = getenv("SPARC_LE_TRACE");
+    u5_tr_le = (e && e[0] && e[0] != '0') ? 1 : 0;
     u5_tr_init = 1;
 }
 
@@ -230,24 +233,20 @@ static t_stat rom_reset(DEVICE *dptr)
     }
     /*
      * Enable native SPARC v9 assembler OFW device tree & CIF dispatcher
-     * across all 6 sun4u boards (offset 0x2020), unless explicitly bypassed
-     * for host C tracing or C-vs-assembler parity verification
-     * (SPARC_NO_ASM_OFW / SPARC_OFW_TRACE).
+     * unconditionally across all 6 sun4u boards (offset 0x2020).
      */
     if (st == SCPE_OK) {
-        const char *no_asm = getenv("SPARC_NO_ASM_OFW");
-        const char *trace  = getenv("SPARC_OFW_TRACE");
-        uint32 enable = ((no_asm && no_asm[0] && no_asm[0] != '0') ||
-                         (trace  && trace[0]  && trace[0]  != '0')) ? 0u : 1u;
-        ultra5_prom_patch_u32(0x2020u, enable);
+        ultra5_prom_patch_u32(0x2020u, 1u);
         ultra5_prom_patch_u32(0x2024u, 0u);
-        ultra5_prom_patch_u64(0x2028u, 0ULL); /* cif_dirty_mask (64-bit) */
+        ultra5_prom_patch_u64(0x2028u, 0ULL);
         ultra5_prom_zero_scratch();
         ultra5_prom_patch_u64(U5_PROM_SCRATCH_OFF + 0x00u, sparc_mem_size);
         ultra5_prom_patch_u32(U5_PROM_SCRATCH_OFF + 0x34u, (uint32)(SPARC_MACH_CLOCK_HZ / 1000u));
         ultra5_prom_patch_u32(U5_PROM_SCRATCH_OFF + 0x60u, U5_PROM_TREE_OFF);
         ultra5_prom_patch_u32(U5_PROM_SCRATCH_OFF + 0x64u, (uint32)SPARC_MACH_BUS);
         ultra5_prom_patch_u64(U5_PROM_SCRATCH_OFF + 0x68u, (t_uint64)SPARC_MACH_CLOCK_HZ);
+        ultra5_prom_patch_u64(U5_PROM_SCRATCH_OFF + 0x500u, 0x02000000ULL);
+        ultra5_prom_patch_u64(U5_PROM_SCRATCH_OFF + 0x508u, 0x02000000ULL);
     }
     return st;
 }
@@ -2804,12 +2803,16 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
             return TRUE;
         }
 #else
-        if (addr >= 0xE0C00000u && addr < 0xE0C00010u) {
-            *val = sbus_le_read(addr - 0xE0C00000u);
+        if (addr >= 0xE8C00000u && addr < 0xE8C00010u) {
+            *val = sbus_le_read(addr - 0xE8C00000u, size);
             return TRUE;
         }
-        if (addr >= 0xE8400010u && addr < 0xE8400020u) {
-            *val = (addr & 4u) ? sbus_le.ledma_tba : sbus_le.ledma_csr;
+        if (addr >= 0xE0C00000u && addr < 0xE0C00010u) {
+            *val = sbus_le_read(addr - 0xE0C00000u, size);
+            return TRUE;
+        }
+        if (addr >= 0xE8400010u && addr < 0xE8400030u) {
+            *val = sbus_ledma_read(addr - 0xE8400010u);
             return TRUE;
         }
 #endif
@@ -3244,13 +3247,16 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             return TRUE;
         }
 #else
-        if (addr >= 0xE0C00000u && addr < 0xE0C00010u) {
-            sbus_le_write(addr - 0xE0C00000u, (uint16)val);
+        if (addr >= 0xE8C00000u && addr < 0xE8C00010u) {
+            sbus_le_write(addr - 0xE8C00000u, size, val);
             return TRUE;
         }
-        if (addr >= 0xE8400010u && addr < 0xE8400020u) {
-            if (addr & 4u) sbus_le.ledma_tba = (uint32)val;
-            else sbus_le.ledma_csr = (uint32)val;
+        if (addr >= 0xE0C00000u && addr < 0xE0C00010u) {
+            sbus_le_write(addr - 0xE0C00000u, size, val);
+            return TRUE;
+        }
+        if (addr >= 0xE8400010u && addr < 0xE8400030u) {
+            sbus_ledma_write(addr - 0xE8400010u, (uint32)val);
             return TRUE;
         }
 #endif

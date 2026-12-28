@@ -629,10 +629,30 @@ static void *hme_rx_worker(void *arg)
             pthread_mutex_unlock(&hme_lock);
             break;
         }
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS && !SPARC_MACH_HAS_HME
+        active = hme.attached;
+        pthread_mutex_unlock(&hme_lock);
+        if (active)
+            active = sbus_le_rx_active();
+#else
         active = (hme.attached && (hme.erx[0] & 1u) != 0u);
         pthread_mutex_unlock(&hme_lock);
+#endif
 
         if (active && eth_read(&hme.eth, &pkt, NULL) > 0) {
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS && !SPARC_MACH_HAS_HME
+            t_bool ok;
+            pthread_mutex_lock(&hme_lock);
+            ok = (!hme_rx_stop && hme.attached);
+            pthread_mutex_unlock(&hme_lock);
+            if (ok) {
+                if (hme_trace()) {
+                    fprintf(stderr, "[LE] RX len=%u dst=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                            pkt.len, pkt.msg[0], pkt.msg[1], pkt.msg[2], pkt.msg[3], pkt.msg[4], pkt.msg[5]);
+                }
+                sbus_le_deliver_rx(pkt.msg, pkt.len);
+            }
+#else
             pthread_mutex_lock(&hme_lock);
             if (!hme_rx_stop && hme.attached && (hme.erx[0] & 1u)) {
                 if (hme_trace()) {
@@ -642,6 +662,7 @@ static void *hme_rx_worker(void *arg)
                 hme_deliver_rx_locked(pkt.msg, pkt.len);
             }
             pthread_mutex_unlock(&hme_lock);
+#endif
             continue;
         }
 
@@ -716,6 +737,20 @@ static t_stat hme_svc(UNIT *uptr)
 
     if (!hme_use_sync())
         return SCPE_OK;
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS && !SPARC_MACH_HAS_HME
+    if (!sbus_le_rx_active())
+        return SCPE_OK;
+    if (hme.attached) {
+        while (cnt < 8 && eth_read(&hme.eth, &pkt, NULL) > 0) {
+            if (hme_trace()) {
+                fprintf(stderr, "[LE] RX len=%u dst=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                        pkt.len, pkt.msg[0], pkt.msg[1], pkt.msg[2], pkt.msg[3], pkt.msg[4], pkt.msg[5]);
+            }
+            sbus_le_deliver_rx(pkt.msg, pkt.len);
+            cnt++;
+        }
+    }
+#else
     if (!(hme.erx[0] & 1u))
         return SCPE_OK;
     if (hme.attached) {
@@ -728,12 +763,63 @@ static t_stat hme_svc(UNIT *uptr)
             cnt++;
         }
     }
+#endif
     if (cnt >= 8)
         sim_activate(uptr, HME_POLL_INTERVAL);
     else
         sim_clock_coschedule_tmr(uptr, TMR_CLK, 50);
     return SCPE_OK;
 }
+
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS && !SPARC_MACH_HAS_HME
+void ultra5_net_tx_frame(const uint8 *pkt_buf, uint32 pkt_len)
+{
+    if (ultra5_nfsd_handle_tx(pkt_buf, pkt_len, sbus_le_deliver_rx))
+        return;
+    if (hme.attached) {
+        ETH_PACK pkt;
+        if (pkt_len <= sizeof(pkt.msg)) {
+            memset(&pkt, 0, sizeof(pkt));
+            memcpy(pkt.msg, pkt_buf, pkt_len);
+            pkt.len = pkt_len;
+            eth_write(&hme.eth, &pkt, NULL);
+        } else if (hme_trace()) {
+            fprintf(stderr, "[LE] TX drop oversized frame len=%u (max=%u)\n",
+                    pkt_len, (unsigned)sizeof(pkt.msg));
+        }
+    }
+}
+
+void ultra5_net_set_filter(const uint8 mac[6], t_bool promisc, t_bool all_multi)
+{
+    hme_lock_acquire();
+    memcpy(hme.mac, mac, 6u);
+    hme.mac_set = TRUE;
+    if (hme.attached) {
+        ETH_MAC macs[2];
+        memcpy(macs[0], hme.mac, 6u);
+        memset(macs[1], 0xFF, 6u);
+        eth_filter(&hme.eth, 2, macs, all_multi ? 1 : 0, promisc ? 1 : 0);
+    }
+    hme_lock_release();
+}
+
+void ultra5_net_rx_kick(void)
+{
+    t_bool att;
+    hme_lock_acquire();
+    att = hme.attached;
+#if SPARC_HAS_PTHREAD
+    if (hme_rx_started)
+        pthread_cond_signal(&hme_cond);
+#endif
+    hme_lock_release();
+    if (hme_use_sync())
+        sim_activate(&hme_unit, HME_POLL_INTERVAL);
+    else if (att)
+        hme_rx_start();
+}
+#endif
 
 static t_stat hme_reset(DEVICE *dptr)
 {
@@ -761,6 +847,9 @@ static t_stat hme_reset(DEVICE *dptr)
     hme.bb_active = FALSE;
     hme_init_phy();
     hme_lock_release();
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS && !SPARC_MACH_HAS_HME
+    sbus_le_reset();
+#endif
     sim_cancel(&hme_unit);
     return SCPE_OK;
 }

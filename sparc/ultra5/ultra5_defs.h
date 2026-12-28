@@ -103,6 +103,14 @@ t_bool ultra5_dma_copy_to_guest(uint32 dma_addr, const uint8 *src, uint32 len);
 t_bool ultra5_dma_copy_from_guest(uint32 dma_addr, uint8 *dst, uint32 len);
 t_uint64 ultra5_hme_read(uint32 off, uint32 size);
 void ultra5_hme_write(uint32 off, uint32 size, t_uint64 val);
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS && !SPARC_MACH_HAS_HME
+void ultra5_net_tx_frame(const uint8 *pkt, uint32 len);
+void ultra5_net_set_filter(const uint8 mac[6], t_bool promisc, t_bool all_multi);
+void ultra5_net_rx_kick(void);
+void sbus_le_reset(void);
+t_bool sbus_le_rx_active(void);
+void sbus_le_deliver_rx(const uint8 *data, uint32 len);
+#endif
 t_uint64 ultra5_m64_read(uint32 off, uint32 size);
 void ultra5_m64_write(uint32 off, uint32 size, t_uint64 val);
 t_bool ultra5_m64_screen_console(void);

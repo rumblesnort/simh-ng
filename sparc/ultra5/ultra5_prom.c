@@ -98,11 +98,6 @@ typedef struct {
 static OF_NODE of_nodes[OF_MAX_NODES];
 static uint32  of_nnodes = 0;
 static t_bool  of_initialized = FALSE;
-static t_uint64 of_claim_next = 0x02000000ULL;
-static t_uint64 of_phys_next  = 0x02000000ULL;
-static t_uint64 of_phys_limit = 0ULL;
-static t_bool   of_align_phys_4m = FALSE; /* TRUE only for FreeBSD /boot/loader */
-static t_uint64 of_virt_next  = 0x02000000ULL;
 static uint32  of_chosen_id = 0;
 static uint32  of_stdout_ph = 0;
 static uint32  of_mem_ph = 0;
@@ -164,8 +159,19 @@ static t_bool of_trace_enabled(void)
 #define OF_SRAM_CLOCK_HZ    (U5_PROM_SCRATCH_OFF + 0x068u)
 #define OF_SRAM_IHANDLES    (U5_PROM_SCRATCH_OFF + 0x100u)
 #define OF_SRAM_IH_STRIDE   32u
+#define OF_SRAM_PHYS_NEXT   (U5_PROM_SCRATCH_OFF + 0x500u)
+#define OF_SRAM_VIRT_NEXT   (U5_PROM_SCRATCH_OFF + 0x508u)
+#define OF_SRAM_PHYS_LIMIT  (U5_PROM_SCRATCH_OFF + 0x510u)
+#define OF_SRAM_ALIGN_4M    (U5_PROM_SCRATCH_OFF + 0x518u)
+#define OF_SRAM_MEM_PH      (U5_PROM_SCRATCH_OFF + 0x51Cu)
+#define OF_SRAM_VMEM_PH     (U5_PROM_SCRATCH_OFF + 0x520u)
+#define OF_SRAM_N_PHYS_USED (U5_PROM_SCRATCH_OFF + 0x524u)
+#define OF_SRAM_N_VIRT_USED (U5_PROM_SCRATCH_OFF + 0x528u)
+#define OF_SRAM_N_DYN_PROPS (U5_PROM_SCRATCH_OFF + 0x52Cu)
 #define OF_SRAM_MAPS        (U5_PROM_SCRATCH_OFF + 0x800u)
 #define OF_SRAM_MAP_STRIDE  32u
+#define OF_SRAM_PHYS_USED   (U5_PROM_SCRATCH_OFF + 0x8800u)
+#define OF_MAX_PHYS_USED    128u
 
 static void of_sram_refresh_board_header(void)
 {
@@ -175,6 +181,8 @@ static void of_sram_refresh_board_header(void)
     ultra5_prom_patch_u32(OF_SRAM_TREE_OFF,  U5_PROM_TREE_OFF);
     ultra5_prom_patch_u32(OF_SRAM_BOARD_ID,  (uint32)SPARC_MACH_BUS);
     ultra5_prom_patch_u64(OF_SRAM_CLOCK_HZ,  (t_uint64)SPARC_MACH_CLOCK_HZ);
+    ultra5_prom_patch_u32(OF_SRAM_MEM_PH,    of_mem_ph);
+    ultra5_prom_patch_u32(OF_SRAM_VMEM_PH,   of_vmem_ph);
     for (u = 0; u < 4u; u++)
         ultra5_prom_patch_u64(OF_SRAM_IDE_SECTS + u * 8u,
                               (t_uint64)ultra5_ide_sector_count((int)u));
@@ -279,72 +287,32 @@ static void of_sram_reset_runtime(void)
     ultra5_prom_patch_u64(OF_SRAM_KMEM64_MASK, 0ULL);
     ultra5_prom_patch_u64(OF_SRAM_KMEM64_TMPL, 0ULL);
     ultra5_prom_patch_u64(OF_SRAM_CALLBACK,    0ULL);
+    ultra5_prom_patch_u64(OF_SRAM_PHYS_NEXT,   0x02000000ULL);
+    ultra5_prom_patch_u64(OF_SRAM_VIRT_NEXT,   0x02000000ULL);
+    ultra5_prom_patch_u64(OF_SRAM_PHYS_LIMIT,  0ULL);
+    ultra5_prom_patch_u32(OF_SRAM_N_PHYS_USED, 0u);
+    ultra5_prom_patch_u32(OF_SRAM_N_VIRT_USED, 0u);
+    ultra5_prom_patch_u32(OF_SRAM_N_DYN_PROPS, 0u);
     of_sram_refresh_board_header();
 }
 
 static void of_serialize_tree_to_prom(void);
 
-typedef struct {
-    t_uint64 start;
-    t_uint64 end;
-} OF_RANGE;
-
-#define OF_MAX_PHYS_USED 128
-static OF_RANGE of_phys_used[OF_MAX_PHYS_USED];
-static uint32   of_n_phys_used = 0;
-
-#define OF_MAX_VIRT_USED 512
-static OF_RANGE of_virt_used[OF_MAX_VIRT_USED];
-static uint32   of_n_virt_used = 0;
-
-static void of_virt_record_used(t_uint64 start, t_uint64 sz)
-{
-    t_uint64 rsz = (sz + 0x1FFFULL) & ~0x1FFFULL;
-    t_uint64 end;
-    uint32 i;
-    if (rsz == 0) rsz = 8192ULL;
-    start &= ~0x1FFFULL;
-    end = (start + rsz < start) ? 0xFFFFFFFFFFFFE000ULL : (start + rsz);
-    if (end <= start) return;
-    /* Coalesce with any overlapping or adjacent range */
-    for (i = 0; i < of_n_virt_used; i++) {
-        if (of_virt_used[i].end >= start && of_virt_used[i].start <= end) {
-            if (start < of_virt_used[i].start) of_virt_used[i].start = start;
-            if (end > of_virt_used[i].end) of_virt_used[i].end = end;
-            return;
-        }
-    }
-    if (of_n_virt_used < OF_MAX_VIRT_USED) {
-        of_virt_used[of_n_virt_used].start = start;
-        of_virt_used[of_n_virt_used].end = end;
-        of_n_virt_used++;
-    }
-}
-
-static uint32 of_subtract_range(OF_RANGE *ranges, uint32 nr, uint32 max_r, t_uint64 s, t_uint64 e);
-
-static void of_virt_release(t_uint64 start, t_uint64 sz)
-{
-    t_uint64 rsz = (sz + 0x1FFFULL) & ~0x1FFFULL;
-    t_uint64 end;
-    if (rsz == 0) return;
-    start &= ~0x1FFFULL;
-    end = (start + rsz < start) ? 0xFFFFFFFFFFFFE000ULL : (start + rsz);
-    of_n_virt_used = of_subtract_range(of_virt_used, of_n_virt_used, OF_MAX_VIRT_USED, start, end);
-}
-
 static void of_phys_record_used(t_uint64 start, t_uint64 sz)
 {
     t_uint64 rsz = (sz + 0x1FFFULL) & ~0x1FFFULL;
     t_uint64 end;
+    uint32 n;
     if (rsz == 0) rsz = 8192ULL;
     start &= ~0x1FFFULL;
     end = start + rsz;
     if (end <= start) return;
-    if (of_n_phys_used < OF_MAX_PHYS_USED) {
-        of_phys_used[of_n_phys_used].start = start;
-        of_phys_used[of_n_phys_used].end = end;
-        of_n_phys_used++;
+    n = ultra5_prom_read_u32(OF_SRAM_N_PHYS_USED);
+    if (n < OF_MAX_PHYS_USED) {
+        uint32 off = OF_SRAM_PHYS_USED + n * 16u;
+        ultra5_prom_patch_u64(off + 0u, start);
+        ultra5_prom_patch_u64(off + 8u, end);
+        ultra5_prom_patch_u32(OF_SRAM_N_PHYS_USED, n + 1u);
     }
 }
 
@@ -352,18 +320,20 @@ static t_uint64 of_phys_alloc(t_uint64 sz, t_uint64 align)
 {
     t_uint64 al = (align >= 8192ULL) ? align : 8192ULL;
     t_uint64 rsz = (sz + 0x1FFFULL) & ~0x1FFFULL;
-    t_uint64 lim = (of_phys_limit > 0 && of_phys_limit <= sparc_mem_size) ? of_phys_limit : sparc_mem_size;
+    t_uint64 plim = ultra5_prom_read_u64(OF_SRAM_PHYS_LIMIT);
+    t_uint64 lim = (plim > 0 && plim <= sparc_mem_size) ? plim : sparc_mem_size;
+    t_uint64 pnext = ultra5_prom_read_u64(OF_SRAM_PHYS_NEXT);
     t_uint64 pa;
     if (rsz == 0) rsz = 8192ULL;
-    pa = (of_phys_next + al - 1ULL) & ~(al - 1ULL);
-    if (pa + rsz > lim) {
+    pa = (pnext + al - 1ULL) & ~(al - 1ULL);
+    if (pa + rsz < pa || pa + rsz > lim) {
         if (of_trace_enabled())
             fprintf(stderr, "[OFW] of_phys_alloc FAILED sz=0x%llx align=0x%llx next=0x%llx lim=0x%llx\n",
                     (unsigned long long)sz, (unsigned long long)align,
-                    (unsigned long long)of_phys_next, (unsigned long long)lim);
+                    (unsigned long long)pnext, (unsigned long long)lim);
         return 0;
     }
-    of_phys_next = pa + rsz;
+    ultra5_prom_patch_u64(OF_SRAM_PHYS_NEXT, pa + rsz);
     return pa;
 }
 
@@ -637,8 +607,6 @@ static void of_set_u32_arr(uint32 node_id, const char *name, const uint32 *vals,
     of_set_prop(node_id, name, b, count * 4u);
 }
 
-static t_uint64 of_dirty_mask = 0;
-
 static void of_build_tree(void)
 {
     uint32 root, cpu_n, mem_n, vmem_n, chosen_n, aliases_n, opts_n, oprom_n;
@@ -648,10 +616,12 @@ static void of_build_tree(void)
     of_rd_ph = 0;
     of_rd_pa = 0;
     of_rd_size = 0;
-    of_dirty_mask = 0;
     ultra5_prom_patch_u32(0x2024u, 0u);
     ultra5_prom_patch_u64(0x2028u, 0ULL);
     ultra5_prom_zero_scratch();
+    ultra5_prom_patch_u64(OF_SRAM_PHYS_NEXT, 0x02000000ULL);
+    ultra5_prom_patch_u64(OF_SRAM_VIRT_NEXT, 0x02000000ULL);
+    ultra5_prom_patch_u32(OF_SRAM_ALIGN_4M,  0u);
 
     root = of_add_node(0, SPARC_MACH_OFW_NAME, "/");
     of_set_str(root, "name", SPARC_MACH_OFW_NAME);
@@ -970,16 +940,27 @@ static void of_build_tree(void)
         }
         of_set_str(aliases_n, "net", "/sbus@1f,0/SUNW,hme@e,8c00000");
 #else
-        net_n = of_add_node(sbus_n, "le", "/sbus@1f,0/le@e,c00000");
+        {
+            uint32 ledma_n = of_add_node(sbus_n, "ledma", "/sbus@1f,0/ledma@e,8400010");
+            static const uint32 ledma_reg[3] = { 0x0Eu, 0x08400010u, 0x00000020u };
+            of_set_str(ledma_n, "name", "ledma");
+            of_set_u32(ledma_n, "#address-cells", 2);
+            of_set_u32(ledma_n, "#size-cells", 1);
+            of_set_u32(ledma_n, "burst-sizes", 0x3Fu);
+            of_set_str(ledma_n, "cable-selection", "tpe");
+            of_set_u32_arr(ledma_n, "reg", ledma_reg, 3);
+            net_n = of_add_node(ledma_n, "le", "/sbus@1f,0/ledma@e,8400010/le@e,8c00000");
+        }
         of_set_str(net_n, "name", "le");
         of_set_u32(net_n, "interrupts", 0x21u);
         of_set_u32(net_n, "address-bits", 48u);
+        of_set_u32(net_n, "busmaster-regval", 0x00000007u);
         of_set_prop(net_n, "local-mac-address", mac, 6);
         {
-            static const uint32 le_reg[3] = { 0x0Eu, 0x00C00000u, 0x00000004u };
+            static const uint32 le_reg[3] = { 0x0Eu, 0x08C00000u, 0x00000004u };
             of_set_u32_arr(net_n, "reg", le_reg, 3);
         }
-        of_set_str(aliases_n, "net", "/sbus@1f,0/le@e,c00000");
+        of_set_str(aliases_n, "net", "/sbus@1f,0/ledma@e,8400010/le@e,8c00000");
 #endif
         of_set_str(net_n, "device_type", "network");
         of_set_str(aliases_n, "ttya", "/sbus@1f,0/zs@f,1100000:a");
@@ -1617,17 +1598,6 @@ static void of_ensure_initialized(void)
         of_build_tree();
 }
 
-static OF_NODE *of_find_by_phandle(uint32 ph)
-{
-    uint32 idx;
-    if (ph < 0xF0000000u)
-        return NULL;
-    idx = ph - 0xF0000000u;
-    if (idx >= of_nnodes)
-        return NULL;
-    return &of_nodes[idx];
-}
-
 static t_bool of_find_ihandle(uint32 ih, uint32 *idx_out, OF_IHANDLE *out)
 {
     uint32 idx;
@@ -1747,26 +1717,22 @@ static void of_serialize_tree_to_prom(void)
     }
 
     props_base = aliases_off + naliases * 8u;
-    /* Compute total property entry array bytes (16 B per prop + 16 B sentinel per static node) */
+    /* Compute total property entry array bytes (16 B per prop + 16 B sentinel per node) */
     prop_cur = props_base;
     for (i = 0; i < of_nnodes; i++) {
         const OF_NODE *n = &of_nodes[i];
-        t_bool is_dyn = (n->phandle == of_mem_ph || n->phandle == of_vmem_ph ||
-                         i == of_chosen_id || strcmp(n->path, "/options") == 0);
-        if (!is_dyn && n->nprops > 0u)
+        if (n->nprops > 0u)
             prop_cur += (n->nprops + 1u) * 16u;
     }
     pool_cur = (prop_cur + 3u) & ~3u;
     if (pool_cur >= U5_PROM_TREE_SIZE)
         return;
 
-    /* Emit node table and per-node property tables */
+    /* Emit node table and per-node property tables (all nodes, incl. /memory, /virtual-memory, /chosen, /options) */
     prop_cur = props_base;
     for (i = 0; i < of_nnodes; i++) {
         const OF_NODE *n = &of_nodes[i];
         uint32 noff = U5_PROM_TREE_OFF + nodes_off + i * 32u;
-        t_bool is_dyn = (n->phandle == of_mem_ph || n->phandle == of_vmem_ph ||
-                         i == of_chosen_id || strcmp(n->path, "/options") == 0);
         uint32 path_off = of_tree_append(&pool_cur, n->path, (uint32)strlen(n->path) + 1u, 1u);
         uint32 inst_path_off = path_off;
         uint32 n_props_off = 0u;
@@ -1783,7 +1749,7 @@ static void of_serialize_tree_to_prom(void)
                 return;
         }
 #endif
-        if (!is_dyn && n->nprops > 0u) {
+        if (n->nprops > 0u) {
             n_props_off = prop_cur;
             n_nprops = n->nprops;
             for (j = 0; j < n->nprops; j++) {
@@ -2614,17 +2580,14 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
     /* Reset CPU & install initial TLB mappings */
     cpu_dev.reset(&cpu_dev);
     of_sram_reset_runtime();
-    of_n_phys_used = 0;
-    of_n_virt_used = 0;
-    of_phys_limit = (is_newboot && is_ramdisk_root) ? rd_pa : 0ULL;
+    ultra5_prom_patch_u64(OF_SRAM_PHYS_LIMIT, (is_newboot && is_ramdisk_root) ? rd_pa : 0ULL);
 
     if (is_newboot) {
         t_uint64 next_free = (max_va + 0x3FFFFFULL) & ~0x3FFFFFULL;
         if (next_free < 0x02000000ULL)
             next_free = 0x02000000ULL;
-        of_phys_next = next_free;
-        of_virt_next = next_free;
-        of_claim_next = next_free;
+        ultra5_prom_patch_u64(OF_SRAM_PHYS_NEXT, next_free);
+        ultra5_prom_patch_u64(OF_SRAM_VIRT_NEXT, next_free);
 
         /* Map initial boot stack in OBP VA window (0xF00E0000..0xF0100000 -> PA 0xE0000..0x100000) */
         of_map_add(0xF00E0000ULL, 0x000E0000ULL, 0x00020000ULL, 0x36ULL);
@@ -2669,8 +2632,8 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
             if (eh_addr != 0ULL && sparc_mem != NULL && eh_addr + eh_sz <= sparc_mem_size) {
                 memcpy(sparc_mem + eh_addr, elf, elf_sz);
                 of_map_add(eh_addr, eh_addr, eh_sz, 0x36ULL);
-                if (of_virt_next < eh_addr + eh_sz)
-                    of_virt_next = eh_addr + eh_sz;
+                if (ultra5_prom_read_u64(OF_SRAM_VIRT_NEXT) < eh_addr + eh_sz)
+                    ultra5_prom_patch_u64(OF_SRAM_VIRT_NEXT, eh_addr + eh_sz);
                 of_set_u32(of_chosen_id, "elfheader-address", (uint32)eh_addr);
                 of_set_u32(of_chosen_id, "elfheader-length", (uint32)eh_sz);
             }
@@ -2699,7 +2662,6 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
                 of_set_u32_arr(rd_n, "existing", exist, 4);
                 of_set_str(of_chosen_id, "bootarchive", "/ramdisk-root");
                 of_sram_ih_write(5u, TRUE, of_rd_ph, -1, TRUE, 0ULL, 0ULL);
-                of_serialize_tree_to_prom();
             } else {
                 of_rd_ph = 0;
                 of_rd_pa = 0;
@@ -2709,9 +2671,8 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
             of_set_u32(of_chosen_id, "bootfs", OF_IH_BOOTFS);
         }
     } else {
-        of_phys_next = 0x00800000ULL;
-        of_virt_next = 0x00800000ULL;
-        of_claim_next = 0x00800000ULL;
+        ultra5_prom_patch_u64(OF_SRAM_PHYS_NEXT, 0x00800000ULL);
+        ultra5_prom_patch_u64(OF_SRAM_VIRT_NEXT, 0x00800000ULL);
         of_install_tte_range(0ULL, 0ULL, 0x00800000ULL, TRUE, FALSE);
         of_sram_map_write(0u, 0ULL, 0ULL, 0x00800000ULL, 0x36ULL);
         of_sram_map_write(1u, 0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, 0x0EULL);
@@ -2730,6 +2691,7 @@ static t_stat prom_finish_elf_boot(const uint8 *elf, uint32 elf_sz, t_bool is_ne
     }
 
     of_sram_refresh_board_header();
+    of_serialize_tree_to_prom();
 
     sparc_cpu.lsu_ctrl = LSU_IM | LSU_DM;
     sparc_cpu.tba = 0xF0000000ULL;
@@ -3034,7 +2996,7 @@ t_stat ultra5_prom_boot_device(int ide_unit)
         cpu_dev.reset(&cpu_dev);
     of_bootfs_reset();
     of_build_tree();
-    of_align_phys_4m = FALSE;
+    ultra5_prom_patch_u32(OF_SRAM_ALIGN_4M, 0u);
 
     {
         char bp[128];
@@ -3105,7 +3067,7 @@ t_stat ultra5_prom_boot_device(int ide_unit)
             ufs_read_inode_data(&fs, ino, &elf, &elf_sz)) {
             if (sparc_mem && sparc_mem_size > 0)
                 memset(sparc_mem, 0, (size_t)sparc_mem_size);
-            of_align_phys_4m = TRUE;
+            ultra5_prom_patch_u32(OF_SRAM_ALIGN_4M, 1u);
             st = prom_finish_elf_boot(elf, elf_sz, FALSE, FALSE, NULL, 0ULL, 0ULL,
                                       "Booting /boot/loader...\n");
             free(elf);
@@ -3169,7 +3131,7 @@ t_stat ultra5_prom_boot_device(int ide_unit)
         if (iso_read_file(&iso, "/boot/loader", &elf, &elf_sz)) {
             if (sparc_mem && sparc_mem_size > 0)
                 memset(sparc_mem, 0, (size_t)sparc_mem_size);
-            of_align_phys_4m = TRUE;
+            ultra5_prom_patch_u32(OF_SRAM_ALIGN_4M, 1u);
             st = prom_finish_elf_boot(elf, elf_sz, FALSE, FALSE, NULL, 0ULL, 0ULL,
                                       "Booting BSD ISO loader...\n");
             free(elf);
@@ -3178,7 +3140,7 @@ t_stat ultra5_prom_boot_device(int ide_unit)
         if (iso_read_file(&iso, "/ofwboot", &elf, &elf_sz)) {
             if (sparc_mem && sparc_mem_size > 0)
                 memset(sparc_mem, 0, (size_t)sparc_mem_size);
-            of_align_phys_4m = FALSE;
+            ultra5_prom_patch_u32(OF_SRAM_ALIGN_4M, 0u);
             st = prom_finish_elf_boot(elf, elf_sz, FALSE, FALSE, NULL, 0ULL, 0ULL,
                                       "Booting BSD ISO loader...\n");
             free(elf);
@@ -3203,9 +3165,8 @@ t_stat ultra5_prom_boot_device(int ide_unit)
             if (sparc_mem_size > 0x00800000ULL) {
                 t_uint64 kmap_end = (sparc_mem_size < 0x02800000ULL) ? sparc_mem_size : 0x02800000ULL;
                 of_map_add(0x00800000ULL, 0x00800000ULL, kmap_end - 0x00800000ULL, 0x36ULL);
-                of_phys_next = kmap_end;
-                of_virt_next = kmap_end;
-                of_claim_next = kmap_end;
+                ultra5_prom_patch_u64(OF_SRAM_PHYS_NEXT, kmap_end);
+                ultra5_prom_patch_u64(OF_SRAM_VIRT_NEXT, kmap_end);
             }
             if (has_rd) {
                 t_bool rd_ok = FALSE;
@@ -3224,7 +3185,7 @@ t_stat ultra5_prom_boot_device(int ide_unit)
                      * OS QUIRK (Linux sparc64 arch/sparc/mm/init_64.c): Linux expects SILO-style
                      * HdrS ramdisk addresses normalized to KERNBASE (0x400000) and converts them
                      * back via `ramdisk_image = hdr_img - KERNBASE + phys_base`, where phys_base
-                     * is the start of /memory 'available' (of_phys_next). Passing raw rd_pa makes
+                     * is the start of /memory 'available' (OF_SRAM_PHYS_NEXT). Passing raw rd_pa makes
                      * Linux read from rd_pa + (phys_base - 0x400000) (all zeros), so initramfs
                      * unpacks nothing and panics with "Unable to mount root fs".
                      * Keep initrd inside /memory 'available' so Linux memblock reserves it
@@ -3233,7 +3194,7 @@ t_stat ultra5_prom_boot_device(int ide_unit)
                     if (0x404038ULL <= sparc_mem_size &&
                         memcmp(sparc_mem + 0x404008ULL, "HdrS", 4) == 0) {
                         uint8 *hdr = sparc_mem + 0x404008ULL;
-                        t_uint64 hdr_img = rd_pa - of_phys_next + 0x00400000ULL;
+                        t_uint64 hdr_img = rd_pa - ultra5_prom_read_u64(OF_SRAM_PHYS_NEXT) + 0x00400000ULL;
                         uint32 img32 = (uint32)hdr_img;
                         uint32 sz32 = rd_sz;
                         t_uint64 img64 = hdr_img;
@@ -3272,6 +3233,7 @@ t_stat ultra5_prom_boot_device(int ide_unit)
                 of_set_str(of_chosen_id, "bootargs", ba ? ba : "console=ttyS1,9600 ---");
 #endif
             }
+            of_serialize_tree_to_prom();
             return SCPE_OK;
         }
     }
@@ -3295,12 +3257,8 @@ t_stat ultra5_prom_boot_device(int ide_unit)
                     sparc_phys_write((t_uint64)a_entry + j, 1, blk[32u + j]);
                 cpu_dev.reset(&cpu_dev);
                 of_sram_reset_runtime();
-                of_n_phys_used = 0;
-                of_n_virt_used = 0;
-                of_phys_limit = 0ULL;
-                of_phys_next = 0x00800000ULL;
-                of_virt_next = 0x00800000ULL;
-                of_claim_next = 0x00800000ULL;
+                ultra5_prom_patch_u64(OF_SRAM_PHYS_NEXT, 0x00800000ULL);
+                ultra5_prom_patch_u64(OF_SRAM_VIRT_NEXT, 0x00800000ULL);
                 of_install_tte_range(0ULL, 0ULL, 0x00800000ULL, TRUE, FALSE);
                 of_sram_map_write(0u, 0ULL, 0ULL, 0x00800000ULL, 0x36ULL);
                 of_sram_map_write(1u, 0xF0000000ULL, U5_PHYS_PROM, 0x00080000ULL, 0x0EULL);
@@ -3317,6 +3275,7 @@ t_stat ultra5_prom_boot_device(int ide_unit)
                 of_install_tte_range(U5_OFW_EEPROM_VA + 0x4000ULL, U5_PHYS_SABRE_PBM, 0x6000ULL, FALSE, TRUE);
 #endif
                 of_sram_refresh_board_header();
+                of_serialize_tree_to_prom();
                 sparc_cpu.lsu_ctrl = LSU_IM | LSU_DM;
                 sparc_cpu.tba = 0xF0000000ULL;
                 sparc_cpu.pstate = PSTATE_PRIV | PSTATE_PEF;
@@ -3383,187 +3342,9 @@ static t_bool read_guest_str(t_uint64 va, char *buf, size_t max_len)
     return TRUE;
 }
 
-static uint8 of_mem_avail_buf[2048];
-static uint8 of_vmem_avail_buf[4096];
-static uint8 of_trans_buf[32768];
-
-static uint32 of_subtract_range(OF_RANGE *ranges, uint32 nr, uint32 max_r, t_uint64 s, t_uint64 e)
-{
-    uint32 i = 0;
-    if (e <= s) return nr;
-    while (i < nr) {
-        t_uint64 rs = ranges[i].start;
-        t_uint64 re = ranges[i].end;
-        if (re <= s || rs >= e) {
-            i++;
-            continue;
-        }
-        if (rs >= s && re <= e) {
-            ranges[i] = ranges[--nr];
-            continue;
-        }
-        if (rs < s && re > e) {
-            ranges[i].end = s;
-            if (nr < max_r) {
-                ranges[nr].start = e;
-                ranges[nr].end = re;
-                nr++;
-            }
-            i++;
-        } else if (rs < s) {
-            ranges[i].end = s;
-            i++;
-        } else {
-            ranges[i].start = e;
-            i++;
-        }
-    }
-    return nr;
-}
-
-static uint32 of_encode_ranges(OF_RANGE *ranges, uint32 nr, uint8 *buf, uint32 max_bytes)
-{
-    uint32 off = 0, i;
-    for (i = 1; i < nr; i++) {
-        OF_RANGE key = ranges[i];
-        uint32 j = i;
-        while (j > 0 && ranges[j - 1].start > key.start) {
-            ranges[j] = ranges[j - 1];
-            j--;
-        }
-        ranges[j] = key;
-    }
-    for (i = 0; i < nr && off + 16u <= max_bytes; i++) {
-        t_uint64 base = ranges[i].start;
-        t_uint64 sz = ranges[i].end - ranges[i].start;
-        uint32 cells[4] = {
-            (uint32)(base >> 32), (uint32)(base & 0xFFFFFFFFULL),
-            (uint32)(sz >> 32),   (uint32)(sz & 0xFFFFFFFFULL)
-        };
-        int k;
-        for (k = 0; k < 4; k++) {
-            buf[off++] = (uint8)(cells[k] >> 24);
-            buf[off++] = (uint8)(cells[k] >> 16);
-            buf[off++] = (uint8)(cells[k] >> 8);
-            buf[off++] = (uint8)cells[k];
-        }
-    }
-    return off;
-}
-
-static uint32 of_build_mem_available(void)
-{
-    OF_RANGE r[128];
-    uint32 nr = 1, i;
-    /*
-     * Only round of_phys_next up to 4 MB for FreeBSD /boot/loader so
-     * pmap_bootstrap TSB allocation starts 4 MB-aligned. Solaris 8/9 ufsboot
-     * allocates pages immediately above of_phys_next, and hiding the rounded-up
-     * gap from /memory 'available' causes boot_alloc() to panic with
-     * "boot_alloc: pp is NULL or free".
-     */
-    t_uint64 phys_lo_end = of_align_phys_4m
-        ? ((of_phys_next + 0x3FFFFFULL) & ~0x3FFFFFULL)
-        : of_phys_next;
-    r[0].start = 0ULL;
-    r[0].end = sparc_mem_size;
-    nr = of_subtract_range(r, nr, 128, 0ULL, phys_lo_end);
-    for (i = 0; i < of_n_phys_used; i++)
-        nr = of_subtract_range(r, nr, 128, of_phys_used[i].start, of_phys_used[i].end);
-    return of_encode_ranges(r, nr, of_mem_avail_buf, sizeof(of_mem_avail_buf));
-}
-
-static uint32 of_build_vmem_available(void)
-{
-    OF_RANGE r[256];
-    uint32 nr = 2, i;
-    r[0].start = 0x0000000000000000ULL;
-    r[0].end   = 0x0000080000000000ULL;
-    r[1].start = 0xFFFFF80000000000ULL;
-    r[1].end   = 0xFFFFFFFFFFFFE000ULL;
-    uint32 cnt = of_sram_map_count();
-    for (i = 0; i < cnt; i++) {
-        t_uint64 mva, msz, s, e;
-        if (!of_sram_map_read(i, &mva, NULL, &msz, NULL)) continue;
-        s = mva;
-        e = (s + msz < s) ? 0xFFFFFFFFFFFFE000ULL : (s + msz);
-        nr = of_subtract_range(r, nr, 256, s, e);
-    }
-    for (i = 0; i < of_n_virt_used; i++)
-        nr = of_subtract_range(r, nr, 256, of_virt_used[i].start, of_virt_used[i].end);
-    return of_encode_ranges(r, nr, of_vmem_avail_buf, sizeof(of_vmem_avail_buf));
-}
-
-static uint32 of_build_translations(void)
-{
-    typedef struct { t_uint64 va, pa, size, mode; } TRANS_ENT;
-    TRANS_ENT ents[OF_MAX_MAPS];
-    uint32 off = 0, i, n = 0, cnt = of_sram_map_count();
-    for (i = 0; i < cnt; i++) {
-        if (of_sram_map_read(i, &ents[n].va, &ents[n].pa, &ents[n].size, &ents[n].mode))
-            n++;
-    }
-    /* Sort translations by virtual address (IEEE 1275 / OBP convention) */
-    for (i = 1; i < n; i++) {
-        TRANS_ENT key = ents[i];
-        uint32 j = i;
-        while (j > 0 && ents[j - 1].va > key.va) {
-            ents[j] = ents[j - 1];
-            j--;
-        }
-        ents[j] = key;
-    }
-    for (i = 0; i < n && off + 24u <= sizeof(of_trans_buf); i++) {
-        t_uint64 sb = 0ULL, tte;
-        t_uint64 vals[3];
-        int k;
-        if (ents[i].size >= 0x400000ULL && ((ents[i].va | ents[i].pa) & 0x3FFFFFULL) == 0)
-            sb = 3ULL;
-        else if (ents[i].size >= 0x80000ULL && ((ents[i].va | ents[i].pa) & 0x7FFFFULL) == 0)
-            sb = 2ULL;
-        else if (ents[i].size >= 0x10000ULL && ((ents[i].va | ents[i].pa) & 0xFFFFULL) == 0)
-            sb = 1ULL;
-        tte = (1ULL << 63) | (sb << 61) |
-              (ents[i].pa & 0x000001FFFFFFE000ULL) |
-              (ents[i].mode & 0x3FFULL);
-        vals[0] = ents[i].va;
-        vals[1] = ents[i].size;
-        vals[2] = tte;
-        for (k = 0; k < 3; k++) {
-            of_trans_buf[off++] = (uint8)(vals[k] >> 56); of_trans_buf[off++] = (uint8)(vals[k] >> 48);
-            of_trans_buf[off++] = (uint8)(vals[k] >> 40); of_trans_buf[off++] = (uint8)(vals[k] >> 32);
-            of_trans_buf[off++] = (uint8)(vals[k] >> 24); of_trans_buf[off++] = (uint8)(vals[k] >> 16);
-            of_trans_buf[off++] = (uint8)(vals[k] >> 8);  of_trans_buf[off++] = (uint8)vals[k];
-        }
-    }
-    return off;
-}
-
-static void of_demap_tlb_overlap(SPARC_TLB_ENTRY *tlb, uint32 skip_idx, t_uint64 va, t_uint64 tte)
-{
-    uint32 sz_bits = (uint32)((tte >> 61) & 3u);
-    t_uint64 mask = (sz_bits == 3u) ? 0x3FFFFFULL :
-                    (sz_bits == 2u) ? 0x7FFFFULL :
-                    (sz_bits == 1u) ? 0xFFFFULL : 0x1FFFULL;
-    t_uint64 base = va & ~mask;
-    t_uint64 end = base + mask;
-    uint32 i;
-    for (i = 0; i < SPARC_TLB_ENTRIES; i++) {
-        t_uint64 emask, ebase, eend;
-        uint32 esz;
-        if (i == skip_idx || !tlb[i].valid || !(tlb[i].data & (1ULL << 63)))
-            continue;
-        esz = (uint32)((tlb[i].data >> 61) & 3u);
-        emask = (esz == 3u) ? 0x3FFFFFULL :
-                (esz == 2u) ? 0x7FFFFULL :
-                (esz == 1u) ? 0xFFFFULL : 0x1FFFULL;
-        ebase = tlb[i].tag & ~emask;
-        eend = ebase + emask;
-        if (!(eend < base || ebase > end))
-            tlb[i].valid = FALSE;
-    }
-}
-
+/* Host-interface CIF handler (hcall 1). All device-tree, allocator, MMU, and
+   stateful OFW services execute natively in SPARC v9 ASM (ofw_cif.S); this C
+   handler serves only host-backed I/O, boot-block loaders, and power/reset. */
 static void handle_cif(SPARC_CPU *cpu)
 {
     t_uint64 args_va = sparc_get_reg(cpu, 8); /* %o0 */
@@ -3604,203 +3385,7 @@ static void handle_cif(SPARC_CPU *cpu)
             return;
     }
 
-    if (strcmp(svc, "test") == 0) {
-        if (of_trace_enabled()) {
-            char ts[64];
-            if (read_guest_str(a[0], ts, sizeof(ts)))
-                fprintf(stderr, "[OFW] test('%s') -> 0\n", ts);
-        }
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, 0);
-    } else if (strcmp(svc, "test-method") == 0) {
-        char ms[64];
-        ms[0] = '\0';
-        read_guest_str(a[1], ms, sizeof(ms));
-        if (of_trace_enabled())
-            fprintf(stderr, "[OFW] test-method(0x%x, '%s') -> 0\n", (uint32)a[0], ms);
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, 0);
-    } else if (strcmp(svc, "set-symbol-lookup") == 0) {
-        /* Optional kernel debugger symbol callback; no-op in PROM */
-    } else if (strcmp(svc, "finddevice") == 0) {
-        char path[128];
-        if (!read_guest_str(a[0], path, sizeof(path)))
-            return;
-        OF_NODE *n = of_find_by_path(path);
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, n ? n->phandle : (t_uint64)-1LL);
-        if (of_trace_enabled())
-            fprintf(stderr, "[OFW] finddevice('%s') -> 0x%x\n", path, n ? n->phandle : 0xFFFFFFFFu);
-    } else if (strcmp(svc, "peer") == 0) {
-        OF_NODE *n = (a[0] == 0) ? &of_nodes[0] : of_find_by_phandle((uint32)a[0]);
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, (a[0] == 0) ? of_nodes[0].phandle : (n ? n->peer : 0));
-    } else if (strcmp(svc, "child") == 0) {
-        OF_NODE *n = of_find_by_phandle((uint32)a[0]);
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, n ? n->child : 0);
-    } else if (strcmp(svc, "parent") == 0) {
-        OF_NODE *n = of_find_by_phandle((uint32)a[0]);
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, n ? n->parent : 0);
-    } else if (strcmp(svc, "instance-to-package") == 0) {
-        OF_IHANDLE ih;
-        t_uint64 ph = of_find_ihandle((uint32)a[0], NULL, &ih) ? ih.phandle : (t_uint64)-1LL;
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, ph);
-        if (of_trace_enabled())
-            fprintf(stderr, "[OFW] instance-to-package(0x%llx) -> 0x%llx\n",
-                    (unsigned long long)a[0], (unsigned long long)ph);
-    } else if (strcmp(svc, "package-to-path") == 0) {
-        OF_NODE *n = of_find_by_phandle((uint32)a[0]);
-        t_int64 res = -1;
-        if (n) {
-            uint32 plen = (uint32)strlen(n->path) + 1u;
-            uint32 cpy = (plen < (uint32)a[2]) ? plen : (uint32)a[2];
-            uint32 j;
-            for (j = 0; j < cpy; j++) {
-                if (!sparc_asi_store(cpu, a[1] + j, ASI_P, 1, (uint8)n->path[j]))
-                    return;
-            }
-            res = (t_int64)(plen - 1u);
-        }
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, (t_uint64)res);
-        if (of_trace_enabled())
-            fprintf(stderr, "[OFW] package-to-path(0x%x) -> '%s' (%lld)\n",
-                    (uint32)a[0], n ? n->path : "?", (long long)res);
-    } else if (strcmp(svc, "instance-to-path") == 0) {
-        OF_IHANDLE ih;
-        OF_NODE *n = of_find_ihandle((uint32)a[0], NULL, &ih) ? of_find_by_phandle(ih.phandle) : NULL;
-        t_int64 res = -1;
-        if (n) {
-            char pbuf[256];
-            const char *pstr = n->path;
-#if SPARC_MACH_BUS == SPARC_BUS_SBUS
-            if (n->phandle == of_stdout_ph) {
-                snprintf(pbuf, sizeof(pbuf), "%s:a", n->path);
-                pstr = pbuf;
-            }
-#else
-            (void)pbuf;
-#endif
-            uint32 plen = (uint32)strlen(pstr) + 1u;
-            uint32 cpy = (plen < (uint32)a[2]) ? plen : (uint32)a[2];
-            uint32 j;
-            for (j = 0; j < cpy; j++) {
-                if (!sparc_asi_store(cpu, a[1] + j, ASI_P, 1, (uint8)pstr[j]))
-                    return;
-            }
-            res = (t_int64)(plen - 1u);
-            if (of_trace_enabled())
-                fprintf(stderr, "[OFW] instance-to-path(0x%x) -> '%s' (%lld)\n",
-                        (uint32)a[0], pstr, (long long)res);
-        } else if (of_trace_enabled()) {
-            fprintf(stderr, "[OFW] instance-to-path(0x%x) -> '?' (%lld)\n",
-                    (uint32)a[0], (long long)res);
-        }
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, (t_uint64)res);
-    } else if (strcmp(svc, "getproplen") == 0) {
-        OF_NODE *n = of_find_by_phandle((uint32)a[0]);
-        char pname[32];
-        t_int64 res = -1;
-        if (n && read_guest_str(a[1], pname, sizeof(pname))) {
-            if (n->phandle == of_mem_ph && strcmp(pname, "available") == 0) {
-                res = (t_int64)of_build_mem_available();
-            } else if (n->phandle == of_vmem_ph && strcmp(pname, "available") == 0) {
-                res = (t_int64)of_build_vmem_available();
-            } else if (n->phandle == of_vmem_ph && strcmp(pname, "translations") == 0) {
-                res = (t_int64)of_build_translations();
-            } else {
-                for (i = 0; i < n->nprops; i++) {
-                    if (strcmp(n->props[i].name, pname) == 0) {
-                        res = (t_int64)n->props[i].len;
-                        break;
-                    }
-                }
-            }
-        }
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, (t_uint64)res);
-        if (of_trace_enabled() && n &&
-            (n->phandle == of_mem_ph || n->phandle == of_vmem_ph || n->phandle == of_rd_ph ||
-             strcmp(n->path, "/") == 0 || strcmp(n->path, "/openprom") == 0 ||
-             strcmp(n->path, "/chosen") == 0 || strncmp(n->path, "/pci", 4) == 0))
-            fprintf(stderr, "[OFW] getproplen('%s', '%s') -> %lld\n", n->path, pname, (long long)res);
-    } else if (strcmp(svc, "getprop") == 0) {
-        OF_NODE *n = of_find_by_phandle((uint32)a[0]);
-        char pname[32];
-        t_int64 res = -1;
-        if (n && read_guest_str(a[1], pname, sizeof(pname))) {
-            const uint8 *dyn_buf = NULL;
-            uint32 dyn_len = 0;
-            if (n->phandle == of_mem_ph && strcmp(pname, "available") == 0) {
-                dyn_buf = of_mem_avail_buf;
-                dyn_len = of_build_mem_available();
-            } else if (n->phandle == of_vmem_ph && strcmp(pname, "available") == 0) {
-                dyn_buf = of_vmem_avail_buf;
-                dyn_len = of_build_vmem_available();
-            } else if (n->phandle == of_vmem_ph && strcmp(pname, "translations") == 0) {
-                dyn_buf = of_trans_buf;
-                dyn_len = of_build_translations();
-            }
-            if (dyn_buf) {
-                uint32 cpy = (dyn_len < (uint32)a[3]) ? dyn_len : (uint32)a[3];
-                uint32 j;
-                for (j = 0; j < cpy; j++) {
-                    if (!sparc_asi_store(cpu, a[2] + j, ASI_P, 1, dyn_buf[j]))
-                        return;
-                }
-                res = (t_int64)dyn_len;
-            } else {
-                for (i = 0; i < n->nprops; i++) {
-                    if (strcmp(n->props[i].name, pname) == 0) {
-                        uint32 cpy = (n->props[i].len < (uint32)a[3]) ? n->props[i].len : (uint32)a[3];
-                        uint32 j;
-                        for (j = 0; j < cpy; j++) {
-                            if (!sparc_asi_store(cpu, a[2] + j, ASI_P, 1, n->props[i].data[j]))
-                                return;
-                        }
-                        res = (t_int64)n->props[i].len;
-                        break;
-                    }
-                }
-            }
-        }
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, (t_uint64)res);
-        if (of_trace_enabled() && n &&
-            (n->phandle == of_mem_ph || n->phandle == of_vmem_ph || n->phandle == of_rd_ph ||
-             strcmp(n->path, "/") == 0 || strcmp(n->path, "/openprom") == 0 ||
-             strcmp(n->path, "/chosen") == 0 || strncmp(n->path, "/pci", 4) == 0))
-            fprintf(stderr, "[OFW] getprop('%s', '%s', buflen=%llu) -> %lld\n",
-                    n->path, pname, (unsigned long long)a[3], (long long)res);
-    } else if (strcmp(svc, "nextprop") == 0) {
-        OF_NODE *n = of_find_by_phandle((uint32)a[0]);
-        char prev[32];
-        t_int64 res = -1;
-        prev[0] = '\0';
-        if (n && (a[1] == 0 || read_guest_str(a[1], prev, sizeof(prev)))) {
-            const char *next_name = NULL;
-            if (prev[0] == '\0') {
-                if (n->nprops > 0)
-                    next_name = n->props[0].name;
-                else
-                    res = 0;
-            } else {
-                for (i = 0; i < n->nprops; i++) {
-                    if (strcmp(n->props[i].name, prev) == 0) {
-                        if (i + 1 < n->nprops)
-                            next_name = n->props[i + 1].name;
-                        else
-                            res = 0;
-                        break;
-                    }
-                }
-            }
-            if (next_name) {
-                uint32 j;
-                for (j = 0; next_name[j]; j++) {
-                    if (!sparc_asi_store(cpu, a[2] + j, ASI_P, 1, (uint8)next_name[j]))
-                        return;
-                }
-                if (!sparc_asi_store(cpu, a[2] + j, ASI_P, 1, 0))
-                    return;
-                res = 1;
-            }
-        }
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, (t_uint64)res);
-    } else if (strcmp(svc, "open") == 0) {
+    if (strcmp(svc, "open") == 0) {
         char path[128];
         t_uint64 ih_ret = 0;
         if (!read_guest_str(a[0], path, sizeof(path)))
@@ -3825,9 +3410,9 @@ static void handle_cif(SPARC_CPU *cpu)
                     }
                 }
             }
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, ih_ret);
-        if (of_trace_enabled())
-            fprintf(stderr, "[OFW] open('%s') -> 0x%llx\n", path, (unsigned long long)ih_ret);
+            sparc_asi_store(cpu, ret_va, ASI_P, 8, ih_ret);
+            if (of_trace_enabled())
+                fprintf(stderr, "[OFW] open('%s') -> 0x%llx\n", path, (unsigned long long)ih_ret);
         }
     } else if (strcmp(svc, "read") == 0) {
         if ((uint32)a[0] == OF_IH_STDIN) {
@@ -3878,96 +3463,6 @@ static void handle_cif(SPARC_CPU *cpu)
             sim_putchar((int32)ch);
         }
         sparc_asi_store(cpu, ret_va, ASI_P, 8, a[2]);
-    } else if (strcmp(svc, "claim") == 0) {
-        t_uint64 va = a[0], sz = a[1], align = a[2];
-        t_uint64 pa;
-        if (align != 0 || va == 0) {
-            t_uint64 al = (align >= 8192ULL) ? align : 8192ULL;
-            va = (of_virt_next + al - 1ULL) & ~(al - 1ULL);
-            of_virt_next = va + ((sz + 0x1FFFULL) & ~0x1FFFULL);
-            pa = of_phys_alloc(sz, al);
-        } else {
-            t_uint64 al = (sz >= 0x400000ULL && (va & 0x3FFFFFULL) == 0) ? 0x400000ULL : 8192ULL;
-            pa = of_phys_alloc(sz, al);
-        }
-        if (pa != 0)
-            of_map_add(va, pa, sz, 0x36ULL);
-        else
-            va = (t_uint64)-1LL;
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, va);
-        if (of_trace_enabled())
-            fprintf(stderr, "[OFW] claim(va=0x%llx, sz=0x%llx, align=0x%llx) -> va=0x%llx pa=0x%llx\n",
-                    (unsigned long long)a[0], (unsigned long long)sz, (unsigned long long)align,
-                    (unsigned long long)va, (unsigned long long)pa);
-    } else if (strcmp(svc, "set-callback") == 0) {
-        t_uint64 old_cb = ultra5_prom_read_u64(OF_SRAM_CALLBACK);
-        ultra5_prom_patch_u64(OF_SRAM_CALLBACK, a[0]);
-        if (nrets >= 1)
-            sparc_asi_store(cpu, ret_va, ASI_P, 8, old_cb);
-        if (of_trace_enabled())
-            fprintf(stderr, "[OFW] set-callback(0x%llx) -> old=0x%llx\n",
-                    (unsigned long long)a[0], (unsigned long long)old_cb);
-    } else if (strcmp(svc, "milliseconds") == 0) {
-        t_uint64 tick_val = cpu->tick & ~(1ULL << 63);
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, tick_val / ((t_uint64)SPARC_MACH_CLOCK_HZ / 1000ULL));
-    } else if (strcmp(svc, "SUNW,itlb-load") == 0) {
-        if (of_trace_enabled())
-            fprintf(stderr, "[OFW] SUNW,itlb-load(idx=0x%llx, tte=0x%llx, va=0x%llx)\n",
-                    (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2]);
-        cpu->immu.tag_access = a[2] & ~0x1FFFULL;
-        sparc_asi_store(cpu, a[0] << 3, ASI_ITLB_DATA_ACCESS, 8, a[1]);
-    } else if (strcmp(svc, "SUNW,dtlb-load") == 0) {
-        if (of_trace_enabled())
-            fprintf(stderr, "[OFW] SUNW,dtlb-load(idx=0x%llx, tte=0x%llx, va=0x%llx)\n",
-                    (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2]);
-        cpu->dmmu.tag_access = a[2] & ~0x1FFFULL;
-        sparc_asi_store(cpu, a[0] << 3, ASI_DTLB_DATA_ACCESS, 8, a[1]);
-    } else if (strcmp(svc, "setprop") == 0) {
-        OF_NODE *n = of_find_by_phandle((uint32)a[0]);
-        char pname[32];
-        t_int64 res = -1;
-        if (n && read_guest_str(a[1], pname, sizeof(pname))) {
-            uint32 plen = (uint32)a[3];
-            uint8 tmp[256];
-            uint32 j;
-            if (plen > sizeof(tmp)) plen = sizeof(tmp);
-            for (j = 0; j < plen; j++) {
-                t_uint64 b = 0;
-                sparc_asi_load(cpu, a[2] + j, ASI_P, 1, &b);
-                tmp[j] = (uint8)b;
-            }
-            of_set_prop((uint32)(n - of_nodes), pname, tmp, plen);
-            if ((uint32)(n - of_nodes) < 64u) {
-                of_dirty_mask |= (1ULL << (uint32)(n - of_nodes));
-                ultra5_prom_patch_u64(0x2028u, of_dirty_mask);
-            }
-            res = (t_int64)plen;
-        }
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, (t_uint64)res);
-    } else if (strcmp(svc, "canon") == 0) {
-        char dev[128];
-        t_int64 res = -1;
-        if (read_guest_str(a[0], dev, sizeof(dev))) {
-            uint32 plen = (uint32)strlen(dev) + 1u;
-            uint32 cpy = (plen < (uint32)a[2]) ? plen : (uint32)a[2];
-            uint32 j;
-            for (j = 0; j < cpy; j++) {
-                if (!sparc_asi_store(cpu, a[1] + j, ASI_P, 1, (uint8)dev[j]))
-                    return;
-            }
-            res = (t_int64)(plen - 1u);
-        }
-        sparc_asi_store(cpu, ret_va, ASI_P, 8, (t_uint64)res);
-        if (of_trace_enabled())
-            fprintf(stderr, "[OFW] canon('%s') -> %lld\n", dev, (long long)res);
-    } else if (strcmp(svc, "release") == 0) {
-        if (of_trace_enabled())
-            fprintf(stderr, "[OFW] release(va=0x%llx, sz=0x%llx)\n",
-                    (unsigned long long)a[0], (unsigned long long)a[1]);
-        if (a[1] > 0ULL) {
-            of_map_remove(a[0], a[1]);
-            of_virt_release(a[0], a[1]);
-        }
     } else if (strcmp(svc, "interpret") == 0) {
         char cmd[1024];
         if (nrets >= 1)
@@ -3985,141 +3480,21 @@ static void handle_cif(SPARC_CPU *cpu)
                 t_bool go = (cmd[0] == 'b');
                 if (ultra5_prom_boot_host(cmd + 10, go) != SCPE_OK && nrets >= 1)
                     sparc_asi_store(cpu, ret_va, ASI_P, 8, (t_uint64)-1LL);
-            } else if (strcmp(cmd, "my-self") == 0) {
-                /*
-                 * IEEE 1275 Forth words used by NetBSD/sparc64 ofwboot to query
-                 * the opened boot device's unit address (target, lun) for
-                 * BTINFO_BOOTDEV_UNIT; without these, NetBSD fails to match
-                 * booted_device and prompts "root device:".
-                 */
-                t_uint64 myself = ultra5_prom_read_u64(OF_SRAM_MYSELF);
-                if (nrets >= 2)
-                    sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, myself);
-            } else if (strcmp(cmd, "to my-self") == 0) {
-                if (nargs >= 2)
-                    ultra5_prom_patch_u64(OF_SRAM_MYSELF, a[1]);
-            } else if (strcmp(cmd, "depth") == 0) {
-                if (nrets >= 2)
-                    sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, 0ULL);
-            } else if (strcmp(cmd, "my-unit depth") == 0) {
-                OF_IHANDLE ih;
-                t_uint64 myself = ultra5_prom_read_u64(OF_SRAM_MYSELF);
-                t_uint64 target = 0ULL, lun = 0ULL;
-                if (of_find_ihandle((uint32)myself, NULL, &ih) && ih.ide_unit >= 0)
-                    target = (t_uint64)ih.ide_unit;
-                if (nrets >= 2) sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, 2ULL);
-                if (nrets >= 3) sparc_asi_store(cpu, ret_va + 16, ASI_P, 8, target);
-                if (nrets >= 4) sparc_asi_store(cpu, ret_va + 24, ASI_P, 8, lun);
             }
         }
-    } else if (strcmp(svc, "SUNW,set-trap-table") == 0) {
-        if (of_trace_enabled())
-            fprintf(stderr, "[OFW] SUNW,set-trap-table(0x%llx) tl=%u tt1=0x%x tpc1=0x%llx\n",
-                    (unsigned long long)a[0], cpu->tl, cpu->tt[1], (unsigned long long)cpu->tpc[1]);
-        cpu->tba = a[0] & ~0x7FFFULL;
     } else if (strcmp(svc, "call-method") == 0) {
         char mname[64];
         if (!read_guest_str(a[0], mname, sizeof(mname)))
             return;
         {
-            if (of_trace_enabled() && strcmp(mname, "translate") != 0) {
-                fprintf(stderr, "[OFW] call-method('%s', ih=0x%llx, nargs=%llu, nrets=%llu, a2..6=0x%llx,0x%llx,0x%llx,0x%llx,0x%llx)\n",
-                        mname, (unsigned long long)a[1], (unsigned long long)nargs, (unsigned long long)nrets,
-                        (unsigned long long)a[2], (unsigned long long)a[3],
-                        (unsigned long long)a[4], (unsigned long long)a[5], (unsigned long long)a[6]);
+            if (of_trace_enabled()) {
+                fprintf(stderr, "[OFW] call-method('%s', ih=0x%llx, nargs=%llu, nrets=%llu)\n",
+                        mname, (unsigned long long)a[1], (unsigned long long)nargs, (unsigned long long)nrets);
                 fflush(stderr);
             }
-            /*
-             * Guard catch-result write against nrets == 0: OpenBSD 8.0 sparc64
-             * calls OF_call_method("map", ..., nrets=0) with its stack-protector
-             * canary immediately after the CIF args array, so an unconditional
-             * store to ret_va zeroes the canary and triggers __stack_smash_handler.
-             */
             if (nrets >= 1)
                 sparc_asi_store(cpu, ret_va, ASI_P, 8, 0); /* catch = 0 */
-            if (strcmp(mname, "block-size") == 0) {
-                sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, 512);
-            } else if (strcmp(mname, "translate") == 0) {
-                t_uint64 pa = 0, mode = 0x36ULL, sz_bits = 0ULL;
-                t_bool ok = of_map_lookup(a[2], &pa, &mode, &sz_bits);
-                if (!ok) {
-                    t_uint64 kbase = ultra5_prom_read_u64(OF_SRAM_KMEM64_BASE);
-                    t_uint64 kend  = ultra5_prom_read_u64(OF_SRAM_KMEM64_END);
-                    if (kend > kbase && a[2] >= kbase && a[2] < kend) {
-                        t_uint64 kmask = ultra5_prom_read_u64(OF_SRAM_KMEM64_MASK);
-                        t_uint64 ktmpl = ultra5_prom_read_u64(OF_SRAM_KMEM64_TMPL);
-                        t_uint64 tte = ((a[2] & kmask) - kbase) + ktmpl;
-                        pa = (tte & 0x000001FFFFFFE000ULL) | (a[2] & ~kmask);
-                        mode = tte & 0x3FFULL;
-                        sz_bits = (tte >> 61) & 3ULL;
-                        ok = TRUE;
-                    }
-                }
-                if (!ok) {
-                    t_bool le = FALSE, nf = FALSE;
-                    ok = sparc_dmmu_translate(cpu, a[2], ASI_P, FALSE, &le, &nf, &pa);
-                }
-                {
-                    t_uint64 tte_mode = (1ULL << 63) | (sz_bits << 61) |
-                                        (pa & 0x000001FFFFFFE000ULL) | (mode & 0x3FFULL);
-                    sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, ok ? (t_uint64)-1LL : 0);
-                    sparc_asi_store(cpu, ret_va + 16, ASI_P, 8, tte_mode);
-                    sparc_asi_store(cpu, ret_va + 24, ASI_P, 8, pa >> 32);
-                    sparc_asi_store(cpu, ret_va + 32, ASI_P, 8, pa & 0xFFFFFFFFULL);
-                }
-            } else if (strcmp(mname, "claim") == 0) {
-                if ((uint32)a[1] == OF_IH_MEMORY) {
-                    t_uint64 align = a[2], pa = 0;
-                    if (align != 0) {
-                        t_uint64 sz = (nargs >= 5) ? ((a[3] << 32) | (a[4] & 0xFFFFFFFFULL)) : a[3];
-                        pa = of_phys_alloc(sz, align);
-                    } else {
-                        t_uint64 sz = (nargs >= 7) ? ((a[3] << 32) | (a[4] & 0xFFFFFFFFULL)) : a[3];
-                        pa = (nargs >= 7) ? ((a[5] << 32) | (a[6] & 0xFFFFFFFFULL)) :
-                             (nargs >= 6) ? ((a[4] << 32) | (a[5] & 0xFFFFFFFFULL)) : a[4];
-                        of_phys_record_used(pa, sz);
-                    }
-                    sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, pa >> 32);
-                    sparc_asi_store(cpu, ret_va + 16, ASI_P, 8, pa & 0xFFFFFFFFULL);
-                } else {
-                    t_uint64 align = a[2], sz = a[3];
-                    t_uint64 va = (nargs >= 5) ? a[4] : 0;
-                    if (align != 0) {
-                        va = (of_virt_next + align - 1ULL) & ~(align - 1ULL);
-                        of_virt_next = va + ((sz + 0x1FFFULL) & ~0x1FFFULL);
-                    }
-                    /*
-                     * IEEE 1275 / Solaris 10+: MMU claim removes [va, va+sz) from
-                     * /virtual-memory 'available' even when not mapped via MMU 'map'
-                     * (e.g. kmem64 mapped via Forth va>tte-data hook). Without this,
-                     * Solaris startup_modules()/size_virtalloc() under-allocates
-                     * nucleus_hblk8 and panics with "no nucleus hblk8 to allocate".
-                     */
-                    of_virt_record_used(va, sz);
-                    sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, va);
-                }
-            } else if (strcmp(mname, "SUNW,itlb-load") == 0) {
-                uint32 slot = (uint32)(a[4] & 0x3FULL);
-                of_demap_tlb_overlap(cpu->itlb, slot, a[2], a[3]);
-                cpu->immu.tag_access = a[2] & ~0x1FFFULL;
-                sparc_asi_store(cpu, (t_uint64)slot << 3, ASI_ITLB_DATA_ACCESS, 8, a[3]);
-            } else if (strcmp(mname, "SUNW,dtlb-load") == 0) {
-                uint32 slot = (uint32)(a[4] & 0x3FULL);
-                of_demap_tlb_overlap(cpu->dtlb, slot, a[2], a[3]);
-                cpu->dmmu.tag_access = a[2] & ~0x1FFFULL;
-                sparc_asi_store(cpu, (t_uint64)slot << 3, ASI_DTLB_DATA_ACCESS, 8, a[3]);
-            } else if (strcmp(mname, "SUNW,retain") == 0) {
-                t_uint64 align = a[2], sz = a[3];
-                t_uint64 pa = of_phys_alloc(sz, align);
-                sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, pa >> 32);
-                sparc_asi_store(cpu, ret_va + 16, ASI_P, 8, pa & 0xFFFFFFFFULL);
-            } else if (strcmp(mname, "release") == 0) {
-                if ((uint32)a[1] == OF_IH_MMU && nargs >= 4 && a[2] > 0ULL) {
-                    of_map_remove(a[3], a[2]);
-                    of_virt_release(a[3], a[2]);
-                }
-            } else if (strcmp(mname, "open-file") == 0 && (uint32)a[1] == OF_IH_BOOTFS) {
-                /* IEEE 1275 reversed stack: len(a[2]), addr(a[3]) -> catch, flag, fd */
+            if (strcmp(mname, "open-file") == 0 && (uint32)a[1] == OF_IH_BOOTFS) {
                 uint32 plen = (uint32)a[2];
                 char fpath[256];
                 uint32 j;
@@ -4153,17 +3528,15 @@ static void handle_cif(SPARC_CPU *cpu)
                     ? (t_uint64)of_bootfds[fd - 1].size : (t_uint64)-1LL;
                 sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, sz);
             } else if (strcmp(mname, "cinfo-file") == 0 && (uint32)a[1] == OF_IH_BOOTFS) {
-                /* Forth: ( fd -- bsize fsize comp? ) -> catch=0, comp?=0, fsize, bsize=8192 */
                 int fd = (int)a[2];
                 t_uint64 fsz = (fd >= 1 && fd <= OF_MAX_BOOTFDS && of_bootfds[fd - 1].used)
                     ? (t_uint64)of_bootfds[fd - 1].size : 0ULL;
-                sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, 0ULL);      /* is_compressed = 0 */
+                sparc_asi_store(cpu, ret_va + 8, ASI_P, 8, 0ULL);
                 if (nrets >= 3)
-                    sparc_asi_store(cpu, ret_va + 16, ASI_P, 8, fsz);  /* uncompressed file size */
+                    sparc_asi_store(cpu, ret_va + 16, ASI_P, 8, fsz);
                 if (nrets >= 4)
-                    sparc_asi_store(cpu, ret_va + 24, ASI_P, 8, 8192ULL); /* block size */
+                    sparc_asi_store(cpu, ret_va + 24, ASI_P, 8, 8192ULL);
             } else if (strcmp(mname, "seek-file") == 0 && (uint32)a[1] == OF_IH_BOOTFS) {
-                /* IEEE 1275 reversed stack: fd(a[2]), off(a[3]) -> catch, flag(-1=ok), pos */
                 int fd = (int)a[2];
                 t_uint64 off = (nargs >= 5) ? ((a[3] << 32) | (a[4] & 0xFFFFFFFFULL)) : a[3];
                 if (fd >= 1 && fd <= OF_MAX_BOOTFDS && of_bootfds[fd - 1].used && off <= of_bootfds[fd - 1].size) {
@@ -4177,7 +3550,6 @@ static void handle_cif(SPARC_CPU *cpu)
                         sparc_asi_store(cpu, ret_va + 16, ASI_P, 8, (t_uint64)-1LL);
                 }
             } else if (strcmp(mname, "read-file") == 0 && (uint32)a[1] == OF_IH_BOOTFS) {
-                /* IEEE 1275 reversed stack: fd(a[2]), len(a[3]), addr(a[4]) */
                 int fd = (int)a[2];
                 uint32 len = (uint32)a[3];
                 t_uint64 dst = a[4];
@@ -4201,15 +3573,6 @@ static void handle_cif(SPARC_CPU *cpu)
                 fprintf(stderr, "[OFW] unhandled call-method '%s' (nargs=%llu)\n",
                         mname, (unsigned long long)nargs);
             }
-            if (of_trace_enabled() && strcmp(mname, "translate") != 0) {
-                t_uint64 r0 = 0, r1 = 0, r2 = 0;
-                if (nrets >= 1) sparc_asi_load(cpu, ret_va, ASI_P, 8, &r0);
-                if (nrets >= 2) sparc_asi_load(cpu, ret_va + 8, ASI_P, 8, &r1);
-                if (nrets >= 3) sparc_asi_load(cpu, ret_va + 16, ASI_P, 8, &r2);
-                fprintf(stderr, "[OFW]   -> r=[0x%llx,0x%llx,0x%llx]\n",
-                        (unsigned long long)r0, (unsigned long long)r1, (unsigned long long)r2);
-                fflush(stderr);
-            }
         }
     } else if (strcmp(svc, "boot") == 0 || strcmp(svc, "reset-all") == 0) {
         char bspec[128];
@@ -4223,6 +3586,7 @@ static void handle_cif(SPARC_CPU *cpu)
             if (ultra5_prom_boot_host(bspec + 5, TRUE) == SCPE_OK) {
                 const char *sp = strchr(bspec, ' ');
                 of_set_str(of_chosen_id, "bootargs", (sp && sp[1]) ? (sp + 1) : "");
+                of_serialize_tree_to_prom();
                 return;
             }
             sparc_halt_req = TRUE;
@@ -4236,6 +3600,7 @@ static void handle_cif(SPARC_CPU *cpu)
         if (ultra5_prom_boot_device(target_unit) == SCPE_OK) {
             const char *sp = strchr(bspec, ' ');
             of_set_str(of_chosen_id, "bootargs", (sp && sp[1]) ? (sp + 1) : "");
+            of_serialize_tree_to_prom();
             if (sabre_dev.reset) sabre_dev.reset(&sabre_dev);
             if (ide_dev.reset) ide_dev.reset(&ide_dev);
             if (se_dev.reset) se_dev.reset(&se_dev);
@@ -4278,7 +3643,7 @@ void sparc_prom_hypercall(SPARC_CPU *cpu, uint32 imm)
     switch (imm) {
     case 0: /* PROM init */
         of_ensure_initialized();
-        prom_puts("\n" SPARC_MACH_BANNER " Clean-Room Open Firmware\n");
+        prom_puts("\nsimh-ng " SPARC_MACH_BANNER " Clean-Room Open Firmware\n");
         prom_puts("ok ");
         break;
     case 1: /* CIF entry */

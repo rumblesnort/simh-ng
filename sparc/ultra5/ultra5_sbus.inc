@@ -32,6 +32,8 @@
      [US12]       UltraSPARC User's Manual (Sun Microsystems, Part No. 802-7220-02)
      [Z8530]      Zilog Z8530/Z85C30 ESCC Technical Manual
      [FAS366]     QLogic FAS366 / NCR 53C9X SCSI Controller Data Sheet
+     [STP2000]    Sun STP2000QFP SBus DMA2+ / LEDMA Functional Specification
+     [LANCE]      AMD Am7990 Local Area Network Controller for Ethernet (LANCE) Data Sheet
      [STP2002QFP] Sun STP2002QFP Happy Meal Ethernet User's Manual
      [NETBSD-SPARC64] / [OPENBSD-SPARC64]: factual register/INO cross-reference only.
 */
@@ -980,40 +982,615 @@ static void sbus_esp_write(uint32 off, uint8 val)
     }
 }
 
-/* ==================== Minimal Am7990 LANCE (le@e,c00000 for Ultra 1) ==================== */
+/* ==================== Am7990 LANCE + SBus LEDMA (Ultra 1) ==================== */
+/* [LANCE] AMD Am7990 LANCE + [STP2000] Sun DMA2+ Ethernet DMA (ledma@e,8400010 / le@e,8c00000) */
+#if !SPARC_MACH_HAS_HME
+
+#define LE_CSR0_ERR         0x8000u
+#define LE_CSR0_BABL        0x4000u
+#define LE_CSR0_CERR        0x2000u
+#define LE_CSR0_MISS        0x1000u
+#define LE_CSR0_MERR        0x0800u
+#define LE_CSR0_RINT        0x0400u
+#define LE_CSR0_TINT        0x0200u
+#define LE_CSR0_IDON        0x0100u
+#define LE_CSR0_INTR        0x0080u
+#define LE_CSR0_INEA        0x0040u
+#define LE_CSR0_RXON        0x0020u
+#define LE_CSR0_TXON        0x0010u
+#define LE_CSR0_TDMD        0x0008u
+#define LE_CSR0_STOP        0x0004u
+#define LE_CSR0_STRT        0x0002u
+#define LE_CSR0_INIT        0x0001u
+
+#define LE_CSR3_BSWP        0x0004u
+
+#define LE_MODE_DRX         0x0001u
+#define LE_MODE_DTX         0x0002u
+#define LE_MODE_LOOP        0x0004u
+#define LE_MODE_PROM        0x8000u
+
+#define LE_MD1_OWN          0x8000u
+#define LE_MD1_ERR          0x4000u
+#define LE_MD1_STP          0x0200u
+#define LE_MD1_ENP          0x0100u
+
+/* [STP2000] LEDMA E_CSR bits */
+#define LEDMA_CSR_DEV_ID    0xA0000000u /* DMA2 / STP2000 rev 2 */
+#define LEDMA_CSR_INT_PEND  0x00000001u
+#define LEDMA_CSR_ERR_PEND  0x00000002u
+#define LEDMA_CSR_DRAINING  0x0000000Cu
+#define LEDMA_CSR_INT_EN    0x00000010u
+#define LEDMA_CSR_RESET     0x00000080u
+#define LEDMA_CSR_INVAL     0x00800000u /* self-clearing cache invalidate */
+#define LEDMA_CSR_RO_MASK   (0xF0000000u | LEDMA_CSR_INT_PEND | LEDMA_CSR_ERR_PEND | LEDMA_CSR_DRAINING)
+
+#define LE_MIN_ETH_FRAME    60u
+#define LE_MAX_ETH_PAYLOAD  1514u
+#define LE_MAX_ETH_FRAME    1518u
+
 static struct {
     uint16 rap;
     uint16 csr[4];
+    uint16 mode;
+    uint8  mac[6];
+    uint8  ladrf[8];
+    uint32 rx_ring;
+    uint32 rx_len;
+    uint32 rx_idx;
+    uint32 tx_ring;
+    uint32 tx_len;
+    uint32 tx_idx;
+
+    /* [STP2000] LEDMA registers */
     uint32 ledma_csr;
     uint32 ledma_tba;
+    uint32 ledma_csize;
+    uint32 ledma_baddr;
 } sbus_le;
 
-static t_uint64 sbus_le_read(uint32 off)
+#if SPARC_HAS_PTHREAD
+static pthread_mutex_t sbus_le_lock = PTHREAD_MUTEX_INITIALIZER;
+static void sbus_le_lock_acquire(void) { pthread_mutex_lock(&sbus_le_lock); }
+static void sbus_le_lock_release(void) { pthread_mutex_unlock(&sbus_le_lock); }
+#else
+static void sbus_le_lock_acquire(void) {}
+static void sbus_le_lock_release(void) {}
+#endif
+
+static uint32 sbus_le_dma_addr(uint32 addr24)
 {
-    if ((off & 2u) == 0u) {
-        uint16 v = (sbus_le.rap < 4u) ? sbus_le.csr[sbus_le.rap] : 0u;
-        return v;
-    }
-    return sbus_le.rap;
+    /* [STP2000] E_TBAR[31:24] supplies upper 8 bits of 32-bit SBus DVMA address.
+     * Fall back to 0xFF000000 if a guest probes direct LANCE without writing E_TBAR. */
+    uint32 hi = sbus_le.ledma_tba & 0xFF000000u;
+    if (hi == 0u)
+        hi = 0xFF000000u;
+    return hi | (addr24 & 0x00FFFFFFu);
 }
 
-static void sbus_le_write(uint32 off, uint16 val)
+static t_bool sbus_le_rd16(uint32 addr24, uint16 *out)
 {
-    if ((off & 2u) != 0u) {
-        sbus_le.rap = val;
-        return;
-    }
-    if (sbus_le.rap == 0u) {
-        if (val & 0x0004u) /* STOP */
-            sbus_le.csr[0] = 0x0004u;
-        else if (val & 0x0001u) /* INIT */
-            sbus_le.csr[0] = 0x0101u; /* INIT | IDON */
-        else
-            sbus_le.csr[0] = (uint16)(val & ~0x0100u);
-    } else if (sbus_le.rap < 4u) {
-        sbus_le.csr[sbus_le.rap] = val;
+    uint8 b[2];
+    if (!ultra5_dma_copy_from_guest(sbus_le_dma_addr(addr24), b, 2u))
+        return FALSE;
+    *out = (uint16)(((uint16)b[0] << 8) | b[1]);
+    return TRUE;
+}
+
+static t_bool sbus_le_wr16(uint32 addr24, uint16 val)
+{
+    uint8 b[2];
+    b[0] = (uint8)((val >> 8) & 0xFFu);
+    b[1] = (uint8)(val & 0xFFu);
+    return ultra5_dma_copy_to_guest(sbus_le_dma_addr(addr24), b, 2u);
+}
+
+static void sbus_le_swap_pairs(uint8 *buf, uint32 len)
+{
+    uint32 i;
+    for (i = 0u; i + 1u < len; i += 2u) {
+        uint8 t = buf[i];
+        buf[i] = buf[i + 1u];
+        buf[i + 1u] = t;
     }
 }
+
+static uint32 sbus_le_crc32(const uint8 *buf, uint32 len)
+{
+    uint32 crc = 0xFFFFFFFFu;
+    uint32 i, bit;
+    for (i = 0u; i < len; i++) {
+        crc ^= (uint32)buf[i];
+        for (bit = 0u; bit < 8u; bit++) {
+            if (crc & 1u)
+                crc = (crc >> 1) ^ 0xEDB88320u;
+            else
+                crc >>= 1;
+        }
+    }
+    return ~crc;
+}
+
+static void sbus_le_update_irq_locked(void)
+{
+    uint16 err_bits = LE_CSR0_BABL | LE_CSR0_CERR | LE_CSR0_MISS | LE_CSR0_MERR;
+    uint16 int_bits = err_bits | LE_CSR0_RINT | LE_CSR0_TINT | LE_CSR0_IDON;
+    t_bool le_irq, bus_irq;
+
+    if (sbus_le.csr[0] & err_bits)
+        sbus_le.csr[0] |= LE_CSR0_ERR;
+    else
+        sbus_le.csr[0] &= (uint16)~LE_CSR0_ERR;
+
+    if (sbus_le.csr[0] & int_bits)
+        sbus_le.csr[0] |= LE_CSR0_INTR;
+    else
+        sbus_le.csr[0] &= (uint16)~LE_CSR0_INTR;
+
+    le_irq = ((sbus_le.csr[0] & (LE_CSR0_INTR | LE_CSR0_INEA)) == (LE_CSR0_INTR | LE_CSR0_INEA));
+    if (le_irq)
+        sbus_le.ledma_csr |= LEDMA_CSR_INT_PEND;
+    else
+        sbus_le.ledma_csr &= ~LEDMA_CSR_INT_PEND;
+
+    bus_irq = le_irq &&
+              ((sbus_le.ledma_csr & LEDMA_CSR_INT_EN) != 0u) &&
+              ((sbus_le.ledma_csr & LEDMA_CSR_RESET) == 0u);
+    ultra5_set_irq(SBUS_INO_ETH, bus_irq);
+}
+
+void sbus_le_reset(void)
+{
+    sbus_le_lock_acquire();
+    memset(&sbus_le, 0, sizeof(sbus_le));
+    sbus_le.csr[0] = LE_CSR0_STOP;
+    sbus_le.csr[3] = LE_CSR3_BSWP;
+    sbus_le.ledma_csr = LEDMA_CSR_INT_EN;
+    ultra5_set_irq(SBUS_INO_ETH, FALSE);
+    sbus_le_lock_release();
+}
+
+t_bool sbus_le_rx_active(void)
+{
+    t_bool active;
+    sbus_le_lock_acquire();
+    active = ((sbus_le.csr[0] & LE_CSR0_RXON) != 0u) && (sbus_le.rx_len > 0u);
+    sbus_le_lock_release();
+    return active;
+}
+
+static t_bool sbus_le_do_init_locked(uint8 out_mac[6], t_bool *out_promisc, t_bool *out_all_multi)
+{
+    uint32 ib = (((uint32)(sbus_le.csr[2] & 0xFFu)) << 16) | (sbus_le.csr[1] & 0xFFFEu);
+    uint8 raw[24];
+    uint16 p0, p1, p2, rdra_lo, rdra_hi, tdra_lo, tdra_hi;
+    uint32 i;
+    t_bool any_mc = FALSE;
+
+    if (!ultra5_dma_copy_from_guest(sbus_le_dma_addr(ib), raw, sizeof(raw))) {
+        sbus_le.csr[0] |= LE_CSR0_MERR;
+        sbus_le_update_irq_locked();
+        return FALSE;
+    }
+
+    sbus_le.mode = (uint16)(((uint16)raw[0] << 8) | raw[1]);
+    p0 = (uint16)(((uint16)raw[2] << 8) | raw[3]);
+    p1 = (uint16)(((uint16)raw[4] << 8) | raw[5]);
+    p2 = (uint16)(((uint16)raw[6] << 8) | raw[7]);
+    sbus_le.mac[0] = (uint8)(p0 & 0xFFu);
+    sbus_le.mac[1] = (uint8)((p0 >> 8) & 0xFFu);
+    sbus_le.mac[2] = (uint8)(p1 & 0xFFu);
+    sbus_le.mac[3] = (uint8)((p1 >> 8) & 0xFFu);
+    sbus_le.mac[4] = (uint8)(p2 & 0xFFu);
+    sbus_le.mac[5] = (uint8)((p2 >> 8) & 0xFFu);
+
+    for (i = 0u; i < 8u; i++) {
+        sbus_le.ladrf[i] = raw[8u + i];
+        if (raw[8u + i] != 0u)
+            any_mc = TRUE;
+    }
+
+    rdra_lo = (uint16)(((uint16)raw[16] << 8) | raw[17]);
+    rdra_hi = (uint16)(((uint16)raw[18] << 8) | raw[19]);
+    sbus_le.rx_ring = (uint32)rdra_lo | ((uint32)(rdra_hi & 0xFFu) << 16);
+    sbus_le.rx_len = 1u << ((rdra_hi >> 13) & 7u);
+    sbus_le.rx_idx = 0u;
+
+    tdra_lo = (uint16)(((uint16)raw[20] << 8) | raw[21]);
+    tdra_hi = (uint16)(((uint16)raw[22] << 8) | raw[23]);
+    sbus_le.tx_ring = (uint32)tdra_lo | ((uint32)(tdra_hi & 0xFFu) << 16);
+    sbus_le.tx_len = 1u << ((tdra_hi >> 13) & 7u);
+    sbus_le.tx_idx = 0u;
+
+    sbus_le.csr[0] &= (uint16)~LE_CSR0_STOP;
+    sbus_le.csr[0] |= LE_CSR0_INIT | LE_CSR0_IDON;
+    sbus_le_update_irq_locked();
+
+    memcpy(out_mac, sbus_le.mac, 6u);
+    *out_promisc = (sbus_le.mode & LE_MODE_PROM) != 0u;
+    *out_all_multi = any_mc;
+
+    if (u5_tr_le) {
+        fprintf(stderr,
+                "[LE] INIT ib=0x%08x mode=0x%04x mac=%02x:%02x:%02x:%02x:%02x:%02x "
+                "rx=0x%08x(%u) tx=0x%08x(%u) csr3=0x%04x\n",
+                sbus_le_dma_addr(ib), sbus_le.mode,
+                sbus_le.mac[0], sbus_le.mac[1], sbus_le.mac[2],
+                sbus_le.mac[3], sbus_le.mac[4], sbus_le.mac[5],
+                sbus_le_dma_addr(sbus_le.rx_ring), sbus_le.rx_len,
+                sbus_le_dma_addr(sbus_le.tx_ring), sbus_le.tx_len,
+                sbus_le.csr[3]);
+    }
+    return TRUE;
+}
+
+void sbus_le_deliver_rx(const uint8 *data, uint32 len)
+{
+    uint8 buf[LE_MAX_ETH_FRAME];
+    uint32 padded, total, off, used, crc;
+
+    sbus_le_lock_acquire();
+    if (!(sbus_le.csr[0] & LE_CSR0_RXON) || sbus_le.rx_len == 0u) {
+        sbus_le_lock_release();
+        return;
+    }
+
+    if (len > LE_MAX_ETH_PAYLOAD)
+        len = LE_MAX_ETH_PAYLOAD;
+    padded = (len < LE_MIN_ETH_FRAME) ? LE_MIN_ETH_FRAME : len;
+    memcpy(buf, data, len);
+    if (padded > len)
+        memset(buf + len, 0, padded - len);
+    crc = sbus_le_crc32(buf, padded);
+    buf[padded + 0u] = (uint8)(crc & 0xFFu);
+    buf[padded + 1u] = (uint8)((crc >> 8) & 0xFFu);
+    buf[padded + 2u] = (uint8)((crc >> 16) & 0xFFu);
+    buf[padded + 3u] = (uint8)((crc >> 24) & 0xFFu);
+    total = padded + 4u;
+
+    if (!(sbus_le.csr[3] & LE_CSR3_BSWP))
+        sbus_le_swap_pairs(buf, total);
+
+    /* Quick ownership check on head descriptor before copying */
+    {
+        uint32 head = sbus_le.rx_ring + sbus_le.rx_idx * 8u;
+        uint16 rmd1 = 0u;
+        if (!sbus_le_rd16(head + 2u, &rmd1)) {
+            sbus_le.csr[0] |= LE_CSR0_MERR;
+            sbus_le_update_irq_locked();
+            sbus_le_lock_release();
+            return;
+        }
+        if (!(rmd1 & LE_MD1_OWN)) {
+            sbus_le.csr[0] |= LE_CSR0_MISS;
+            sbus_le_update_irq_locked();
+            sbus_le_lock_release();
+            return;
+        }
+    }
+
+    off = 0u;
+    used = 0u;
+    while (off < total && used < sbus_le.rx_len) {
+        uint32 desc = sbus_le.rx_ring + sbus_le.rx_idx * 8u;
+        uint8 raw[8];
+        uint16 rmd0, rmd1, rmd2, flags;
+        uint32 blen, chunk, baddr;
+
+        if (!ultra5_dma_copy_from_guest(sbus_le_dma_addr(desc), raw, 8u)) {
+            sbus_le.csr[0] |= LE_CSR0_MERR;
+            break;
+        }
+        rmd0 = (uint16)(((uint16)raw[0] << 8) | raw[1]);
+        rmd1 = (uint16)(((uint16)raw[2] << 8) | raw[3]);
+        rmd2 = (uint16)(((uint16)raw[4] << 8) | raw[5]);
+        if (!(rmd1 & LE_MD1_OWN)) {
+            sbus_le.csr[0] |= LE_CSR0_MISS;
+            break;
+        }
+        blen = (uint32)(-(int16)rmd2) & 0x0FFFu;
+        if (blen == 0u)
+            blen = 4096u;
+        chunk = total - off;
+        if (chunk > blen)
+            chunk = blen;
+        baddr = ((uint32)(rmd1 & 0xFFu) << 16) | rmd0;
+
+        /* ultra5_dma_copy_to_guest() atomically calls sparc_jit_invalidate_phys() */
+        if (!ultra5_dma_copy_to_guest(sbus_le_dma_addr(baddr), buf + off, chunk)) {
+            sbus_le.csr[0] |= LE_CSR0_MERR;
+            break;
+        }
+        off += chunk;
+
+        flags = (uint16)(rmd1 & 0x00FFu); /* OWN cleared, preserve hadr[23:16] */
+        if (used == 0u)
+            flags |= LE_MD1_STP;
+        if (off >= total) {
+            flags |= LE_MD1_ENP;
+            (void)sbus_le_wr16(desc + 6u, (uint16)(total & 0x0FFFu));
+        } else {
+            (void)sbus_le_wr16(desc + 6u, 0u);
+        }
+        /* Write RMD1 (clearing OWN) last, after payload & RMD3 are visible and JIT-invalidated */
+        (void)sbus_le_wr16(desc + 2u, flags);
+
+        sbus_le.rx_idx = (sbus_le.rx_idx + 1u) % sbus_le.rx_len;
+        used++;
+    }
+
+    if (u5_tr_le) {
+        fprintf(stderr, "[LE] RX len=%u (wire=%u) used=%u dst=%02x:%02x:%02x:%02x:%02x:%02x etype=%02x%02x\n",
+                len, total, used,
+                data[0], data[1], data[2], data[3], data[4], data[5],
+                (len >= 14u) ? data[12] : 0u, (len >= 14u) ? data[13] : 0u);
+    }
+
+    if (used > 0u)
+        sbus_le.csr[0] |= LE_CSR0_RINT;
+    sbus_le_update_irq_locked();
+    sbus_le_lock_release();
+}
+
+static void sbus_le_do_tx(void)
+{
+    uint32 pkt_iter;
+
+    for (pkt_iter = 0u; pkt_iter < 128u; pkt_iter++) {
+        uint8 frame[LE_MAX_ETH_FRAME];
+        uint32 flen = 0u;
+        t_bool have_frame = FALSE;
+        t_bool loopback = FALSE;
+        t_bool in_pkt = FALSE;
+        t_bool oversize = FALSE;
+        uint32 dcnt = 0u;
+
+        sbus_le_lock_acquire();
+        if (!(sbus_le.csr[0] & LE_CSR0_TXON) || sbus_le.tx_len == 0u) {
+            sbus_le_lock_release();
+            return;
+        }
+
+        while (dcnt < sbus_le.tx_len) {
+            uint32 desc = sbus_le.tx_ring + sbus_le.tx_idx * 8u;
+            uint8 raw[8];
+            uint16 tmd0, tmd1, tmd2;
+            uint32 baddr, blen;
+
+            if (!ultra5_dma_copy_from_guest(sbus_le_dma_addr(desc), raw, 8u)) {
+                sbus_le.csr[0] |= LE_CSR0_MERR;
+                sbus_le_update_irq_locked();
+                break;
+            }
+            tmd0 = (uint16)(((uint16)raw[0] << 8) | raw[1]);
+            tmd1 = (uint16)(((uint16)raw[2] << 8) | raw[3]);
+            tmd2 = (uint16)(((uint16)raw[4] << 8) | raw[5]);
+            if (!(tmd1 & LE_MD1_OWN))
+                break;
+
+            if (tmd1 & LE_MD1_STP) {
+                flen = 0u;
+                in_pkt = TRUE;
+                oversize = FALSE;
+            }
+            baddr = ((uint32)(tmd1 & 0xFFu) << 16) | tmd0;
+            blen = (uint32)(-(int16)tmd2) & 0x0FFFu;
+            if (blen == 0u)
+                blen = 4096u;
+
+            if (in_pkt && !oversize) {
+                if (flen + blen <= LE_MAX_ETH_FRAME) {
+                    if (!ultra5_dma_copy_from_guest(sbus_le_dma_addr(baddr), frame + flen, blen)) {
+                        sbus_le.csr[0] |= LE_CSR0_MERR;
+                        oversize = TRUE;
+                    } else {
+                        if (!(sbus_le.csr[3] & LE_CSR3_BSWP))
+                            sbus_le_swap_pairs(frame + flen, blen);
+                        flen += blen;
+                    }
+                } else {
+                    oversize = TRUE;
+                    sbus_le.csr[0] |= LE_CSR0_BABL;
+                }
+            }
+
+            (void)sbus_le_wr16(desc + 6u, 0u);
+            (void)sbus_le_wr16(desc + 2u, (uint16)(tmd1 & ~LE_MD1_OWN));
+            sbus_le.tx_idx = (sbus_le.tx_idx + 1u) % sbus_le.tx_len;
+            dcnt++;
+
+            if (in_pkt && (tmd1 & LE_MD1_ENP)) {
+                in_pkt = FALSE;
+                sbus_le.csr[0] |= LE_CSR0_TINT;
+                sbus_le_update_irq_locked();
+                if (!oversize && flen > 0u) {
+                    if (flen < LE_MIN_ETH_FRAME) {
+                        memset(frame + flen, 0, LE_MIN_ETH_FRAME - flen);
+                        flen = LE_MIN_ETH_FRAME;
+                    }
+                    have_frame = TRUE;
+                    loopback = (sbus_le.mode & LE_MODE_LOOP) != 0u;
+                }
+                break;
+            }
+        }
+        sbus_le_lock_release();
+
+        if (!have_frame)
+            break;
+
+        if (u5_tr_le) {
+            fprintf(stderr, "[LE] TX len=%u dst=%02x:%02x:%02x:%02x:%02x:%02x etype=%02x%02x loop=%d\n",
+                    flen, frame[0], frame[1], frame[2], frame[3], frame[4], frame[5],
+                    (flen >= 14u) ? frame[12] : 0u, (flen >= 14u) ? frame[13] : 0u,
+                    (int)loopback);
+        }
+
+        if (loopback)
+            sbus_le_deliver_rx(frame, flen);
+        else
+            ultra5_net_tx_frame(frame, flen);
+    }
+}
+
+static t_uint64 sbus_le_read(uint32 off, uint32 size)
+{
+    uint16 rdp, rap;
+    sbus_le_lock_acquire();
+    rdp = (sbus_le.rap < 4u) ? sbus_le.csr[sbus_le.rap] : 0u;
+    rap = sbus_le.rap;
+    sbus_le_lock_release();
+    if (size == 4u && (off & 3u) == 0u)
+        return ((t_uint64)rdp << 16) | rap;
+    return ((off & 2u) == 0u) ? rdp : rap;
+}
+
+static void sbus_le_write_reg(uint16 val)
+{
+    t_bool do_filter = FALSE;
+    t_bool do_kick_rx = FALSE;
+    t_bool do_tx = FALSE;
+    uint8 filt_mac[6];
+    t_bool filt_promisc = FALSE;
+    t_bool filt_all_multi = FALSE;
+
+    sbus_le_lock_acquire();
+    if (sbus_le.rap == 0u) {
+        if (val & LE_CSR0_STOP) {
+            sbus_le.csr[0] = LE_CSR0_STOP;
+            sbus_le_update_irq_locked();
+            sbus_le_lock_release();
+            if (u5_tr_le)
+                fprintf(stderr, "[LE] CSR0 STOP\n");
+            return;
+        }
+        if (val & LE_CSR0_INEA)
+            sbus_le.csr[0] |= LE_CSR0_INEA;
+        else
+            sbus_le.csr[0] &= (uint16)~LE_CSR0_INEA;
+
+        /* W1C interrupt/error status bits */
+        sbus_le.csr[0] &= (uint16)~(val & (LE_CSR0_BABL | LE_CSR0_CERR | LE_CSR0_MISS |
+                                           LE_CSR0_MERR | LE_CSR0_RINT | LE_CSR0_TINT |
+                                           LE_CSR0_IDON));
+
+        if ((val & LE_CSR0_INIT) && !(sbus_le.csr[0] & LE_CSR0_INIT)) {
+            if (sbus_le_do_init_locked(filt_mac, &filt_promisc, &filt_all_multi))
+                do_filter = TRUE;
+        }
+        if ((val & LE_CSR0_STRT) && !(sbus_le.csr[0] & LE_CSR0_STRT)) {
+            sbus_le.csr[0] &= (uint16)~LE_CSR0_STOP;
+            sbus_le.csr[0] |= LE_CSR0_STRT;
+            if (!(sbus_le.mode & LE_MODE_DRX)) {
+                sbus_le.csr[0] |= LE_CSR0_RXON;
+                do_kick_rx = TRUE;
+            }
+            if (!(sbus_le.mode & LE_MODE_DTX))
+                sbus_le.csr[0] |= LE_CSR0_TXON;
+        }
+        if ((val & LE_CSR0_TDMD) && (sbus_le.csr[0] & LE_CSR0_TXON))
+            do_tx = TRUE;
+
+        sbus_le_update_irq_locked();
+    } else if (sbus_le.rap == 1u) {
+        sbus_le.csr[1] = (uint16)(val & 0xFFFEu);
+    } else if (sbus_le.rap == 2u) {
+        sbus_le.csr[2] = (uint16)(val & 0x00FFu);
+    } else if (sbus_le.rap == 3u) {
+        sbus_le.csr[3] = (uint16)(val & 0x0007u);
+    }
+    sbus_le_lock_release();
+
+    if (do_filter)
+        ultra5_net_set_filter(filt_mac, filt_promisc, filt_all_multi);
+    if (do_kick_rx)
+        ultra5_net_rx_kick();
+    if (do_tx)
+        sbus_le_do_tx();
+}
+
+static void sbus_le_write(uint32 off, uint32 size, t_uint64 val)
+{
+    if (size == 4u && (off & 3u) == 0u) {
+        sbus_le_write_reg((uint16)((val >> 16) & 0xFFFFu));
+        sbus_le_lock_acquire();
+        sbus_le.rap = (uint16)(val & 0xFFFFu);
+        sbus_le_lock_release();
+        return;
+    }
+    if ((off & 2u) != 0u) {
+        sbus_le_lock_acquire();
+        sbus_le.rap = (uint16)(val & 0xFFFFu);
+        sbus_le_lock_release();
+        return;
+    }
+    sbus_le_write_reg((uint16)(val & 0xFFFFu));
+}
+
+static t_uint64 sbus_ledma_read(uint32 off)
+{
+    uint32 v = 0u;
+    sbus_le_lock_acquire();
+    switch (off & 0x0Cu) {
+    case 0x00:
+        v = (sbus_le.ledma_csr & ~0xF0000000u) | LEDMA_CSR_DEV_ID;
+        break;
+    case 0x04:
+        v = sbus_le.ledma_baddr; /* E_TST_CSR */
+        break;
+    case 0x08:
+        v = sbus_le.ledma_csize; /* E_CVR */
+        break;
+    case 0x0C:
+        v = sbus_le.ledma_tba;   /* E_BASE_ADDR (A[31:24]) */
+        break;
+    default:
+        break;
+    }
+    sbus_le_lock_release();
+    return v;
+}
+
+static void sbus_ledma_write(uint32 off, uint32 val)
+{
+    if (u5_tr_le)
+        fprintf(stderr, "[LEDMA] W off=0x%x val=0x%08x\n", off, val);
+    sbus_le_lock_acquire();
+    switch (off & 0x0Cu) {
+    case 0x00:
+        if (val & LEDMA_CSR_RESET) {
+            sbus_le.rap = 0u;
+            sbus_le.csr[0] = LE_CSR0_STOP;
+            sbus_le.csr[1] = 0u;
+            sbus_le.csr[2] = 0u;
+            sbus_le.csr[3] = LE_CSR3_BSWP;
+            sbus_le.rx_len = 0u;
+            sbus_le.tx_len = 0u;
+            sbus_le.rx_idx = 0u;
+            sbus_le.tx_idx = 0u;
+            sbus_le.ledma_csr = (val & ~(LEDMA_CSR_RO_MASK | LEDMA_CSR_INVAL));
+        } else {
+            uint32 pend = sbus_le.ledma_csr & LEDMA_CSR_INT_PEND;
+            sbus_le.ledma_csr = (val & ~(LEDMA_CSR_RO_MASK | LEDMA_CSR_INVAL)) | pend;
+        }
+        sbus_le_update_irq_locked();
+        break;
+    case 0x04:
+        sbus_le.ledma_baddr = val; /* E_TST_CSR */
+        break;
+    case 0x08:
+        sbus_le.ledma_csize = val; /* E_CVR */
+        break;
+    case 0x0C:
+        sbus_le.ledma_tba = val;   /* E_BASE_ADDR (A[31:24]) */
+        break;
+    default:
+        break;
+    }
+    sbus_le_lock_release();
+}
+
+#endif /* !SPARC_MACH_HAS_HME */
 
 static uint8 sbus_auxio_reg = 0u;
 
