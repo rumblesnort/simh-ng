@@ -482,23 +482,37 @@ void news5000_spifi_write(uint32 off, uint32 val)
             if (rem > total) rem = total;
             while (rem > 0) {
                 uint32 chunk = rem;
-                uint32 k;
+                t_addr ram_sz = 0;
+                uint8 *ram = mips_ram_ptr(&ram_sz);
                 if (chunk > sizeof(spifi_dma_buf)) chunk = sizeof(spifi_dma_buf);
                 if (cmd == 0x01u) {
                     uint32 got = scsi_read(&spifi_bus, spifi_dma_buf, chunk);
+                    uint32 off = 0;
                     if (got == 0)
                         break;
-                    for (k = 0; k < got; k++) {
-                        uint32 va = dmac3_addr + k;
+                    while (off < got) {
+                        uint32 va = dmac3_addr + off;
+                        uint32 page_rem = 0x1000u - (va & 0xFFFu);
+                        uint32 seg = got - off;
                         uint32 pte = dmac3_map[(va >> 12) & 0x1FFu];
                         t_uint64 pa;
+                        if (seg > page_rem)
+                            seg = page_rem;
                         /* [NEWSOS421] NEWS-OS passes KSEG0/KSEG1 addresses directly when the
                          * corresponding DMAC3 map slot is unpopulated (0). */
                         if (pte == 0 && (va & 0xC0000000u) == 0x80000000u)
                             pa = (t_uint64)(va & 0x1FFFFFFFu);
                         else
                             pa = ((t_uint64)(pte & 0x000FFFFFu) << 12) | (va & 0xFFFu);
-                        mips_phys_write(pa, 1, spifi_dma_buf[k]);
+                        if (ram != NULL && pa <= (t_uint64)ram_sz && (t_uint64)seg <= (t_uint64)ram_sz - pa) {
+                            memcpy(ram + pa, spifi_dma_buf + off, seg);
+                            mips_ifetch_invalidate_phys(pa, seg);
+                        } else {
+                            uint32 k;
+                            for (k = 0; k < seg; k++)
+                                mips_phys_write(pa + k, 1, spifi_dma_buf[off + k]);
+                        }
+                        off += seg;
                     }
                     dmac3_addr += got;
                     dmac3_len -= got;
@@ -508,17 +522,30 @@ void news5000_spifi_write(uint32 off, uint32 val)
                         break;
                 } else {
                     uint32 put;
-                    for (k = 0; k < chunk; k++) {
-                        uint32 va = dmac3_addr + k;
+                    uint32 off = 0;
+                    while (off < chunk) {
+                        uint32 va = dmac3_addr + off;
+                        uint32 page_rem = 0x1000u - (va & 0xFFFu);
+                        uint32 seg = chunk - off;
                         uint32 pte = dmac3_map[(va >> 12) & 0x1FFu];
                         t_uint64 pa;
-                        t_uint64 v = 0;
+                        if (seg > page_rem)
+                            seg = page_rem;
                         if (pte == 0 && (va & 0xC0000000u) == 0x80000000u)
                             pa = (t_uint64)(va & 0x1FFFFFFFu);
                         else
                             pa = ((t_uint64)(pte & 0x000FFFFFu) << 12) | (va & 0xFFFu);
-                        mips_phys_read(pa, 1, &v);
-                        spifi_dma_buf[k] = (uint8)v;
+                        if (ram != NULL && pa <= (t_uint64)ram_sz && (t_uint64)seg <= (t_uint64)ram_sz - pa) {
+                            memcpy(spifi_dma_buf + off, ram + pa, seg);
+                        } else {
+                            uint32 k;
+                            for (k = 0; k < seg; k++) {
+                                t_uint64 v = 0;
+                                mips_phys_read(pa + k, 1, &v);
+                                spifi_dma_buf[off + k] = (uint8)v;
+                            }
+                        }
+                        off += seg;
                     }
                     put = scsi_write(&spifi_bus, spifi_dma_buf, chunk);
                     if (put == 0)

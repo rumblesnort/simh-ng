@@ -132,6 +132,12 @@ typedef struct {
     uint8  xmap_cfg;
     uint8  xmap_curs_cmap_msb;
     uint8  xmap_pup_cmap_msb;
+    t_bool curs_dirty;
+    t_bool prev_curs_en;
+    int32  prev_cx;
+    int32  prev_cy;
+    int32  prev_ch;
+    uint16 prev_centry;
     uint8  bt445_addr;
     uint8  bt445_regs[256];
 
@@ -1104,6 +1110,11 @@ static void ng1_dcb_write(uint32 val, uint32 access_width)
                 ng1.status &= ~NPORT_STAT_VRINT;
                 ip22_int_clr_local1(INT2_L1_GIO2);
             }
+            if ((ng1.vc2_reg_idx & 0x3Fu) == VC2_IREG_CONTROL ||
+                (ng1.vc2_reg_idx & 0x3Fu) == VC2_IREG_CENTRY ||
+                (ng1.vc2_reg_idx & 0x3Fu) == VC2_IREG_CURSX ||
+                (ng1.vc2_reg_idx & 0x3Fu) == VC2_IREG_CURSY)
+                ng1.curs_dirty = TRUE;
         } else if (crs == 1) {
             uint8 r = ng1.vc2_reg_idx & 0x3Fu;
             uint16 wv = (access_width == 4u && width == 2u && (val & 0xFFFF0000u) != 0u)
@@ -1115,6 +1126,9 @@ static void ng1_dcb_write(uint32 val, uint32 access_width)
                 ng1.status &= ~NPORT_STAT_VRINT;
                 ip22_int_clr_local1(INT2_L1_GIO2);
             }
+            if (r == VC2_IREG_CONTROL || r == VC2_IREG_CENTRY ||
+                r == VC2_IREG_CURSX || r == VC2_IREG_CURSY)
+                ng1.curs_dirty = TRUE;
         } else if (crs == 3) {
             uint16 raddr = ng1.vc2_regs[VC2_IREG_RADDR];
             uint16 wv = (access_width == 4u && width == 2u && (val & 0xFFFF0000u) != 0u)
@@ -1123,6 +1137,7 @@ static void ng1_dcb_write(uint32 val, uint32 access_width)
             ng1.vc2_ram[a] = (uint8)((wv >> 8) & 0xFFu);
             ng1.vc2_ram[a + 1u] = (uint8)(wv & 0xFFu);
             ng1.vc2_regs[VC2_IREG_RADDR] = (uint16)(raddr + 1u);
+            ng1.curs_dirty = TRUE;
         }
     } else if (addr == DCB_CMAP0 || addr == DCB_CMAP1 || addr == DCB_CMAPALL) {
         if (crs == 0) {
@@ -1153,7 +1168,7 @@ static void ng1_dcb_write(uint32 val, uint32 access_width)
                       addr, crs, dw, access_width, val, ng1.xmap_mode_idx);
         }
         if (crs == 0)      ng1.xmap_cfg = (uint8)(val & 0xFFu);
-        else if (crs == 3) ng1.xmap_curs_cmap_msb = (uint8)(val & 0xFFu);
+        else if (crs == 3) { ng1.xmap_curs_cmap_msb = (uint8)(val & 0xFFu); ng1.curs_dirty = TRUE; }
         else if (crs == 4) ng1.xmap_pup_cmap_msb = (uint8)(val & 0xFFu);
         else if (crs == 5) {
             if (width == 4u || access_width == 4u) {
@@ -1610,30 +1625,36 @@ static t_stat ng1_svc(UNIT *uptr)
                 ip22_kbc_mouse_event(acc_dx, acc_dy, ng1.mouse_b1, ng1.mouse_b2, ng1.mouse_b3);
         }
 
-        static int32 prev_cy = -1, prev_ch = 0;
         t_bool curs_en = ((ng1.vc2_regs[VC2_IREG_CONTROL] & VC2_CTRL_ECDISP) != 0u);
         int32 curs_sz = ((ng1.vc2_regs[VC2_IREG_CONTROL] & VC2_CTRL_ECG64) != 0u) ? 64 : 32;
         int32 cx = (int32)(int16)ng1.vc2_regs[VC2_IREG_CURSX] - (curs_sz - 1);
         int32 cy = (int32)(int16)ng1.vc2_regs[VC2_IREG_CURSY] - (curs_sz - 1);
+        uint16 cur_centry = ng1.vc2_regs[VC2_IREG_CENTRY];
 
-        if (prev_cy >= 0) {
-            int32 py;
-            for (py = prev_cy; py < prev_cy + prev_ch; py++) {
-                if (py >= 0 && py < (int32)NG1_H)
-                    ng1.dirty[py] = TRUE;
+        /* Only dirty cursor rows when cursor enable/pos/size/glyph/palette changed */
+        if (ng1.curs_dirty || curs_en != ng1.prev_curs_en ||
+            (curs_en && (cx != ng1.prev_cx || cy != ng1.prev_cy ||
+                         curs_sz != ng1.prev_ch || cur_centry != ng1.prev_centry))) {
+            if (ng1.prev_curs_en) {
+                int32 py;
+                for (py = ng1.prev_cy; py < ng1.prev_cy + ng1.prev_ch; py++) {
+                    if (py >= 0 && py < (int32)NG1_H)
+                        ng1.dirty[py] = TRUE;
+                }
             }
-        }
-        if (curs_en) {
-            int32 ny;
-            for (ny = cy; ny < cy + curs_sz; ny++) {
-                if (ny >= 0 && ny < (int32)NG1_H)
-                    ng1.dirty[ny] = TRUE;
+            if (curs_en) {
+                int32 ny;
+                for (ny = cy; ny < cy + curs_sz; ny++) {
+                    if (ny >= 0 && ny < (int32)NG1_H)
+                        ng1.dirty[ny] = TRUE;
+                }
             }
-            prev_cy = cy;
-            prev_ch = curs_sz;
-        } else {
-            prev_cy = -1;
-            prev_ch = 0;
+            ng1.prev_curs_en = curs_en;
+            ng1.prev_cx = cx;
+            ng1.prev_cy = cy;
+            ng1.prev_ch = curs_sz;
+            ng1.prev_centry = cur_centry;
+            ng1.curs_dirty = FALSE;
         }
 
         for (y = 0; y < NG1_H; y++) {
@@ -1842,6 +1863,12 @@ static t_stat ng1_reset(DEVICE *dptr)
     memset(ng1.xmap_modes, 0, sizeof(ng1.xmap_modes));
     ng1.xmap_curs_cmap_msb = 0;
     ng1.xmap_pup_cmap_msb = 0;
+    ng1.curs_dirty = TRUE;
+    ng1.prev_curs_en = FALSE;
+    ng1.prev_cx = -100;
+    ng1.prev_cy = -100;
+    ng1.prev_ch = 0;
+    ng1.prev_centry = 0;
     for (i = 0; i < 256u; i++)
         ng1.cmap[i] = (i << 16) | (i << 8) | i;
     memset(ng1.dirty, 1, sizeof(ng1.dirty));

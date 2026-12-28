@@ -302,59 +302,52 @@ uint32 kn210_readl(uint32 pa)
     return v;
 }
 
+/* Bulk 512-byte CQBIC page-chunk DMA with 1 SMC invalidation per contiguous page */
 int32 Map_ReadB(uint32 ba, int32 bc, uint8 *buf)
 {
-    int32 i;
-    for (i = 0; i < bc; i++) {
+    int32 off = 0;
+    while (off < bc) {
+        uint32 qba = ba + (uint32)off;
         uint32 pa = 0;
-        if (!cqbic_translate(ba + (uint32)i, &pa))
-            return bc - i;
-        buf[i] = kn210_ram[pa];
+        uint32 page_rem = 0x200u - (qba & 0x1FFu);
+        uint32 chunk = (uint32)(bc - off);
+        if (chunk > page_rem)
+            chunk = page_rem;
+        if (!cqbic_translate(qba, &pa) || (t_addr)pa + (t_addr)chunk > kn210_ram_size)
+            return bc - off;
+        memcpy(buf + off, kn210_ram + pa, chunk);
+        off += (int32)chunk;
     }
     return 0;
 }
 
 int32 Map_ReadW(uint32 ba, int32 bc, uint16 *buf)
 {
-    int32 i;
-    for (i = 0; i < bc; i += 2) {
-        uint32 pa0 = 0, pa1 = 0;
-        if (!cqbic_translate(ba + (uint32)i, &pa0) ||
-            !cqbic_translate(ba + (uint32)i + 1u, &pa1))
-            return bc - i;
-        buf[i >> 1] = (uint16)kn210_ram[pa0] | ((uint16)kn210_ram[pa1] << 8);
-    }
-    return 0;
+    return Map_ReadB(ba, bc, (uint8 *)buf);
 }
 
 int32 Map_WriteB(uint32 ba, int32 bc, const uint8 *buf)
 {
-    int32 i;
-    for (i = 0; i < bc; i++) {
+    int32 off = 0;
+    while (off < bc) {
+        uint32 qba = ba + (uint32)off;
         uint32 pa = 0;
-        if (!cqbic_translate(ba + (uint32)i, &pa))
-            return bc - i;
-        kn210_ram[pa] = buf[i];
-        mips_ifetch_invalidate_phys(pa, 1u);
+        uint32 page_rem = 0x200u - (qba & 0x1FFu);
+        uint32 chunk = (uint32)(bc - off);
+        if (chunk > page_rem)
+            chunk = page_rem;
+        if (!cqbic_translate(qba, &pa) || (t_addr)pa + (t_addr)chunk > kn210_ram_size)
+            return bc - off;
+        memcpy(kn210_ram + pa, buf + off, chunk);
+        mips_ifetch_invalidate_phys(pa, chunk);
+        off += (int32)chunk;
     }
     return 0;
 }
 
 int32 Map_WriteW(uint32 ba, int32 bc, const uint16 *buf)
 {
-    int32 i;
-    for (i = 0; i < bc; i += 2) {
-        uint32 pa0 = 0, pa1 = 0;
-        uint16 w = buf[i >> 1];
-        if (!cqbic_translate(ba + (uint32)i, &pa0) ||
-            !cqbic_translate(ba + (uint32)i + 1u, &pa1))
-            return bc - i;
-        kn210_ram[pa0] = (uint8)(w & 0xFFu);
-        kn210_ram[pa1] = (uint8)((w >> 8) & 0xFFu);
-        mips_ifetch_invalidate_phys(pa0, 1u);
-        mips_ifetch_invalidate_phys(pa1, 1u);
-    }
-    return 0;
+    return Map_WriteB(ba, bc, (const uint8 *)buf);
 }
 
 /* Minimal DIB address/vector modifier helpers for pdp11_rq.c */

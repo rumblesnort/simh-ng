@@ -73,6 +73,8 @@ static t_bool xcfb_dirty[XCFB_H];
 static t_bool xcfb_cmap_dirty = TRUE;
 #ifdef USE_SIM_VIDEO
 static uint32 xcfb_scan_buf[XCFB_W * XCFB_H];
+static uint32 xcfb_mapped_pal[256];
+static t_bool xcfb_pal_inited = FALSE;
 #endif
 
 static t_stat xcfb_reset(DEVICE *dptr);
@@ -414,15 +416,21 @@ static t_stat xcfb_svc(UNIT *uptr)
             xcfb_process_menu_actions();
             uint32 y, span = 0;
             t_bool any = FALSE;
+            if (xcfb_cmap_dirty || !xcfb_pal_inited) {
+                uint32 i;
+                for (i = 0; i < 256u; i++) {
+                    uint32 rgb = ims_cmap[i];
+                    xcfb_mapped_pal[i] = vid_map_rgb((uint8)(rgb >> 16), (uint8)(rgb >> 8), (uint8)rgb);
+                }
+                xcfb_pal_inited = TRUE;
+            }
             for (y = 0; y < XCFB_H; y++) {
                 if (xcfb_dirty[y] || xcfb_cmap_dirty) {
                     uint32 x;
                     uint32 *dst = &xcfb_scan_buf[y * XCFB_W];
                     const uint8 *src = &xcfb_vram[y * XCFB_W];
-                    for (x = 0; x < XCFB_W; x++) {
-                        uint32 rgb = ims_cmap[src[x]];
-                        dst[x] = vid_map_rgb((uint8)(rgb >> 16), (uint8)(rgb >> 8), (uint8)rgb);
-                    }
+                    for (x = 0; x < XCFB_W; x++)
+                        dst[x] = xcfb_mapped_pal[src[x]];
                     xcfb_dirty[y] = FALSE;
                     span++;
                     any = TRUE;

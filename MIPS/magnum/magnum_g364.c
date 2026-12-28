@@ -55,6 +55,11 @@ static uint32 *g364_scan = NULL;
 static t_bool  g364_vid_open = FALSE;
 static uint32  g364_vid_w = 0;
 static uint32  g364_vid_h = 0;
+static uint32  g364_mapped_pal[256];
+static uint32  g364_mapped_cur[3];
+static t_bool  g364_prev_cur_en = FALSE;
+static int32   g364_prev_cx = -100;
+static int32   g364_prev_cy = -100;
 #endif
 static uint32  g364_boot = 0;
 static uint32  g364_ctrl = 0;
@@ -67,8 +72,17 @@ static uint32  g364_cur_pal[3];
 static uint32  g364_cur_pos = 0;
 static uint16  g364_cur_bmp[512];    /* 64x64 x 2bpp hardware cursor [G364] */
 static t_bool  g364_dirty = FALSE;
+static t_bool  g364_pal_dirty = TRUE;
+static t_bool  g364_cur_dirty = TRUE;
+static t_bool  g364_row_dirty[G364_MAX_H];
 static t_bool  g364_window_en = FALSE;
 static uint32  g364_fb_mode = 0u;    /* 0 = Jazz G364, 1 = Jazz VXL484 */
+
+static void g364_mark_all_dirty(void)
+{
+    memset(g364_row_dirty, 1, sizeof(g364_row_dirty));
+    g364_dirty = TRUE;
+}
 
 static t_stat fb_svc(UNIT *uptr);
 static t_stat fb_reset(DEVICE *dptr);
@@ -114,7 +128,7 @@ static void g364_recalc_mode(void)
         if (nw != g364_w || nh != g364_h) {
             g364_w = nw;
             g364_h = nh;
-            g364_dirty = TRUE;
+            g364_mark_all_dirty();
         }
     }
 }
@@ -137,13 +151,22 @@ void magnum_g364_vram_write(uint32 off, uint32 width, t_uint64 val)
         return;
     if (g364_fb_mode == 1u && off >= 0x400000u && off < 0x400020u) {
         magnum_vxl_fill_write(off - 0x400000u, (uint32)val, g364_vram, MAGNUM_FB_RAM_SIZE);
-        g364_dirty = TRUE;
+        g364_mark_all_dirty();
         return;
     }
     if ((off + width) > MAGNUM_FB_RAM_SIZE)
         return;
     for (i = 0; i < width; i++)
         g364_vram[off + i] = (uint8)((val >> (i * 8u)) & 0xFFu);
+    if (g364_w > 0u) {
+        uint32 y0 = off / g364_w;
+        uint32 y1 = (off + width - 1u) / g364_w;
+        uint32 y;
+        if (y1 >= G364_MAX_H)
+            y1 = G364_MAX_H - 1u;
+        for (y = y0; y <= y1; y++)
+            g364_row_dirty[y] = TRUE;
+    }
     g364_dirty = TRUE;
 }
 
@@ -190,19 +213,32 @@ void magnum_g364_reg_write(uint32 off, uint32 val)
         g364_vdisp = val;
         g364_recalc_mode();
     } else if (off == 0x080300u || off == 0x100000u) {
+        if ((g364_ctrl ^ val) & 0x00800000u)
+            g364_cur_dirty = TRUE;
         g364_ctrl = val;
         g364_dirty = TRUE;
     } else if (off >= 0x080508u && off <= 0x080518u) {
         g364_cur_pal[(off - 0x080508u) >> 3] = val & 0x00FFFFFFu;
+        g364_pal_dirty = TRUE;
+        g364_cur_dirty = TRUE;
         g364_dirty = TRUE;
     } else if (off == 0x080638u) {
-        g364_cur_pos = val;
-        g364_dirty = TRUE;
+        if (g364_cur_pos != val) {
+            g364_cur_pos = val;
+            g364_cur_dirty = TRUE;
+            g364_dirty = TRUE;
+        }
     } else if (off >= 0x080800u && off < 0x081000u) {
-        g364_palette[(off - 0x080800u) >> 3] = val & 0x00FFFFFFu;
-        g364_dirty = TRUE;
+        uint32 idx = (off - 0x080800u) >> 3;
+        uint32 nv = val & 0x00FFFFFFu;
+        if (g364_palette[idx] != nv) {
+            g364_palette[idx] = nv;
+            g364_pal_dirty = TRUE;
+            g364_mark_all_dirty();
+        }
     } else if (off >= 0x081000u && off < 0x082000u) {
         g364_cur_bmp[(off - 0x081000u) >> 3] = (uint16)(val & 0xFFFFu);
+        g364_cur_dirty = TRUE;
         g364_dirty = TRUE;
     } else if (off == 0x180000u) {
         magnum_irq_clr(MAGNUM_IRQ_VIDEO);
@@ -409,7 +445,9 @@ static t_stat fb_svc(UNIT *uptr)
                 g364_vid_open = TRUE;
                 g364_vid_w = g364_w;
                 g364_vid_h = g364_h;
-                g364_dirty = TRUE;
+                g364_pal_dirty = TRUE;
+                g364_cur_dirty = TRUE;
+                g364_mark_all_dirty();
                 mips_macos_menu_install(&mcfg);
             }
         }
@@ -422,21 +460,101 @@ static t_stat fb_svc(UNIT *uptr)
             while (vid_poll_mouse(&mev) == SCPE_OK)
                 magnum_kbc_mouse_event(mev.x_rel, mev.y_rel, mev.b1_state, mev.b2_state, mev.b3_state);
             if ((g364_dirty || (g364_fb_mode == 1u && magnum_vxl_dirty())) && g364_vram && g364_scan) {
-                uint32 y, x;
-                for (y = 0; y < g364_h; y++) {
-                    const uint8 *src = g364_vram + y * g364_w;
-                    uint32 *dst = g364_scan + y * g364_w;
-                    for (x = 0; x < g364_w; x++) {
-                        uint32 rgb = g364_pixel_rgb(x, y, src[x]);
-                        dst[x] = vid_map_rgb((uint8)((rgb >> 16) & 0xFFu),
-                                             (uint8)((rgb >> 8) & 0xFFu),
-                                             (uint8)(rgb & 0xFFu));
+                uint32 y, span = 0;
+                t_bool any = FALSE;
+                if (g364_fb_mode == 0u) {
+                    t_bool cur_en = ((g364_ctrl & 0x00800000u) == 0u);
+                    int32 cx = (int32)((g364_cur_pos >> 12) & 0xFFFu);
+                    int32 cy = (int32)(g364_cur_pos & 0xFFFu);
+                    if (cx & 0x800) cx |= ~0xFFF;
+                    if (cy & 0x800) cy |= ~0xFFF;
+                    if (g364_pal_dirty) {
+                        uint32 i;
+                        for (i = 0; i < 256u; i++) {
+                            uint32 rgb = g364_palette[i];
+                            g364_mapped_pal[i] = vid_map_rgb((uint8)(rgb >> 16), (uint8)(rgb >> 8), (uint8)rgb);
+                        }
+                        for (i = 0; i < 3u; i++) {
+                            uint32 rgb = g364_cur_pal[i];
+                            g364_mapped_cur[i] = vid_map_rgb((uint8)(rgb >> 16), (uint8)(rgb >> 8), (uint8)rgb);
+                        }
+                        g364_pal_dirty = FALSE;
                     }
+                    if (g364_cur_dirty || cur_en != g364_prev_cur_en ||
+                        (cur_en && (cx != g364_prev_cx || cy != g364_prev_cy))) {
+                        int32 r;
+                        for (r = 0; r < 64; r++) {
+                            if (g364_prev_cur_en && g364_prev_cy + r >= 0 && g364_prev_cy + r < (int32)g364_h)
+                                g364_row_dirty[g364_prev_cy + r] = TRUE;
+                            if (cur_en && cy + r >= 0 && cy + r < (int32)g364_h)
+                                g364_row_dirty[cy + r] = TRUE;
+                        }
+                        g364_prev_cur_en = cur_en;
+                        g364_prev_cx = cx;
+                        g364_prev_cy = cy;
+                        g364_cur_dirty = FALSE;
+                    }
+                    for (y = 0; y < g364_h; y++) {
+                        if (g364_row_dirty[y]) {
+                            const uint8 *src = g364_vram + y * g364_w;
+                            uint32 *dst = g364_scan + y * g364_w;
+                            uint32 x;
+                            for (x = 0; x < g364_w; x++)
+                                dst[x] = g364_mapped_pal[src[x]];
+                            if (cur_en && (int32)y >= cy && (int32)y < cy + 64) {
+                                uint32 ry = (uint32)((int32)y - cy);
+                                uint32 rx;
+                                for (rx = 0; rx < 64u; rx++) {
+                                    int32 sx = cx + (int32)rx;
+                                    if (sx >= 0 && sx < (int32)g364_w) {
+                                        uint32 cp = (g364_cur_bmp[ry * 8u + (rx >> 3)] >> ((rx & 7u) * 2u)) & 3u;
+                                        if (cp != 0u)
+                                            dst[sx] = g364_mapped_cur[cp - 1u];
+                                    }
+                                }
+                            }
+                            g364_row_dirty[y] = FALSE;
+                            span++;
+                            any = TRUE;
+                        } else if (span > 0u) {
+                            vid_draw(0, (int32)(y - span), (int32)g364_w, (int32)span,
+                                     g364_scan + (y - span) * g364_w);
+                            span = 0u;
+                        }
+                    }
+                    if (span > 0u)
+                        vid_draw(0, (int32)(g364_h - span), (int32)g364_w, (int32)span,
+                                 g364_scan + (g364_h - span) * g364_w);
+                } else {
+                    if (magnum_vxl_dirty())
+                        g364_mark_all_dirty();
+                    for (y = 0; y < g364_h; y++) {
+                        if (g364_row_dirty[y]) {
+                            const uint8 *src = g364_vram + y * g364_w;
+                            uint32 *dst = g364_scan + y * g364_w;
+                            uint32 x;
+                            for (x = 0; x < g364_w; x++) {
+                                uint32 rgb = magnum_vxl_pixel_rgb(x, y, g364_vram, MAGNUM_FB_RAM_SIZE);
+                                (void)src;
+                                dst[x] = vid_map_rgb((uint8)(rgb >> 16), (uint8)(rgb >> 8), (uint8)rgb);
+                            }
+                            g364_row_dirty[y] = FALSE;
+                            span++;
+                            any = TRUE;
+                        } else if (span > 0u) {
+                            vid_draw(0, (int32)(y - span), (int32)g364_w, (int32)span,
+                                     g364_scan + (y - span) * g364_w);
+                            span = 0u;
+                        }
+                    }
+                    if (span > 0u)
+                        vid_draw(0, (int32)(g364_h - span), (int32)g364_w, (int32)span,
+                                 g364_scan + (g364_h - span) * g364_w);
+                    magnum_vxl_clear_dirty();
                 }
-                vid_draw(0, 0, (int32)g364_w, (int32)g364_h, g364_scan);
-                vid_refresh();
+                if (any)
+                    vid_refresh();
                 g364_dirty = FALSE;
-                magnum_vxl_clear_dirty();
             }
         }
     } else if (g364_vid_open) {
@@ -470,7 +588,14 @@ static t_stat fb_reset(DEVICE *dptr)
     memset(g364_cur_bmp, 0, sizeof(g364_cur_bmp));
     g364_cur_pos = 0;
     magnum_vxl_reset();
-    g364_dirty = TRUE;
+    g364_pal_dirty = TRUE;
+    g364_cur_dirty = TRUE;
+    g364_mark_all_dirty();
+#ifdef USE_SIM_VIDEO
+    g364_prev_cur_en = FALSE;
+    g364_prev_cx = -100;
+    g364_prev_cy = -100;
+#endif
     sim_activate_after(&fb_unit, G364_VBLANK_US);
     return SCPE_OK;
 }
@@ -479,7 +604,9 @@ static t_stat fb_set_mode(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 {
     (void)uptr; (void)cptr; (void)desc;
     g364_fb_mode = (val != 0) ? 1u : 0u;
-    g364_dirty = TRUE;
+    g364_pal_dirty = TRUE;
+    g364_cur_dirty = TRUE;
+    g364_mark_all_dirty();
     return SCPE_OK;
 }
 

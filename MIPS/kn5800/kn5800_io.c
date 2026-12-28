@@ -727,6 +727,17 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
         *val = v;
         return TRUE;
     }
+    if (pa >= 0x1FC00000ULL && pa < 0x1FC00000ULL + KN5800_ROM_SIZE) {
+        /* Immutable firmware ROM (0x1FC00000..0x1FC3FFFF) -- lock-free on SMP */
+        t_uint64 v = 0;
+        memcpy(&v, kn5800_rom + (pa - 0x1FC00000ULL), width);
+        *val = v;
+        return TRUE;
+    }
+    if (pa >= 0x1FC00000ULL && pa < 0x20000000ULL) {
+        *val = 0;
+        return TRUE;
+    }
     if (pa < 0x10000000ULL)
         return FALSE;
 
@@ -779,15 +790,6 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
     } else if (pa >= 0x40000000ULL && pa < 0x40001000ULL) {
         /* Vectorized IACK page (kn5800_vectors: PA 0x40000000..0x40000FFF) */
         *val = kn5800_iack((uint32)(pa - 0x40000000ULL));
-        ok = TRUE;
-    } else if (pa >= 0x1FC00000ULL && pa < 0x1FC00000ULL + KN5800_ROM_SIZE) {
-        /* Firmware ROM (0x1FC00000..0x1FC3FFFF) */
-        t_uint64 v = 0;
-        memcpy(&v, kn5800_rom + (pa - 0x1FC00000ULL), width);
-        *val = v;
-        ok = TRUE;
-    } else if (pa >= 0x1FC00000ULL && pa < 0x20000000ULL) {
-        *val = 0;
         ok = TRUE;
     }
 #if MIPS_HAS_PTHREAD

@@ -90,6 +90,10 @@ static uint32 sfb_regs[64];
 static t_bool sfb_intr_en = FALSE;
 #ifdef USE_SIM_VIDEO
 static uint32 fb_scan_buf[1280u * 1024u];
+static uint32 fb_mapped_pal[256];
+static uint32 fb_mapped_bt455[2];
+static uint32 fb_mapped_cur[3];
+static t_bool fb_pal_inited = FALSE;
 #endif
 
 static t_stat fb_reset(DEVICE *dptr);
@@ -517,6 +521,23 @@ static t_stat fb_svc(UNIT *uptr)
             uint32 y, span = 0;
             t_bool any = FALSE;
 
+            if (fb_cmap_dirty || !fb_pal_inited) {
+                uint32 i;
+                for (i = 0; i < 256u; i++) {
+                    uint32 rgb = fb_cmap[i];
+                    fb_mapped_pal[i] = vid_map_rgb((uint8)(rgb >> 16), (uint8)(rgb >> 8), (uint8)rgb);
+                }
+                for (i = 0; i < 2u; i++) {
+                    uint32 rgb = fb_bt455_cmap[i];
+                    fb_mapped_bt455[i] = vid_map_rgb((uint8)(rgb >> 16), (uint8)(rgb >> 8), (uint8)rgb);
+                }
+                for (i = 0; i < 3u; i++) {
+                    uint32 rgb = fb_cur_cmap[i];
+                    fb_mapped_cur[i] = vid_map_rgb((uint8)(rgb >> 16), (uint8)(rgb >> 8), (uint8)rgb);
+                }
+                fb_pal_inited = TRUE;
+            }
+
             if (cur_en != fb_prev_cur_en || (cur_en && (fb_cur_x != fb_prev_cur_x || fb_cur_y != fb_prev_cur_y))) {
                 int32 r;
                 for (r = 0; r < 64; r++) {
@@ -535,11 +556,12 @@ static t_stat fb_svc(UNIT *uptr)
                     uint32 x;
                     uint32 *dst = &fb_scan_buf[y * w];
                     const uint8 *src = &fb_vram[y * stride];
-                    for (x = 0; x < w; x++) {
-                        uint32 rgb = (fb_type == FB_TYPE_PMAG_AA)
-                            ? ((src[x] & 1u) ? fb_bt455_cmap[1] : fb_bt455_cmap[0])
-                            : fb_cmap[src[x]];
-                        dst[x] = vid_map_rgb((uint8)(rgb >> 16), (uint8)(rgb >> 8), (uint8)rgb);
+                    if (fb_type == FB_TYPE_PMAG_AA) {
+                        for (x = 0; x < w; x++)
+                            dst[x] = fb_mapped_bt455[src[x] & 1u];
+                    } else {
+                        for (x = 0; x < w; x++)
+                            dst[x] = fb_mapped_pal[src[x]];
                     }
                     if (cur_en && (int32)y >= fb_cur_y && (int32)y < fb_cur_y + 64) {
                         uint32 row = (uint32)((int32)y - fb_cur_y);
@@ -549,10 +571,8 @@ static t_stat fb_svc(UNIT *uptr)
                             if (sx >= 0 && sx < (int32)w) {
                                 uint8 cbyte = fb_bt459_ctl[0x0400u + row * 16u + (col >> 2)];
                                 uint8 cpix = (uint8)((cbyte >> ((col & 3u) * 2u)) & 3u);
-                                if (cpix != 0u) {
-                                    uint32 crgb = fb_cur_cmap[cpix - 1u];
-                                    dst[sx] = vid_map_rgb((uint8)(crgb >> 16), (uint8)(crgb >> 8), (uint8)crgb);
-                                }
+                                if (cpix != 0u)
+                                    dst[sx] = fb_mapped_cur[cpix - 1u];
                             }
                         }
                     }

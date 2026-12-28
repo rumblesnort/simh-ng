@@ -74,6 +74,9 @@ static t_bool pm_dirty[KN01_FB_H];
 static t_bool pm_cmap_dirty = TRUE;
 #ifdef USE_SIM_VIDEO
 static uint32 pm_scan_buf[KN01_FB_W * KN01_FB_H];
+static uint32 pm_mapped_pal[256];
+static uint32 pm_mapped_mono[2];
+static t_bool pm_pal_inited = FALSE;
 #endif
 
 static t_stat pm_reset(DEVICE *dptr);
@@ -289,22 +292,30 @@ static t_stat pm_svc(UNIT *uptr)
             pm_process_menu_actions();
             uint32 y, span = 0;
             t_bool any = FALSE;
+            if (pm_cmap_dirty || !pm_pal_inited) {
+                uint32 i;
+                for (i = 0; i < 256u; i++) {
+                    uint32 rgb = pm_cmap[i];
+                    pm_mapped_pal[i] = vid_map_rgb((uint8)(rgb >> 16), (uint8)(rgb >> 8), (uint8)rgb);
+                }
+                pm_mapped_mono[0] = vid_map_rgb(0u, 0u, 0u);
+                pm_mapped_mono[1] = vid_map_rgb(0xFFu, 0xFFu, 0xFFu);
+                pm_pal_inited = TRUE;
+            }
             for (y = 0; y < KN01_FB_H; y++) {
                 if (pm_dirty[y] || pm_cmap_dirty) {
                     uint32 x;
                     uint32 *dst = &pm_scan_buf[y * KN01_FB_W];
                     if (pm_color) {
                         const uint8 *src = &pm_vram[y * KN01_FB_W];
-                        for (x = 0; x < KN01_FB_W; x++) {
-                            uint32 rgb = pm_cmap[src[x] & pm_dac_mask];
-                            dst[x] = vid_map_rgb((uint8)(rgb >> 16), (uint8)(rgb >> 8), (uint8)rgb);
-                        }
+                        uint8 mask = pm_dac_mask;
+                        for (x = 0; x < KN01_FB_W; x++)
+                            dst[x] = pm_mapped_pal[src[x] & mask];
                     } else {
                         const uint8 *src = &pm_vram[y * 256u];
                         for (x = 0; x < KN01_FB_W; x++) {
                             uint8 bit = (src[x >> 3] >> (x & 7u)) & 1u;
-                            uint32 rgb = bit ? 0xFFFFFFu : 0x000000u;
-                            dst[x] = vid_map_rgb((uint8)(rgb >> 16), (uint8)(rgb >> 8), (uint8)rgb);
+                            dst[x] = pm_mapped_mono[bit];
                         }
                     }
                     pm_dirty[y] = FALSE;

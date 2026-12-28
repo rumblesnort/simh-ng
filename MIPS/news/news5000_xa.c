@@ -61,6 +61,7 @@ static uint8  *xa_vram = NULL;
 static uint32 *xa_scan = NULL;
 static t_bool  xa_vid_open = FALSE;
 static atomic_int xa_close_req = 0;
+static uint32  xa_mapped_pal[256];
 #endif
 static uint32  xa_palette[256];
 static uint32  xa_pal_idx = 0;
@@ -68,6 +69,8 @@ static uint32  xa_pal_sub = 0;
 static uint8   xa_pal_rgb[3];
 static uint32  xa_ctl_reg = 0;
 static t_bool  xa_dirty = FALSE;
+static t_bool  xa_pal_dirty = TRUE;
+static t_bool  xa_row_dirty[XA_HEIGHT];
 static t_bool  xa_window_en = FALSE;
 static t_bool  xa_console_en = FALSE; /* DIPSW bit 0: 0 = serial console (safe for NetBSD 11.1 GENERIC), 1 = FB console */
 
@@ -187,12 +190,18 @@ uint32 news5000_xa_vram_read(uint32 off, uint32 width)
 
 void news5000_xa_vram_write(uint32 off, uint32 width, uint32 val)
 {
-    uint32 i;
+    uint32 i, y0, y1, y;
     xa_ensure_vram();
     if (!xa_vram || (off + width) > XA_VRAM_SIZE)
         return;
     for (i = 0; i < width; i++)
         xa_vram[off + i] = (uint8)((val >> ((width - 1u - i) * 8u)) & 0xFFu);
+    y0 = off / XA_STRIDE;
+    y1 = (off + width - 1u) / XA_STRIDE;
+    if (y1 >= XA_HEIGHT)
+        y1 = XA_HEIGHT - 1u;
+    for (y = y0; y <= y1; y++)
+        xa_row_dirty[y] = TRUE;
     xa_dirty = TRUE;
 }
 
@@ -238,6 +247,7 @@ void news5000_xa_reg_write(uint32 off, uint32 val)
                 ((uint32)xa_pal_rgb[2]);
             xa_pal_idx = (xa_pal_idx + 1u) & 0xFFu;
             xa_pal_sub = 0;
+            xa_pal_dirty = TRUE;
             xa_dirty = TRUE;
         }
         break;
@@ -567,6 +577,8 @@ static t_stat xa_svc(UNIT *uptr)
                     "simh-news5000-screenshot.png", "RZ6", 0, 0, 0, 1, 1
                 };
                 xa_vid_open = TRUE;
+                xa_pal_dirty = TRUE;
+                memset(xa_row_dirty, 1, sizeof(xa_row_dirty));
                 xa_dirty = TRUE;
                 mips_macos_menu_install(&mcfg);
             }
@@ -606,15 +618,38 @@ static t_stat xa_svc(UNIT *uptr)
                 }
             }
             if (xa_dirty && xa_vram && xa_scan) {
-                uint32 y, x;
-                for (y = 0; y < XA_HEIGHT; y++) {
-                    const uint8 *src = xa_vram + y * XA_STRIDE;
-                    uint32 *dst = xa_scan + y * XA_WIDTH;
-                    for (x = 0; x < XA_WIDTH; x++)
-                        dst[x] = 0xFF000000u | xa_palette[src[x]];
+                uint32 y, span = 0;
+                t_bool any = FALSE;
+                if (xa_pal_dirty) {
+                    uint32 i;
+                    for (i = 0; i < 256u; i++) {
+                        uint32 rgb = xa_palette[i];
+                        xa_mapped_pal[i] = vid_map_rgb((uint8)(rgb >> 16), (uint8)(rgb >> 8), (uint8)rgb);
+                    }
+                    memset(xa_row_dirty, 1, sizeof(xa_row_dirty));
+                    xa_pal_dirty = FALSE;
                 }
-                vid_draw(0, 0, XA_WIDTH, XA_HEIGHT, xa_scan);
-                vid_refresh();
+                for (y = 0; y < XA_HEIGHT; y++) {
+                    if (xa_row_dirty[y]) {
+                        const uint8 *src = xa_vram + y * XA_STRIDE;
+                        uint32 *dst = xa_scan + y * XA_WIDTH;
+                        uint32 x;
+                        for (x = 0; x < XA_WIDTH; x++)
+                            dst[x] = xa_mapped_pal[src[x]];
+                        xa_row_dirty[y] = FALSE;
+                        span++;
+                        any = TRUE;
+                    } else if (span > 0u) {
+                        vid_draw(0, (int32)(y - span), XA_WIDTH, (int32)span,
+                                 xa_scan + (y - span) * XA_WIDTH);
+                        span = 0u;
+                    }
+                }
+                if (span > 0u)
+                    vid_draw(0, (int32)(XA_HEIGHT - span), XA_WIDTH, (int32)span,
+                             xa_scan + (XA_HEIGHT - span) * XA_WIDTH);
+                if (any)
+                    vid_refresh();
                 xa_dirty = FALSE;
             }
         }
@@ -648,6 +683,8 @@ static t_stat xa_reset(DEVICE *dptr)
     ms_ien = 0;
     ms_btns = 0;
     ms_have_pos = FALSE;
+    xa_pal_dirty = TRUE;
+    memset(xa_row_dirty, 1, sizeof(xa_row_dirty));
     xa_dirty = TRUE;
     if (!(xa_dev.flags & DEV_DIS) && xa_window_en)
         sim_activate_after(&xa_unit, XA_VBLANK_US);

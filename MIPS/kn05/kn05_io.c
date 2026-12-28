@@ -387,37 +387,62 @@ void ioasic_scsi_dma_to_mem(const uint8 *buf, uint32 len, uint8 *odd_byte, t_boo
         memcpy(blk, kn05_ram + pa, start_off);
 
     while (i < even_len) {
-        uint32 space = 8u - pos;
-        uint32 chunk = even_len - i;
-        if (chunk > space)
-            chunk = space;
-        memcpy(blk + pos, buf + i, chunk);
-        pos += chunk;
-        i += chunk;
-        if (pos == 8u) {
-            t_uint64 prev_page = pa >> 12;
+        if (pos == 0u && (even_len - i) >= 8u) {
+            /* Bulk page-chunk memcpy + 1 SMC invalidation per contiguous 4 KB page */
             uint32 page_rem = 0x1000u - (uint32)(pa & 0xFFFu);
-            uint32 first = (page_rem < 8u) ? page_rem : 8u;
-            if (pa + first <= kn05_ram_size) {
-                memcpy(kn05_ram + pa, blk, first);
-                mips_ifetch_invalidate_phys(pa, first);
-            }
-            pa += first;
-            if ((pa >> 12) != prev_page) {
-                ioasic_scsi_dmaptr = ioasic_scsi_nextptr;
-                pa = (t_uint64)(ioasic_scsi_dmaptr >> 3);
-                ioasic_irq_set(IO_INR_SCSI_DMA_PTR_LD);
-            }
-            if (first < 8u) {
-                uint32 rem8 = 8u - first;
-                if (pa + rem8 <= kn05_ram_size) {
-                    memcpy(kn05_ram + pa, blk + first, rem8);
-                    mips_ifetch_invalidate_phys(pa, rem8);
+            uint32 bulk = (even_len - i);
+            if (bulk > page_rem)
+                bulk = page_rem;
+            bulk &= ~7u;
+            if (bulk >= 8u) {
+                t_uint64 prev_page = pa >> 12;
+                if (pa <= kn05_ram_size && (t_uint64)bulk <= kn05_ram_size - pa) {
+                    memcpy(kn05_ram + pa, buf + i, bulk);
+                    mips_ifetch_invalidate_phys(pa, bulk);
                 }
-                pa += rem8;
+                pa += bulk;
+                i += bulk;
+                if ((pa >> 12) != prev_page) {
+                    ioasic_scsi_dmaptr = ioasic_scsi_nextptr;
+                    pa = (t_uint64)(ioasic_scsi_dmaptr >> 3);
+                    ioasic_irq_set(IO_INR_SCSI_DMA_PTR_LD);
+                }
+                continue;
             }
-            pos = 0;
-            memset(blk, 0, sizeof(blk));
+        }
+        {
+            uint32 space = 8u - pos;
+            uint32 chunk = even_len - i;
+            if (chunk > space)
+                chunk = space;
+            memcpy(blk + pos, buf + i, chunk);
+            pos += chunk;
+            i += chunk;
+            if (pos == 8u) {
+                t_uint64 prev_page = pa >> 12;
+                uint32 page_rem = 0x1000u - (uint32)(pa & 0xFFFu);
+                uint32 first = (page_rem < 8u) ? page_rem : 8u;
+                if (pa <= kn05_ram_size && (t_uint64)first <= kn05_ram_size - pa) {
+                    memcpy(kn05_ram + pa, blk, first);
+                    mips_ifetch_invalidate_phys(pa, first);
+                }
+                pa += first;
+                if ((pa >> 12) != prev_page) {
+                    ioasic_scsi_dmaptr = ioasic_scsi_nextptr;
+                    pa = (t_uint64)(ioasic_scsi_dmaptr >> 3);
+                    ioasic_irq_set(IO_INR_SCSI_DMA_PTR_LD);
+                }
+                if (first < 8u) {
+                    uint32 rem8 = 8u - first;
+                    if (pa <= kn05_ram_size && (t_uint64)rem8 <= kn05_ram_size - pa) {
+                        memcpy(kn05_ram + pa, blk + first, rem8);
+                        mips_ifetch_invalidate_phys(pa, rem8);
+                    }
+                    pa += rem8;
+                }
+                pos = 0;
+                memset(blk, 0, sizeof(blk));
+            }
         }
     }
 

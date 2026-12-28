@@ -184,12 +184,27 @@ static void sq_deliver_rx(const uint8 *data, uint32 rx_len)
                   desc, cbp, bc, new_bc, nbdp, rx_len);
     }
 
-    mips_phys_write_debug((t_uint64)cbp + 0u, 1, 0u);
-    mips_phys_write_debug((t_uint64)cbp + 1u, 1, 0u);
-    for (i = 0; i < copy_len; i++)
-        mips_phys_write_debug((t_uint64)cbp + 2u + i, 1, (i < rx_len) ? data[i] : 0u);
-    mips_phys_write_debug((t_uint64)cbp + 2u + copy_len, 1, 0x20u); /* SEEQ_RSTAT_GOOD */
-    mips_ifetch_invalidate_phys((t_uint64)cbp, copy_len + 3u);
+    {
+        uint8 *hp = ip22_dma_ram_ptr((t_uint64)cbp, copy_len + 3u);
+        if (hp != NULL) {
+            uint32 raw_copy = (rx_len < copy_len) ? rx_len : copy_len;
+            hp[0] = 0u;
+            hp[1] = 0u;
+            if (raw_copy > 0u)
+                memcpy(hp + 2u, data, raw_copy);
+            if (copy_len > raw_copy)
+                memset(hp + 2u + raw_copy, 0, copy_len - raw_copy);
+            hp[2u + copy_len] = 0x20u; /* SEEQ_RSTAT_GOOD */
+            mips_ifetch_invalidate_phys((t_uint64)cbp, copy_len + 3u);
+        } else {
+            mips_phys_write_debug((t_uint64)cbp + 0u, 1, 0u);
+            mips_phys_write_debug((t_uint64)cbp + 1u, 1, 0u);
+            for (i = 0; i < copy_len; i++)
+                mips_phys_write_debug((t_uint64)cbp + 2u + i, 1, (i < rx_len) ? data[i] : 0u);
+            mips_phys_write_debug((t_uint64)cbp + 2u + copy_len, 1, 0x20u); /* SEEQ_RSTAT_GOOD */
+            mips_ifetch_invalidate_phys((t_uint64)cbp, copy_len + 3u);
+        }
+    }
     sq_write_be32(desc + 4u, new_bc);
     sq.rx_cbp = cbp + copy_len + 3u;
     sq.rx_nbdp = nbdp;
@@ -225,10 +240,16 @@ static void sq_tx_flush(void)
         }
 
         if (len + seg_len <= sizeof(pkt)) {
-            for (i = 0; i < seg_len; i++) {
-                t_uint64 v = 0;
-                mips_phys_read_debug((t_uint64)cbp + i, 1, &v);
-                pkt[len++] = (uint8)v;
+            uint8 *hp = (seg_len > 0u) ? ip22_dma_ram_ptr((t_uint64)cbp, seg_len) : NULL;
+            if (hp != NULL) {
+                memcpy(pkt + len, hp, seg_len);
+                len += seg_len;
+            } else {
+                for (i = 0; i < seg_len; i++) {
+                    t_uint64 v = 0;
+                    mips_phys_read_debug((t_uint64)cbp + i, 1, &v);
+                    pkt[len++] = (uint8)v;
+                }
             }
         }
         sq_write_be32(desc + 4u, (bc & ~HPCDMA_BCNT) | HPCDMA_ETXD);

@@ -219,14 +219,25 @@ static void wdsc_hpc3_dma_xfer(uint32 bus, t_bool to_mem, const uint8 *src, uint
         }
 
         if (to_mem) {
-            for (i = 0; i < len; i++)
-                mips_phys_write_debug((t_uint64)cbp + i, 1, src[done + i]);
-            mips_ifetch_invalidate_phys((t_uint64)cbp, len);
+            uint8 *hp = ip22_dma_ram_ptr((t_uint64)cbp, len);
+            if (hp != NULL) {
+                memcpy(hp, src + done, len);
+                mips_ifetch_invalidate_phys((t_uint64)cbp, len);
+            } else {
+                for (i = 0; i < len; i++)
+                    mips_phys_write_debug((t_uint64)cbp + i, 1, src[done + i]);
+                mips_ifetch_invalidate_phys((t_uint64)cbp, len);
+            }
         } else {
-            for (i = 0; i < len; i++) {
-                t_uint64 v = 0;
-                mips_phys_read_debug((t_uint64)cbp + i, 1, &v);
-                dst[done + i] = (uint8)v;
+            uint8 *hp = ip22_dma_ram_ptr((t_uint64)cbp, len);
+            if (hp != NULL) {
+                memcpy(dst + done, hp, len);
+            } else {
+                for (i = 0; i < len; i++) {
+                    t_uint64 v = 0;
+                    mips_phys_read_debug((t_uint64)cbp + i, 1, &v);
+                    dst[done + i] = (uint8)v;
+                }
             }
         }
         done += len;

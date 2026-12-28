@@ -139,6 +139,7 @@ typedef struct MIPS_JIT_STATE {
     t_bool using_memfd;
 #endif
     uint32 tramp_size;
+    uint32 tramp_dyn_off;
     uint32 arena_used;
     uint32 gen;
     MIPS_JIT_SLOT cache[MIPS_JIT_CACHE_SIZE];
@@ -824,13 +825,6 @@ static void emit_writeback_dirty(JIT_CTX *j, uint32 wmask)
     }
 }
 
-static void emit_epilogue_common(JIT_CTX *j, uint32 wmask, uint32 ret_insns)
-{
-    emit_writeback_dirty(j, wmask);
-    emit32(j, 0x11000000u | ((ret_insns & 0xFFFu) << 10) | (A64_X27 << 5) | A64_X0); /* add w0, w27, #ret_insns */
-    emit_epilogue_restore_ret(j);
-}
-
 static t_bool resolve_static_chain_ppage(const MIPS_CPU *c, t_uint64 start_pc,
                                           t_uint64 ppage, t_uint64 target_pc,
                                           t_bool is_kseg_kern, t_uint64 *out_ppage)
@@ -865,16 +859,18 @@ static t_bool resolve_static_chain_ppage(const MIPS_CPU *c, t_uint64 start_pc,
 static void emit_chain_trampoline(MIPS_JIT_STATE *js)
 {
     JIT_CTX j;
-    uint32 p_budget, p_nopp;
+    uint32 p_budget, p_nopp, lookup_idx, exit_idx;
+    uint32 p_dyn_budget, p_dyn_align, p_dyn_notk, p_dyn_r4k, p_dyn_k3_miss, p_dyn_k4_miss;
+    uint32 p_dyn_kdone, p_dyn_rlo, p_dyn_rhi;
+    uint32 p_utlb_gen, p_utlb_ctx, p_utlb_r4k, p_utlb_r3_done, p_utlb_vpn, p_utlb_hp;
     memset(&j, 0, sizeof(j));
     j.buf = (uint32 *)js->arena_rw;
     j.rx_buf = (uint32 *)js->arena;
-    j.cap = 128u;
-    jit_write_begin(js, j.rx_buf, 512u);
+    j.cap = 256u;
+    jit_write_begin(js, j.rx_buf, 1024u);
 
     /*
-     * Shared direct-chain & slice-exit trampoline at offset 0 of js->arena
-     * (reachable via single B from any block in the 32 MB per-vCPU arena).
+     * Entry 0 (offset 0): Static direct-chain & slice-exit trampoline.
      * Inputs: x19=c, w26=rem_budget, w27=total_insns, x28=ram_host_base,
      *         x14=target_pc, x13=target_ppage (0 => exit), w12=block_ctx.
      */
@@ -884,6 +880,8 @@ static void emit_chain_trampoline(MIPS_JIT_STATE *js)
     p_nopp = j.len;
     emit32(&j, 0xB4000000u | A64_X13); /* cbz x13, exit */
 
+    /* lookup_cache: */
+    lookup_idx = j.len;
     /* set_idx = (target_pc >> 2) & 0x7FFF (MIPS_JIT_CACHE_SETS == 32768) */
     emit32(&j, 0xD3424000u | (A64_X14 << 5) | A64_X15); /* ubfm x15, x14, #2, #16 */
     /* sizeof(MIPS_JIT_SLOT) == 48, 2 ways = 96 bytes per set: x15 = (x15 + x15*2) << 5 */
@@ -926,11 +924,111 @@ static void emit_chain_trampoline(MIPS_JIT_STATE *js)
     }
 
     /* exit: */
-    j.buf[p_budget] |= ((j.len - p_budget) & 0x7FFFFu) << 5;
-    j.buf[p_nopp]   |= ((j.len - p_nopp)   & 0x7FFFFu) << 5;
+    exit_idx = j.len;
+    j.buf[p_budget] |= ((exit_idx - p_budget) & 0x7FFFFu) << 5;
+    j.buf[p_nopp]   |= ((exit_idx - p_nopp)   & 0x7FFFFu) << 5;
     emit_str64_off(&j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, pc));
     emit32(&j, 0x2A0003E0u | (A64_X27 << 16) | A64_X0); /* mov w0, w27 */
     emit_epilogue_restore_ret(&j);
+
+    /*
+     * Entry 1 (tramp_dyn_off): Dynamic indirect-jump (JR/JALR) chain trampoline.
+     * Inputs: x14=target_pc, w12=block_ctx, x19=c, w26=rem_budget, w27=total_insns.
+     * Resolves target_ppage via KSEG0/1 fast path or c->utlb_ifetch, then branches
+     * to lookup_cache (or exit if unaligned / unmapped / budget low).
+     */
+    js->tramp_dyn_off = j.len * 4u;
+    emit32(&j, 0x7100001Fu | (MIPS_JIT_MAX_INSNS << 10) | (A64_X26 << 5)); /* cmp w26, #32 */
+    p_dyn_budget = j.len;
+    emit32(&j, 0x54000000u | A64_COND_LT);
+    emit32(&j, 0xF240041Fu | (A64_X14 << 5)); /* tst x14, #3 */
+    p_dyn_align = j.len;
+    emit32(&j, 0x54000000u | A64_COND_NE);
+
+    /* Kernel mode iff ((block_ctx >> 8) & 3) == 0 (both R3000 & R4400) */
+    emit32(&j, 0x53082400u | (A64_X12 << 5) | A64_X9); /* ubfx w9, w12, #8, #2 */
+    p_dyn_notk = j.len;
+    emit32(&j, 0x35000000u | A64_X9); /* cbnz w9, try_utlb */
+    /* R3000 has bit 15 set in block_ctx; R4400 has bit 15 clear */
+    p_dyn_r4k = j.len;
+    emit32(&j, 0x36780000u | A64_X12); /* tbz w12, #15, r4k_kseg */
+    /* R3000 KSEG0/1: (w14 >> 30) == 2 */
+    emit32(&j, 0x531E7C00u | (A64_X14 << 5) | A64_X9); /* lsr w9, w14, #30 */
+    emit32(&j, 0x7100081Fu | (A64_X9 << 5)); /* cmp w9, #2 */
+    p_dyn_k3_miss = j.len;
+    emit32(&j, 0x54000000u | A64_COND_NE);
+    p_dyn_kdone = j.len;
+    emit32(&j, 0x14000000u); /* b kseg_ok */
+    /* r4k_kseg: R4400 KSEG0/1: ((int64)x14 >> 30) == -2 */
+    j.buf[p_dyn_r4k] |= (((j.len - p_dyn_r4k) & 0x3FFFu) << 5);
+    emit32(&j, 0x935EFC00u | (A64_X14 << 5) | A64_X9); /* asr x9, x14, #30 */
+    emit32(&j, 0xB100081Fu | (A64_X9 << 5)); /* cmn x9, #2 */
+    p_dyn_k4_miss = j.len;
+    emit32(&j, 0x54000000u | A64_COND_NE);
+    /* kseg_ok: x13 = (x14 & 0x1FFFFFFF) & ~0xFFF; verify inside [ram_phys_base, +ram_size_bytes) */
+    j.buf[p_dyn_kdone] |= ((j.len - p_dyn_kdone) & 0x3FFFFFFu);
+    emit32(&j, 0x92407000u | (A64_X14 << 5) | A64_X13); /* and x13, x14, #0x1FFFFFFF */
+    emit32(&j, 0xD34CFC00u | (A64_X13 << 5) | A64_X13); /* lsr x13, x13, #12 */
+    emit32(&j, 0xD374CC00u | (A64_X13 << 5) | A64_X13); /* lsl x13, x13, #12 */
+    emit_ldr64_off(&j, A64_X9, A64_X19, (uint32)offsetof(MIPS_CPU, ram_phys_base));
+    emit32(&j, 0xEB000000u | (A64_X9 << 16) | (A64_X13 << 5) | A64_X10); /* subs x10, x13, x9 */
+    p_dyn_rlo = j.len;
+    emit32(&j, 0x54000000u | A64_COND_CC);
+    emit_ldr64_off(&j, A64_X9, A64_X19, (uint32)offsetof(MIPS_CPU, ram_size_bytes));
+    emit32(&j, 0x91400400u | (A64_X10 << 5) | A64_X10); /* add x10, x10, #0x1000 */
+    emit32(&j, 0xEB000000u | (A64_X9 << 16) | (A64_X10 << 5) | A64_XZR);
+    p_dyn_rhi = j.len;
+    emit32(&j, 0x54000000u | A64_COND_HI);
+    emit32(&j, 0x14000000u | ((uint32)(int32)(lookup_idx - j.len) & 0x3FFFFFFu)); /* b lookup_cache */
+
+    /* try_utlb: lookup c->utlb_ifetch[(target_pc >> 12) & MIPS_UTLB_MASK] */
+    j.buf[p_dyn_notk]    |= ((j.len - p_dyn_notk)    & 0x7FFFFu) << 5;
+    j.buf[p_dyn_k3_miss] |= ((j.len - p_dyn_k3_miss) & 0x7FFFFu) << 5;
+    j.buf[p_dyn_k4_miss] |= ((j.len - p_dyn_k4_miss) & 0x7FFFFu) << 5;
+    emit_add_imm(&j, A64_X15, A64_X19, (uint32)offsetof(MIPS_CPU, utlb_ifetch));
+    emit32(&j, 0xD34C0000u | (MIPS_UTLB_UBFM_IMMS << 10) | (A64_X14 << 5) | A64_X9);
+    emit32(&j, 0xD37BE800u | (A64_X9 << 5) | A64_X9); /* lsl x9, x9, #5 */
+    emit32(&j, 0x8B000000u | (A64_X9 << 16) | (A64_X15 << 5) | A64_X15);
+    emit_ldr32_off(&j, A64_X9, A64_X15, (uint32)offsetof(MIPS_UTLB_ENTRY, gen));
+    emit_ldr32_off(&j, A64_X10, A64_X19, (uint32)offsetof(MIPS_CPU, utlb_igen));
+    emit32(&j, 0x6B000000u | (A64_X10 << 16) | (A64_X9 << 5) | A64_XZR);
+    p_utlb_gen = j.len;
+    emit32(&j, 0x54000000u | A64_COND_NE);
+    emit32(&j, 0x79400000u | (((uint32)offsetof(MIPS_UTLB_ENTRY, asid_ctx) >> 1) << 10) | (A64_X15 << 5) | A64_X9);
+    emit32(&j, 0x79400000u | (((uint32)offsetof(MIPS_CPU, cur_ctx) >> 1) << 10) | (A64_X19 << 5) | A64_X10);
+    emit32(&j, 0x6B000000u | (A64_X10 << 16) | (A64_X9 << 5) | A64_XZR);
+    p_utlb_ctx = j.len;
+    emit32(&j, 0x54000000u | A64_COND_NE);
+    /* Compute vpage: R3000 = (uint32)pc & ~0xFFF, R4400 = pc & ~0xFFF */
+    p_utlb_r4k = j.len;
+    emit32(&j, 0x36780000u | A64_X12); /* tbz w12, #15, utlb_r4k */
+    emit32(&j, 0x530C7C00u | (A64_X14 << 5) | A64_X9); /* lsr w9, w14, #12 (zero-ext to 64) */
+    emit32(&j, 0xD374CC00u | (A64_X9 << 5) | A64_X9);  /* lsl x9, x9, #12 */
+    p_utlb_r3_done = j.len;
+    emit32(&j, 0x14000000u);
+    j.buf[p_utlb_r4k] |= (((j.len - p_utlb_r4k) & 0x3FFFu) << 5);
+    emit32(&j, 0xD34CFC00u | (A64_X14 << 5) | A64_X9); /* lsr x9, x14, #12 */
+    emit32(&j, 0xD374CC00u | (A64_X9 << 5) | A64_X9);  /* lsl x9, x9, #12 */
+    j.buf[p_utlb_r3_done] |= ((j.len - p_utlb_r3_done) & 0x3FFFFFFu);
+    emit_ldr64_off(&j, A64_X10, A64_X15, (uint32)offsetof(MIPS_UTLB_ENTRY, vpn_tag));
+    emit32(&j, 0xEB000000u | (A64_X10 << 16) | (A64_X9 << 5) | A64_XZR);
+    p_utlb_vpn = j.len;
+    emit32(&j, 0x54000000u | A64_COND_NE);
+    emit_ldr64_off(&j, A64_X9, A64_X15, (uint32)offsetof(MIPS_UTLB_ENTRY, host_page));
+    p_utlb_hp = j.len;
+    emit32(&j, 0xB4000000u | A64_X9); /* cbz x9, exit */
+    emit_ldr64_off(&j, A64_X13, A64_X15, (uint32)offsetof(MIPS_UTLB_ENTRY, phys_page));
+    emit32(&j, 0x14000000u | ((uint32)(int32)(lookup_idx - j.len) & 0x3FFFFFFu)); /* b lookup_cache */
+
+    /* Patch all dynamic-entry misses to shared exit: */
+    j.buf[p_dyn_budget] |= ((uint32)(int32)(exit_idx - p_dyn_budget) & 0x7FFFFu) << 5;
+    j.buf[p_dyn_align]  |= ((uint32)(int32)(exit_idx - p_dyn_align)  & 0x7FFFFu) << 5;
+    j.buf[p_dyn_rlo]    |= ((uint32)(int32)(exit_idx - p_dyn_rlo)    & 0x7FFFFu) << 5;
+    j.buf[p_dyn_rhi]    |= ((uint32)(int32)(exit_idx - p_dyn_rhi)    & 0x7FFFFu) << 5;
+    j.buf[p_utlb_gen]   |= ((uint32)(int32)(exit_idx - p_utlb_gen)   & 0x7FFFFu) << 5;
+    j.buf[p_utlb_ctx]   |= ((uint32)(int32)(exit_idx - p_utlb_ctx)   & 0x7FFFFu) << 5;
+    j.buf[p_utlb_vpn]   |= ((uint32)(int32)(exit_idx - p_utlb_vpn)   & 0x7FFFFu) << 5;
+    j.buf[p_utlb_hp]    |= ((uint32)(int32)(exit_idx - p_utlb_hp)    & 0x7FFFFu) << 5;
 
     js->tramp_size = (j.len * 4u + 15u) & ~15u;
     jit_write_end(js, j.rx_buf, js->tramp_size);
@@ -938,22 +1036,24 @@ static void emit_chain_trampoline(MIPS_JIT_STATE *js)
 
 static void emit_chain_to_target(JIT_CTX *j, const MIPS_CPU *c, MIPS_JIT_STATE *js,
                                  uint16 block_ctx, t_uint64 start_pc, t_uint64 ppage,
-                                 t_uint64 target_pc, uint32 inner_entry_idx,
-                                 t_bool is_kseg_kern)
+                                 t_uint64 target_pc, uint32 loop_entry_idx,
+                                 uint32 written_mask, t_bool is_kseg_kern)
 {
     t_uint64 target_ppage = 0;
 
     if (target_pc == start_pc) {
-        /* Self-loop: check budget and jump straight back to inner_entry (3 insns) */
+        /* Tight self-loop: skip 6-GPR spill/reload on back-edge, jump straight
+           to loop_entry_idx (post-load). Write back dirty GPRs only on budget exit. */
         uint32 patch_budget;
         emit32(j, 0x7100001Fu | (MIPS_JIT_MAX_INSNS << 10) | (A64_X26 << 5)); /* cmp w26, #32 */
         patch_budget = j->len;
         emit32(j, 0x54000000u | A64_COND_LT); /* b.lt exit */
         {
-            int32 diff = (int32)(inner_entry_idx - j->len);
+            int32 diff = (int32)(loop_entry_idx - j->len);
             emit32(j, 0x14000000u | ((uint32)diff & 0x3FFFFFFu));
         }
         j->buf[patch_budget] |= ((j->len - patch_budget) & 0x7FFFFu) << 5;
+        emit_writeback_dirty(j, written_mask);
         emit_mov_imm64(j, A64_X14, target_pc);
         emit_str64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, pc));
         emit32(j, 0x2A0003E0u | (A64_X27 << 16) | A64_X0); /* mov w0, w27 */
@@ -961,6 +1061,7 @@ static void emit_chain_to_target(JIT_CTX *j, const MIPS_CPU *c, MIPS_JIT_STATE *
         return;
     }
 
+    emit_writeback_dirty(j, written_mask);
     emit_mov_imm64(j, A64_X14, target_pc);
     if (resolve_static_chain_ppage(c, start_pc, ppage, target_pc, is_kseg_kern, &target_ppage))
         emit_mov_imm64(j, A64_X13, target_ppage);
@@ -976,7 +1077,7 @@ static void emit_chain_to_target(JIT_CTX *j, const MIPS_CPU *c, MIPS_JIT_STATE *
 
 /* --- Instruction Classification --- */
 
-static t_bool is_branch_or_jump(uint32 inst)
+static t_bool is_branch_or_jump(uint32 inst, t_bool is_r3000)
 {
     uint32 op = MIPS_OP(inst);
     uint32 fn = MIPS_FN(inst);
@@ -986,8 +1087,12 @@ static t_bool is_branch_or_jump(uint32 inst)
         uint32 rt = MIPS_RT(inst);
         if (rt == 0x00u || rt == 0x01u || rt == 0x10u || rt == 0x11u)
             return TRUE;
+        if (!is_r3000 && (rt == 0x02u || rt == 0x03u || rt == 0x12u || rt == 0x13u))
+            return TRUE; /* BLTZL, BGEZL, BLTZALL, BGEZALL */
     }
     if (op >= 0x02u && op <= 0x07u) /* J, JAL, BEQ, BNE, BLEZ, BGTZ */
+        return TRUE;
+    if (!is_r3000 && op >= 0x14u && op <= 0x17u) /* BEQL, BNEL, BLEZL, BGTZL */
         return TRUE;
     return FALSE;
 }
@@ -1088,35 +1193,24 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
 
     if (is_kseg_kern) {
         /*
-         * Fast KSEG0/KSEG1 check with uTLB fallback for KSEG2/KSEG3/user accesses:
-         * On R3000: (uint32)va >= 0x80000000 && < 0xC0000000
-         * On R4400: 0xFFFFFFFF80000000..0xFFFFFFFFBFFFFFFF
-         * IRIX 6.5 kernel heavily accesses KSEG2 stacks/buffers alongside KSEG0,
-         * so bailing on !KSEG0/1 fragments blocks and doubles JIT compiles.
+         * Fast 2-insn KSEG0/KSEG1 check with uTLB fallback for KSEG2/KSEG3/user:
+         *   R3000: ((uint32)va >> 30) == 2   (LSR w14, w_va, #30; CMP w14, #2)
+         *   R4400: ((int64)va  >> 30) == -2  (ASR x14, x_va, #30; CMN x14, #2)
          */
-        uint32 patch_miss1, patch_miss2;
+        uint32 patch_miss;
         if (c->is_r3000) {
-            emit_mov_imm64(j, A64_X14, 0x80000000ULL);
-            emit32(j, 0x6B000000u | (A64_X14 << 16) | (x_va << 5) | A64_XZR); /* CMP w_va, w14 */
-            patch_miss1 = j->len;
-            emit32(j, 0x54000000u | A64_COND_CC);
-            emit_mov_imm64(j, A64_X14, 0xC0000000ULL);
-            emit32(j, 0x6B000000u | (A64_X14 << 16) | (x_va << 5) | A64_XZR);
-            patch_miss2 = j->len;
-            emit32(j, 0x54000000u | A64_COND_CS);
+            emit32(j, 0x531E7C00u | (x_va << 5) | A64_X14); /* LSR w14, w_va, #30 */
+            emit32(j, 0x7100081Fu | (A64_X14 << 5));        /* CMP w14, #2 */
+            patch_miss = j->len;
+            emit32(j, 0x54000000u | A64_COND_NE);
         } else {
-            emit_mov_imm64(j, A64_X14, 0xFFFFFFFF80000000ULL);
-            emit32(j, 0xEB000000u | (A64_X14 << 16) | (x_va << 5) | A64_XZR);
-            patch_miss1 = j->len;
-            emit32(j, 0x54000000u | A64_COND_CC);
-            emit_mov_imm64(j, A64_X14, 0xFFFFFFFFC0000000ULL);
-            emit32(j, 0xEB000000u | (A64_X14 << 16) | (x_va << 5) | A64_XZR);
-            patch_miss2 = j->len;
-            emit32(j, 0x54000000u | A64_COND_CS);
+            emit32(j, 0x935EFC00u | (x_va << 5) | A64_X14); /* ASR x14, x_va, #30 */
+            emit32(j, 0xB100081Fu | (A64_X14 << 5));        /* CMN x14, #2 */
+            patch_miss = j->len;
+            emit32(j, 0x54000000u | A64_COND_NE);
         }
-        /* pa = va & 0x1FFFFFFF */
-        emit_mov_imm64(j, A64_X14, 0x1FFFFFFFULL);
-        emit32(j, 0x8A000000u | (A64_X14 << 16) | (x_va << 5) | x_pa);
+        /* pa = va & 0x1FFFFFFF (1 insn) */
+        emit32(j, 0x92407000u | (x_va << 5) | x_pa);
         /* x13 = pa - ram_phys_base; if (pa < ram_phys_base || x13 + width > ram_size_bytes) bail */
         emit_ldr64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ram_phys_base));
         emit32(j, 0xEB000000u | (A64_X14 << 16) | (x_pa << 5) | A64_X13); /* SUBS x13, x_pa, x14 */
@@ -1131,8 +1225,7 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
             uint32 patch_done = j->len;
             emit32(j, 0x14000000u);
             /* uTLB fallback for non-KSEG0/1 in kernel mode */
-            j->buf[patch_miss1] |= ((j->len - patch_miss1) & 0x7FFFFu) << 5;
-            j->buf[patch_miss2] |= ((j->len - patch_miss2) & 0x7FFFFu) << 5;
+            j->buf[patch_miss] |= ((j->len - patch_miss) & 0x7FFFFu) << 5;
             {
                 uint32 tbl_off = is_store ? (uint32)offsetof(MIPS_CPU, utlb_write)
                                           : (uint32)offsetof(MIPS_CPU, utlb_read);
@@ -1365,28 +1458,19 @@ static void emit_unaligned_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ct
     emit32(j, 0x927EF400u | (x_va_orig << 5) | x_va); /* and x10, x10, #~3 */
 
     if (is_kseg_kern) {
-        uint32 patch_miss1, patch_miss2;
+        uint32 patch_miss;
         if (c->is_r3000) {
-            emit_mov_imm64(j, A64_X14, 0x80000000ULL);
-            emit32(j, 0x6B000000u | (A64_X14 << 16) | (x_va << 5) | A64_XZR);
-            patch_miss1 = j->len;
-            emit32(j, 0x54000000u | A64_COND_CC);
-            emit_mov_imm64(j, A64_X14, 0xC0000000ULL);
-            emit32(j, 0x6B000000u | (A64_X14 << 16) | (x_va << 5) | A64_XZR);
-            patch_miss2 = j->len;
-            emit32(j, 0x54000000u | A64_COND_CS);
+            emit32(j, 0x531E7C00u | (x_va << 5) | A64_X14); /* LSR w14, w_va, #30 */
+            emit32(j, 0x7100081Fu | (A64_X14 << 5));        /* CMP w14, #2 */
+            patch_miss = j->len;
+            emit32(j, 0x54000000u | A64_COND_NE);
         } else {
-            emit_mov_imm64(j, A64_X14, 0xFFFFFFFF80000000ULL);
-            emit32(j, 0xEB000000u | (A64_X14 << 16) | (x_va << 5) | A64_XZR);
-            patch_miss1 = j->len;
-            emit32(j, 0x54000000u | A64_COND_CC);
-            emit_mov_imm64(j, A64_X14, 0xFFFFFFFFC0000000ULL);
-            emit32(j, 0xEB000000u | (A64_X14 << 16) | (x_va << 5) | A64_XZR);
-            patch_miss2 = j->len;
-            emit32(j, 0x54000000u | A64_COND_CS);
+            emit32(j, 0x935EFC00u | (x_va << 5) | A64_X14); /* ASR x14, x_va, #30 */
+            emit32(j, 0xB100081Fu | (A64_X14 << 5));        /* CMN x14, #2 */
+            patch_miss = j->len;
+            emit32(j, 0x54000000u | A64_COND_NE);
         }
-        emit_mov_imm64(j, A64_X14, 0x1FFFFFFFULL);
-        emit32(j, 0x8A000000u | (A64_X14 << 16) | (x_va << 5) | x_pa);
+        emit32(j, 0x92407000u | (x_va << 5) | x_pa); /* AND x_pa, x_va, #0x1FFFFFFF */
         emit_ldr64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, ram_phys_base));
         emit32(j, 0xEB000000u | (A64_X14 << 16) | (x_pa << 5) | A64_X13);
         emit_bail_bcond(j, A64_COND_CC, pc, executed);
@@ -1398,8 +1482,7 @@ static void emit_unaligned_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ct
         {
             uint32 patch_done = j->len;
             emit32(j, 0x14000000u);
-            j->buf[patch_miss1] |= ((j->len - patch_miss1) & 0x7FFFFu) << 5;
-            j->buf[patch_miss2] |= ((j->len - patch_miss2) & 0x7FFFFu) << 5;
+            j->buf[patch_miss] |= ((j->len - patch_miss) & 0x7FFFFu) << 5;
             {
                 uint32 tbl_off = is_store ? (uint32)offsetof(MIPS_CPU, utlb_write)
                                           : (uint32)offsetof(MIPS_CPU, utlb_read);
@@ -2002,7 +2085,7 @@ static jit_block_fn compile_block(MIPS_CPU *c, MIPS_JIT_STATE *js, uint16 block_
     t_bool is_kseg_kern = c->is_r3000 ? ((c->cp0[CP0_STATUS] & ST_R3K_KUC) == 0)
                                       : ((c->cp0[CP0_STATUS] & (ST_EXL | ST_ERL)) ||
                                          ((c->cp0[CP0_STATUS] >> ST_KSU_SHIFT) & 3u) == 0u);
-    uint32 inner_entry_idx;
+    uint32 inner_entry_idx, loop_entry_idx;
     JIT_CTX j;
 
     if (js == NULL || js->arena == NULL)
@@ -2040,7 +2123,7 @@ static jit_block_fn compile_block(MIPS_CPU *c, MIPS_JIT_STATE *js, uint16 block_
 
     while (count < MIPS_JIT_MAX_INSNS && off <= 0xFFCu) {
         uint32 inst = read_guest_inst(hpage, off);
-        if (is_branch_or_jump(inst)) {
+        if (is_branch_or_jump(inst, c->is_r3000)) {
             if (off + 4u <= 0xFFCu && count + 2u <= MIPS_JIT_MAX_INSNS) {
                 uint32 dinst = read_guest_inst(hpage, off + 4u);
                 if (is_simple_alu(dinst)) {
@@ -2113,16 +2196,18 @@ static jit_block_fn compile_block(MIPS_CPU *c, MIPS_JIT_STATE *js, uint16 block_
         }
     }
 
+    /* Post-load loop entry for tight self-loops (all 6 mapped GPRs already live in x20..x25) */
+    loop_entry_idx = j.len;
+
     uint32 body_count = has_branch ? (count - 2u) : count;
     for (uint32 i = 0; i < body_count; i++)
         emit_alu_insn(&j, c, block_ctx, insns[i], start_pc + (t_uint64)i * 4ULL, i);
 
     if (!has_branch) {
         t_uint64 fall_pc = start_pc + (t_uint64)count * 4ULL;
-        emit_writeback_dirty(&j, j.written_mask);
         emit32(&j, 0x51000000u | ((count & 0xFFFu) << 10) | (A64_X26 << 5) | A64_X26); /* sub w26, w26, #count */
         emit32(&j, 0x11000000u | ((count & 0xFFFu) << 10) | (A64_X27 << 5) | A64_X27); /* add w27, w27, #count */
-        emit_chain_to_target(&j, c, js, block_ctx, start_pc, ppage, fall_pc, inner_entry_idx, is_kseg_kern);
+        emit_chain_to_target(&j, c, js, block_ctx, start_pc, ppage, fall_pc, loop_entry_idx, j.written_mask, is_kseg_kern);
     } else {
         t_uint64 bpc = start_pc + (t_uint64)body_count * 4ULL;
         t_uint64 fall_pc = bpc + 8ULL;
@@ -2145,8 +2230,17 @@ static jit_block_fn compile_block(MIPS_CPU *c, MIPS_JIT_STATE *js, uint16 block_
                 guest_commit(&j, rd, d);
             }
             emit_alu_insn(&j, c, block_ctx, delay_inst, bpc + 4ULL, body_count + 1u);
-            emit_str64_off(&j, A64_X15, A64_X19, (uint32)offsetof(MIPS_CPU, pc));
-            emit_epilogue_common(&j, j.written_mask, count);
+            emit_writeback_dirty(&j, j.written_mask);
+            emit32(&j, 0x51000000u | ((count & 0xFFFu) << 10) | (A64_X26 << 5) | A64_X26);
+            emit32(&j, 0x11000000u | ((count & 0xFFFu) << 10) | (A64_X27 << 5) | A64_X27);
+            /* Dynamic trampoline chaining for JR/JALR */
+            emit32(&j, 0xAA0003E0u | (A64_X15 << 16) | A64_X14); /* mov x14, x15 */
+            emit32(&j, 0x52800000u | (((uint32)block_ctx & 0xFFFFu) << 5) | A64_X12); /* movz w12, #block_ctx */
+            {
+                uint32 *dyn_rx = (uint32 *)(js->arena + js->tramp_dyn_off);
+                int32 diff = (int32)(dyn_rx - (j.rx_buf + j.len));
+                emit32(&j, 0x14000000u | ((uint32)diff & 0x3FFFFFFu));
+            }
         } else if (is_uncond_j) {
             t_uint64 jtarget = ((bpc + 4ULL) & 0xFFFFFFFFF0000000ULL) | ((t_uint64)(branch_inst & 0x03FFFFFFu) << 2);
             if (op == 0x03u) { /* JAL */
@@ -2155,40 +2249,64 @@ static jit_block_fn compile_block(MIPS_CPU *c, MIPS_JIT_STATE *js, uint16 block_
                 guest_commit(&j, 31u, d);
             }
             emit_alu_insn(&j, c, block_ctx, delay_inst, bpc + 4ULL, body_count + 1u);
-            emit_writeback_dirty(&j, j.written_mask);
             emit32(&j, 0x51000000u | ((count & 0xFFFu) << 10) | (A64_X26 << 5) | A64_X26);
             emit32(&j, 0x11000000u | ((count & 0xFFFu) << 10) | (A64_X27 << 5) | A64_X27);
-            emit_chain_to_target(&j, c, js, block_ctx, start_pc, ppage, jtarget, inner_entry_idx, is_kseg_kern);
+            emit_chain_to_target(&j, c, js, block_ctx, start_pc, ppage, jtarget, loop_entry_idx, j.written_mask, is_kseg_kern);
         } else {
-            /* Conditional branch: evaluate condition into w15 BEFORE delay slot */
+            /* Conditional branch (normal or Branch-Likely): evaluate condition into x15 BEFORE delay slot */
+            t_bool is_likely = (op >= 0x14u && op <= 0x17u) ||
+                               (op == 0x01u && (rt == 0x02u || rt == 0x03u || rt == 0x12u || rt == 0x13u));
+            t_bool is_link = (op == 0x01u && (rt == 0x10u || rt == 0x11u || rt == 0x12u || rt == 0x13u));
             uint32 s1 = guest_read(&j, rs, A64_X9);
-            uint32 s2 = (op == 0x04u || op == 0x05u) ? guest_read(&j, rt, A64_X10) : A64_XZR;
+            uint32 s2 = (op == 0x04u || op == 0x05u || op == 0x14u || op == 0x15u)
+                        ? guest_read(&j, rt, A64_X10) : A64_XZR;
             uint32 cond = A64_COND_EQ;
             uint32 patch_fall;
-            if (op == 0x04u) cond = A64_COND_EQ;      /* BEQ */
-            else if (op == 0x05u) cond = A64_COND_NE; /* BNE */
-            else if (op == 0x06u) cond = A64_COND_LE; /* BLEZ */
-            else if (op == 0x07u) cond = A64_COND_GT; /* BGTZ */
-            else if (op == 0x01u && (rt == 0x00u || rt == 0x10u)) cond = A64_COND_LT; /* BLTZ/AL */
-            else cond = A64_COND_GE; /* BGEZ/AL */
+            if (op == 0x04u || op == 0x14u) cond = A64_COND_EQ;      /* BEQ / BEQL */
+            else if (op == 0x05u || op == 0x15u) cond = A64_COND_NE; /* BNE / BNEL */
+            else if (op == 0x06u || op == 0x16u) cond = A64_COND_LE; /* BLEZ / BLEZL */
+            else if (op == 0x07u || op == 0x17u) cond = A64_COND_GT; /* BGTZ / BGTZL */
+            else if (op == 0x01u && (rt == 0x00u || rt == 0x02u || rt == 0x10u || rt == 0x12u))
+                cond = A64_COND_LT; /* BLTZ / BLTZL / BLTZAL / BLTZALL */
+            else
+                cond = A64_COND_GE; /* BGEZ / BGEZL / BGEZAL / BGEZALL */
 
             emit32(&j, 0xEB000000u | (s2 << 16) | (s1 << 5) | A64_XZR); /* CMP s1, s2 */
             emit32(&j, 0x9A9F07E0u | ((cond ^ 1u) << 12) | A64_X15);    /* CSET x15, cond */
 
-            if (op == 0x01u && (rt == 0x10u || rt == 0x11u)) { /* BLTZAL / BGEZAL */
+            if (is_link) { /* BLTZAL / BGEZAL / BLTZALL / BGEZALL */
                 uint32 d = guest_write_reg(&j, 31u, A64_X9);
                 emit_mov_imm64(&j, d, fall_pc);
                 guest_commit(&j, 31u, d);
             }
-            emit_alu_insn(&j, c, block_ctx, delay_inst, bpc + 4ULL, body_count + 1u);
-            emit_writeback_dirty(&j, j.written_mask);
-            emit32(&j, 0x51000000u | ((count & 0xFFFu) << 10) | (A64_X26 << 5) | A64_X26);
-            emit32(&j, 0x11000000u | ((count & 0xFFFu) << 10) | (A64_X27 << 5) | A64_X27);
-            patch_fall = j.len;
-            emit32(&j, 0xB4000000u | A64_X15); /* cbz x15, fall_path */
-            emit_chain_to_target(&j, c, js, block_ctx, start_pc, ppage, target_pc, inner_entry_idx, is_kseg_kern);
-            j.buf[patch_fall] |= ((j.len - patch_fall) & 0x7FFFFu) << 5;
-            emit_chain_to_target(&j, c, js, block_ctx, start_pc, ppage, fall_pc, inner_entry_idx, is_kseg_kern);
+            if (is_likely) {
+                /* Branch-Likely: nullify (skip) delay slot on not-taken path.
+                   Pass full j.written_mask on not-taken exit as well: if this block
+                   is a tight self-loop (target_pc == start_pc), earlier taken
+                   iterations updated delay-slot registers in x20..x25 without
+                   spilling until the loop finally exits via fall_pc. */
+                patch_fall = j.len;
+                emit32(&j, 0xB4000000u | A64_X15); /* cbz x15, fall_path */
+                /* Taken path: execute delay slot, charge count, chain to target_pc */
+                emit_alu_insn(&j, c, block_ctx, delay_inst, bpc + 4ULL, body_count + 1u);
+                emit32(&j, 0x51000000u | ((count & 0xFFFu) << 10) | (A64_X26 << 5) | A64_X26);
+                emit32(&j, 0x11000000u | ((count & 0xFFFu) << 10) | (A64_X27 << 5) | A64_X27);
+                emit_chain_to_target(&j, c, js, block_ctx, start_pc, ppage, target_pc, loop_entry_idx, j.written_mask, is_kseg_kern);
+                /* Not-taken path: delay slot skipped, charge count, chain to fall_pc */
+                j.buf[patch_fall] |= ((j.len - patch_fall) & 0x7FFFFu) << 5;
+                emit32(&j, 0x51000000u | ((count & 0xFFFu) << 10) | (A64_X26 << 5) | A64_X26);
+                emit32(&j, 0x11000000u | ((count & 0xFFFu) << 10) | (A64_X27 << 5) | A64_X27);
+                emit_chain_to_target(&j, c, js, block_ctx, start_pc, ppage, fall_pc, loop_entry_idx, j.written_mask, is_kseg_kern);
+            } else {
+                emit_alu_insn(&j, c, block_ctx, delay_inst, bpc + 4ULL, body_count + 1u);
+                emit32(&j, 0x51000000u | ((count & 0xFFFu) << 10) | (A64_X26 << 5) | A64_X26);
+                emit32(&j, 0x11000000u | ((count & 0xFFFu) << 10) | (A64_X27 << 5) | A64_X27);
+                patch_fall = j.len;
+                emit32(&j, 0xB4000000u | A64_X15); /* cbz x15, fall_path */
+                emit_chain_to_target(&j, c, js, block_ctx, start_pc, ppage, target_pc, loop_entry_idx, j.written_mask, is_kseg_kern);
+                j.buf[patch_fall] |= ((j.len - patch_fall) & 0x7FFFFu) << 5;
+                emit_chain_to_target(&j, c, js, block_ctx, start_pc, ppage, fall_pc, loop_entry_idx, j.written_mask, is_kseg_kern);
+            }
         }
     }
 
