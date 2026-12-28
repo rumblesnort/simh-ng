@@ -31,6 +31,7 @@
 
 import os
 import pty
+import re
 import select
 import subprocess
 import sys
@@ -496,11 +497,10 @@ str_done:
 
         def parse_counters(text: str):
             vals = {}
-            for line in text.splitlines():
-                line = line.strip()
-                for addr in ("10004:", "10008:", "1000C:"):
-                    if line.startswith(addr):
-                        vals[addr[:-1]] = int(line.split()[1], 16)
+            for addr in ("10004", "10008", "1000C"):
+                m = re.search(rf"\b{addr}:\s*([0-9A-Fa-f]+)", text)
+                if m:
+                    vals[addr] = int(m.group(1), 16)
             return vals
 
         try:
