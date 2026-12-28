@@ -240,14 +240,17 @@ static void ln_wr16(uint32 laddr, uint16 val)
     kn01_lance_sram_write(laddr, b, 2);
 }
 #else
+/* [DS5000] IOASIC LANCE DMA layout: ULTRIX V4.5 if_ln.c passes buffer start
+   addresses offset by 2 bytes in GAP2 space (base + (baddr << 1)) and reads
+   packet bytes in GAP16 16-byte chunks relative to that start, while NetBSD
+   if_le_ioasic.c uses 16-byte-aligned baddr where both formulas coincide. */
 static void ln_mem_read(uint32 baddr, uint8 *buf, uint32 len)
 {
-    t_uint64 base = ioasic_lance_dmaptr_pa();
+    t_uint64 base = ioasic_lance_dmaptr_pa() + ((t_uint64)(baddr & 0xFFFFu) << 1);
     uint32 i = 0;
     while (i < len) {
-        uint32 a = (baddr + i) & 0xFFFFu;
-        uint32 chunk = 16u - (a & 0xFu);
-        t_uint64 pa = base + (t_uint64)(((a & ~0xFu) << 1) | (a & 0xFu));
+        uint32 chunk = 16u - (i & 0xFu);
+        t_uint64 pa = base + (t_uint64)(((i & ~0xFu) << 1) | (i & 0xFu));
         if (chunk > len - i)
             chunk = len - i;
         kn05_ram_read_bytes(pa, buf + i, chunk);
@@ -257,12 +260,11 @@ static void ln_mem_read(uint32 baddr, uint8 *buf, uint32 len)
 
 static void ln_mem_write(uint32 baddr, const uint8 *buf, uint32 len)
 {
-    t_uint64 base = ioasic_lance_dmaptr_pa();
+    t_uint64 base = ioasic_lance_dmaptr_pa() + ((t_uint64)(baddr & 0xFFFFu) << 1);
     uint32 i = 0;
     while (i < len) {
-        uint32 a = (baddr + i) & 0xFFFFu;
-        uint32 chunk = 16u - (a & 0xFu);
-        t_uint64 pa = base + (t_uint64)(((a & ~0xFu) << 1) | (a & 0xFu));
+        uint32 chunk = 16u - (i & 0xFu);
+        t_uint64 pa = base + (t_uint64)(((i & ~0xFu) << 1) | (i & 0xFu));
         if (chunk > len - i)
             chunk = len - i;
         kn05_ram_write_bytes(pa, buf + i, chunk);

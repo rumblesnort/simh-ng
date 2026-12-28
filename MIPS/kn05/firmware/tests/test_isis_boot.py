@@ -38,7 +38,7 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_timeout import install_watchdog, popen_tracked, safe_close_proc
+from test_timeout import break_to_sim, install_watchdog, popen_tracked, safe_close_proc
 
 REPO_ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", ".."))
 SIMH = os.path.join(REPO_ROOT, "BIN", "isis")
@@ -509,10 +509,9 @@ str_done:
             os.write(master, f"SET CPU 64M\nSET CPU 4CPU\nSET CPU NOIDLE\nLOAD -R {b_path}\nGO\n".encode("ascii"))
             if not read_until(b"SMP_READY", 10.0):
                 raise AssertionError(f"[isis-smp-pause-resume] No SMP_READY:\n{buf.decode('latin1', 'replace')[-800:]}")
-            # Break with Ctrl-E while CPUs 1..3 are actively spinning
+            # Break with Ctrl-E/SIGINT while CPUs 1..3 are actively spinning
             mark = len(buf)
-            os.write(master, b"\x05")
-            if not read_until(b"sim>", 8.0, mark):
+            if not break_to_sim(proc, master, read_until, 8.0, mark):
                 raise AssertionError("[isis-smp-pause-resume] Ctrl-E did not return to sim>")
             mark = len(buf)
             os.write(master, b"EX CPU1_ACT\nEX CPU2_ACT\nEX CPU3_ACT\nEX 10004\nEX 10008\nEX 1000C\n")
@@ -535,8 +534,7 @@ str_done:
                 raise AssertionError("[isis-smp-pause-resume] CONT echo missing")
             time.sleep(0.4)
             mark = len(buf)
-            os.write(master, b"\x05")
-            if not read_until(b"sim>", 8.0, mark):
+            if not break_to_sim(proc, master, read_until, 8.0, mark):
                 raise AssertionError(
                     f"[isis-smp-pause-resume] Second Ctrl-E failed:\n{buf.decode('latin1', 'replace')[-1200:]}"
                 )
