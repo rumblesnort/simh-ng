@@ -202,6 +202,11 @@ static uint32 idle_jit_streak[MIPS_MAX_CPUS];
 static uint32 idle_interp_streak[MIPS_MAX_CPUS];
 static uint32 idle_store_epoch[MIPS_MAX_CPUS];
 static uint32 idle_last_store_epoch[MIPS_MAX_CPUS];
+static t_uint64 idle_cp0_pc[MIPS_MAX_CPUS];
+static t_uint64 idle_cp0_ra[MIPS_MAX_CPUS];
+static t_uint64 idle_cp0_sp[MIPS_MAX_CPUS];
+static t_uint64 idle_cp0_gsig[MIPS_MAX_CPUS];
+static uint32 idle_cp0_streak[MIPS_MAX_CPUS];
 
 static inline t_uint64 idle_gpr_sig(const MIPS_CPU *c)
 {
@@ -252,6 +257,64 @@ static void mips_vid_run_close_hooks(void)
 }
 #endif
 
+static inline t_uint64 mips_monotonic_ns(void)
+{
+#if MIPS_HAS_PTHREAD
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (t_uint64)ts.tv_sec * 1000000000ULL + (t_uint64)ts.tv_nsec;
+#else
+    return (t_uint64)sim_os_msec() * 1000000ULL;
+#endif
+}
+
+/* [R4400UM] §4.3: CP0_COUNT increments at PClock / 2 independently of host
+   JIT vs interpreter execution speed or idle parking. Syncing CP0_COUNT to
+   monotonic wall-clock time keeps guest timers (e.g. IRIX sleep/clock,
+   NetBSD timecounters) accurate across both ARM64 JIT and portable C. */
+static void mips_cp0_count_reanchor(MIPS_CPU *c)
+{
+    if (c->is_r3000)
+        return;
+    if (c->count_hz == 0u)
+        c->count_hz = 50000000u;
+    c->count_base_ns = mips_monotonic_ns();
+    c->count_base_val = (uint32)c->cp0[CP0_COUNT];
+    c->count_sync_rem = 0u;
+}
+
+static void mips_cp0_count_sync(MIPS_CPU *c)
+{
+    t_uint64 now_ns, elapsed_ns, ticks;
+    uint32 prev, next, hz;
+    if (c->is_r3000)
+        return;
+    hz = c->count_hz ? c->count_hz : 50000000u;
+    now_ns = mips_monotonic_ns();
+    if (c->count_base_ns == 0ULL || now_ns < c->count_base_ns) {
+        c->count_base_ns = now_ns;
+        c->count_base_val = (uint32)c->cp0[CP0_COUNT];
+        return;
+    }
+    elapsed_ns = now_ns - c->count_base_ns;
+    ticks = (elapsed_ns / 1000000000ULL) * (t_uint64)hz +
+            ((elapsed_ns % 1000000000ULL) * (t_uint64)hz) / 1000000000ULL;
+    prev = (uint32)c->cp0[CP0_COUNT];
+    next = c->count_base_val + (uint32)ticks;
+    if (elapsed_ns >= 1000000000ULL) {
+        c->count_base_ns = now_ns;
+        c->count_base_val = next;
+    }
+    if (c->compare_armed && next != prev) {
+        uint32 cmp = (uint32)c->cp0[CP0_COMPARE];
+        uint32 delta = next - prev;
+        uint32 dist = cmp - prev;
+        if (dist > 0u && dist <= delta)
+            c->cp0[CP0_CAUSE] |= CAUSE_IP7;
+    }
+    c->cp0[CP0_COUNT] = (t_uint64)next;
+}
+
 static void mips_idle_park(MIPS_CPU *c, uint32 max_us)
 {
 #if MIPS_HAS_PTHREAD
@@ -271,22 +334,27 @@ static void mips_idle_park(MIPS_CPU *c, uint32 max_us)
         if (!ie_ok && ((uint32)c->pc < 0xBFC00000u))
             return;
     }
-    if (wait_us < 200u)
-        wait_us = 200u;
+    if (wait_us < 50u)
+        wait_us = 50u;
     if (wait_us > 2000u)
         wait_us = 2000u;
 
-    /* Respect CP0_COMPARE deadline so guest timers do not stall */
+    /* Respect CP0_COMPARE deadline so guest timers fire on schedule */
     if (c->compare_armed && !c->is_r3000) {
-        uint32 cdelta = (uint32)c->cp0[CP0_COMPARE] - (uint32)c->cp0[CP0_COUNT];
-        uint32 cmp_us;
+        uint32 hz = c->count_hz ? c->count_hz : 50000000u;
+        uint32 cdelta;
+        t_uint64 cmp_us;
+        mips_cp0_count_sync(c);
+        if ((c->cp0[CP0_CAUSE] & CAUSE_IP7) != 0ULL)
+            return;
+        cdelta = (uint32)c->cp0[CP0_COMPARE] - (uint32)c->cp0[CP0_COUNT];
         if (cdelta == 0u)
             return;
-        cmp_us = cdelta / 100u;
-        if (cmp_us < 200u)
-            cmp_us = 200u;
-        if (cmp_us < wait_us)
-            wait_us = cmp_us;
+        cmp_us = ((t_uint64)cdelta * 1000000ULL) / (t_uint64)hz;
+        if (cmp_us < 50ULL)
+            return;
+        if (cmp_us < (t_uint64)wait_us)
+            wait_us = (uint32)cmp_us;
     }
 
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -326,26 +394,16 @@ static void mips_idle_park(MIPS_CPU *c, uint32 max_us)
     atomic_fetch_sub_explicit(&mips_idle_waiters, 1u, memory_order_release);
     pthread_mutex_unlock(&mips_idle_lock);
 
-    /* Advance CP0_COUNT and sim_interval proportionally to elapsed sleep time
-       so both CP0_COMPARE and sim_activate_after() wall-clock timers (IP22 PIT,
-       Magnum R4030 interval timer, SSC 100 Hz ICCS) fire on schedule instead of
-       stalling behind short-wait UART poll units. */
+    /* Sync wall-clock CP0_COUNT and advance CPU-0 sim_interval proportionally
+       to elapsed sleep time so both CP0_COMPARE and sim_activate_after()
+       wall-clock timers (IP22 PIT, Magnum R4030, SSC 100 Hz ICCS) fire on
+       schedule instead of stalling behind short-wait UART poll units. */
     if (did_wait) {
         t_int64 dns = ((t_int64)t1.tv_sec - (t_int64)t0.tv_sec) * 1000000000LL +
                       ((t_int64)t1.tv_nsec - (t_int64)t0.tv_nsec);
+        if (!c->is_r3000)
+            mips_cp0_count_sync(c);
         if (dns > 0) {
-            if (!c->is_r3000) {
-                t_uint64 add64 = ((t_uint64)dns * 100ULL) / 1000ULL;
-                uint32 cur = (uint32)c->cp0[CP0_COUNT];
-                uint32 cmp = (uint32)c->cp0[CP0_COMPARE];
-                uint32 cdelta = cmp - cur;
-                if (c->compare_armed && cdelta > 0u && add64 >= (t_uint64)cdelta) {
-                    c->cp0[CP0_COUNT] = (t_uint64)cmp;
-                    c->cp0[CP0_CAUSE] |= CAUSE_IP7;
-                } else {
-                    c->cp0[CP0_COUNT] = (t_uint64)(uint32)(cur + (uint32)add64);
-                }
-            }
             if (c->cpu_id == 0u) {
                 double ips = sim_timer_inst_per_sec();
                 t_int64 act_cyc;
@@ -372,6 +430,41 @@ static void mips_idle_park(MIPS_CPU *c, uint32 max_us)
     (void)c;
     (void)max_us;
 #endif
+}
+
+static void mips_idle_note_cp0_poll(MIPS_CPU *c)
+{
+    uint32 id, st;
+    t_bool ie_ok;
+    t_uint64 csig;
+    if (!sim_idle_enab || c->cpu_id >= MIPS_MAX_CPUS)
+        return;
+    st = (uint32)c->cp0[CP0_STATUS];
+    ie_ok = c->is_r3000 ? ((st & ST_R3K_IEC) != 0u)
+                        : ((st & ST_IE) && !(st & (ST_EXL | ST_ERL)));
+    if (!ie_ok)
+        return;
+    id = c->cpu_id;
+    /* Hash callee-saved registers ($s0-$s7, $fp): volatile $t0-$t9 and $v0-$v1
+       may hold timestamps or counters in OS idle helpers like IRIX idle_wait. */
+    csig = c->gpr[16] ^ (c->gpr[17] << 1) ^ (c->gpr[18] << 2) ^ (c->gpr[19] << 3) ^
+           (c->gpr[20] << 4) ^ (c->gpr[21] << 5) ^ (c->gpr[22] << 6) ^ (c->gpr[23] << 7) ^
+           (c->gpr[30] << 8);
+    if (c->pc == idle_cp0_pc[id] &&
+        c->gpr[31] == idle_cp0_ra[id] &&
+        c->gpr[29] == idle_cp0_sp[id] &&
+        csig == idle_cp0_gsig[id]) {
+        if (++idle_cp0_streak[id] >= 16u) {
+            idle_cp0_streak[id] = 0u;
+            mips_idle_park(c, 2000u);
+        }
+    } else {
+        idle_cp0_pc[id] = c->pc;
+        idle_cp0_ra[id] = c->gpr[31];
+        idle_cp0_sp[id] = c->gpr[29];
+        idle_cp0_gsig[id] = csig;
+        idle_cp0_streak[id] = 0u;
+    }
 }
 
 void mips_llsc_clear_pa(t_uint64 pa)
@@ -848,6 +941,8 @@ void mips_smp_stop_cpu(uint32 cpu_id)
 void mips_exception(MIPS_CPU *c, uint32 exc_code, t_uint64 badva,
                     t_bool tlb_refill, t_bool xtlb, uint32 ce)
 {
+    if (c->cpu_id < MIPS_MAX_CPUS)
+        idle_cp0_streak[c->cpu_id] = 0u;
     if (c->is_r3000) {
         uint32 st = (uint32)c->cp0[CP0_STATUS];
         t_uint64 vec_base = (st & ST_BEV) ? 0xFFFFFFFFBFC00100ULL : 0xFFFFFFFF80000000ULL;
@@ -1417,11 +1512,15 @@ static t_stat mips_cpu_run_loop(MIPS_CPU *c, t_bool is_secondary)
             else
                 c->cp0[CP0_RANDOM] = rnd - 1;
 
-            if (++c->count_sub >= 2) {
-                c->count_sub = 0;
-                c->cp0[CP0_COUNT] = (c->cp0[CP0_COUNT] + 1) & 0xFFFFFFFFULL;
-                if (c->compare_armed && (uint32)c->cp0[CP0_COUNT] == (uint32)c->cp0[CP0_COMPARE])
-                    c->cp0[CP0_CAUSE] |= CAUSE_IP7;
+            if (c->count_sync_rem == 0u) {
+                mips_cp0_count_sync(c);
+                if (c->compare_armed &&
+                    ((uint32)c->cp0[CP0_COMPARE] - (uint32)c->cp0[CP0_COUNT]) < 4096u)
+                    c->count_sync_rem = 32u;
+                else
+                    c->count_sync_rem = 256u;
+            } else {
+                c->count_sync_rem--;
             }
         }
 
@@ -1460,22 +1559,16 @@ static t_stat mips_cpu_run_loop(MIPS_CPU *c, t_bool is_secondary)
                 jit_budget = 4096u;
             if (c->compare_armed && !c->is_r3000) {
                 uint32 cdelta = (uint32)c->cp0[CP0_COMPARE] - (uint32)c->cp0[CP0_COUNT];
-                if (cdelta == 0u) {
-                    jit_budget = 0u;
-                } else {
-                    t_uint64 insns_to_cmp = (t_uint64)cdelta * 2ULL;
-                    if (insns_to_cmp > (t_uint64)c->count_sub) {
-                        insns_to_cmp -= (t_uint64)c->count_sub;
-                        if (insns_to_cmp < (t_uint64)jit_budget)
-                            jit_budget = (uint32)insns_to_cmp;
-                    } else {
-                        jit_budget = 0u;
-                    }
-                }
+                if (cdelta < 4096u && jit_budget > 256u)
+                    jit_budget = 256u;
             }
             if (jit_budget >= MIPS_JIT_MAX_INSNS) {
                 uint32 jn = mips_jit_exec(c, jit_mode_ctx(c), jit_budget);
                 if (jn > 0u) {
+                    if (!c->is_r3000) {
+                        mips_cp0_count_sync(c);
+                        c->count_sync_rem = 256u;
+                    }
                     if (sim_idle_enab && c->cpu_id < MIPS_MAX_CPUS) {
                         uint32 id = c->cpu_id;
                         t_uint64 gsig = idle_gpr_sig(c);
@@ -1501,14 +1594,8 @@ static t_stat mips_cpu_run_loop(MIPS_CPU *c, t_bool is_secondary)
                         }
                     }
                     uint32 adv = jn - 1u;
-                    if (adv > 0u) {
-                        if (!c->is_r3000) {
-                            uint32 tot = c->count_sub + adv;
-                            c->count_sub = tot & 1u;
-                            c->cp0[CP0_COUNT] = (c->cp0[CP0_COUNT] + (tot >> 1)) & 0xFFFFFFFFULL;
-                        }
+                    if (adv > 0u)
                         (*interval_ptr) -= (int32)adv;
-                    }
                     (*interval_ptr)--;
                     continue;
                 }
@@ -2012,6 +2099,10 @@ fetch_done:;
             if (rs < 0x10) {
                 switch (rs) {
                 case 0x00: /* MFC0 */
+                    if (rd == CP0_COUNT && !c->is_r3000)
+                        mips_cp0_count_sync(c);
+                    else if (rd == CP0_PRID && !c->is_r3000)
+                        mips_idle_note_cp0_poll(c);
 #if MIPS_HAS_PTHREAD
                     if (rd == CP0_CAUSE && mips_ncpus > 1u) {
                         uint32 ext = atomic_load_explicit(&c->ext_irq_mask, memory_order_acquire);
@@ -2021,6 +2112,8 @@ fetch_done:;
                     c->gpr[rt] = SEXT32((uint32)c->cp0[rd]);
                     break;
                 case 0x01: /* DMFC0 */
+                    if (rd == CP0_COUNT && !c->is_r3000)
+                        mips_cp0_count_sync(c);
 #if MIPS_HAS_PTHREAD
                     if (rd == CP0_CAUSE && mips_ncpus > 1u) {
                         uint32 ext = atomic_load_explicit(&c->ext_irq_mask, memory_order_acquire);
@@ -2031,9 +2124,14 @@ fetch_done:;
                     break;
                 case 0x04: /* MTC0 */
                     if (rd == CP0_COMPARE) {
+                        if (!c->is_r3000)
+                            mips_cp0_count_sync(c);
                         c->cp0[CP0_COMPARE] = c->gpr[rt] & 0xFFFFFFFFULL;
                         c->cp0[CP0_CAUSE] &= ~CAUSE_IP7;
                         c->compare_armed = TRUE;
+                    } else if (rd == CP0_COUNT) {
+                        c->cp0[CP0_COUNT] = c->gpr[rt] & 0xFFFFFFFFULL;
+                        mips_cp0_count_reanchor(c);
                     } else if (rd == CP0_CAUSE) {
                         c->cp0[CP0_CAUSE] = (c->cp0[CP0_CAUSE] & ~(CAUSE_IP0 | CAUSE_IP1)) |
                                             (c->gpr[rt] & (CAUSE_IP0 | CAUSE_IP1));
@@ -2058,14 +2156,22 @@ fetch_done:;
                             if (rd == CP0_STATUS && !c->is_r3000 &&
                                 ((old_val ^ c->cp0[rd]) & ST_ERL))
                                 mips_utlb_invalidate(c);
+                            if (rd == CP0_STATUS) {
+                                /* Keep CP0_STATUS transitions separate from CP0_PRID poll detection */
+                            }
                         }
                     }
                     break;
                 case 0x05: /* DMTC0 */
                     if (rd == CP0_COMPARE) {
+                        if (!c->is_r3000)
+                            mips_cp0_count_sync(c);
                         c->cp0[CP0_COMPARE] = c->gpr[rt] & 0xFFFFFFFFULL;
                         c->cp0[CP0_CAUSE] &= ~CAUSE_IP7;
                         c->compare_armed = TRUE;
+                    } else if (rd == CP0_COUNT) {
+                        c->cp0[CP0_COUNT] = c->gpr[rt] & 0xFFFFFFFFULL;
+                        mips_cp0_count_reanchor(c);
                     } else if (rd == CP0_CAUSE) {
                         c->cp0[CP0_CAUSE] = (c->cp0[CP0_CAUSE] & ~(CAUSE_IP0 | CAUSE_IP1)) |
                                             (c->gpr[rt] & (CAUSE_IP0 | CAUSE_IP1));
@@ -2088,6 +2194,9 @@ fetch_done:;
                             if (rd == CP0_STATUS && !c->is_r3000 &&
                                 ((old_val ^ c->cp0[rd]) & ST_ERL))
                                 mips_utlb_invalidate(c);
+                            if (rd == CP0_STATUS) {
+                                /* Keep CP0_STATUS transitions separate from CP0_PRID poll detection */
+                            }
                         }
                     }
                     break;
@@ -2153,6 +2262,15 @@ fetch_done:;
                     c->nullify_delay = FALSE;
                     c->ifetch_page.valid = FALSE;
                     exc_raised = TRUE; /* skip normal PC advance */
+                    break;
+                case 0x20: /* WAIT (R4600/R4700/R5000 idle wait) */
+                    if (!c->is_r3000) {
+                        if (sim_idle_enab)
+                            mips_idle_park(c, 2000u);
+                    } else {
+                        mips_exception(c, EXC_RI, 0, FALSE, FALSE, 0);
+                        exc_raised = TRUE;
+                    }
                     break;
                 default:
                     mips_exception(c, EXC_RI, 0, FALSE, FALSE, 0);
@@ -2655,6 +2773,7 @@ t_stat sim_instr(void)
 #if MIPS_HAS_PTHREAD
     mips_smp_resume_all();
 #endif
+    mips_cp0_count_reanchor(c);
     reason = mips_cpu_run_loop(c, FALSE);
 #if MIPS_HAS_PTHREAD
     mips_smp_pause_all();
@@ -2708,11 +2827,14 @@ static t_stat cpu_reset(DEVICE *dptr)
 #endif
         c->cp0[CP0_RANDOM] = c->is_r3000 ? (63ULL << 8) : (MIPS_R4400_TLB_ENTRIES - 1);
         c->fir = mips_cfg_fir;
+        c->count_hz = 50000000u;
 #if defined(MIPS_MACH_IP22)
         ip22_cpu_config_init(c);
 #endif
+        mips_cp0_count_reanchor(c);
         c->ifetch_page.valid = FALSE;
         c->cpu_active = (i == 0);
+        idle_cp0_streak[i] = 0u;
         mips_tlb_reset(c);
     }
     mips_cur_cpu = 0;

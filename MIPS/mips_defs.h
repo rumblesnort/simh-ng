@@ -250,6 +250,10 @@ typedef struct {
     _Atomic uint32 ext_irq_mask;
 #endif
     uint32 count_sub;
+    uint32 count_hz;            /* CP0_COUNT wall-clock Hz (PClock / 2) */
+    t_uint64 count_base_ns;     /* Monotonic clock anchor (ns) */
+    uint32 count_base_val;      /* CP0_COUNT value at count_base_ns */
+    uint32 count_sync_rem;      /* Interpreter sync countdown */
     t_bool compare_armed;
     t_bool halted;
     t_bool cpu_active;

@@ -118,6 +118,7 @@ void ip22_cpu_config_init(MIPS_CPU *c)
     c->cp0[CP0_PRID] = m->prid;
     c->cp0[CP0_CONFIG] = m->cp0_config;
     c->fir = m->fir;
+    c->count_hz = (m->mhz * 1000000u) / 2u;
 }
 
 /* ======================================================================
@@ -132,7 +133,18 @@ static uint32 imc_cpuctrl0 = 0x00000000u;
 static uint32 imc_cpuctrl1 = 0x00000010u;
 static uint32 imc_gio64arb = 0x00000000u;
 static uint32 imc_rpss_div = 0x00000100u;
-static uint32 imc_rpss_t0 = 0;
+static t_uint64 imc_rpss_t0_ns = 0ULL;
+
+static inline t_uint64 ip22_monotonic_ns(void)
+{
+#if MIPS_HAS_PTHREAD
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (t_uint64)ts.tv_sec * 1000000000ULL + (t_uint64)ts.tv_nsec;
+#else
+    return (t_uint64)sim_os_msec() * 1000000ULL;
+#endif
+}
 
 /* IMC Virtual DMA (VDMA) state ([SGI-MC], Linux sgimc.h) */
 static uint32 vdma_ctl = 0;
@@ -275,12 +287,42 @@ static uint8 int_map_mask1 = 0;
 static uint8 int_map_pol = 0;
 
 static uint16 pit_count[3];
+static uint16 pit_reload[3];
+static t_uint64 pit_t0_ns[3];
 static uint16 pit_latch[3];
 static uint8 pit_latched[3];
 static uint8 pit_rw[3];
 static uint8 pit_msb[3];
 static uint8 pit_mode[3];
 static uint8 pit_armed[3];
+
+/* [SGI-IP22]: INT2/INT3 8254 PIT Channel 2 runs at 1 MHz (1 us/tick);
+   Channels 0 & 1 cascade from Channel 2 output. Real-time wall-clock
+   countdown ensures IRIX findcpufreq() calibrates the true CPU MHz
+   consistently across both ARM64 JIT and portable C. */
+static uint16 ip22_pit_cur_count(uint32 ch)
+{
+    t_uint64 now_ns, us, ticks;
+    uint32 rel;
+    if (ch >= 3u || !pit_armed[ch])
+        return pit_count[ch];
+    now_ns = ip22_monotonic_ns();
+    us = (now_ns > pit_t0_ns[ch]) ? ((now_ns - pit_t0_ns[ch]) / 1000ULL) : 0ULL;
+    rel = (pit_reload[ch] == 0u) ? 65536u : (uint32)pit_reload[ch];
+    if (ch == 2u) {
+        ticks = us;
+    } else {
+        uint32 rel2 = (pit_reload[2] == 0u) ? 1000u : (uint32)pit_reload[2];
+        ticks = us / (t_uint64)rel2;
+    }
+    if (pit_mode[ch] == 2u || pit_mode[ch] == 3u) {
+        uint32 rem = rel - (uint32)(ticks % (t_uint64)rel);
+        return (uint16)(rem & 0xFFFFu);
+    }
+    if (ticks >= (t_uint64)rel)
+        return 0u;
+    return (uint16)((rel - (uint32)ticks) & 0xFFFFu);
+}
 
 static uint8 ioc_write_reg = 0xFFu;
 static uint8 ds1286_nvram[64];
@@ -2576,7 +2618,7 @@ static t_bool ip22_phys_rw(t_uint64 pa, uint32 width, t_uint64 *val, t_bool is_w
                 break;
             }
             case IMC_RPSS:
-                v = (sim_os_msec() - imc_rpss_t0) * 10000u;
+                v = (uint32)((ip22_monotonic_ns() - imc_rpss_t0_ns) / 100ULL);
                 break;
             default: break;
             }
@@ -2740,8 +2782,11 @@ static t_bool ip22_phys_rw(t_uint64 pa, uint32 width, t_uint64 *val, t_bool is_w
                     }
                     pit_msb[ch] ^= 1u;
                 }
-                if (arm)
+                if (arm) {
+                    pit_reload[ch] = pit_count[ch];
+                    pit_t0_ns[ch] = ip22_monotonic_ns();
                     pit_armed[ch] = (pit_count[ch] != 0 || pit_mode[ch] == 2u || pit_mode[ch] == 3u) ? 1u : 0u;
+                }
                 break;
             }
             case INT2_TIMER_CONTROL:
@@ -2750,7 +2795,7 @@ static t_bool ip22_phys_rw(t_uint64 pa, uint32 width, t_uint64 *val, t_bool is_w
                 uint32 rw = (v >> 4) & 3u;
                 if (ch < 3u) {
                     if (rw == 0u) {
-                        pit_latch[ch] = pit_count[ch];
+                        pit_latch[ch] = ip22_pit_cur_count(ch);
                         pit_latched[ch] = 1u;
                     } else {
                         pit_mode[ch] = (v >> 1) & 7u;
@@ -2779,14 +2824,13 @@ static t_bool ip22_phys_rw(t_uint64 pa, uint32 width, t_uint64 *val, t_bool is_w
             case INT2_TIMER_2:
             {
                 uint32 ch = (reg - INT2_TIMER_0) >> 2;
-                uint16 cur = pit_latched[ch] ? pit_latch[ch] : pit_count[ch];
+                uint16 cur = pit_latched[ch] ? pit_latch[ch] : ip22_pit_cur_count(ch);
                 if (!pit_msb[ch]) v = (uint8)(cur & 0xFFu);
                 else {
                     v = (uint8)(cur >> 8);
                     pit_latched[ch] = 0;
                 }
                 pit_msb[ch] ^= 1u;
-                if (pit_count[ch] > 0) pit_count[ch]--;
                 break;
             }
             default: break;
@@ -2947,8 +2991,10 @@ static t_stat ip22_reset(DEVICE *dptr)
     vdma_stride = 0;
     vdma_gio_adrs = 0;
     vdma_run = 0;
-    imc_rpss_t0 = sim_os_msec();
+    imc_rpss_t0_ns = ip22_monotonic_ns();
     memset(pit_count, 0, sizeof(pit_count));
+    memset(pit_reload, 0, sizeof(pit_reload));
+    memset(pit_t0_ns, 0, sizeof(pit_t0_ns));
     memset(pit_latch, 0, sizeof(pit_latch));
     memset(pit_latched, 0, sizeof(pit_latched));
     memset(pit_rw, 0, sizeof(pit_rw));
