@@ -59,14 +59,66 @@ void x86_io_lock_release (void)
 static const X86_PERIPH_OPS *x86_periphs[X86_MAX_PERIPHS];
 static int x86_periph_count = 0;
 
-/* [P8] Lazy 65536-entry port dispatch table: 0 = unknown, 1 = chipset-only, 2 = periph */
-static _Atomic uint8 x86_io_port_tab[65536];
+/* [P8] Lazy 65536-entry port dispatch caches (width + direction):
+ *   0 = unknown, 1 = chipset-only (skip periph scan), 2+i = x86_periphs[i]. */
+static _Atomic uint8 x86_io_rd8_tab[65536];
+static _Atomic uint8 x86_io_wr8_tab[65536];
+static _Atomic uint8 x86_io_rd16_tab[65536];
+static _Atomic uint8 x86_io_wr16_tab[65536];
+
+static void x86_io_port_tabs_clear (void)
+{
+    memset ((void *)x86_io_rd8_tab,  0, sizeof (x86_io_rd8_tab));
+    memset ((void *)x86_io_wr8_tab,  0, sizeof (x86_io_wr8_tab));
+    memset ((void *)x86_io_rd16_tab, 0, sizeof (x86_io_rd16_tab));
+    memset ((void *)x86_io_wr16_tab, 0, sizeof (x86_io_wr16_tab));
+}
+
+static inline t_bool x86_io_periph_rd (uint16 port, uint32 size, uint32 *out, _Atomic uint8 *tab)
+{
+    uint8 ent = atomic_load_explicit (&tab[port], memory_order_relaxed);
+    if (ent == 1u)
+        return FALSE;
+    if (ent >= 2u && (int)(ent - 2u) < x86_periph_count) {
+        const X86_PERIPH_OPS *p = x86_periphs[ent - 2u];
+        if (p->io_rd && p->io_rd (port, size, out))
+            return TRUE;
+    }
+    for (int i = 0; i < x86_periph_count; i++) {
+        if (x86_periphs[i]->io_rd && x86_periphs[i]->io_rd (port, size, out)) {
+            atomic_store_explicit (&tab[port], (uint8)(2u + i), memory_order_relaxed);
+            return TRUE;
+        }
+    }
+    atomic_store_explicit (&tab[port], 1u, memory_order_relaxed);
+    return FALSE;
+}
+
+static inline t_bool x86_io_periph_wr (uint16 port, uint32 val, uint32 size, _Atomic uint8 *tab)
+{
+    uint8 ent = atomic_load_explicit (&tab[port], memory_order_relaxed);
+    if (ent == 1u)
+        return FALSE;
+    if (ent >= 2u && (int)(ent - 2u) < x86_periph_count) {
+        const X86_PERIPH_OPS *p = x86_periphs[ent - 2u];
+        if (p->io_wr && p->io_wr (port, val, size))
+            return TRUE;
+    }
+    for (int i = 0; i < x86_periph_count; i++) {
+        if (x86_periphs[i]->io_wr && x86_periphs[i]->io_wr (port, val, size)) {
+            atomic_store_explicit (&tab[port], (uint8)(2u + i), memory_order_relaxed);
+            return TRUE;
+        }
+    }
+    atomic_store_explicit (&tab[port], 1u, memory_order_relaxed);
+    return FALSE;
+}
 
 void x86_register_periph (const X86_PERIPH_OPS *ops)
 {
     if (ops != NULL && x86_periph_count < X86_MAX_PERIPHS) {
         x86_periphs[x86_periph_count++] = ops;
-        memset ((void *)x86_io_port_tab, 0, sizeof (x86_io_port_tab));
+        x86_io_port_tabs_clear ();
     }
 }
 
@@ -903,6 +955,7 @@ static void ide_irq_advance (uint32 steps)
     x86_io_lock_release ();
     for (int ch = 0; ch < 2; ch++)
         if (fire[ch] && (ide_ch[ch].ctrl & 0x02u) == 0u) { /* [ATA2] gate INTRQ on nIEN */
+            x86_pic_set_irq (ide_irq_num (ch), FALSE);
             x86_pic_set_irq (ide_irq_num (ch), TRUE);
             sim_debug (IDE_DBG_REG, &ide_dev,
                        "INTRQ ch%d asserted: PIC0 imr=%02X irr=%02X isr=%02X PIC1 imr=%02X irr=%02X isr=%02X\n",
@@ -1494,6 +1547,119 @@ static void ide_data_wr16 (int ch, uint16 v)
         }
         ide_raise_irq (ch);
     }
+}
+
+/* [P8] Batched IDE PIO read/write helpers for REP INSW/INSD & REP OUTSW/OUTSD:
+ * transfers up to one full sector buffer under a single x86_io_lock acquisition. */
+uint32 x86_ide_pio_rd_batch (int ch, uint8 *dst, uint32 max_bytes, uint32 align)
+{
+    if (ch < 0 || ch > 1 || max_bytes < align)
+        return 0u;
+    x86_io_lock_acquire ();
+    uint32 done = 0u;
+    if (!ide_ch_has_drive (ch)) {
+        x86_io_lock_release ();
+        return 0u;
+    }
+    X86_IDE *ide = &ide_ch[ch];
+    if (!(ide->status & IDE_SR_DRQ) || ide->buf_write ||
+        ide->buf_pos >= ide->buf_len || (ide->buf_pos & (align - 1u)) != 0u) {
+        x86_io_lock_release ();
+        return 0u;
+    }
+    uint32 rem = ide->buf_len - ide->buf_pos;
+    uint32 chunk = (max_bytes < rem) ? max_bytes : rem;
+    chunk &= ~(align - 1u);
+    if (chunk > 0u) {
+        memcpy (dst, &ide->buf[ide->buf_pos], chunk);
+        ide->buf_pos += chunk;
+        done = chunk;
+        if (ide->buf_pos >= ide->buf_len) {
+            if (ide->sec_rem > 1) {
+                ide->sec_rem--;
+                ide->cur_lba++;
+                int dev = (ide->drive_head >> 4) & 1;
+                UNIT *u = &ide_units[ch * 2 + dev];
+                if (ide->atapi_data_read)
+                    ide_read_atapi_sector (ch, u);
+                else
+                    ide_read_next_sector (ch, u);
+            } else {
+                ide->sec_rem = 0;
+                ide->atapi_data_read = FALSE;
+                ide->sec_cnt = 0x03u;
+                ide->status = IDE_SR_DRDY | IDE_SR_DSC;
+                sim_debug (IDE_DBG_ATAPI, &ide_dev, "ch%d ATAPI XFER DONE len=%u\n", ch, ide->buf_len);
+                ide_raise_irq (ch);
+            }
+        }
+    }
+    x86_io_lock_release ();
+    return done;
+}
+
+uint32 x86_ide_pio_wr_batch (int ch, const uint8 *src, uint32 max_bytes, uint32 align)
+{
+    if (ch < 0 || ch > 1 || max_bytes < align)
+        return 0u;
+    x86_io_lock_acquire ();
+    uint32 done = 0u;
+    if (!ide_ch_has_drive (ch)) {
+        x86_io_lock_release ();
+        return 0u;
+    }
+    X86_IDE *ide = &ide_ch[ch];
+    if (!(ide->status & IDE_SR_DRQ) || !ide->buf_write ||
+        ide->buf_pos >= ide->buf_len || (ide->buf_pos & (align - 1u)) != 0u) {
+        x86_io_lock_release ();
+        return 0u;
+    }
+    uint32 rem = ide->buf_len - ide->buf_pos;
+    uint32 chunk = (max_bytes < rem) ? max_bytes : rem;
+    chunk &= ~(align - 1u);
+    if (chunk > 0u) {
+        memcpy (&ide->buf[ide->buf_pos], src, chunk);
+        ide->buf_pos += chunk;
+        done = chunk;
+        if (ide->buf_pos >= ide->buf_len) {
+            int dev = (ide->drive_head >> 4) & 1;
+            UNIT *u = &ide_units[ch * 2 + dev];
+            if (ide->atapi_cdb_wait) {
+                atapi_exec_cdb (ch, u, ide->buf);
+            } else if ((u->flags & UNIT_RO) || ide->cur_lba >= (t_uint64)(u->capac / 512u)) {
+                ide->error = (u->flags & UNIT_RO) ? 0x04u : 0x10u; /* ABRT / IDNF */
+                ide->sec_rem = 0;
+                ide->buf_pos = 0;
+                ide->buf_write = FALSE;
+                ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_ERR;
+                ide_raise_irq (ch);
+            } else {
+                uint32 sect_wr = 0;
+                t_stat rc = sim_disk_wrsect (u, (t_lba)ide->cur_lba, ide->buf, &sect_wr, 1);
+                if (rc != SCPE_OK || sect_wr < 1) {
+                    ide->error = 0x04u; /* ABRT */
+                    ide->sec_rem = 0;
+                    ide->buf_pos = 0;
+                    ide->buf_write = FALSE;
+                    ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_ERR;
+                    ide_raise_irq (ch);
+                } else {
+                    ide->buf_pos = 0;
+                    if (ide->sec_rem > 1) {
+                        ide->sec_rem--;
+                        ide->cur_lba++;
+                        ide->status = IDE_SR_DRDY | IDE_SR_DSC | IDE_SR_DRQ;
+                    } else {
+                        ide->sec_rem = 0;
+                        ide->status = IDE_SR_DRDY | IDE_SR_DSC;
+                    }
+                    ide_raise_irq (ch);
+                }
+            }
+        }
+    }
+    x86_io_lock_release ();
+    return done;
 }
 
 static const char *ide_desc (DEVICE *dptr)
@@ -2691,9 +2857,28 @@ static void ioapic_wr32 (uint32 off, uint32 val)
             break;
         default:
             if (ioapic_sel >= 0x10u && ioapic_sel < 0x40u) {
-                ioapic_redir[ioapic_sel - 0x10u] = val;
+                uint32 idx = ioapic_sel - 0x10u;
+                uint32 old_lo = ioapic_redir[idx];
+                if ((idx & 1u) == 0u) {
+                    /* [82093AA] §3.2.4: Remote-IRR (bit 14) is RO; cleared if switching to edge */
+                    uint32 rirr = (val & (1u << 15)) ? (old_lo & (1u << 14)) : 0u;
+                    ioapic_redir[idx] = (val & ~(1u << 14)) | rirr;
+                } else {
+                    ioapic_redir[idx] = val;
+                }
                 sim_debug (IDE_DBG_APIC, &ide_dev, "IOAPIC wr redir[%02X] = %08X\n",
-                           ioapic_sel - 0x10u, val);
+                           idx, ioapic_redir[idx]);
+                if ((idx & 1u) == 0u) {
+                    uint32 q = idx >> 1;
+                    uint32 new_lo = ioapic_redir[idx];
+                    /* If newly unmasked level-triggered pin is asserted, route immediately */
+                    if ((new_lo & (1u << 15)) && !(new_lo & (1u << 16)) && !(new_lo & (1u << 14)) &&
+                        atomic_load_explicit (&ioapic_line_level[q], memory_order_acquire)) {
+                        pthread_mutex_unlock (&x86_apic_lock);
+                        lapic_try_route_irq (q);
+                        return;
+                    }
+                }
             }
             break;
         }
@@ -3117,11 +3302,9 @@ static uint32 pci_cfg_rd32 (uint32 addr);
 
 static uint8 x86_io_rd8_impl (uint16 port)
 {
-    for (int i = 0; i < x86_periph_count; i++) {
-        uint32 v = 0;
-        if (x86_periphs[i]->io_rd && x86_periphs[i]->io_rd (port, 1, &v))
-            return (uint8)v;
-    }
+    uint32 pv = 0;
+    if (x86_io_periph_rd (port, 1u, &pv, x86_io_rd8_tab))
+        return (uint8)pv;
     if (port <= 0x0Fu)
         return dma1_rd (port);
     if (port >= 0xC0u && port <= 0xDFu)
@@ -3237,17 +3420,10 @@ uint16 x86_io_rd16 (uint16 port)
         res = ide_ch_has_drive (1) ? ide_data_rd16 (1) : 0xFFFFu;
         goto done;
     }
-    if (atomic_load_explicit (&x86_io_port_tab[port], memory_order_relaxed) != 1u) {
-        for (int i = 0; i < x86_periph_count; i++) {
-            uint32 v = 0;
-            if (x86_periphs[i]->io_rd && x86_periphs[i]->io_rd (port, 2, &v)) {
-                res = (uint16)v;
-                atomic_store_explicit (&x86_io_port_tab[port], 2u, memory_order_relaxed);
-                goto done;
-            }
-        }
-        if (port != 0xCFCu && port != 0xCFDu && port != 0xCFEu)
-            atomic_store_explicit (&x86_io_port_tab[port], 1u, memory_order_relaxed);
+    uint32 pv = 0;
+    if (x86_io_periph_rd (port, 2u, &pv, x86_io_rd16_tab)) {
+        res = (uint16)pv;
+        goto done;
     }
     if (port >= 0xCFCu && port <= 0xCFEu) {
         res = (uint16)((pci_cfg_rd32 (pci_cfg_addr) >> ((port & 3u) * 8u)) & 0xFFFFu);
@@ -3419,10 +3595,8 @@ void x86_io_wr8 (uint16 port, uint8 val)
 
 static void x86_io_wr8_impl (uint16 port, uint8 val)
 {
-    for (int i = 0; i < x86_periph_count; i++) {
-        if (x86_periphs[i]->io_wr && x86_periphs[i]->io_wr (port, val, 1))
-            return;
-    }
+    if (x86_io_periph_wr (port, val, 1u, x86_io_wr8_tab))
+        return;
     if (port <= 0x0Fu) {
         dma1_wr (port, val);
         return;
@@ -3559,13 +3733,7 @@ static void x86_io_wr8_impl (uint16 port, uint8 val)
 void x86_io_wr16 (uint16 port, uint16 val)
 {
     x86_io_lock_acquire ();
-    for (int i = 0; i < x86_periph_count; i++) {
-        if (x86_periphs[i]->io_wr && x86_periphs[i]->io_wr (port, val, 2)) {
-            x86_io_lock_release ();
-            return;
-        }
-    }
-    /* [P8] Fast IDE data-port write path before peripheral scan */
+    /* [P8] Fast IDE data-port write path before peripheral dispatch */
     if (port == 0x1F0) {
         ide_data_wr16 (0, val);
         x86_io_lock_release ();
@@ -3573,6 +3741,10 @@ void x86_io_wr16 (uint16 port, uint16 val)
     }
     if (port == 0x170) {
         ide_data_wr16 (1, val);
+        x86_io_lock_release ();
+        return;
+    }
+    if (x86_io_periph_wr (port, val, 2u, x86_io_wr16_tab)) {
         x86_io_lock_release ();
         return;
     }
@@ -3719,7 +3891,7 @@ void x86_chipset_reset (void)
         atomic_store_explicit (&ioapic_line_level[q], 0u, memory_order_release);
     for (uint32 c = 0; c < X86_MAX_CPUS; c++)
         atomic_store_explicit (&x86_lapic_irq_hint[c], 0u, memory_order_release);
-    memset ((void *)x86_io_port_tab, 0, sizeof (x86_io_port_tab));
+    x86_io_port_tabs_clear ();
     ioapic_sel = 0;
     ioapic_id = 0x02000000u;
     memset ((void *)lapic_irr, 0, sizeof (lapic_irr));
@@ -3777,6 +3949,8 @@ static void *x86_io_thread_fn (void *arg)
             x86_ne2000_poll ();
             x86_sb16_poll ();
             x86_io_lock_release ();
+            /* [P2] Render VGA framebuffer & SDL2 draw completely outside x86_io_lock */
+            x86_vga_refresh ();
             x86_next_poll_ns = x86_monotonic_ns () + 2000000ull; /* 2 ms poll cadence */
         }
 
@@ -3815,10 +3989,15 @@ static void *x86_io_thread_fn (void *arg)
 
         /* Fire IRQs outside x86_io_lock to preserve strict lock order:
          * x86_mem_lock -> x86_apic_lock -> x86_io_lock */
-        if (fire_rtc)
+        if (fire_rtc) {
+            x86_pic_set_irq (8, FALSE);
             x86_pic_set_irq (8, TRUE);
-        if (fire_pit)
+        }
+        if (fire_pit) {
+            /* [8254] PIT Channel 0 outputs a rising-edge pulse on each expiration */
+            x86_pic_set_irq (0, FALSE);
             x86_pic_set_irq (0, TRUE);
+        }
         lapic_timer_tick (x86_monotonic_ns ());
 
         t_uint64 next_ns = x86_next_poll_ns;
@@ -3897,6 +4076,7 @@ t_stat x86_chipset_tick (uint32 steps)
     pit_steps += steps;
     if (pit_steps >= 200000u) {
         pit_steps = 0;
+        x86_pic_set_irq (0, FALSE);
         x86_pic_set_irq (0, TRUE);
     }
     return SCPE_OK;

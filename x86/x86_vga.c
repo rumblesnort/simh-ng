@@ -293,6 +293,12 @@ static uint8 kbd_q_pop (void)
         return 0;
     uint8 b = kbd.q[kbd.q_tail];
     kbd.q_tail = (kbd.q_tail + 1u) % KBD_QSIZE;
+    /* [8042] Reading port 0x60 drops OBF momentarily before asserting the next queued byte,
+     * generating a fresh rising edge on edge-triggered I/O APIC IRQ 1 / IRQ 12. */
+    if (vga.cb && vga.cb->irq_set) {
+        vga.cb->irq_set (vga.cb->ctx, 1u, FALSE);
+        vga.cb->irq_set (vga.cb->ctx, 12u, FALSE);
+    }
     kbd_update_irqs ();
     return b;
 }
@@ -1806,11 +1812,130 @@ static int vga_cp437_hi_row (uint8 ch, uint32 gy, uint8 *out)
     }
 }
 
-uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
+/* [P2] Double-buffered VGA frame snapshot captured briefly under x86_io_lock
+ * so pixel conversion, HW cursor overlay, and SDL2 vid_draw/vid_refresh run
+ * completely unlocked without stalling vCPU port I/O, IDE, PIC, or PIT. */
+typedef struct {
+    VGA_MODE_KIND mode;
+    uint32 w;
+    uint32 h;
+    uint32 bpp;
+    uint32 stride;
+    uint32 xoff;
+    uint32 yoff;
+    uint32 start_addr;
+    t_bool has_vram;
+    uint8  text_ram[80 * 25 * 2];
+    uint8  dac[256 * 3];
+    uint8  attr[16];
+    t_bool hwc_en;
+    t_bool hwc_x11;
+    t_bool hwc_valid;
+    uint32 hwc_cx;
+    uint32 hwc_cy;
+    uint32 hwc_sx0;
+    uint32 hwc_sy0;
+    uint8  hwc_fg[3];
+    uint8  hwc_bg[3];
+    uint8  hwc_bits[1024];
+    uint8 *vram;
+    uint32 vram_cap;
+    uint32 vram_len;
+    t_uint64 vram_base;
+} VGA_FRAME_SNAP;
+
+static VGA_FRAME_SNAP vga_snap;
+
+static inline uint32 vga_snap_dac_argb (const VGA_FRAME_SNAP *s, uint8 idx)
+{
+    uint32 r = (uint32)(s->dac[(uint32)idx * 3u + 0u] & 0x3Fu);
+    uint32 g = (uint32)(s->dac[(uint32)idx * 3u + 1u] & 0x3Fu);
+    uint32 b = (uint32)(s->dac[(uint32)idx * 3u + 2u] & 0x3Fu);
+    r = (r << 2) | (r >> 4);
+    g = (g << 2) | (g >> 4);
+    b = (b << 2) | (b >> 4);
+    return 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+static t_bool vga_capture_snap (VGA_FRAME_SNAP *s)
 {
     uint32 w = 640u, h = 400u, bpp = 0u, stride = 160u;
     const char *desc = NULL;
-    VGA_MODE_KIND mode = vga_detect_geometry (&w, &h, &bpp, &stride, &desc);
+    s->mode = vga_detect_geometry (&w, &h, &bpp, &stride, &desc);
+    s->w = w;
+    s->h = h;
+    s->bpp = bpp;
+    s->stride = stride;
+    s->xoff = vga.vbe_enabled ? vga.vbe_reg[VBE_DISPI_INDEX_X_OFFSET] : 0u;
+    s->yoff = vga.vbe_enabled ? vga.vbe_reg[VBE_DISPI_INDEX_Y_OFFSET] : 0u;
+    s->start_addr = ((uint32)vga.crtc[0x0C] << 8) | vga.crtc[0x0D];
+    s->has_vram = (vga.vram != NULL);
+    s->vram_len = 0u;
+    s->vram_base = 0ull;
+    s->hwc_en = FALSE;
+    s->hwc_valid = FALSE;
+
+    if (s->mode == VGA_MODE_TEXT) {
+        memcpy (s->text_ram, vga.text_ram, sizeof (s->text_ram));
+        return TRUE;
+    }
+
+    memcpy (s->dac, vga.dac, sizeof (s->dac));
+    memcpy (s->attr, vga.attr, sizeof (s->attr));
+    if (!vga.vram)
+        return TRUE;
+
+    t_uint64 base = 0ull;
+    t_uint64 need = 0ull;
+    if (s->mode == VGA_MODE_PLANAR) {
+        base = 0ull;
+        need = 0x40000ull; /* 4 x 64 KB planes */
+    } else if (s->mode == VGA_MODE_13H) {
+        base = 0ull;
+        need = 320ull * 200ull;
+    } else {
+        uint32 bpp_bytes = (bpp + 7u) / 8u;
+        base = (t_uint64)s->yoff * stride;
+        t_uint64 row_end = (h > 0u) ? ((t_uint64)(h - 1u) * stride + ((t_uint64)s->xoff + w) * bpp_bytes) : 0ull;
+        if (base < (t_uint64)X86_VGA_VRAM_SIZE) {
+            t_uint64 avail = (t_uint64)X86_VGA_VRAM_SIZE - base;
+            need = (row_end <= avail) ? row_end : avail;
+        }
+    }
+    if (need > 0ull) {
+        if ((uint32)need > s->vram_cap) {
+            uint8 *nb = (uint8 *)realloc (s->vram, (size_t)need);
+            if (!nb)
+                return FALSE;
+            s->vram = nb;
+            s->vram_cap = (uint32)need;
+        }
+        memcpy (s->vram, vga.vram + base, (size_t)need);
+        s->vram_base = base;
+        s->vram_len  = (uint32)need;
+    }
+
+    if (s->mode == VGA_MODE_PACKED && (vga.crtc[0x45] & 0x01u)) {
+        s->hwc_en  = TRUE;
+        s->hwc_cx  = ((uint32)(vga.crtc[0x46] & 0x07u) << 8) | vga.crtc[0x47];
+        s->hwc_cy  = ((uint32)(vga.crtc[0x48] & 0x07u) << 8) | vga.crtc[0x49];
+        s->hwc_sx0 = vga.crtc[0x4E] & 0x3Fu;
+        s->hwc_sy0 = vga.crtc[0x4F] & 0x3Fu;
+        s->hwc_x11 = (vga.crtc[0x55] & 0x10u) != 0;
+        memcpy (s->hwc_fg, vga.s3_cur_fg, 3u);
+        memcpy (s->hwc_bg, vga.s3_cur_bg, 3u);
+        uint32 caddr = (((uint32)(vga.crtc[0x4C] & 0x0Fu) << 8) | vga.crtc[0x4D]) * 1024u;
+        if (caddr + 1024u <= X86_VGA_VRAM_SIZE) {
+            memcpy (s->hwc_bits, &vga.vram[caddr], 1024u);
+            s->hwc_valid = TRUE;
+        }
+    }
+    return TRUE;
+}
+
+static uint32 *vga_render_from_snap (const VGA_FRAME_SNAP *s, uint32 *out_w, uint32 *out_h)
+{
+    uint32 w = s->w, h = s->h, bpp = s->bpp, stride = s->stride;
     *out_w = w;
     *out_h = h;
 
@@ -1819,8 +1944,8 @@ uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
         return NULL;
 
     /* 80x25 Text Mode (640x400) */
-    if (mode == VGA_MODE_TEXT) {
-        const uint8 *txt = vga.text_ram;
+    if (s->mode == VGA_MODE_TEXT) {
+        const uint8 *txt = s->text_ram;
         for (uint32 row = 0; row < 25u; row++) {
             for (uint32 col = 0; col < 80u; col++) {
                 uint8 ch = txt[(row * 80u + col) * 2u];
@@ -1844,27 +1969,29 @@ uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
         return fb;
     }
 
-    if (!vga.vram) {
+    if (!s->has_vram || !s->vram) {
         memset (fb, 0, (size_t)(w * h) * sizeof (uint32));
         return fb;
     }
 
     /* 4bpp Planar Graphics (Mode 12h 640x480, Mode 6Ah/102h 800x600, etc.) */
-    if (mode == VGA_MODE_PLANAR) {
+    if (s->mode == VGA_MODE_PLANAR) {
+        if (s->vram_len < 0x40000u)
+            return fb;
         uint32 pal[16];
         for (int i = 0; i < 16; i++)
-            pal[i] = vga_dac_argb (vga.attr[i] & 0x3Fu);
-        uint32 start = ((uint32)vga.crtc[0x0C] << 8) | vga.crtc[0x0D];
+            pal[i] = vga_snap_dac_argb (s, s->attr[i] & 0x3Fu);
+        uint32 start = s->start_addr;
         for (uint32 y = 0; y < h; y++) {
             uint32 row_off = (start + y * stride) & 0xFFFFu;
             uint32 *dst = &fb[y * w];
             uint32 xbytes = w >> 3;
             for (uint32 xb = 0; xb < xbytes; xb++) {
                 uint32 a = (row_off + xb) & 0xFFFFu;
-                uint8 b0 = vga.vram[0x00000u + a];
-                uint8 b1 = vga.vram[0x10000u + a];
-                uint8 b2 = vga.vram[0x20000u + a];
-                uint8 b3 = vga.vram[0x30000u + a];
+                uint8 b0 = s->vram[0x00000u + a];
+                uint8 b1 = s->vram[0x10000u + a];
+                uint8 b2 = s->vram[0x20000u + a];
+                uint8 b3 = s->vram[0x30000u + a];
                 for (uint32 bit = 0; bit < 8u; bit++) {
                     uint8 m = (uint8)(0x80u >> bit);
                     uint8 c = (uint8)(((b0 & m) ? 1u : 0u) |
@@ -1879,13 +2006,15 @@ uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
     }
 
     /* Mode 13h (320x200 -> 640x400 2x scaled) */
-    if (mode == VGA_MODE_13H) {
+    if (s->mode == VGA_MODE_13H) {
+        if (s->vram_len < 320u * 200u)
+            return fb;
         for (uint32 y = 0; y < 200u; y++) {
             uint32 *p0 = &fb[(y * 2u) * 640u];
             uint32 *p1 = p0 + 640u;
-            const uint8 *src = &vga.vram[y * 320u];
+            const uint8 *src = &s->vram[y * 320u];
             for (uint32 x = 0; x < 320u; x++) {
-                uint32 argb = vga_dac_argb (src[x]);
+                uint32 argb = vga_snap_dac_argb (s, src[x]);
                 p0[x * 2u] = p0[x * 2u + 1u] = p1[x * 2u] = p1[x * 2u + 1u] = argb;
             }
         }
@@ -1893,29 +2022,28 @@ uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
     }
 
     /* Packed Linear/Banked SVGA: 8 / 15 / 16 / 24 / 32 bpp (up to 1920x1080) */
-    uint32 xoff = vga.vbe_enabled ? vga.vbe_reg[VBE_DISPI_INDEX_X_OFFSET] : 0u;
-    uint32 yoff = vga.vbe_enabled ? vga.vbe_reg[VBE_DISPI_INDEX_Y_OFFSET] : 0u;
+    uint32 xoff = s->xoff;
     uint32 bpp_bytes = (bpp + 7u) / 8u;
 
     if (bpp == 8u) {
         uint32 pal256[256];
         for (uint32 i = 0; i < 256u; i++)
-            pal256[i] = vga_dac_argb ((uint8)i);
+            pal256[i] = vga_snap_dac_argb (s, (uint8)i);
         for (uint32 y = 0; y < h; y++) {
-            t_uint64 base = ((t_uint64)y + yoff) * stride + xoff;
+            t_uint64 rel = (t_uint64)y * stride + xoff;
             uint32 *dst = &fb[y * w];
-            if (base <= X86_VGA_VRAM_SIZE && (t_uint64)w <= (t_uint64)X86_VGA_VRAM_SIZE - base) {
-                const uint8 *src = &vga.vram[base];
+            if (rel <= s->vram_len && (t_uint64)w <= (t_uint64)s->vram_len - rel) {
+                const uint8 *src = &s->vram[rel];
                 for (uint32 x = 0; x < w; x++)
                     dst[x] = pal256[src[x]];
             }
         }
     } else if (bpp == 15u || bpp == 16u) {
         for (uint32 y = 0; y < h; y++) {
-            t_uint64 base = ((t_uint64)y + yoff) * stride + (t_uint64)xoff * 2ull;
+            t_uint64 rel = (t_uint64)y * stride + (t_uint64)xoff * 2ull;
             uint32 *dst = &fb[y * w];
-            if (base <= X86_VGA_VRAM_SIZE && (t_uint64)w * 2ull <= (t_uint64)X86_VGA_VRAM_SIZE - base) {
-                const uint8 *src = &vga.vram[base];
+            if (rel <= s->vram_len && (t_uint64)w * 2ull <= (t_uint64)s->vram_len - rel) {
+                const uint8 *src = &s->vram[rel];
                 for (uint32 x = 0; x < w; x++) {
                     uint16 p = (uint16)src[x * 2u] | ((uint16)src[x * 2u + 1u] << 8);
                     uint32 r, g, b;
@@ -1934,10 +2062,10 @@ uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
         }
     } else if (bpp == 24u) {
         for (uint32 y = 0; y < h; y++) {
-            t_uint64 base = ((t_uint64)y + yoff) * stride + (t_uint64)xoff * 3ull;
+            t_uint64 rel = (t_uint64)y * stride + (t_uint64)xoff * 3ull;
             uint32 *dst = &fb[y * w];
-            if (base <= X86_VGA_VRAM_SIZE && (t_uint64)w * 3ull <= (t_uint64)X86_VGA_VRAM_SIZE - base) {
-                const uint8 *src = &vga.vram[base];
+            if (rel <= s->vram_len && (t_uint64)w * 3ull <= (t_uint64)s->vram_len - rel) {
+                const uint8 *src = &s->vram[rel];
                 for (uint32 x = 0; x < w; x++) {
                     uint32 b = src[x * 3u + 0u];
                     uint32 g = src[x * 3u + 1u];
@@ -1948,10 +2076,10 @@ uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
         }
     } else if (bpp == 32u) {
         for (uint32 y = 0; y < h; y++) {
-            t_uint64 base = ((t_uint64)y + yoff) * stride + (t_uint64)xoff * bpp_bytes;
+            t_uint64 rel = (t_uint64)y * stride + (t_uint64)xoff * bpp_bytes;
             uint32 *dst = &fb[y * w];
-            if (base <= X86_VGA_VRAM_SIZE && (t_uint64)w * 4ull <= (t_uint64)X86_VGA_VRAM_SIZE - base) {
-                const uint8 *src = &vga.vram[base];
+            if (rel <= s->vram_len && (t_uint64)w * 4ull <= (t_uint64)s->vram_len - rel) {
+                const uint8 *src = &s->vram[rel];
                 for (uint32 x = 0; x < w; x++) {
                     uint32 b = src[x * 4u + 0u];
                     uint32 g = src[x * 4u + 1u];
@@ -1962,20 +2090,17 @@ uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
         }
     }
     /* S3 Trio64V+ 64x64 Hardware Graphics Cursor overlay (CR45..CR4F) [S3-TRIO64VP] §17.13 */
-    if ((vga.crtc[0x45] & 0x01u) && vga.vram) {
-        uint32 cx = ((uint32)(vga.crtc[0x46] & 0x07u) << 8) | vga.crtc[0x47];
-        uint32 cy = ((uint32)(vga.crtc[0x48] & 0x07u) << 8) | vga.crtc[0x49];
-        uint32 sx0 = vga.crtc[0x4E] & 0x3Fu;
-        uint32 sy0 = vga.crtc[0x4F] & 0x3Fu;
-        uint32 caddr = (((uint32)(vga.crtc[0x4C] & 0x0Fu) << 8) | vga.crtc[0x4D]) * 1024u;
+    if (s->hwc_en && s->hwc_valid) {
+        uint32 cx = s->hwc_cx, cy = s->hwc_cy;
+        uint32 sx0 = s->hwc_sx0, sy0 = s->hwc_sy0;
         uint32 fg_argb = 0xFFFFFFFFu;
         uint32 bg_argb = 0xFF000000u;
         if (bpp == 8u) {
-            fg_argb = vga_dac_argb (vga.s3_cur_fg[0]);
-            bg_argb = vga_dac_argb (vga.s3_cur_bg[0]);
+            fg_argb = vga_snap_dac_argb (s, s->hwc_fg[0]);
+            bg_argb = vga_snap_dac_argb (s, s->hwc_bg[0]);
         } else if (bpp == 15u || bpp == 16u) {
-            uint16 fp = (uint16)vga.s3_cur_fg[0] | ((uint16)vga.s3_cur_fg[1] << 8);
-            uint16 bp = (uint16)vga.s3_cur_bg[0] | ((uint16)vga.s3_cur_bg[1] << 8);
+            uint16 fp = (uint16)s->hwc_fg[0] | ((uint16)s->hwc_fg[1] << 8);
+            uint16 bp = (uint16)s->hwc_bg[0] | ((uint16)s->hwc_bg[1] << 8);
             uint32 fr = ((fp >> 11) & 0x1Fu); fr = (fr << 3) | (fr >> 2);
             uint32 fg = ((fp >> 5)  & 0x3Fu); fg = (fg << 2) | (fg >> 4);
             uint32 fb_c = (fp & 0x1Fu);       fb_c = (fb_c << 3) | (fb_c >> 2);
@@ -1985,37 +2110,41 @@ uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
             fg_argb = 0xFF000000u | (fr << 16) | (fg << 8) | fb_c;
             bg_argb = 0xFF000000u | (br << 16) | (bg << 8) | bb;
         } else {
-            fg_argb = 0xFF000000u | ((uint32)vga.s3_cur_fg[2] << 16) | ((uint32)vga.s3_cur_fg[1] << 8) | vga.s3_cur_fg[0];
-            bg_argb = 0xFF000000u | ((uint32)vga.s3_cur_bg[2] << 16) | ((uint32)vga.s3_cur_bg[1] << 8) | vga.s3_cur_bg[0];
+            fg_argb = 0xFF000000u | ((uint32)s->hwc_fg[2] << 16) | ((uint32)s->hwc_fg[1] << 8) | s->hwc_fg[0];
+            bg_argb = 0xFF000000u | ((uint32)s->hwc_bg[2] << 16) | ((uint32)s->hwc_bg[1] << 8) | s->hwc_bg[0];
         }
-        t_bool x11 = (vga.crtc[0x55] & 0x10u) != 0;
-        if (caddr + 1024u <= X86_VGA_VRAM_SIZE) {
-            for (uint32 ry = sy0; ry < 64u; ry++) {
-                uint32 dy = cy + (ry - sy0);
-                if (dy >= h) break;
-                const uint8 *rowp = &vga.vram[caddr + ry * 16u];
-                for (uint32 rx = sx0; rx < 64u; rx++) {
-                    uint32 dx = cx + (rx - sx0);
-                    if (dx >= w) break;
-                    uint32 grp = rx >> 4;
-                    uint32 bit = 15u - (rx & 15u);
-                    uint16 aw = (uint16)((uint16)rowp[grp * 4u + 0u] << 8) | rowp[grp * 4u + 1u];
-                    uint16 xw = (uint16)((uint16)rowp[grp * 4u + 2u] << 8) | rowp[grp * 4u + 3u];
-                    uint32 ab = (aw >> bit) & 1u;
-                    uint32 xb = (xw >> bit) & 1u;
-                    if (!x11) {
-                        if (ab == 0u && xb == 0u)      fb[dy * w + dx] = bg_argb;
-                        else if (ab == 0u && xb == 1u) fb[dy * w + dx] = fg_argb;
-                        else if (ab == 1u && xb == 1u) fb[dy * w + dx] ^= 0x00FFFFFFu;
-                    } else {
-                        if (ab == 1u)
-                            fb[dy * w + dx] = xb ? fg_argb : bg_argb;
-                    }
+        for (uint32 ry = sy0; ry < 64u; ry++) {
+            uint32 dy = cy + (ry - sy0);
+            if (dy >= h) break;
+            const uint8 *rowp = &s->hwc_bits[ry * 16u];
+            for (uint32 rx = sx0; rx < 64u; rx++) {
+                uint32 dx = cx + (rx - sx0);
+                if (dx >= w) break;
+                uint32 grp = rx >> 4;
+                uint32 bit = 15u - (rx & 15u);
+                uint16 aw = (uint16)((uint16)rowp[grp * 4u + 0u] << 8) | rowp[grp * 4u + 1u];
+                uint16 xw = (uint16)((uint16)rowp[grp * 4u + 2u] << 8) | rowp[grp * 4u + 3u];
+                uint32 ab = (aw >> bit) & 1u;
+                uint32 xb = (xw >> bit) & 1u;
+                if (!s->hwc_x11) {
+                    if (ab == 0u && xb == 0u)      fb[dy * w + dx] = bg_argb;
+                    else if (ab == 0u && xb == 1u) fb[dy * w + dx] = fg_argb;
+                    else if (ab == 1u && xb == 1u) fb[dy * w + dx] ^= 0x00FFFFFFu;
+                } else {
+                    if (ab == 1u)
+                        fb[dy * w + dx] = xb ? fg_argb : bg_argb;
                 }
             }
         }
     }
     return fb;
+}
+
+uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
+{
+    if (!vga_capture_snap (&vga_snap))
+        return NULL;
+    return vga_render_from_snap (&vga_snap, out_w, out_h);
 }
 
 #if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
@@ -2302,18 +2431,25 @@ void x86_vga_refresh (void)
 {
     if (vga_check_close_request ())
         return;
-    if (!vga_vid_open)
-        return;
-    vga_poll_sdl_input ();
 
-    uint32 now = sim_os_msec ();
-    if (!vga.dirty || (now - vga.last_refresh_ms) < 33u)
+    /* [P2] Snapshot active VGA registers + VRAM briefly under x86_io_lock,
+     * then render pixels and call SDL2 vid_draw/vid_refresh completely unlocked. */
+    t_bool do_render = FALSE;
+    x86_io_lock_acquire ();
+    if (vga_vid_open) {
+        uint32 now = sim_os_msec ();
+        if (vga.dirty && (now - vga.last_refresh_ms) >= 33u) {
+            vga.last_refresh_ms = now;
+            vga.dirty = FALSE;
+            do_render = vga_capture_snap (&vga_snap);
+        }
+    }
+    x86_io_lock_release ();
+    if (!do_render)
         return;
-    vga.last_refresh_ms = now;
-    vga.dirty = FALSE;
 
     uint32 w = 640u, h = 400u;
-    uint32 *fb = vga_render_frame (&w, &h);
+    uint32 *fb = vga_render_from_snap (&vga_snap, &w, &h);
     if (!fb)
         return;
     if (w != vga_win_w || h != vga_win_h) {
@@ -2343,6 +2479,10 @@ void x86_vga_check_close (void)
 {
 }
 
+void x86_vga_refresh (void)
+{
+}
+
 t_stat x86_vga_set_window (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 {
     (void)uptr;
@@ -2369,7 +2509,7 @@ t_stat x86_vga_poll (void)
         kbd_q_push (sc, FALSE);
     }
 #if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
-    x86_vga_refresh ();
+    vga_poll_sdl_input ();
 #endif
     return SCPE_OK;
 }

@@ -291,7 +291,9 @@ extern void   x86_io_lock_acquire (void);
 extern void   x86_io_lock_release (void);
 
 extern void   x86_pic_set_irq (uint32 irq, t_bool level);
-extern t_bool x86_ide_flush_irq (void);   /* deliver deferred IDE INTRQ now (HLT path) */
+extern t_bool x86_ide_flush_irq (void);
+extern uint32 x86_ide_pio_rd_batch (int ch, uint8 *dst, uint32 max_bytes, uint32 align);
+extern uint32 x86_ide_pio_wr_batch (int ch, const uint8 *src, uint32 max_bytes, uint32 align);   /* deliver deferred IDE INTRQ now (HLT path) */
 extern t_bool x86_pic_has_irq (X86_CPU_CTX *ctx);
 extern uint8  x86_pic_ack_irq (X86_CPU_CTX *ctx);
 extern void   x86_pic_get_debug (uint8 *imr0, uint8 *irr0, uint8 *isr0,
@@ -346,6 +348,7 @@ enum {
     X86_LOCK_NOT = 16u
 };
 
+extern t_bool x86_smp_is_active (void);
 extern uint32 x86_jit_lock_rmw32 (X86_CPU_CTX *ctx, uint32 lin, uint32 lock_op, uint32 src_val);
 
 extern void   x86_ne2000_register (void);
@@ -361,6 +364,7 @@ extern void   x86_vga_kbd_register (void);
 extern void   x86_kbd_enqueue (uint8 scancode, t_bool aux);
 extern void   x86_kbd_inject_ascii (uint8 ch);
 extern t_stat x86_vga_poll (void);
+extern void   x86_vga_refresh (void);
 extern void   x86_vga_check_close (void);
 extern t_stat x86_vga_show_text (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 extern t_stat x86_vga_show_mode (FILE *st, UNIT *uptr, int32 val, CONST void *desc);

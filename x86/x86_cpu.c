@@ -269,12 +269,15 @@ static inline t_bool tlb_is_direct_ram_page (uint32 pa_base)
 }
 
 
-static uint8 *x86_tlb_lookup_slow (X86_CPU_CTX *ctx, uint32 lin, t_bool is_write, uint32 *out_pa)
+static uint8 *x86_tlb_lookup_slow (X86_CPU_CTX *ctx, uint32 lin, t_bool is_write, uint32 *out_pa, t_bool *out_ok)
 {
     uint32 pa = lin;
     ctx->tlb_last_global = FALSE;
-    if (!lin_to_phys (ctx, lin, is_write, &pa))
+    if (!lin_to_phys (ctx, lin, is_write, &pa)) {
+        if (out_ok) *out_ok = FALSE;
         return NULL;
+    }
+    if (out_ok) *out_ok = TRUE;
     pa &= x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
     *out_pa = pa;
     uint32 pa_base = pa & 0xFFFFF000u;
@@ -300,16 +303,32 @@ static uint8 *x86_tlb_lookup_slow (X86_CPU_CTX *ctx, uint32 lin, t_bool is_write
     return e->host_base;
 }
 
+/* [B6] Fast inline predicate: TRUE only when Dual-P6 AP is online (zero barriers on UP) */
+t_bool x86_smp_is_active (void)
+{
+    return (x86_sys.ncpus > 1u) &&
+           atomic_load_explicit (&x86_ap_online, memory_order_relaxed);
+}
+
 static inline uint8 x86_lin_rd8 (X86_CPU_CTX *ctx, uint32 lin)
 {
     uint32 idx = (lin >> 12) & X86_TLB_MASK;
     X86_TLB_ENTRY *e = &ctx->tlb_rd[idx];
-    if (e->tag == tlb_make_tag (ctx, lin))
-        return e->host_base[lin & 0xFFFu];
+    uint8 *hp = (e->tag == tlb_make_tag (ctx, lin)) ? e->host_base : NULL;
     uint32 pa = 0;
-    uint8 *hp = x86_tlb_lookup_slow (ctx, lin, FALSE, &pa);
-    if (hp)
+    if (!hp) {
+        t_bool ok = FALSE;
+        hp = x86_tlb_lookup_slow (ctx, lin, FALSE, &pa, &ok);
+        if (!ok)
+            return 0u;
+    }
+    if (hp) {
+#if defined(__aarch64__)
+        if (x86_smp_is_active ())
+            return __atomic_load_n (hp + (lin & 0xFFFu), __ATOMIC_ACQUIRE);
+#endif
         return hp[lin & 0xFFFu];
+    }
     return x86_cpu_phys_rd8 (ctx, pa);
 }
 
@@ -320,12 +339,24 @@ static inline uint16 x86_lin_rd16 (X86_CPU_CTX *ctx, uint32 lin)
         X86_TLB_ENTRY *e = &ctx->tlb_rd[idx];
         uint8 *hp = (e->tag == tlb_make_tag (ctx, lin)) ? e->host_base : NULL;
         uint32 pa = 0;
-        if (!hp)
-            hp = x86_tlb_lookup_slow (ctx, lin, FALSE, &pa);
+        if (!hp) {
+            t_bool ok = FALSE;
+            hp = x86_tlb_lookup_slow (ctx, lin, FALSE, &pa, &ok);
+            if (!ok)
+                return 0u;
+        }
         if (hp) {
+#if defined(__aarch64__)
+            if (x86_smp_is_active () && ((lin & 1u) == 0u))
+                return __atomic_load_n ((const uint16 *)(const void *)(hp + (lin & 0xFFFu)), __ATOMIC_ACQUIRE);
+#endif
 #if X86_HOST_LITTLE_ENDIAN
             uint16 v;
             memcpy (&v, hp + (lin & 0xFFFu), 2u);
+#if defined(__aarch64__)
+            if (x86_smp_is_active ())
+                __asm__ volatile ("dmb ish" ::: "memory");
+#endif
             return v;
 #else
             uint32 o = lin & 0xFFFu;
@@ -380,12 +411,24 @@ static inline uint32 x86_lin_rd32 (X86_CPU_CTX *ctx, uint32 lin)
         X86_TLB_ENTRY *e = &ctx->tlb_rd[idx];
         uint8 *hp = (e->tag == tlb_make_tag (ctx, lin)) ? e->host_base : NULL;
         uint32 pa = 0;
-        if (!hp)
-            hp = x86_tlb_lookup_slow (ctx, lin, FALSE, &pa);
+        if (!hp) {
+            t_bool ok = FALSE;
+            hp = x86_tlb_lookup_slow (ctx, lin, FALSE, &pa, &ok);
+            if (!ok)
+                return 0u;
+        }
         if (hp) {
+#if defined(__aarch64__)
+            if (x86_smp_is_active () && ((lin & 3u) == 0u))
+                return __atomic_load_n ((const uint32 *)(const void *)(hp + (lin & 0xFFFu)), __ATOMIC_ACQUIRE);
+#endif
 #if X86_HOST_LITTLE_ENDIAN
             uint32 v;
             memcpy (&v, hp + (lin & 0xFFFu), 4u);
+#if defined(__aarch64__)
+            if (x86_smp_is_active ())
+                __asm__ volatile ("dmb ish" ::: "memory");
+#endif
             return v;
 #else
             uint32 o = lin & 0xFFFu;
@@ -404,13 +447,21 @@ static inline void x86_lin_wr8 (X86_CPU_CTX *ctx, uint32 lin, uint8 val)
 {
     uint32 idx = (lin >> 12) & X86_TLB_MASK;
     X86_TLB_ENTRY *e = &ctx->tlb_wr[idx];
-    if (e->tag == tlb_make_tag (ctx, lin)) {
-        e->host_base[lin & 0xFFFu] = val;
-        return;
-    }
+    uint8 *hp = (e->tag == tlb_make_tag (ctx, lin)) ? e->host_base : NULL;
     uint32 pa = 0;
-    uint8 *hp = x86_tlb_lookup_slow (ctx, lin, TRUE, &pa);
+    if (!hp) {
+        t_bool ok = FALSE;
+        hp = x86_tlb_lookup_slow (ctx, lin, TRUE, &pa, &ok);
+        if (!ok)
+            return;
+    }
     if (hp) {
+#if defined(__aarch64__)
+        if (x86_smp_is_active ()) {
+            __atomic_store_n (hp + (lin & 0xFFFu), val, __ATOMIC_RELEASE);
+            return;
+        }
+#endif
         hp[lin & 0xFFFu] = val;
         return;
     }
@@ -424,11 +475,25 @@ static inline void x86_lin_wr16 (X86_CPU_CTX *ctx, uint32 lin, uint16 val)
         X86_TLB_ENTRY *e = &ctx->tlb_wr[idx];
         uint8 *hp = (e->tag == tlb_make_tag (ctx, lin)) ? e->host_base : NULL;
         uint32 pa = 0;
-        if (!hp)
-            hp = x86_tlb_lookup_slow (ctx, lin, TRUE, &pa);
+        if (!hp) {
+            t_bool ok = FALSE;
+            hp = x86_tlb_lookup_slow (ctx, lin, TRUE, &pa, &ok);
+            if (!ok)
+                return;
+        }
         if (hp) {
+#if defined(__aarch64__)
+            if (x86_smp_is_active () && ((lin & 1u) == 0u)) {
+                __atomic_store_n ((uint16 *)(void *)(hp + (lin & 0xFFFu)), val, __ATOMIC_RELEASE);
+                return;
+            }
+#endif
 #if X86_HOST_LITTLE_ENDIAN
             memcpy (hp + (lin & 0xFFFu), &val, 2u);
+#if defined(__aarch64__)
+            if (x86_smp_is_active ())
+                __asm__ volatile ("dmb ish" ::: "memory");
+#endif
 #else
             uint32 o = lin & 0xFFFu;
             hp[o]      = (uint8)(val & 0xFFu);
@@ -450,11 +515,25 @@ static inline void x86_lin_wr32 (X86_CPU_CTX *ctx, uint32 lin, uint32 val)
         X86_TLB_ENTRY *e = &ctx->tlb_wr[idx];
         uint8 *hp = (e->tag == tlb_make_tag (ctx, lin)) ? e->host_base : NULL;
         uint32 pa = 0;
-        if (!hp)
-            hp = x86_tlb_lookup_slow (ctx, lin, TRUE, &pa);
+        if (!hp) {
+            t_bool ok = FALSE;
+            hp = x86_tlb_lookup_slow (ctx, lin, TRUE, &pa, &ok);
+            if (!ok)
+                return;
+        }
         if (hp) {
+#if defined(__aarch64__)
+            if (x86_smp_is_active () && ((lin & 3u) == 0u)) {
+                __atomic_store_n ((uint32 *)(void *)(hp + (lin & 0xFFFu)), val, __ATOMIC_RELEASE);
+                return;
+            }
+#endif
 #if X86_HOST_LITTLE_ENDIAN
             memcpy (hp + (lin & 0xFFFu), &val, 4u);
+#if defined(__aarch64__)
+            if (x86_smp_is_active ())
+                __asm__ volatile ("dmb ish" ::: "memory");
+#endif
 #else
             uint32 o = lin & 0xFFFu;
             hp[o]      = (uint8)(val & 0xFFu);
@@ -3607,6 +3686,58 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
         uint32 iosz = (op == 0x6C || op == 0x6E) ? 1u : (ctx->op32 ? 4u : 2u);
         if (!v86_check_io (ctx, port, iosz))
             break;
+        /* [P8] Batched IDE PIO fast path for forward REP INSW/INSD & REP OUTSW/OUTSD */
+        if (ctx->rep && delta > 0 && (op == 0x6Du || op == 0x6Fu) &&
+            (port == 0x1F0u || port == 0x170u)) {
+            int ide_ch_i = (port == 0x1F0u) ? 0 : 1;
+            uint32 cnt = ctx->addr32 ? ctx->er[REG_CX] : get_r16 (ctx, REG_CX);
+            while (cnt > 0u) {
+                uint32 off_reg = (op == 0x6Du)
+                    ? (ctx->addr32 ? ctx->er[REG_DI] : get_r16 (ctx, REG_DI))
+                    : (ctx->addr32 ? ctx->er[REG_SI] : get_r16 (ctx, REG_SI));
+                /* In 16-bit addressing, stay below 64 KB segment wrap */
+                uint32 seg_rem = ctx->addr32 ? 0x1000u : (0x10000u - off_reg);
+                uint32 lin = seg_addr (ctx, (op == 0x6Du) ? SEG_ES : src_si, off_reg);
+                uint32 page_rem = 0x1000u - (lin & 0xFFFu);
+                if (seg_rem < page_rem)
+                    page_rem = seg_rem;
+                uint32 max_words = page_rem / iosz;
+                if (max_words == 0u)
+                    break;
+                if (max_words > cnt)
+                    max_words = cnt;
+                uint32 idx = (lin >> 12) & X86_TLB_MASK;
+                X86_TLB_ENTRY *te = (op == 0x6Du) ? &ctx->tlb_wr[idx] : &ctx->tlb_rd[idx];
+                uint8 *hp = (te->tag == tlb_make_tag (ctx, lin)) ? te->host_base : NULL;
+                if (!hp) {
+                    uint32 pa = 0;
+                    t_bool ok = FALSE;
+                    hp = x86_tlb_lookup_slow (ctx, lin, (op == 0x6Du), &pa, &ok);
+                    if (!ok)
+                        goto ins_outs_done;
+                    if (!hp)
+                        break;
+                }
+                uint32 bytes_done = (op == 0x6Du)
+                    ? x86_ide_pio_rd_batch (ide_ch_i, hp + (lin & 0xFFFu), max_words * iosz, iosz)
+                    : x86_ide_pio_wr_batch (ide_ch_i, hp + (lin & 0xFFFu), max_words * iosz, iosz);
+                if (bytes_done == 0u)
+                    break;
+                if (op == 0x6Du)
+                    x86_smp_tso_mb ();
+                uint32 words_done = bytes_done / iosz;
+                off_reg += bytes_done;
+                cnt -= words_done;
+                if (op == 0x6Du) {
+                    if (ctx->addr32) ctx->er[REG_DI] = off_reg; else set_r16 (ctx, REG_DI, (uint16)off_reg);
+                } else {
+                    if (ctx->addr32) ctx->er[REG_SI] = off_reg; else set_r16 (ctx, REG_SI, (uint16)off_reg);
+                }
+                if (ctx->addr32) ctx->er[REG_CX] = cnt; else set_r16 (ctx, REG_CX, (uint16)cnt);
+            }
+            if (cnt == 0u)
+                break;
+        }
         do {
             uint32 cnt = ctx->addr32 ? ctx->er[REG_CX] : get_r16 (ctx, REG_CX);
             if (ctx->rep && cnt == 0)
@@ -3637,6 +3768,7 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
                 if (cnt == 0) break;
             }
         } while (ctx->rep);
+    ins_outs_done:
         break;
     }
     case 0xD7: { /* XLATB */
