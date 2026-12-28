@@ -7,7 +7,10 @@
     .globl  _resident_srom_entry
 _srm_entry:
 _resident_srom_entry:
-    ; Capture SROM a5 (r21) = cpu_model (0..4) into r15 (clamped to 0 if >= 5)
+    ; Capture SROM a5 (r21): bits 7:0 = cpu_model (0..4), bit 8 = SRM graphics CTB
+    SRL     r21, 8, r14
+    AND     r14, 1, r14                 ; r14 = 1 if SET VGA GRAPHICS
+    AND     r21, 0xFF, r21
     CMPULT  r21, 5, r9
     CMOVEQ  r9, r31, r21
     MOV     r21, r15
@@ -168,10 +171,10 @@ _resident_srom_entry:
     HW_ST/VQ r2, HWRPB_CPU_OFF(r10)     ; processor_offset -> 0x80180
     LI      r2, 1
     HW_ST/VQ r2, HWRPB_N_CTB(r10)       ; num_ctb = 1
-    LI      r2, 256
+    LI      r2, 320
     HW_ST/VQ r2, HWRPB_CTB_SZ(r10)      ; ctb_size
-    LI      r2, 0x0480
-    HW_ST/VQ r2, HWRPB_CTB_OFF(r10)     ; ctb_offset -> 0x80480
+    LI      r2, 0x0400
+    HW_ST/VQ r2, HWRPB_CTB_OFF(r10)     ; ctb_offset -> 0x80400
     LI      r2, 0x0580
     HW_ST/VQ r2, HWRPB_CRB_OFF(r10)     ; crb_offset -> 0x80580
     LI      r2, 0x0700
@@ -203,23 +206,50 @@ _resident_srom_entry:
     LI      r2, 0x0001000200020702
     HW_ST/VQ r2, 0x1E0(r11)             ; palcode_avail[2] (OSF/1 7.2-2)
 
-    ; CTB at +0x480: format 4 serial
-    LDA     r11, 0x480(r10)
+    ; CTB at +0x400: Format 4 serial (default) or graphics ([AARM3] Ch. 26 Sec. 26.1.3)
+    LDA     r11, 0x400(r10)
     LI      r2, 4
-    HW_ST/VQ r2, 0x00(r11)              ; ctb_type = 4
-    LI      r2, 224
-    HW_ST/VQ r2, 0x18(r11)              ; dd_len = 224
+    HW_ST/VQ r2, 0x00(r11)              ; ctb_type = 4 (CTB_TYPE4)
+    LI      r2, 288
+    HW_ST/VQ r2, 0x18(r11)              ; ctb_len = 288 (320 - 32)
     LI      r2, 21
     HW_ST/VQ r2, 0x20(r11)              ; ctb_ipl = 21
+    BNE     r14, 20f
+    ; Serial console (CTB_PRINTERPORT = 2, COM1 IRQ 4 -> SCB 0x840)
     LI      r2, 0x840
     HW_ST/VQ r2, 0x28(r11)              ; ctb_tintr_vec
     HW_ST/VQ r2, 0x30(r11)              ; ctb_rintr_vec
     LI      r2, 2
-    HW_ST/VQ r2, 0x38(r11)              ; term_type = 2
-    LI      r2, 24
-    HW_ST/VQ r2, 0x48(r11)              ; lines = 24
-    LI      r2, 80
-    HW_ST/VQ r2, 0x50(r11)              ; cols = 80
+    HW_ST/VQ r2, 0x38(r11)              ; ctb_term_type = 2 (CTB_PRINTERPORT)
+    BR      r31, 21f
+20: ; Graphics console (CTB_GRAPHICS = 3, PCI0 slot 8 PBXGA + ISA KBD IRQ 1 -> 0x810)
+    LI      r2, 0x810
+    HW_ST/VQ r2, 0x28(r11)              ; ctb_tintr_vec
+    HW_ST/VQ r2, 0x30(r11)              ; ctb_rintr_vec
+    LI      r2, 3
+    HW_ST/VQ r2, 0x38(r11)              ; ctb_term_type = 3 (CTB_GRAPHICS)
+    LI      r2, 2
+    HW_ST/VQ r2, 0x40(r11)              ; ctb_keybd_type = 2 (PCXAL US PS/2)
+    LI      r2, 8
+    HW_ST/VQ r2, 0x78(r11)              ; ctb_font_width = 8
+    LI      r2, 16
+    HW_ST/VQ r2, 0x80(r11)              ; ctb_font_height = 16
+    LI      r2, 640
+    HW_ST/VQ r2, 0x88(r11)              ; ctb_mon_width = 640
+    LI      r2, 480
+    HW_ST/VQ r2, 0x90(r11)              ; ctb_mon_height = 480
+    LI      r2, 75
+    HW_ST/VQ r2, 0x98(r11)              ; ctb_dpi = 75
+    LI      r2, 8
+    HW_ST/VQ r2, 0xA0(r11)              ; ctb_planes = 8
+    LI      r2, 64
+    HW_ST/VQ r2, 0xA8(r11)              ; ctb_cur_width = 64
+    HW_ST/VQ r2, 0xB0(r11)              ; ctb_cur_height = 64
+    LI      r2, 1
+    HW_ST/VQ r2, 0xB8(r11)              ; ctb_head_cnt = 1
+    LI      r2, 0x00030008              ; ctb_turboslot: type=3(PCI), bus=0, slot=8
+    HW_ST/VQ r2, 0xF0(r11)
+21:
 
     ; CRB at +0x580 using Procedure Descriptors in firmware map[0]
     LDA     r11, 0x580(r10)

@@ -38,6 +38,8 @@ extern uint32 vga_pci_mem_rd (uint32 addr, uint32 lnt, t_bool *hit);
 extern void   vga_pci_mem_wr (uint32 addr, uint32 val, uint32 lnt, t_bool *hit);
 extern uint32 vga_pci_cfg_rd (uint32 bus, uint32 slot, uint32 func, uint32 reg, uint32 lnt, t_bool *hit);
 extern void   vga_pci_cfg_wr (uint32 bus, uint32 slot, uint32 func, uint32 reg, uint32 val, uint32 lnt, t_bool *hit);
+extern t_bool alpha_vga_console_graphics (void);
+extern void   alpha_vga_set_console_graphics (t_bool en);
 extern uint32 kbd_io_rd (uint32 port, uint32 lnt, t_bool *hit);
 extern void   kbd_io_wr (uint32 port, uint32 val, uint32 lnt, t_bool *hit);
 extern uint32 fdc_io_rd (uint32 port, uint32 lnt, t_bool *hit);
@@ -983,8 +985,20 @@ else if (ccb_op == 0x10u) {                             /* CCB_OPEN */
     uint32 boot_tid = (uint32) (ReadPB (0x700F8ULL) & 7u);
     R[0] = (t_uint64) (boot_tid + 1u);
     }
+else if (ccb_op == 0x20u) {                             /* CCB_SET_ENV */
+    uint32 eid = (uint32) (R[17] & M32);
+    if (eid == 0x12u && (R[19] & M32) > 0u) {
+        t_uint64 pa = ccb_va_to_pa (R[18]);
+        if (ADDR_IS_MEM (pa)) {
+            uint8 c = (uint8) ReadPB (pa);
+            if (c == 'g' || c == 'G') alpha_vga_set_console_graphics (TRUE);
+            else if (c == 's' || c == 'S') alpha_vga_set_console_graphics (FALSE);
+            }
+        }
+    R[0] = 0;
+    }
 else if (ccb_op == 0x11u || ccb_op == 0x03u || ccb_op == 0x05u ||
-         ccb_op == 0x20u || ccb_op == 0x21u || ccb_op == 0x23u) { /* CLOSE / TERM / SET_ENV / RESET_ENV / SAVE_ENV */
+         ccb_op == 0x21u || ccb_op == 0x23u) { /* CLOSE / TERM / RESET_ENV / SAVE_ENV */
     R[0] = 0;
     }
 else if (ccb_op == 0x13u) {                             /* CCB_READ */
@@ -1088,7 +1102,32 @@ else if (ccb_op == 0x22u) {                             /* CCB_GET_ENV */
         snprintf (bootdev, sizeof (bootdev), "SCSI 0 9 0 %u %u 0 0", boot_tid, boot_tid * 100u);
         val = bootdev;
         }
-    else if (eid == 0x05u || eid == 0x06u) val = "";
+    else if (eid == 0x05u || eid == 0x06u) {
+        static char bootfile[64];
+        char cmd[128];
+        uint32 k, fi = 0;
+        bootfile[0] = '\0';
+        for (k = 0; k < sizeof (cmd) - 1u; k++) {
+            uint8 ch = ReadPB (0x70000ULL + k);
+            cmd[k] = (char) ch;
+            if (ch == 0u) break;
+            }
+        cmd[k] = '\0';
+        for (k = 0; cmd[k] != '\0'; k++) {
+            if (cmd[k] == '-' && (cmd[k + 1] == 'f' || cmd[k + 1] == 'F') &&
+                (cmd[k + 2] == 'i' || cmd[k + 2] == 'I') &&
+                (cmd[k + 3] == ' ' || cmd[k + 3] == '\t')) {
+                uint32 p = k + 3u;
+                while (cmd[p] == ' ' || cmd[p] == '\t') p++;
+                while (cmd[p] != '\0' && cmd[p] != ' ' && cmd[p] != '\t' &&
+                       fi < sizeof (bootfile) - 1u)
+                    bootfile[fi++] = cmd[p++];
+                bootfile[fi] = '\0';
+                break;
+                }
+            }
+        val = bootfile;
+        }
     else if (eid == 0x07u || eid == 0x08u) {
         /* Parse optional "-fl <flags>" from the SRM command buffer at PA 0x70000
          * (written by alcor_readline in alcor_srm.S); preserve case because
@@ -1119,7 +1158,10 @@ else if (ccb_op == 0x22u) {                             /* CCB_GET_ENV */
         }
     else if (eid == 0x09u) val = "ON";
     else if (eid == 0x0Fu) val = "0";
-    else if (eid == 0x12u) val = "serial";
+    else if (eid == 0x12u) {
+        t_bool gfx = alpha_vga_console_graphics () || (ReadPQ (0x80438ULL) == 3ULL);
+        val = gfx ? "graphics" : "serial";
+        }
     if (val == NULL) {
         R[0] = 0x8000000000000000ULL;
         }

@@ -575,6 +575,8 @@ if ((fnc & 0xFFu) < 0x80u) {
 return ev6_palent (PC, PALO_CALLUNPR + ((fnc & 0x3Fu) << 6));
 }
 
+extern t_bool alpha_vga_console_graphics (void);
+
 void pal_srom_init (t_uint64 entry, t_uint64 memsize)
 {
 const ALPHA_CPUTAB *m = &alpha_cpu_tab[(cpu_model < ALPHA_MOD_MAX) ? cpu_model : 0u];
@@ -602,7 +604,9 @@ arch_mask = m->amask;
 impl_ver = m->implver;
 R[16] = m->cpu_type;                                    /* a0: EV6/EV67/EV68CB CPU type */
 R[17] = memsize;                                        /* a1: good mem size */
-R[18] = (cpu_model < ALPHA_MOD_MAX) ? cpu_model : 0u;   /* a2: sys context (model idx) */
+R[18] = (cpu_model < ALPHA_MOD_MAX) ? cpu_model : 0u;   /* a2: sys context (bits 7:0=model, bit 8=SRM graphics CTB) */
+if (alpha_vga_console_graphics ())
+    R[18] |= 0x100ULL;
 R[19] = m->cycle_ps;                                    /* a3: cycle time (ps) */
 }
 

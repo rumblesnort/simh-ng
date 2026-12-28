@@ -57,12 +57,12 @@ def main() -> int:
 
         # Multi-model SET CPU verification (ES40, ES45, DS20, DS20E, DS10, DP264)
         clipper_models = [
-            ("ES40",  "AlphaServer ES40",  "DEC AlphaServer ES40",     34, 0x1401, 500000000,  8,  2016, "0000000000004000"),
-            ("ES45",  "AlphaServer ES45",  "Compaq AlphaServer ES45",  38, 0x0401, 1000000000, 12, 2026, "0000000000004000"),
-            ("DS20",  "AlphaServer DS20",  "Compaq AlphaServer DS20",  34, 0x1801, 500000000,  8,  2009, "0000000000004000"),
-            ("DS20E", "AlphaServer DS20E", "Compaq AlphaServer DS20E", 34, 0x1801, 667000000,  11, 2019, "0000000000004000"),
-            ("DS10",  "AlphaServer DS10",  "Compaq AlphaServer DS10",  34, 0x1C01, 466000000,  8,  2017, "0000000000000000"),
-            ("DP264", "AlphaPC 264DP",     "DEC AlphaPC 264DP",        34, 0x0401, 500000000,  8,  2002, "0000000000004000"),
+            ("ES40",  "AlphaServer ES40",  "simh-ng Alpha Clipper (ES40 / EV6) Clean-Room SRM Firmware",     34, 0x1401, 500000000,  8,  2016, "0000000000004000"),
+            ("ES45",  "AlphaServer ES45",  "simh-ng Alpha Privateer (ES45 / EV68CB) Clean-Room SRM Firmware", 38, 0x0401, 1000000000, 12, 2026, "0000000000004000"),
+            ("DS20",  "AlphaServer DS20",  "simh-ng Alpha Goldrush (DS20 / EV6) Clean-Room SRM Firmware",     34, 0x1801, 500000000,  8,  2009, "0000000000004000"),
+            ("DS20E", "AlphaServer DS20E", "simh-ng Alpha Goldrush (DS20E / EV67) Clean-Room SRM Firmware",   34, 0x1801, 667000000,  11, 2019, "0000000000004000"),
+            ("DS10",  "AlphaServer DS10",  "simh-ng Alpha Webbrick (DS10 / EV6) Clean-Room SRM Firmware",     34, 0x1C01, 466000000,  8,  2017, "0000000000000000"),
+            ("DP264", "AlphaPC 264DP",     "simh-ng Alpha DP264 (264DP / EV6) Clean-Room SRM Firmware",       34, 0x0401, 500000000,  8,  2002, "0000000000004000"),
         ]
         for mod, desc_key, banner_key, stype, svar, cyc, ctype, smm, csc_hex in clipper_models:
             mcmd = (
@@ -93,6 +93,29 @@ def main() -> int:
                     print(f"FAIL: HWRPB/CSC mismatch ({expected}) for {mod}:\n{mout}", file=sys.stderr)
                     return 1
         print("[PASS] Multi-model Clipper SET CPU (ES40, ES45, DS20, DS20E, DS10, DP264) verified")
+
+        # Verify SRM Graphics Console CTB Type 4 (SET VGA GRAPHICS -> ctb_term_type=3, ctb_turboslot=0x30004)
+        gcmd = (
+            f"set cpu 256m\n"
+            f"set vga enable\n"
+            f"set vga pbxga\n"
+            f"set vga graphics\n"
+            f"show vga console\n"
+            f"load {FW_ELF}\n"
+            f'expect ">>> " send "H\\r"; continue\n'
+            f"go\n"
+            f"ex -p 800B8\n"
+            f"ex -p 80438\n"
+            f"ex -p 804F0\n"
+            f"quit\n"
+        )
+        gproc = subprocess.run([SIM], input=gcmd, text=True, capture_output=True, timeout=15)
+        gout = gproc.stdout + gproc.stderr
+        for expected in ("console=graphics", "0000000000000400", "0000000000000003", "0000000000030004"):
+            if expected not in gout:
+                print(f"FAIL: Clipper graphics CTB mismatch ({expected}):\n{gout}", file=sys.stderr)
+                return 1
+        print("[PASS] Clipper SRM Graphics Console CTB Type 4 (ctb_term_type=3, turboslot=0x30004) verified")
         return 0
     finally:
         if os.path.exists(disk_path):

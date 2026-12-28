@@ -4019,10 +4019,13 @@ static const VGA_MODEL_INFO vga_models[] = {
 static uint32 vga_model_idx = VGA_MODEL_S3TRIO64;
 static t_bool vga_window_en = FALSE;
 static t_bool vga_capture_en = FALSE;
+static t_bool vga_console_graphics = FALSE;             /* SRM CTB Type 4: FALSE=serial (2), TRUE=graphics (3) */
 #ifdef ALPHA_CLIPPER
-static const char * const vga_win_title = "AlphaServer Clipper Graphics";
+static const char * const vga_win_title = "simh-ng Alpha Clipper Graphics";
+#elif defined(ALPHA_ALCOR)
+static const char * const vga_win_title = "simh-ng Alpha Alcor Graphics";
 #else
-static const char * const vga_win_title = "Miata Graphics";
+static const char * const vga_win_title = "simh-ng Alpha Miata Graphics";
 #endif
 static t_bool vga_vid_open = FALSE;
 static uint32 vga_vid_w = 640u;
@@ -4731,7 +4734,7 @@ vga_cfg[0x2E] = vga_cfg[0x02]; vga_cfg[0x2F] = vga_cfg[0x03];
 vga_cfg[0x13] = 0x10u;                                  /* Clipper PCI0 Slot 4 BAR0 = 0x10000000 */
 vga_cfg[0x3C] = 12u;                                    /* Clipper DRIR bit 12 */
 #elif defined(ALPHA_ALCOR)
-vga_cfg[0x13] = 0x10u;                                  /* Alcor PCI0 Slot 7 BAR0 = 0x10000000 */
+vga_cfg[0x13] = 0x10u;                                  /* Alcor PCI0 Slot 8 BAR0 = 0x10000000 */
 vga_cfg[0x3C] = 16u;                                    /* Alcor GRU bit 16 */
 #endif
 vga_cfg[0x3D] = 0x01u;                                  /* INTA# */
@@ -5049,6 +5052,33 @@ vga_window_en = (val != 0);
 return vga_reset (&vga_dev);
 }
 
+static t_stat vga_set_console (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+(void) uptr; (void) cptr; (void) desc;
+vga_console_graphics = (val != 0);
+return SCPE_OK;
+}
+
+static t_stat vga_show_console (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+(void) uptr; (void) val; (void) desc;
+if (vga_console_graphics)
+    fprintf (st, "console=graphics%s", alpha_vga_enabled () ? "" : " (VGA disabled)");
+else
+    fprintf (st, "console=serial");
+return SCPE_OK;
+}
+
+t_bool alpha_vga_console_graphics (void)
+{
+return alpha_vga_enabled () && vga_console_graphics;
+}
+
+void alpha_vga_set_console_graphics (t_bool en)
+{
+vga_console_graphics = en;
+}
+
 static t_stat vga_set_capture (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 {
 (void) uptr; (void) cptr; (void) desc;
@@ -5221,6 +5251,12 @@ static MTAB vga_mod[] = {
     { MTAB_XTD|MTAB_VDV, VGA_MODEL_4D40T,      NULL, "4D40T",      &vga_set_model, NULL, NULL, "Digital PowerStorm 4D40T (1091:0020)" },
     { MTAB_XTD|MTAB_VDV, 0, "DISPLAY", NULL,
       NULL, &vga_show_display, NULL, "Show video window status" },
+    { MTAB_XTD|MTAB_VDV, 0, "CONSOLE", NULL,
+      NULL, &vga_show_console, NULL, "Show SRM console mode (serial|graphics)" },
+    { MTAB_XTD|MTAB_VDV, 1, NULL, "GRAPHICS",
+      &vga_set_console, NULL, NULL, "Advertise SRM CTB Type 4 graphics console (ctb_term_type=3)" },
+    { MTAB_XTD|MTAB_VDV, 0, NULL, "SERIAL",
+      &vga_set_console, NULL, NULL, "Advertise SRM CTB Type 4 serial console (ctb_term_type=2, default)" },
     { MTAB_XTD|MTAB_VDV, 0, "SCREEN", NULL,
       NULL, &vga_show_screen, NULL, "Display 80x25 VGA text screen buffer" },
     { MTAB_XTD|MTAB_VDV, 1, NULL, "WINDOW",
@@ -5251,6 +5287,7 @@ static REG vga_reg[] = {
     { DRDATA (MODEL, vga_model_idx, 4) },
     { FLDATA (WINDOW, vga_window_en, 0) },
     { FLDATA (CAPTURE, vga_capture_en, 0) },
+    { FLDATA (GRAPHICS, vga_console_graphics, 0) },
     { DRDATA (VRAM_WRITES, vga_vram_writes, 32) },
     { HRDATA (MISC, vga_misc_out, 8) },
     { DRDATA (CUR_X, vga_cur_x, 32) },

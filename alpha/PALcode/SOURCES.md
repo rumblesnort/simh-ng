@@ -17,7 +17,7 @@ All assembly source files, definitions, simulator hardware models, and tooling u
      - **Part II-B — Tru64 UNIX (DEC OSF/1) Alpha Software**:
        - Ch. 1–3: UNIX Processor Status (`PS<3:0>`), HWPCB layout, Exception & Interrupt Entry Vectors (`wrent`: `entInt`, `entArith`, `entMM`, `entIF`, `entUna`, `entSys`), Kernel Global Pointer (`wrkgp`), System Calls (`syscall`/`retsys`), Trap Return (`rti`/`urti`), Context Switch (`swpctx`), Thread Unique (`rdunique`/`wrunique`), KSEG (`0xFFFFFC00_00000000`) & Page Tables (`wrvptptr`)
      - **Part III — Console Interface to Operating System Software**:
-       - **Ch. 26**: Console Interface Architecture — **Sec. 26.1** HWRPB (`0x2000` / VA `0x10000000`, Per-CPU Slot, `MEMDSC`, `CTB`, `CRB`, `DSRDB`), **Sec. 26.2** Console Callback Routines (`GETC`, `PUTS`, `OPEN`, `CLOSE`, `READ`, `WRITE`, `GET_ENV`, `SET_ENV`, `RESET_ENV`, `SAVE_ENV`, `DISPATCH`), **Sec. 26.3** Disk/CD Bootstrap & Bootblock Format (512-byte sector 0 quadword checksum `sum(q[0..62]) == q[63]`)
+       - **Ch. 26**: Console Interface Architecture — **Sec. 26.1** HWRPB (`0x2000` / VA `0x10000000`, Per-CPU Slot, `MEMDSC`, `CTB` Format 4 serial `ctb_term_type=2` and graphics `ctb_term_type=3` + `ctb_turboslot` PCI bus/slot encoding at `+0xF0`, `CRB`, `DSRDB`), **Sec. 26.2** Console Callback Routines (`GETC`, `PUTS`, `OPEN`, `CLOSE`, `READ`, `WRITE`, `GET_ENV`, `SET_ENV`, `RESET_ENV`, `SAVE_ENV`, `DISPATCH`), **Sec. 26.3** Disk/CD Bootstrap & Bootblock Format (512-byte sector 0 quadword checksum `sum(q[0..62]) == q[63]`)
 
 2. **`[EV5HRM]` — _Alpha 21164 / 21164A Microprocessor Hardware Reference Manual_**
    - DEC Order No. `EC-QAEQB-TE` / `EC-Q9Z1B-TE` / `EC-QP99A-TE` (Digital Equipment Corporation, Semiconductor Engineering)

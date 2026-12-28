@@ -516,7 +516,10 @@ while (guard++ < 64) {
         uint8 setup[192];
         if (tbs1 >= 192u && buf1 != 0 && cia_dma_rd (buf1, setup, 192u))
             tu_handle_setup (nic, setup);
-        tdes0 = 0u;
+        /* [21143-HRM] Setup Frame completion sets TDES0 = 0x7FFFFFFF (OWN=0,
+         * bits 30:0 = 1). Tru64 UNIX tu0 checks this signature in tu_init()
+         * and fails with "tu0: initialization failed" if TDES0 == 0. */
+        tdes0 = 0x7FFFFFFFu;
         tu_wr_le32 (des_raw + 0, tdes0);
         cia_dma_wr (nic->tx_cur, des_raw, 4u);
         nic->tx_cur = tu_next_desc (nic, nic->tx_cur, tdes1, buf2, nic->csr[4], TDES1_TCH, TDES1_TER);

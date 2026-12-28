@@ -98,7 +98,7 @@ arc_boot_exec:
 
 arc_banner_str:
         .ascii  "\r\n============================================================\r\n"
-        .ascii  "  Digital PWS Miata ARC v1.2 / AlphaBIOS (Clean-Room)\r\n"
+        .ascii  "  simh-ng Alpha Miata Clean-Room ARC Firmware (v1.2)\r\n"
         .ascii  "  1) Boot OSLOADER (FAT16)   2) Boot SETUPLDR (CD)   3) Boot SETUPLDR (IDE CD)   h) Halt\r\n"
         .asciz  "============================================================\r\n"
 arc_prompt_str:

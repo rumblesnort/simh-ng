@@ -381,13 +381,92 @@ srm_prompt_loop:
     CMPEQ   r2, 'H', r3
     BNE     r3, cmd_help
     CMPEQ   r2, 'S', r3
-    BNE     r3, cmd_show
+    BNE     r3, cmd_s_dispatch
     CMPEQ   r2, 'B', r3
     BNE     r3, cmd_boot
     CMPEQ   r2, 'P', r3
     BNE     r3, cmd_pal_info
     LI      a0, 0xFFFFFC0000000000 | str_unknown
     BSR     ra, srm_puts
+    BR      r31, srm_prompt_loop
+
+cmd_s_dispatch:
+    ; Distinguish "SET CONSOLE GRAPHICS|SERIAL" from "SHOW"
+    LDBU    r2, 1(r1)
+    AND     r2, 0xDF, r2
+    CMPEQ   r2, 'E', r3
+    BEQ     r3, cmd_show
+    ; Skip 1st token ("SET")
+10: LDBU    r2, 0(r1)
+    BEQ     r2, srm_prompt_loop
+    CMPEQ   r2, ' ', r3
+    BNE     r3, 11f
+    ADDQ    r1, 1, r1
+    BR      r31, 10b
+11: LDBU    r2, 0(r1)
+    BEQ     r2, srm_prompt_loop
+    CMPEQ   r2, ' ', r3
+    BEQ     r3, 12f
+    ADDQ    r1, 1, r1
+    BR      r31, 11b
+12: AND     r2, 0xDF, r2
+    CMPEQ   r2, 'C', r3                 ; "CONSOLE"
+    BEQ     r3, srm_prompt_loop
+13: LDBU    r2, 0(r1)
+    BEQ     r2, srm_prompt_loop
+    CMPEQ   r2, ' ', r3
+    BNE     r3, 14f
+    ADDQ    r1, 1, r1
+    BR      r31, 13b
+14: LDBU    r2, 0(r1)
+    BEQ     r2, srm_prompt_loop
+    CMPEQ   r2, ' ', r3
+    BEQ     r3, 15f
+    ADDQ    r1, 1, r1
+    BR      r31, 14b
+15: AND     r2, 0xDF, r2
+    CMPEQ   r2, 'G', r3
+    BNE     r3, 16f
+    CMPEQ   r2, 'S', r3
+    BEQ     r3, srm_prompt_loop
+    LI      r4, 0xFFFFFC0000000000 | (HWRPB_PA + 0x0400)
+    LI      r5, 0x840
+    STQ     r5, 0x028(r4)
+    STQ     r5, 0x030(r4)
+    MOV     2, r5
+    STQ     r5, 0x038(r4)
+    STQ     r31, 0x040(r4)
+    STQ     r31, 0x0F0(r4)
+    MB
+    BR      r31, srm_prompt_loop
+16: LI      r4, 0xFFFFFC0000000000 | (HWRPB_PA + 0x0400)
+    LI      r5, 0x810
+    STQ     r5, 0x028(r4)
+    STQ     r5, 0x030(r4)
+    MOV     3, r5
+    STQ     r5, 0x038(r4)
+    MOV     2, r5
+    STQ     r5, 0x040(r4)
+    MOV     8, r5
+    STQ     r5, 0x078(r4)
+    MOV     16, r5
+    STQ     r5, 0x080(r4)
+    LI      r5, 640
+    STQ     r5, 0x088(r4)
+    LI      r5, 480
+    STQ     r5, 0x090(r4)
+    LI      r5, 75
+    STQ     r5, 0x098(r4)
+    MOV     8, r5
+    STQ     r5, 0x0A0(r4)
+    LI      r5, 64
+    STQ     r5, 0x0A8(r4)
+    STQ     r5, 0x0B0(r4)
+    MOV     1, r5
+    STQ     r5, 0x0B8(r4)
+    LI      r5, 0x0003010C              ; PCI1 slot 12
+    STQ     r5, 0x0F0(r4)
+    MB
     BR      r31, srm_prompt_loop
 
 cmd_help:
@@ -1041,6 +1120,14 @@ _srm_crb_dispatch_inner:
     LI      s0, 0xFFFFFC0000000000 | env_str_console
     CMPEQ   r2, ENV_CONSOLE, r3
     BNE     r3, 61f
+    LI      r5, 0xFFFFFC0000000000 | (HWRPB_PA + 0x0438)
+    LDQ     r5, 0(r5)
+    LI      s0, 0xFFFFFC0000000000 | env_str_serial
+    LI      r6, 0xFFFFFC0000000000 | env_str_graphics
+    CMPEQ   r5, 3, r5
+    CMOVNE  r5, r6, s0
+    CMPEQ   r2, ENV_CONSOLE_MODE, r3
+    BNE     r3, 61f
     LI      s0, 0xFFFFFC0000000000 | srm_boot_flags
     CMPEQ   r2, ENV_BOOT_OSFLAGS, r3
     BNE     r3, 61f
@@ -1129,31 +1216,22 @@ srm_dec_divs:
     .quad 10000, 1000, 100, 10, 1, 0
 
 str_banner_top:
-    .ascii "\x1b[38;5;32m========================================================================\r\n\x1b[0m"
-    .ascii " \x1b[1;97;48;5;25m     \x1b[0m \x1b[1;97;48;5;25m     \x1b[0m \x1b[1;97;48;5;25m     \x1b[0m \x1b[1;97;48;5;25m     \x1b[0m \x1b[1;97;48;5;25m     \x1b[0m \x1b[1;97;48;5;25m     \x1b[0m \x1b[1;97;48;5;25m     \x1b[0m"
-    .ascii "      \x1b[1;38;5;39m ____   _____   _____\x1b[0m\r\n"
-    .ascii " \x1b[1;97;48;5;25m  d  \x1b[0m \x1b[1;97;48;5;25m  i  \x1b[0m \x1b[1;97;48;5;25m  g  \x1b[0m \x1b[1;97;48;5;25m  i  \x1b[0m \x1b[1;97;48;5;25m  t  \x1b[0m \x1b[1;97;48;5;25m  a  \x1b[0m \x1b[1;97;48;5;25m  l  \x1b[0m"
-    .ascii "      \x1b[1;38;5;39m|  _ \\ | ____| / ____|\x1b[0m\r\n"
-    .ascii " \x1b[1;97;48;5;25m     \x1b[0m \x1b[1;97;48;5;25m     \x1b[0m \x1b[1;97;48;5;25m     \x1b[0m \x1b[1;97;48;5;25m     \x1b[0m \x1b[1;97;48;5;25m     \x1b[0m \x1b[1;97;48;5;25m     \x1b[0m \x1b[1;97;48;5;25m     \x1b[0m"
-    .ascii "      \x1b[1;38;5;39m| | | ||  _|  | |\x1b[0m\r\n"
-    .ascii "                                                \x1b[1;38;5;39m| |_| || |___ | |____\x1b[0m\r\n"
-    .asciz "\x1b[1;97m  Digital Personal Workstation "
+    .ascii "========================================================================\r\n"
+    .asciz "  simh-ng Alpha Miata "
 str_banner_au:
-    .asciz "au (MIATA)\x1b[0m    "
+    .asciz "au Clean-Room SRM Firmware"
 str_banner_a:
-    .asciz "a (MIATA)\x1b[0m     "
+    .asciz "a Clean-Room SRM Firmware"
 str_banner_mid1:
-    .ascii "\x1b[1;38;5;39m|____/ |_____| \\_____|\x1b[0m\r\n"
-    .asciz "\x1b[38;5;248m  EV56 21164A "
+    .asciz "\r\n  EV56 21164A "
 str_banner_mid2:
-    .ascii " MHz  |  21174 Pyxis Core\x1b[0m\r\n"
-    .ascii "\x1b[38;5;32m========================================================================\r\n\x1b[0m"
-    .ascii "\x1b[38;5;248m  SROM: ff.fe.fd.fc.fb.fa.f9.f8.f7.f6.f5.f3.f2.f1.f0.  \x1b[1;32mOK\x1b[0m\r\n"
-    .asciz "\x1b[38;5;248m  SRM Console V7.2-1  |  Memory: "
+    .ascii " MHz  |  21174 Pyxis Core\r\n"
+    .ascii "========================================================================\r\n"
+    .asciz "  Memory: "
 str_banner_tail:
-    .asciz " MB  |  PALcode: OSF/1 & VMS\x1b[0m\r\n\r\n"
+    .asciz " MB  |  PALcode: OSF/1 & VMS\r\n\r\n"
 str_prompt:
-    .asciz "\x1b[1;38;5;39m>>> \x1b[0m"
+    .asciz ">>> "
 str_bs:
     .asciz "\b \b"
 str_crlf:
@@ -1192,6 +1270,10 @@ env_str_booted_hd:
     .asciz "SCSI 0 1008 0 0 0 0 0"
 env_str_console:
     .asciz "0"
+env_str_serial:
+    .asciz "serial"
+env_str_graphics:
+    .asciz "graphics"
 env_str_empty:
     .asciz ""
 

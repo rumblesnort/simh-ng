@@ -41,8 +41,13 @@
     .align 3
 _resident_srom_entry:
     ; Step 1: Capture SROM handoff parameters ([PALSDG] Sec. 2.2)
-    ;   a0 (r16) = CPU ID / EV56, a1 (r17) = good memory size, a5 (r21) = model idx (0..5)
+    ;   a0 (r16) = CPU ID / EV56, a1 (r17) = good memory size,
+    ;   a5 (r21) = bits 7:0 model idx (0..5), bit 8 SRM graphics CTB flag
     LI      sp, SRM_STACK_PA
+    SRL     r21, 8, r8
+    AND     r8, 1, r8
+    HW_ST/VQ r8, 8(sp)                  ; Save SRM graphics console flag at SRM_STACK_PA + 8
+    AND     r21, 0xFF, r21
     CMPULT  r21, 6, r9
     BNE     r9, 0f
     MOV     0, r21
@@ -459,9 +464,9 @@ srm_build_hwrpb:
     HW_ST/VQ r2, HWRPB_CPU_OFF(r1)
     MOV     1, r2
     HW_ST/VQ r2, HWRPB_N_CTB(r1)
-    LDA     r2, 256(r31)
+    LI      r2, 320
     HW_ST/VQ r2, HWRPB_CTB_SZ(r1)
-    LI      r2, 0x0480
+    LI      r2, 0x0400
     HW_ST/VQ r2, HWRPB_CTB_OFF(r1)
     LI      r2, 0x0580
     HW_ST/VQ r2, HWRPB_CRB_OFF(r1)
@@ -498,31 +503,57 @@ srm_build_hwrpb:
     LI      r2, 0x0001000200020702
     HW_ST/VQ r2, 0x1E0(r3)              ; palcode_avail[2] (OSF/1)
 
-    ; --- CTB at 0x2480 (Format 4 WorkStation/Serial CTB; [AARM3] Ch. 26, Sec. 26.1.3) ---
-    ; +0x00 ctb_type=4, +0x08 ctb_unit=0, +0x10 rsvd=0, +0x18 dd_len=224,
-    ; +0x20 ctb_ipl=21 (0x15, Pyxis IRQ_H<1> for COM1 IRQ 4),
-    ; +0x28 ctb_tintr_vec=0x840, +0x30 ctb_rintr_vec=0x840,
-    ; +0x38 ctb_term_type=2 (CTB_PRINTERPORT COM1),
-    ; +0x40 ctb_turboslot=0, +0x48 ctb_lines=24, +0x50 ctb_cols=80
-    LI      r3, HWRPB_PA + 0x0480
+    ; --- CTB at 0x2400 (Format 4 Workstation/Serial CTB; [AARM3] Ch. 26, Sec. 26.1.3) ---
+    ; +0x00 ctb_type=4, +0x08 ctb_unit=0, +0x10 rsvd=0, +0x18 ctb_len=288 (320 - 32),
+    ; +0x20 ctb_ipl=21 (0x15), +0x28/+0x30 intr vecs (0x840 serial / 0x810 graphics kbd),
+    ; +0x38 ctb_term_type (2=CTB_PRINTERPORT serial, 3=CTB_GRAPHICS),
+    ; +0xF0 ctb_turboslot (0 serial, 0x0003010C PCI1 slot 12 graphics).
+    LI      r3, HWRPB_PA + 0x0400
     MOV     4, r2
-    HW_ST/VQ r2, 0x000(r3)              ; ctb_type = 4
+    HW_ST/VQ r2, 0x000(r3)              ; ctb_type = 4 (CTB_TYPE4)
     HW_ST/VQ r31, 0x008(r3)             ; ctb_unit = 0
     HW_ST/VQ r31, 0x010(r3)             ; ctb_reserved = 0
-    LI      r2, 224
-    HW_ST/VQ r2, 0x018(r3)              ; ctb_len = 224 (256 - 32)
-    LI      r2, 21                      ; Pyxis IRQ_H<1> device IPL (0x15)
+    LI      r2, 288
+    HW_ST/VQ r2, 0x018(r3)              ; ctb_len = 288 (320 - 32)
+    LI      r2, 21                      ; Pyxis device IPL (0x15)
     HW_ST/VQ r2, 0x020(r3)              ; ctb_ipl = 21
+    LI      r11, SRM_STACK_PA
+    HW_LD/VQ r9, 8(r11)                 ; r9 = 1 if SET VGA GRAPHICS
+    BNE     r9, _ctb_graphics
     LI      r2, 0x840
-    HW_ST/VQ r2, 0x028(r3)              ; ctb_tintr_vec = 0x840
+    HW_ST/VQ r2, 0x028(r3)              ; ctb_tintr_vec = 0x840 (COM1 IRQ 4)
     HW_ST/VQ r2, 0x030(r3)              ; ctb_rintr_vec = 0x840
     MOV     2, r2
     HW_ST/VQ r2, 0x038(r3)              ; ctb_term_type = 2 (CTB_PRINTERPORT serial)
-    HW_ST/VQ r31, 0x040(r3)             ; ctb_turboslot = 0 (ISA COM1)
-    LI      r2, 24
-    HW_ST/VQ r2, 0x048(r3)              ; ctb_lines = 24
-    LI      r2, 80
-    HW_ST/VQ r2, 0x050(r3)              ; ctb_cols = 80
+    BR      r31, _ctb_done
+_ctb_graphics:
+    LI      r2, 0x810
+    HW_ST/VQ r2, 0x028(r3)              ; ctb_tintr_vec = 0x810 (ISA KBD IRQ 1)
+    HW_ST/VQ r2, 0x030(r3)              ; ctb_rintr_vec = 0x810
+    MOV     3, r2
+    HW_ST/VQ r2, 0x038(r3)              ; ctb_term_type = 3 (CTB_GRAPHICS)
+    MOV     2, r2
+    HW_ST/VQ r2, 0x040(r3)              ; ctb_keybd_type = 2 (PCXAL US PS/2)
+    MOV     8, r2
+    HW_ST/VQ r2, 0x078(r3)              ; ctb_font_width = 8
+    MOV     16, r2
+    HW_ST/VQ r2, 0x080(r3)              ; ctb_font_height = 16
+    LI      r2, 640
+    HW_ST/VQ r2, 0x088(r3)              ; ctb_mon_width = 640
+    LI      r2, 480
+    HW_ST/VQ r2, 0x090(r3)              ; ctb_mon_height = 480
+    LI      r2, 75
+    HW_ST/VQ r2, 0x098(r3)              ; ctb_dpi = 75
+    MOV     8, r2
+    HW_ST/VQ r2, 0x0A0(r3)              ; ctb_planes = 8
+    LI      r2, 64
+    HW_ST/VQ r2, 0x0A8(r3)              ; ctb_cur_width = 64
+    HW_ST/VQ r2, 0x0B0(r3)              ; ctb_cur_height = 64
+    MOV     1, r2
+    HW_ST/VQ r2, 0x0B8(r3)              ; ctb_head_cnt = 1
+    LI      r2, 0x0003010C              ; ctb_turboslot: type=3(PCI), bus=1, slot=12
+    HW_ST/VQ r2, 0x0F0(r3)
+_ctb_done:
 
     ; --- CRB at 0x2580 ---
     LI      r3, HWRPB_PA + 0x0580
@@ -639,8 +670,8 @@ srm_build_hwrpb:
     LI      r5, 0x8000000000000000      ; ISA_NOT_USED (64-bit)
     LI      r6, 0x80000000              ; ISA_NOT_USED (32-bit)
     ADDQ    r3, 0x020, r4
-    ; Pre-fill all 4 entries' unused resource slots (+0x28..+0x88 = r5, +0x98..+0xB4 = r6)
-    MOV     4, r7
+    ; Pre-fill all 6 entries' unused resource slots (+0x28..+0x88 = r5, +0x98..+0xB4 = r6)
+    MOV     6, r7
 7:
     MOV     13, r8
     ADDQ    r4, 0x028, r9
@@ -720,6 +751,41 @@ srm_build_hwrpb:
     LI      r2, 0x00005950504F4C46      ; "FLOPPY\0\0"
     HW_ST/VQ r2, 0x0B8(r4)
 _isacfg_no_fd:
+    ; Append MOUSE & KBD entries when SRM graphics console is active
+    LI      r11, SRM_STACK_PA
+    HW_LD/VQ r9, 8(r11)
+    BEQ     r9, _isacfg_no_kbd
+    HW_LD/V r2, 0x010(r3)               ; current num_entries (3 or 4)
+    ADDQ    r2, 2, r9
+    HW_ST/V r9, 0x010(r3)
+    ; Entry N: MOUSE (iobase=0x60, irq0=12, irq1=1)
+    ADDQ    r4, 0x0C8, r4
+    MOV     1, r9
+    HW_ST/V r9, 0x000(r4)
+    HW_ST/V r2, 0x008(r4)
+    HW_ST/V r9, 0x090(r4)
+    LI      r9, 0x60
+    HW_ST/VQ r9, 0x020(r4)
+    MOV     12, r9
+    HW_ST/V r9, 0x0A8(r4)
+    MOV     1, r9
+    HW_ST/V r9, 0x0AC(r4)
+    LI      r9, 0x0000004553554F4D      ; "MOUSE\0"
+    HW_ST/VQ r9, 0x0B8(r4)
+    ; Entry N+1: KBD (iobase=0x60, irq0=1)
+    ADDQ    r4, 0x0C8, r4
+    ADDQ    r2, 1, r2
+    MOV     1, r9
+    HW_ST/V r9, 0x000(r4)
+    HW_ST/V r2, 0x008(r4)
+    HW_ST/V r9, 0x090(r4)
+    LI      r9, 0x60
+    HW_ST/VQ r9, 0x020(r4)
+    MOV     1, r9
+    HW_ST/V r9, 0x0A8(r4)
+    LI      r9, 0x000000000044424B      ; "KBD\0"
+    HW_ST/VQ r9, 0x0B8(r4)
+_isacfg_no_kbd:
 
     ; --- HWRPB Header Checksum ---
     MOV     r1, r4

@@ -216,7 +216,7 @@ dec3000_crb_fixup:
     RET     r31, (r26)
 
 dec3000_banner:
-    .asciz  "\r\nDEC 3000 Clean-Room SRM Console\r\n"
+    .asciz  "\r\nsimh-ng Alpha 3000 Clean-Room SRM Firmware\r\n"
 srm_prompt:
     .asciz  ">>> "
 dev_dka400:

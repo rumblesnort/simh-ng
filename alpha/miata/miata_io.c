@@ -3171,6 +3171,9 @@ else
     PC = (PC & ~0xFFFULL) | 0xA78ULL;
 }
 
+extern t_bool alpha_vga_console_graphics (void);
+extern void alpha_vga_set_console_graphics (t_bool en);
+
 t_bool srm_try_ccb (void)
 {
 uint32 ccb_op;
@@ -3219,6 +3222,10 @@ else if (ccb_op == 0x20 || ccb_op == 0x21 || ccb_op == 0x23) { /* SET_ENV / RESE
             strlcpy (alpha_boot_file, vbuf, sizeof (alpha_boot_file));
         else if (env_id == 0x07 || env_id == 0x08)
             strlcpy (alpha_boot_flags, vbuf, sizeof (alpha_boot_flags));
+        else if (env_id == 0x12) {
+            if (vbuf[0] == 'g' || vbuf[0] == 'G') alpha_vga_set_console_graphics (TRUE);
+            else if (vbuf[0] == 's' || vbuf[0] == 'S') alpha_vga_set_console_graphics (FALSE);
+            }
         }
     R[0] = 0;
     srm_ccb_return ();
@@ -3241,7 +3248,8 @@ else if (ccb_op == 0x22) {                              /* CCB_GET_ENV */
         case 0x07: val_str = alpha_boot_flags; break; /* boot_osflags */
         case 0x08: val_str = alpha_boot_flags; break; /* booted_osflags */
         case 0x09: val_str = "ON"; break;               /* boot_reset */
-        case 0x0F: val_str = "0"; break;                /* console: 0=serial (matches ctb_term_type=2 & srm_console.S) */
+        case 0x0F: val_str = "0"; break;                /* tty_dev: CTB[0] index */
+        case 0x12: val_str = (alpha_vga_console_graphics () || (ReadPQ (0x2438ULL) == 3ULL)) ? "graphics" : "serial"; break;
         default:
             R[0] = 0x8000000000000000ULL;
             srm_ccb_return ();

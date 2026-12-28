@@ -52,6 +52,8 @@ extern uint32 vga_pci_io_rd (uint32 port, uint32 lnt, t_bool *hit);
 extern void vga_pci_io_wr (uint32 port, uint32 val, uint32 lnt, t_bool *hit);
 extern uint32 vga_pci_mem_rd (uint32 addr, uint32 lnt, t_bool *hit);
 extern void vga_pci_mem_wr (uint32 addr, uint32 val, uint32 lnt, t_bool *hit);
+extern t_bool alpha_vga_console_graphics (void);
+extern void alpha_vga_set_console_graphics (t_bool en);
 extern t_bool alpha_vga_enabled (void);
 
 extern uint32 fdc_io_rd (uint32 port, uint32 lnt, t_bool *hit);
@@ -1078,7 +1080,31 @@ else if (ccb_op == 0x22u) {                             /* CCB_GET_ENV */
         snprintf (booted_dev, sizeof (booted_dev), "SCSI 0 2 0 %u %u 0 0", boot_tid, boot_tid * 100u);
         val_str = booted_dev;
         }
-    else if (env_id == 0x05u || env_id == 0x06u) val_str = "";
+    else if (env_id == 0x05u || env_id == 0x06u) {
+        static char boot_file[64];
+        char cmdline[128];
+        uint32 i;
+        boot_file[0] = '\0';
+        for (i = 0; i < sizeof (cmdline) - 1u; i++) {
+            cmdline[i] = (char) ReadPB (0x70000ULL + i);
+            if (cmdline[i] == '\0') break;
+            }
+        cmdline[i] = '\0';
+        for (i = 0; cmdline[i] != '\0'; i++) {
+            if (cmdline[i] == '-' && (cmdline[i + 1u] == 'f' || cmdline[i + 1u] == 'F') &&
+                (cmdline[i + 2u] == 'i' || cmdline[i + 2u] == 'I') &&
+                (cmdline[i + 3u] == ' ' || cmdline[i + 3u] == '\t')) {
+                uint32 j = i + 3u, fk = 0;
+                while (cmdline[j] == ' ' || cmdline[j] == '\t') j++;
+                while (cmdline[j] != '\0' && cmdline[j] != ' ' && cmdline[j] != '\t' &&
+                       fk + 1u < sizeof (boot_file))
+                    boot_file[fk++] = cmdline[j++];
+                boot_file[fk] = '\0';
+                break;
+                }
+            }
+        val_str = boot_file;
+        }
     else if (env_id == 0x07u || env_id == 0x08u) {
         char cmdline[64];
         uint32 i;
@@ -1104,10 +1130,13 @@ else if (ccb_op == 0x22u) {                             /* CCB_GET_ENV */
         val_str = boot_flags;
         }
     else if (env_id == 0x09u) val_str = "ON";
-    /* OS QUIRK (Clipper OpenVMS): HWRPB has HWRPB_N_CTB=1 (serial COM1 CTB[0]);
+    /* OS QUIRK (Clipper OpenVMS): HWRPB has HWRPB_N_CTB=1 (CTB[0]);
        returning "1" causes OpenVMS console init to index CTB[1] and HALT. */
     else if (env_id == 0x0Fu) val_str = "0";
-    else if (env_id == 0x12u) val_str = "serial";
+    else if (env_id == 0x12u) {
+        t_bool gfx = alpha_vga_console_graphics () || (ReadPQ (0x80438ULL) == 3ULL);
+        val_str = gfx ? "graphics" : "serial";
+        }
     if (val_str == NULL) {
         R[0] = 0x8000000000000000ULL;
         return TRUE;
@@ -1142,6 +1171,15 @@ else if (ccb_op == 0x04u) {                             /* CCB_SET_TERM_INT */
         clipper_pic.chip[0].imr |= 0x10u;                            /* Mask ISA IRQ 4 (COM1) */
         }
     isa_eval_pic ();
+    R[0] = 0;
+    }
+else if (ccb_op == 0x20u) {                             /* CCB_SET_ENV */
+    uint32 env_id = (uint32) (R[17] & M32);
+    if (env_id == 0x12u && (R[19] & M32) > 0u) {
+        uint8 c = (uint8) ReadPB (ccb_va_to_pa (R[18]));
+        if (c == 'g' || c == 'G') alpha_vga_set_console_graphics (TRUE);
+        else if (c == 's' || c == 'S') alpha_vga_set_console_graphics (FALSE);
+        }
     R[0] = 0;
     }
 else if (ccb_op == 0x11u || ccb_op == 0x03u || ccb_op == 0x05u ||

@@ -10,7 +10,10 @@
 
         .globl  _resident_entry
 _resident_entry:
-        ; /* Capture SROM $18 = cpu_model (0..5) in callee-saved $13 */
+        ; /* Capture SROM $18: bits 7:0 = cpu_model (0..5), bit 8 = SRM graphics CTB */
+        srl     $18, 8, $15
+        and     $15, 1, $15             ; /* $15 = 1 if SET VGA GRAPHICS */
+        and     $18, 0xFF, $18
         cmpult  $18, 6, $1
         bne     $1, 0f
         lda     $18, 0($31)
@@ -70,9 +73,9 @@ _resident_entry:
         ; /* Initialize HWRPB at HWRPB_PA (0x80000) */
         lda     $10, 8($31)
         sll     $10, 16, $10            ; /* $10 = 0x80000 */
-        ; /* Zero 4KB at 0x80000 */
+        ; /* Zero 8KB at 0x80000..0x81FFF (full 8KB HWRPB page; ISACFG lives at +0x1000) */
         lda     $1, 0($10)
-        lda     $2, 512($31)
+        lda     $2, 1024($31)
 1:      hw_st/pq $31, 0($1)
         addq    $1, 8, $1
         subq    $2, 1, $2
@@ -131,16 +134,16 @@ _resident_entry:
         hw_st/pq $1, HWRPB_CPU_OFF($10)
         lda     $1, 1($31)
         hw_st/pq $1, HWRPB_N_CTB($10)
-        lda     $1, 256($31)
+        lda     $1, 320($31)
         hw_st/pq $1, HWRPB_CTB_SZ($10)
-        lda     $1, 0x480($31)
+        lda     $1, 0x400($31)
         hw_st/pq $1, HWRPB_CTB_OFF($10)
         lda     $1, 0x580($31)
         hw_st/pq $1, HWRPB_CRB_OFF($10)
         lda     $1, 0x700($31)
         hw_st/pq $1, HWRPB_MDT_OFF($10)
         ; /* OS QUIRK (Digital UNIX / Tru64): rpb_config_off is read as PA */
-        lda     $1, 0x0A00($10)
+        lda     $1, 0x1000($10)
         hw_st/pq $1, HWRPB_CONFIG_OFF($10)
         ; /* OS QUIRK (OpenVMS ES40 SYS$CPU_ROUTINES_2208.EXE): ES40 reads EXE$GL_GCT
         ;  * (from HWRPB_FRU_OFF) and walks the GCT root node; NULL causes BUGCHK 0x1CC. */
@@ -172,23 +175,50 @@ _resident_entry:
         hw_st/pq $1, 0x1D8($11)         ; /* palcode_avail[1] */
         hw_st/pq $1, 0x1E0($11)         ; /* palcode_avail[2] */
 
-        ; /* CTB at +0x480: format 4 serial */
-        lda     $11, 0x480($10)
+        ; /* CTB at +0x400: Format 4 serial (default) or graphics ([AARM3] Ch. 26 Sec. 26.1.3) */
+        lda     $11, 0x400($10)
         lda     $1, 4($31)
-        hw_st/pq $1, 0x00($11)          ; /* ctb_type = 4 */
-        lda     $1, 224($31)
-        hw_st/pq $1, 0x18($11)          ; /* dd_len = 224 */
+        hw_st/pq $1, 0x00($11)          ; /* ctb_type = 4 (CTB_TYPE4) */
+        lda     $1, 288($31)
+        hw_st/pq $1, 0x18($11)          ; /* ctb_len = 288 (320 - 32) */
         lda     $1, 21($31)
         hw_st/pq $1, 0x20($11)          ; /* ctb_ipl = 21 */
+        bne     $15, 20f
+        ; /* Serial console (CTB_PRINTERPORT = 2, COM1 IRQ 4 -> SCB 0x840) */
         lda     $1, 0x840($31)
         hw_st/pq $1, 0x28($11)          ; /* ctb_tintr_vec */
         hw_st/pq $1, 0x30($11)          ; /* ctb_rintr_vec */
         lda     $1, 2($31)
-        hw_st/pq $1, 0x38($11)          ; /* term_type = 2 */
-        lda     $1, 24($31)
-        hw_st/pq $1, 0x48($11)          ; /* lines = 24 */
-        lda     $1, 80($31)
-        hw_st/pq $1, 0x50($11)          ; /* cols = 80 */
+        hw_st/pq $1, 0x38($11)          ; /* ctb_term_type = 2 (CTB_PRINTERPORT) */
+        br      $31, 21f
+20:     ; /* Graphics console (CTB_GRAPHICS = 3, PCI0 slot 4 PBXGA + ISA KBD IRQ 1 -> 0x810) */
+        lda     $1, 0x810($31)
+        hw_st/pq $1, 0x28($11)          ; /* ctb_tintr_vec */
+        hw_st/pq $1, 0x30($11)          ; /* ctb_rintr_vec */
+        lda     $1, 3($31)
+        hw_st/pq $1, 0x38($11)          ; /* ctb_term_type = 3 (CTB_GRAPHICS) */
+        lda     $1, 2($31)
+        hw_st/pq $1, 0x40($11)          ; /* ctb_keybd_type = 2 (PCXAL US PS/2) */
+        lda     $1, 8($31)
+        hw_st/pq $1, 0x78($11)          ; /* ctb_font_width = 8 */
+        lda     $1, 16($31)
+        hw_st/pq $1, 0x80($11)          ; /* ctb_font_height = 16 */
+        lda     $1, 1024($31)
+        hw_st/pq $1, 0x88($11)          ; /* ctb_mon_width = 1024 */
+        lda     $1, 768($31)
+        hw_st/pq $1, 0x90($11)          ; /* ctb_mon_height = 768 */
+        lda     $1, 75($31)
+        hw_st/pq $1, 0x98($11)          ; /* ctb_dpi = 75 */
+        lda     $1, 8($31)
+        hw_st/pq $1, 0xA0($11)          ; /* ctb_planes = 8 */
+        lda     $1, 64($31)
+        hw_st/pq $1, 0xA8($11)          ; /* ctb_cur_width = 64 */
+        hw_st/pq $1, 0xB0($11)          ; /* ctb_cur_height = 64 */
+        lda     $1, 1($31)
+        hw_st/pq $1, 0xB8($11)          ; /* ctb_head_cnt = 1 */
+        LI      $1, 0x00030004          ; /* ctb_turboslot: type=3(PCI), bus=0, slot=4 */
+        hw_st/pq $1, 0xF0($11)
+21:
 
         ; /* CRB at +0x580 using Procedure Descriptors in firmware map[0] */
         lda     $11, 0x580($10)
@@ -305,16 +335,18 @@ _resident_entry:
         subq    $3, 1, $3
         bne     $3, 52b
 
-        ; /* ISACFG at +0xA00 (COM1, COM2, LPT1, FLOPPY) */
-        lda     $11, 0xA00($10)
+        ; /* ISACFG at +0x1000 (COM1, COM2, LPT1, FLOPPY, plus MOUSE & KBD when graphics console active) */
+        lda     $11, 0x1000($10)
         lda     $1, 4($31)
-        hw_st/pl $1, 0x010($11)         ; /* num_entries = 4 */
+        beq     $15, 70f
+        lda     $1, 6($31)
+70:     hw_st/pl $1, 0x010($11)         ; /* num_entries = 4 (serial) or 6 (graphics) */
         lda     $1, 1($31)
         sll     $1, 63, $5              ; /* ISA_NOT_USED (64-bit) */
         lda     $1, 1($31)
         sll     $1, 31, $6              ; /* ISA_NOT_USED (32-bit) */
         addq    $11, 0x20, $4
-        lda     $7, 4($31)
+        lda     $7, 6($31)
 7:      lda     $8, 13($31)
         addq    $4, 0x28, $9
 8:      hw_st/pq $5, 0($9)
@@ -383,6 +415,38 @@ _resident_entry:
         hw_st/pl $1, 0x0A8($4)
         LI      $1, 0x00005950504F4C46  ; /* "FLOPPY" */
         hw_st/pq $1, 0x0B8($4)
+        beq     $15, 71f
+        ; /* Entry 4: MOUSE (i8042 PS/2 keyboard & mouse, iobase=0x60, irq0=12, irq1=1) */
+        addq    $4, 0xC8, $4
+        lda     $1, 1($31)
+        hw_st/pl $1, 0x000($4)
+        lda     $1, 4($31)
+        hw_st/pl $1, 0x008($4)
+        lda     $1, 1($31)
+        hw_st/pl $1, 0x090($4)
+        lda     $1, 0x60($31)
+        hw_st/pq $1, 0x020($4)
+        lda     $1, 12($31)
+        hw_st/pl $1, 0x0A8($4)
+        lda     $1, 1($31)
+        hw_st/pl $1, 0x0AC($4)
+        LI      $1, 0x0000004553554F4D  ; /* "MOUSE" */
+        hw_st/pq $1, 0x0B8($4)
+        ; /* Entry 5: KBD (i8042 PS/2 keyboard, iobase=0x60, irq0=1) */
+        addq    $4, 0xC8, $4
+        lda     $1, 1($31)
+        hw_st/pl $1, 0x000($4)
+        lda     $1, 5($31)
+        hw_st/pl $1, 0x008($4)
+        lda     $1, 1($31)
+        hw_st/pl $1, 0x090($4)
+        lda     $1, 0x60($31)
+        hw_st/pq $1, 0x020($4)
+        lda     $1, 1($31)
+        hw_st/pl $1, 0x0A8($4)
+        LI      $1, 0x000000000044424B  ; /* "KBD" */
+        hw_st/pq $1, 0x0B8($4)
+71:
 
         ; /* Minimal clean-room GCT/FRU table at HWRPB + 0x0E00 (PA 0x80E00..0x80E7F) */
         lda     $11, 0xE00($10)

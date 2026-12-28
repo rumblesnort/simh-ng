@@ -285,3 +285,10 @@
 .equ ENV_BOOTED_OSFLAGS,0x08
 .equ ENV_BOOT_RESET,    0x09
 .equ ENV_CONSOLE,       0x0F
+.equ ENV_CONSOLE_MODE,  0x12            ; "serial" or "graphics"
+
+; SRM CTB Format 4 Constants ([AARM3] Ch. 26, Sec. 26.1.3):
+.equ CTB_TYPE4,         4               ; Format 4 workstation/serial CTB
+.equ CTB_PRINTERPORT,   2               ; Serial console (COM1 / ACE0)
+.equ CTB_GRAPHICS,      3               ; Graphics framebuffer + keyboard console
+.equ CTB_TURBOSLOT_PCI, 3               ; PCI bus type in ctb_turboslot<23:16>

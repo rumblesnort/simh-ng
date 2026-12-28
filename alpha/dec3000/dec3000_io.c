@@ -1367,7 +1367,7 @@ if (0 && !cfb_irq && (sfb_regs[0x1Du] & 1u) != 0u && (kn15aa_imr & 0x001u) == 0u
     }
 #ifdef USE_SIM_VIDEO
 if (cfb_window_en && !cfb_vid_open) {
-    if (vid_open (&cfb_dev, "DEC 3000 PMAGB-BA (1280x1024x8)", CFB_WIDTH, CFB_HEIGHT, SIM_VID_RESIZABLE) == SCPE_OK) {
+    if (vid_open (&cfb_dev, "simh-ng Alpha 3000 PMAGB-BA (1280x1024x8)", CFB_WIDTH, CFB_HEIGHT, SIM_VID_RESIZABLE) == SCPE_OK) {
         cfb_vid_open = TRUE;
         cfb_dirty = TRUE;
         vid_register_quit_callback (cfb_quit_callback);

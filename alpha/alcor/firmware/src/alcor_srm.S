@@ -34,10 +34,15 @@ _srm_halt_to_prompt:
     HW_MTPR r31, PT_ENT_UNA
     HW_MTPR r31, PT_ENT_SYS
     HW_MFPR r17, PT_MEMSIZE
-    MOV     r31, r21
+    ; Preserve active SRM graphics console mode across warm halt/reboot
+    LI      r1, HWRPB_PA + 0x438
+    HW_LD/VQ r2, 0(r1)
+    CMPEQ   r2, 3, r2
+    SLL     r2, 8, r21
     BR      r31, _srm_entry
 
 alcor_srm_main:
+    bsr     $26, alcor_print_banner
 1:  bsr     $26, alcor_print_prompt
     bsr     $26, alcor_readline
     ldq_u   $1, 0($16)
@@ -50,6 +55,94 @@ alcor_srm_main:
     bne     $2, alcor_do_halt
     cmpeq   $1, 0x68, $2
     bne     $2, alcor_do_halt
+    cmpeq   $1, 0x53, $2
+    bne     $2, alcor_set_console
+    cmpeq   $1, 0x73, $2
+    bne     $2, alcor_set_console
+    br      $31, 1b
+
+; Parse "SET CONSOLE GRAPHICS" / "SET CONSOLE SERIAL" (scans past spaces for 'G'/'g' or 'S'/'s' after 2nd token)
+alcor_set_console:
+    lda     $1, 0($16)
+    ; Skip 1st token ("SET")
+10: ldq_u   $2, 0($1)
+    extbl   $2, $1, $2
+    beq     $2, 1b
+    cmpeq   $2, 0x20, $3
+    bne     $3, 11f
+    addq    $1, 1, $1
+    br      $31, 10b
+11: ldq_u   $2, 0($1)
+    extbl   $2, $1, $2
+    beq     $2, 1b
+    cmpeq   $2, 0x20, $3
+    beq     $3, 12f
+    addq    $1, 1, $1
+    br      $31, 11b
+    ; Check 2nd token starts with 'C'/'c' ("CONSOLE")
+12: and     $2, 0xDF, $2
+    cmpeq   $2, 0x43, $3
+    beq     $3, 1b
+    ; Skip 2nd token
+13: ldq_u   $2, 0($1)
+    extbl   $2, $1, $2
+    beq     $2, 1b
+    cmpeq   $2, 0x20, $3
+    bne     $3, 14f
+    addq    $1, 1, $1
+    br      $31, 13b
+14: ldq_u   $2, 0($1)
+    extbl   $2, $1, $2
+    beq     $2, 1b
+    cmpeq   $2, 0x20, $3
+    beq     $3, 15f
+    addq    $1, 1, $1
+    br      $31, 14b
+15: and     $2, 0xDF, $2
+    cmpeq   $2, 0x47, $3                ; 'G' = graphics
+    bne     $3, 16f
+    cmpeq   $2, 0x53, $3                ; 'S' = serial
+    beq     $3, 1b
+    ; Set CTB to serial (term_type=2, turboslot=0, vectors=0x840)
+    LI      $4, 0xFFFFFC0000000000 | (HWRPB_PA + 0x400)
+    LI      $5, 0x840
+    stq     $5, 0x28($4)
+    stq     $5, 0x30($4)
+    lda     $5, 2($31)
+    stq     $5, 0x38($4)
+    stq     $31, 0x40($4)
+    stq     $31, 0xF0($4)
+    mb
+    br      $31, 1b
+16: ; Set CTB to graphics (term_type=3, turboslot=0x00030008, vectors=0x810)
+    LI      $4, 0xFFFFFC0000000000 | (HWRPB_PA + 0x400)
+    LI      $5, 0x810
+    stq     $5, 0x28($4)
+    stq     $5, 0x30($4)
+    lda     $5, 3($31)
+    stq     $5, 0x38($4)
+    lda     $5, 2($31)
+    stq     $5, 0x40($4)
+    lda     $5, 8($31)
+    stq     $5, 0x78($4)
+    lda     $5, 16($31)
+    stq     $5, 0x80($4)
+    LI      $5, 640
+    stq     $5, 0x88($4)
+    LI      $5, 480
+    stq     $5, 0x90($4)
+    lda     $5, 75($31)
+    stq     $5, 0x98($4)
+    lda     $5, 8($31)
+    stq     $5, 0xA0($4)
+    lda     $5, 64($31)
+    stq     $5, 0xA8($4)
+    stq     $5, 0xB0($4)
+    lda     $5, 1($31)
+    stq     $5, 0xB8($4)
+    LI      $5, 0x00030008
+    stq     $5, 0xF0($4)
+    mb
     br      $31, 1b
 
 alcor_do_halt:
@@ -109,6 +202,21 @@ alcor_readline:
     ldq     $26, 0($30)
     ldq     $9, 8($30)
     lda     $30, 24($30)
+    ret     $31, ($26), 1
+
+alcor_print_banner:
+    lda     $30, -16($30)
+    stq     $26, 0($30)
+    bsr     $9, 51f
+51: lda     $9, (banner_str - 51b)($9)
+52: ldq_u   $16, 0($9)
+    extbl   $16, $9, $16
+    beq     $16, 53f
+    bsr     $26, alcor_putc
+    addq    $9, 1, $9
+    br      $31, 52b
+53: ldq     $26, 0($30)
+    lda     $30, 16($30)
     ret     $31, ($26), 1
 
 alcor_print_prompt:
@@ -326,5 +434,7 @@ alcor_crb_fixup:
     ret     $31, ($26), 1
 
     .align  3
+banner_str:
+    .asciz  "\r\nsimh-ng Alpha Alcor Clean-Room SRM Firmware\r\n"
 prompt_str:
     .asciz  ">>> "

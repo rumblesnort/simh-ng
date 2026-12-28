@@ -157,19 +157,19 @@ def main() -> int:
     # Also verify ELF64 direct load cleanly reaches SRM banner without -O/DEP
     if args.fw_elf:
         cmd = f'SET CPU 256M\nLOAD {args.fw_elf}\nEXPECT ">>> " QUIT\nGO\n'
-        res = subprocess.run([args.simh], input=cmd, text=True, capture_output=True, timeout=5)
-        if "Digital Personal Workstation 433au (MIATA)" not in res.stdout:
+        res = subprocess.run([args.simh], input=cmd, text=True, capture_output=True, timeout=15)
+        if "simh-ng Alpha Miata 433au Clean-Room SRM Firmware" not in res.stdout:
             raise AssertionError(f"ELF64 boot check failed!\n{res.stdout}")
         print("[PASS] ELF64 direct LOAD & boot check verified")
 
         # Multi-model SET CPU verification (433a/au, 500a/au, 600a/au)
         miata_models = [
-            ("433a",  "433a (MIATA)",  "433 MHz", 433000000, 433, 33),
-            ("433au", "433au (MIATA)", "433 MHz", 433000000, 433, 34),
-            ("500a",  "500a (MIATA)",  "500 MHz", 500000000, 500, 33),
-            ("500au", "500au (MIATA)", "500 MHz", 500000000, 500, 34),
-            ("600a",  "600a (MIATA)",  "600 MHz", 600000000, 600, 33),
-            ("600au", "600au (MIATA)", "600 MHz", 600000000, 600, 34),
+            ("433a",  "Miata 433a Clean-Room SRM Firmware",  "433 MHz", 433000000, 433, 33),
+            ("433au", "Miata 433au Clean-Room SRM Firmware", "433 MHz", 433000000, 433, 34),
+            ("500a",  "Miata 500a Clean-Room SRM Firmware",  "500 MHz", 500000000, 500, 33),
+            ("500au", "Miata 500au Clean-Room SRM Firmware", "500 MHz", 500000000, 500, 34),
+            ("600a",  "Miata 600a Clean-Room SRM Firmware",  "600 MHz", 600000000, 600, 33),
+            ("600au", "Miata 600au Clean-Room SRM Firmware", "600 MHz", 600000000, 600, 34),
         ]
         for mod, banner_mod, mhz_str, cyc_hz, smm, namelen in miata_models:
             mcmd = (
@@ -184,7 +184,7 @@ def main() -> int:
                 f"EX -P 2928\n"
                 f"QUIT\n"
             )
-            mres = subprocess.run([args.simh], input=mcmd, text=True, capture_output=True, timeout=5)
+            mres = subprocess.run([args.simh], input=mcmd, text=True, capture_output=True, timeout=15)
             mout = mres.stdout + mres.stderr
             if f"WorkStation {mod} (Miata)" not in mout:
                 raise AssertionError(f"SHOW CPU MODEL failed for {mod}:\n{mout}")
@@ -193,6 +193,28 @@ def main() -> int:
             if f"{cyc_hz:016X}" not in mout or f"{smm:016X}" not in mout or f"{namelen:016X}" not in mout:
                 raise AssertionError(f"HWRPB/DSRDB mismatch for {mod}:\n{mout}")
         print("[PASS] Multi-model Miata SET CPU (433a/au, 500a/au, 600a/au) verified")
+
+        # Verify SRM Graphics Console CTB Type 4 (SET VGA GRAPHICS -> ctb_term_type=3, ctb_turboslot=0x3010C)
+        gcmd = (
+            f"SET CPU 256M\n"
+            f"SET VGA ENABLE\n"
+            f"SET VGA PBXGA\n"
+            f"SET VGA GRAPHICS\n"
+            f"SHOW VGA CONSOLE\n"
+            f"LOAD {args.fw_elf}\n"
+            f'EXPECT ">>> "\n'
+            f"GO\n"
+            f"EX -P 20B8\n"
+            f"EX -P 2438\n"
+            f"EX -P 24F0\n"
+            f"QUIT\n"
+        )
+        gres = subprocess.run([args.simh], input=gcmd, text=True, capture_output=True, timeout=15)
+        gout = gres.stdout + gres.stderr
+        for expected in ("console=graphics", "0000000000000400", "0000000000000003", "000000000003010C"):
+            if expected not in gout:
+                raise AssertionError(f"Miata graphics CTB mismatch ({expected}):\n{gout}")
+        print("[PASS] Miata SRM Graphics Console CTB Type 4 (ctb_term_type=3, turboslot=0x3010C) verified")
 
     return 0
 

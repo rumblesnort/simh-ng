@@ -40,6 +40,90 @@ clipper_srm_main:
         bne     $2, clipper_do_halt
         cmpeq   $1, 0x68, $2
         bne     $2, clipper_do_halt
+        ; /* Check 'S' / 's' for SET CONSOLE GRAPHICS|SERIAL */
+        cmpeq   $1, 0x53, $2
+        bne     $2, clipper_set_console
+        cmpeq   $1, 0x73, $2
+        bne     $2, clipper_set_console
+        br      $31, 1b
+
+clipper_set_console:
+        ; /* Parse "SET CONSOLE GRAPHICS" / "SET CONSOLE SERIAL" in PALmode */
+        lda     $1, 0($16)
+20:     ldbu    $2, 0($1)
+        beq     $2, 1b
+        cmpeq   $2, 0x20, $3
+        bne     $3, 21f
+        addq    $1, 1, $1
+        br      $31, 20b
+21:     ldbu    $2, 0($1)
+        beq     $2, 1b
+        cmpeq   $2, 0x20, $3
+        beq     $3, 22f
+        addq    $1, 1, $1
+        br      $31, 21b
+22:     and     $2, 0xDF, $2
+        cmpeq   $2, 0x43, $3            ; /* 'C' of CONSOLE */
+        beq     $3, 1b
+23:     ldbu    $2, 0($1)
+        beq     $2, 1b
+        cmpeq   $2, 0x20, $3
+        bne     $3, 24f
+        addq    $1, 1, $1
+        br      $31, 23b
+24:     ldbu    $2, 0($1)
+        beq     $2, 1b
+        cmpeq   $2, 0x20, $3
+        beq     $3, 25f
+        addq    $1, 1, $1
+        br      $31, 24b
+25:     and     $2, 0xDF, $2
+        cmpeq   $2, 0x47, $3            ; /* 'G' = graphics */
+        bne     $3, 26f
+        cmpeq   $2, 0x53, $3            ; /* 'S' = serial */
+        beq     $3, 1b
+        lda     $4, 8($31)
+        sll     $4, 16, $4
+        lda     $4, 0x400($4)           ; /* HWRPB_PA + 0x400 */
+        lda     $5, 0x840($31)
+        hw_st/pq $5, 0x28($4)
+        hw_st/pq $5, 0x30($4)
+        lda     $5, 2($31)
+        hw_st/pq $5, 0x38($4)           ; /* CTB_PRINTERPORT */
+        hw_st/pq $31, 0x40($4)
+        hw_st/pq $31, 0xF0($4)
+        mb
+        br      $31, 1b
+26:     lda     $4, 8($31)
+        sll     $4, 16, $4
+        lda     $4, 0x400($4)           ; /* HWRPB_PA + 0x400 */
+        lda     $5, 0x810($31)
+        hw_st/pq $5, 0x28($4)
+        hw_st/pq $5, 0x30($4)
+        lda     $5, 3($31)
+        hw_st/pq $5, 0x38($4)           ; /* CTB_GRAPHICS */
+        lda     $5, 2($31)
+        hw_st/pq $5, 0x40($4)           ; /* PCXAL US PS/2 */
+        lda     $5, 8($31)
+        hw_st/pq $5, 0x78($4)
+        lda     $5, 16($31)
+        hw_st/pq $5, 0x80($4)
+        lda     $5, 1024($31)
+        hw_st/pq $5, 0x88($4)
+        lda     $5, 768($31)
+        hw_st/pq $5, 0x90($4)
+        lda     $5, 75($31)
+        hw_st/pq $5, 0x98($4)
+        lda     $5, 8($31)
+        hw_st/pq $5, 0xA0($4)
+        lda     $5, 64($31)
+        hw_st/pq $5, 0xA8($4)
+        hw_st/pq $5, 0xB0($4)
+        lda     $5, 1($31)
+        hw_st/pq $5, 0xB8($4)
+        LI      $5, 0x00030004          ; /* PCI0 slot 4 */
+        hw_st/pq $5, 0xF0($4)
+        mb
         br      $31, 1b
 
 clipper_boot_dispatch:

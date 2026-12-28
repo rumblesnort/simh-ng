@@ -70,15 +70,15 @@ clipper_print_banner:
         .align  3
 clipper_banner_tab:
         .org    clipper_banner_tab + (0 * 128)
-        .asciz  "\r\nDEC AlphaServer ES40 (Clipper / EV6 21264 / 21272 Tsunami)\r\nSRM Console Clean-Room EV6 Firmware\r\n"
+        .asciz  "\r\nsimh-ng Alpha Clipper (ES40 / EV6) Clean-Room SRM Firmware\r\n"
         .org    clipper_banner_tab + (1 * 128)
-        .asciz  "\r\nCompaq AlphaServer ES45 (Privateer / EV68CB 21264C / Titan)\r\nSRM Console Clean-Room EV6 Firmware\r\n"
+        .asciz  "\r\nsimh-ng Alpha Privateer (ES45 / EV68CB) Clean-Room SRM Firmware\r\n"
         .org    clipper_banner_tab + (2 * 128)
-        .asciz  "\r\nCompaq AlphaServer DS20 (Goldrush / EV6 21264 / 21272 Tsunami)\r\nSRM Console Clean-Room EV6 Firmware\r\n"
+        .asciz  "\r\nsimh-ng Alpha Goldrush (DS20 / EV6) Clean-Room SRM Firmware\r\n"
         .org    clipper_banner_tab + (3 * 128)
-        .asciz  "\r\nCompaq AlphaServer DS20E (Goldrush / EV67 21264A / 21272 Tsunami)\r\nSRM Console Clean-Room EV6 Firmware\r\n"
+        .asciz  "\r\nsimh-ng Alpha Goldrush (DS20E / EV67) Clean-Room SRM Firmware\r\n"
         .org    clipper_banner_tab + (4 * 128)
-        .asciz  "\r\nCompaq AlphaServer DS10 (Webbrick / EV6 21264 / 21272 Tsunami)\r\nSRM Console Clean-Room EV6 Firmware\r\n"
+        .asciz  "\r\nsimh-ng Alpha Webbrick (DS10 / EV6) Clean-Room SRM Firmware\r\n"
         .org    clipper_banner_tab + (5 * 128)
-        .asciz  "\r\nDEC AlphaPC 264DP (DP264 / EV6 21264 / 21272 Tsunami)\r\nSRM Console Clean-Room EV6 Firmware\r\n"
+        .asciz  "\r\nsimh-ng Alpha DP264 (264DP / EV6) Clean-Room SRM Firmware\r\n"
         .org    clipper_banner_tab + (6 * 128)
