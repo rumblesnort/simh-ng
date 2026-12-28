@@ -80,10 +80,24 @@ typedef struct {
     uint32   reserved;
 } HOSTFS_REQ;
 
+typedef enum {
+    ALPHA_HOSTFS_OS_AUTO = 0,
+    ALPHA_HOSTFS_OS_TRU64,
+    ALPHA_HOSTFS_OS_VMS,
+    ALPHA_HOSTFS_OS_NETBSD,
+    ALPHA_HOSTFS_OS_OPENBSD,
+    ALPHA_HOSTFS_OS_FREEBSD,
+    ALPHA_HOSTFS_OS_LINUX,
+    ALPHA_HOSTFS_OS_WINNT
+} AlphaHostfsOS;
+
 extern DEVICE hostfs_dev;
 
-t_bool alpha_hostfs_read  (t_uint64 pa, t_uint64 *val, uint32 lnt);
-t_bool alpha_hostfs_write (t_uint64 pa, t_uint64 val, uint32 lnt);
-t_bool alpha_hostfs_get_root_copy (char *buf, size_t sz, t_bool *ro_out);
+t_bool        alpha_hostfs_read          (t_uint64 pa, t_uint64 *val, uint32 lnt);
+t_bool        alpha_hostfs_write         (t_uint64 pa, t_uint64 val, uint32 lnt);
+t_bool        alpha_hostfs_get_root_copy (char *buf, size_t sz, t_bool *ro_out);
+int           alpha_hostfs_get_root_cstr (char *buf, size_t sz);
+AlphaHostfsOS alpha_hostfs_get_os        (void);
+const char   *alpha_hostfs_get_os_name   (void);
 
 #endif /* ALPHA_HOSTFS_H */

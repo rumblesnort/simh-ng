@@ -17,6 +17,126 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Pure-C accessors provided by alpha_hostfs.c (avoids pulling alpha_defs.h into Obj-C). */
+extern const char *alpha_hostfs_get_os_name (void);
+extern int         alpha_hostfs_get_root_cstr (char *buf, size_t sz);
+
+typedef struct {
+    const char *token;
+    const char *label;
+    const char *cmd;
+} AlphaHostfsPreset;
+
+static const AlphaHostfsPreset g_hostfs_presets[] = {
+    { "TRU64",   "Tru64 UNIX / Digital UNIX", "mount -t nfs -o vers=2 10.0.2.2:/hostfs /mnt" },
+    { "VMS",     "OpenVMS",                   "TCPIP MOUNT DNFS0: /HOST=\"10.0.2.2\" /PATH=\"/hostfs\"" },
+    { "NETBSD",  "NetBSD",                    "mount -t nfs -o nfsv2,udp,rsize=8192,wsize=8192 10.0.2.2:/hostfs /mnt" },
+    { "OPENBSD", "OpenBSD",                   "mount_nfs -2 -U -r 8192 -w 8192 10.0.2.2:/hostfs /mnt" },
+    { "FREEBSD", "FreeBSD",                   "mount_nfs -o nfsv2,udp,nolockd 10.0.2.2:/hostfs /mnt" },
+    { "LINUX",   "Linux",                     "mount -t nfs -o vers=2,udp,nolock 10.0.2.2:/hostfs /mnt" },
+};
+static const NSInteger g_hostfs_preset_count =
+    (NSInteger) (sizeof (g_hostfs_presets) / sizeof (g_hostfs_presets[0]));
+
+@interface AlphaHostfsPopupDelegate : NSObject
+@property (nonatomic, assign) NSTextField *cmdField;
+- (void)onOSChanged:(id)sender;
+@end
+
+@implementation AlphaHostfsPopupDelegate
+- (void)onOSChanged:(id)sender
+{
+    NSPopUpButton *popup = (NSPopUpButton *) sender;
+    NSInteger idx = popup.indexOfSelectedItem;
+    if (idx >= 0 && idx < g_hostfs_preset_count && self.cmdField) {
+        self.cmdField.stringValue = [NSString stringWithUTF8String:g_hostfs_presets[idx].cmd];
+    }
+}
+@end
+
+static NSInteger hostfs_default_preset_index (void)
+{
+    const char *os_name = alpha_hostfs_get_os_name ();
+    if (os_name) {
+        for (NSInteger i = 0; i < g_hostfs_preset_count; i++) {
+            if (strcmp (os_name, g_hostfs_presets[i].token) == 0)
+                return i;
+        }
+    }
+    return 0; /* Default to TRU64 on Alpha boards */
+}
+
+static void show_hostfs_mount_popup (const char *attached_path)
+{
+    @autoreleasepool {
+        [NSApp activateIgnoringOtherApps:YES];
+
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"HostFS Mount Command";
+        if (attached_path && *attached_path) {
+            alert.informativeText = [NSString stringWithFormat:@"Shared folder: %s\nSelect your guest OS and run this command to mount via SLiRP UDP NFSv2:", attached_path];
+        } else {
+            alert.informativeText = @"HostFS is exported over SLiRP UDP NFSv2 (10.0.2.2:/hostfs).";
+        }
+        [alert addButtonWithTitle:@"Copy"];
+        [alert addButtonWithTitle:@"Exit"];
+
+        NSView *acc = [[NSView alloc] initWithFrame:NSMakeRect (0, 0, 540, 68)];
+
+        NSTextField *osLabel = [[NSTextField alloc] initWithFrame:NSMakeRect (0, 38, 72, 22)];
+        osLabel.stringValue = @"Guest OS:";
+        osLabel.editable = NO;
+        osLabel.selectable = NO;
+        osLabel.bezeled = NO;
+        osLabel.drawsBackground = NO;
+        osLabel.font = [NSFont systemFontOfSize:13];
+
+        NSPopUpButton *osPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect (74, 34, 260, 26) pullsDown:NO];
+        for (NSInteger i = 0; i < g_hostfs_preset_count; i++) {
+            [osPopup addItemWithTitle:[NSString stringWithUTF8String:g_hostfs_presets[i].label]];
+        }
+        NSInteger initIdx = hostfs_default_preset_index ();
+        [osPopup selectItemAtIndex:initIdx];
+
+        NSTextField *cmdField = [[NSTextField alloc] initWithFrame:NSMakeRect (0, 2, 540, 24)];
+        cmdField.stringValue = [NSString stringWithUTF8String:g_hostfs_presets[initIdx].cmd];
+        cmdField.editable = NO;
+        cmdField.selectable = YES;
+        cmdField.bezeled = YES;
+        cmdField.bezelStyle = NSTextFieldSquareBezel;
+        cmdField.drawsBackground = YES;
+        cmdField.backgroundColor = [NSColor textBackgroundColor];
+        cmdField.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
+
+        AlphaHostfsPopupDelegate *del = [[AlphaHostfsPopupDelegate alloc] init];
+        del.cmdField = cmdField;
+        osPopup.target = del;
+        osPopup.action = @selector(onOSChanged:);
+
+        [acc addSubview:osLabel];
+        [acc addSubview:osPopup];
+        [acc addSubview:cmdField];
+        alert.accessoryView = acc;
+
+        if ([alert runModal] == NSAlertFirstButtonReturn) {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            [pb setString:cmdField.stringValue forType:NSPasteboardTypeString];
+        }
+
+#if !__has_feature(objc_arc)
+        osPopup.target = nil;
+        osPopup.action = nil;
+        [del release];
+        [cmdField release];
+        [osPopup release];
+        [osLabel release];
+        [acc release];
+        [alert release];
+#endif
+    }
+}
+
 #define ALPHA_MENU_QSIZE 16
 
 typedef struct {
@@ -79,6 +199,7 @@ int alpha_macos_menu_pop (AlphaMenuAction *act, char *path_out, size_t path_sz)
 - (void)onMountFloppy:(id)sender;
 - (void)onEjectFloppy:(id)sender;
 - (void)onSetHostFS:(id)sender;
+- (void)onShowHostFSCmd:(id)sender;
 - (void)onDetachHostFS:(id)sender;
 - (void)onScreenshot:(id)sender;
 - (void)onBreak:(id)sender;
@@ -185,9 +306,21 @@ int alpha_macos_menu_pop (AlphaMenuAction *act, char *path_out, size_t path_sz)
     panel.allowsMultipleSelection = NO;
     if ([panel runModal] == NSModalResponseOK && panel.URL) {
         const char *p = panel.URL.path.fileSystemRepresentation;
-        if (p)
+        if (p) {
             menu_enqueue (ALPHA_MENU_SET_HOSTFS, p);
+            const char *os_name = alpha_hostfs_get_os_name ();
+            if (!os_name || strcmp (os_name, "WINNT") != 0)
+                show_hostfs_mount_popup (p);
+        }
     }
+}
+
+- (void)onShowHostFSCmd:(id)sender
+{
+    (void) sender;
+    char root[PATH_MAX];
+    int attached = alpha_hostfs_get_root_cstr (root, sizeof (root));
+    show_hostfs_mount_popup (attached ? root : NULL);
 }
 
 - (void)onDetachHostFS:(id)sender
@@ -299,6 +432,7 @@ static void install_on_main_thread (AlphaMenuConfig cfg)
             if (mediaMenu.numberOfItems > 0)
                 [mediaMenu addItem:[NSMenuItem separatorItem]];
             [mediaMenu addItem:make_item (@"Choose HostFS Folder (host:)...", @selector(onSetHostFS:), @"", 0)];
+            [mediaMenu addItem:make_item (@"Show HostFS Mount Command...", @selector(onShowHostFSCmd:), @"", 0)];
             [mediaMenu addItem:make_item (@"Detach HostFS (host:)", @selector(onDetachHostFS:), @"", 0)];
         }
         mediaTop.submenu = mediaMenu;

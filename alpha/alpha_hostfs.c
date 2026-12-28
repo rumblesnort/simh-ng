@@ -60,6 +60,7 @@ static pthread_mutex_t hostfs_root_lock = PTHREAD_MUTEX_INITIALIZER;
 static t_bool      hostfs_attached = FALSE;
 static t_bool      hostfs_ro = FALSE;
 static t_bool      hostfs_trace = FALSE;
+static AlphaHostfsOS hostfs_os = ALPHA_HOSTFS_OS_AUTO;
 static char        hostfs_root[PATH_MAX];
 static size_t      hostfs_root_len = 0u;
 static uint32      hostfs_req_pa_lo = 0u;
@@ -94,6 +95,43 @@ static int hostfs_dir_ent_cmp (const void *a, const void *b)
 const HOSTFS_DIR_ENT *ea = (const HOSTFS_DIR_ENT *) a;
 const HOSTFS_DIR_ENT *eb = (const HOSTFS_DIR_ENT *) b;
 return strcmp (ea->name, eb->name);
+}
+
+static const char *hostfs_os_names[] = {
+    "AUTO", "TRU64", "VMS", "NETBSD", "OPENBSD", "FREEBSD", "LINUX", "WINNT"
+};
+
+static t_bool hostfs_str_eq_ci (const char *a, const char *b)
+{
+while (*a && *b) {
+    if (toupper ((unsigned char) *a) != toupper ((unsigned char) *b))
+        return FALSE;
+    a++;
+    b++;
+    }
+return (*a == '\0' && *b == '\0');
+}
+
+AlphaHostfsOS alpha_hostfs_get_os (void)
+{
+AlphaHostfsOS os;
+pthread_mutex_lock (&hostfs_root_lock);
+os = hostfs_os;
+pthread_mutex_unlock (&hostfs_root_lock);
+return os;
+}
+
+const char *alpha_hostfs_get_os_name (void)
+{
+AlphaHostfsOS os = alpha_hostfs_get_os ();
+if ((unsigned) os >= sizeof (hostfs_os_names) / sizeof (hostfs_os_names[0]))
+    return "AUTO";
+return hostfs_os_names[os];
+}
+
+int alpha_hostfs_get_root_cstr (char *buf, size_t sz)
+{
+return alpha_hostfs_get_root_copy (buf, sz, NULL) ? 1 : 0;
 }
 
 t_bool alpha_hostfs_get_root_copy (char *buf, size_t sz, t_bool *ro_out)
@@ -700,6 +738,30 @@ hostfs_trace = val ? TRUE : FALSE;
 return SCPE_OK;
 }
 
+static t_stat hostfs_set_os (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+size_t i, n = sizeof (hostfs_os_names) / sizeof (hostfs_os_names[0]);
+(void) uptr; (void) val; (void) desc;
+if (cptr == NULL || *cptr == '\0')
+    return SCPE_ARG;
+for (i = 0; i < n; i++) {
+    if (hostfs_str_eq_ci (cptr, hostfs_os_names[i])) {
+        pthread_mutex_lock (&hostfs_root_lock);
+        hostfs_os = (AlphaHostfsOS) i;
+        pthread_mutex_unlock (&hostfs_root_lock);
+        return SCPE_OK;
+        }
+    }
+return SCPE_ARG;
+}
+
+static t_stat hostfs_show_os (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+(void) uptr; (void) val; (void) desc;
+fprintf (st, "os=%s", alpha_hostfs_get_os_name ());
+return SCPE_OK;
+}
+
 static t_stat hostfs_show_state (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
 int i, open_cnt = 0;
@@ -727,6 +789,7 @@ static MTAB hostfs_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, NULL, "RW",      &hostfs_set_ro,    NULL, NULL, "Allow read-write access" },
     { MTAB_XTD | MTAB_VDV, 1, NULL, "TRACE",   &hostfs_set_trace, NULL, NULL, "Enable HOSTFS tracing" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOTRACE", &hostfs_set_trace, NULL, NULL, "Disable HOSTFS tracing" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, "OS", "OS", &hostfs_set_os, &hostfs_show_os, NULL, "Set guest OS hint for HostFS mount popup" },
     { MTAB_XTD | MTAB_VDV, 0, "STATE", NULL,   NULL,              &hostfs_show_state, NULL, "Show HOSTFS state" },
     { 0 }
 };
