@@ -26,6 +26,7 @@ typedef enum {
     SPARC_MENU_MOUNT_CD,
     SPARC_MENU_EJECT_CD,
     SPARC_MENU_SET_HOSTFS,
+    SPARC_MENU_SHOW_HOSTFS_CMD,
     SPARC_MENU_DETACH_HOSTFS,
     SPARC_MENU_SCREENSHOT,
     SPARC_MENU_BREAK
@@ -45,6 +46,7 @@ typedef struct {
 
 void sparc_macos_menu_install (const SparcMenuConfig *cfg);
 int  sparc_macos_menu_pop (SparcMenuAction *act, char *path_out, size_t path_sz);
+void sparc_macos_show_hostfs_mount_popup (const char *attached_path, const char *os_token);
 int  sparc_macos_save_png (const char *path, const uint32_t *argb, uint32_t w, uint32_t h);
 
 #else
@@ -58,6 +60,11 @@ static inline int sparc_macos_menu_pop (SparcMenuAction *act, char *path_out, si
 {
     (void)act; (void)path_out; (void)path_sz;
     return 0;
+}
+
+static inline void sparc_macos_show_hostfs_mount_popup (const char *attached_path, const char *os_token)
+{
+    (void)attached_path; (void)os_token;
 }
 
 static inline int sparc_macos_save_png (const char *path, const uint32_t *argb, uint32_t w, uint32_t h)

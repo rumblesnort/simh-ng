@@ -109,13 +109,10 @@ extern DEVICE hostfs_dev;
 t_uint64 sparc_hostfs_read(uint32 off, uint32 size);
 void sparc_hostfs_write(uint32 off, uint32 size, t_uint64 val);
 t_bool sparc_hostfs_is_attached(void);
-t_bool sparc_hostfs_is_ro(void);
 t_bool sparc_hostfs_get_root_copy(char *out_buf, size_t out_len, t_bool *out_ro);
-const char *sparc_hostfs_get_bootfile(void);
-
-/* Firmware / PROM helpers (host-side convenience sharing identical security rules) */
-t_stat sparc_hostfs_list_dir(const char *rel_path, void (*emit)(const char *line));
-t_stat sparc_hostfs_read_file(const char *rel_path, uint8 **out_buf, size_t *out_len);
+const char *sparc_hostfs_get_os(void);
+void sparc_hostfs_set_os_name(const char *name);
+const char *sparc_hostfs_mount_cmd(const char *os_name);
 
 /* Board callback implemented in ultra5_prom.c */
 t_stat ultra5_prom_boot_host(const char *rel_path, t_bool go);

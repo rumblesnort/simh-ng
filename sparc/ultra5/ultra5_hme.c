@@ -279,6 +279,11 @@ static void hme_deliver_rx_locked(const uint8 *data, uint32 len)
     daddr = hme_rd_desc32(des_raw + 4);
     if (!(flags & HME_DESC_OWN))
         return;
+    {
+        uint32 buf_sz = (flags >> 16) & 0x3FFFu;
+        if (buf_sz == 0u || flen + rx_off > buf_sz)
+            return;
+    }
 
     if (!ultra5_dma_copy_to_guest(daddr + rx_off, frame, flen))
         return;

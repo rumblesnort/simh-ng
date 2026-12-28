@@ -78,6 +78,11 @@ void sbus_zs_update_irq(void)
     ultra5_set_irq(SBUS_INO_ZS, level);
 }
 
+static void sbus_zs_reset(void)
+{
+    memset(&sbus_zs, 0, sizeof(sbus_zs));
+}
+
 static uint8 sbus_zs_read(uint32 off)
 {
     uint32 ch = (off & 4u) ? 1u : 0u; /* 1 = A (ttya), 0 = B (ttyb) */
@@ -320,6 +325,15 @@ static void sbus_esp_fifo_clear(void)
     memset(sbus_esp.fifo, 0, sizeof(sbus_esp.fifo));
 }
 
+static void sbus_esp_reset(void)
+{
+    uint8 *old_buf = sbus_esp.data_buf;
+    uint32 old_cap = sbus_esp.data_cap;
+    memset(&sbus_esp, 0, sizeof(sbus_esp));
+    sbus_esp.data_buf = old_buf;
+    sbus_esp.data_cap = old_cap;
+}
+
 static void sbus_esp_fifo_push(uint8 b)
 {
     if (sbus_esp.fifo_cnt < sizeof(sbus_esp.fifo))
@@ -559,7 +573,8 @@ static void sbus_esp_exec_cdb(uint8 target, const uint8 *cdb, uint32 cdb_len)
         if (cnt == 0u || !sbus_esp_ensure_buf(bytes)) {
             if (u5_tr_esp)
                 fprintf(stderr, "[ESP] READ OOB/ZERO!\n");
-            sbus_esp_finish_cmd(0x00u);
+            sbus_esp_set_sense(target, 0x05u, 0x24u, 0x00u); /* INVALID FIELD IN CDB */
+            sbus_esp_finish_cmd(0x02u);
             return;
         }
         {
@@ -601,7 +616,8 @@ static void sbus_esp_exec_cdb(uint8 target, const uint8 *cdb, uint32 cdb_len)
         }
         bytes = cnt * blk_sz;
         if (cnt == 0u || !sbus_esp_ensure_buf(bytes)) {
-            sbus_esp_finish_cmd(0x00u);
+            sbus_esp_set_sense(target, 0x05u, 0x24u, 0x00u); /* INVALID FIELD IN CDB */
+            sbus_esp_finish_cmd(0x02u);
             return;
         }
         sbus_esp.data_to_disk = TRUE;
@@ -655,6 +671,11 @@ static void sbus_esp_do_info_xfer(t_bool use_dma)
             sbus_esp.data_pos += n;
             sbus_esp.tcount = (xfer > n) ? (xfer - n) : 0u;
             if (sbus_esp.tcount == 0u) sbus_esp.stat |= ESP_STAT_TC;
+        } else {
+            uint32 i;
+            for (i = 0; i < n && sbus_esp.fifo_cnt > 0u; i++) {
+                sbus_esp.data_buf[sbus_esp.data_pos++] = sbus_esp_fifo_pop();
+            }
         }
         if (sbus_esp.data_pos >= sbus_esp.data_len) {
             if (sbus_esp.data_to_disk) {
@@ -1319,7 +1340,7 @@ void sbus_le_deliver_rx(const uint8 *data, uint32 len)
         used++;
     }
 
-    if (u5_tr_le) {
+    if (u5_tr_le && len >= 6u) {
         fprintf(stderr, "[LE] RX len=%u (wire=%u) used=%u dst=%02x:%02x:%02x:%02x:%02x:%02x etype=%02x%02x\n",
                 len, total, used,
                 data[0], data[1], data[2], data[3], data[4], data[5],

@@ -39,6 +39,7 @@
 
 #include "sparc_hostfs.h"
 #include "sparc_jit.h"
+#include "ultra5/ultra5_defs.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -74,6 +75,7 @@ typedef struct {
     char    root[PATH_MAX];
     size_t  root_len;
     char    bootfile[HOSTFS_MAX_PATH];
+    char    os_name[16];
     uint32  req_pa_lo;
     uint32  req_pa_hi;
     int32   last_status;
@@ -127,8 +129,16 @@ static void hfs_put_be64(uint8 *p, t_uint64 v)
     hfs_put_be32(p + 4, (uint32)v);
 }
 
-/* Bulk guest physical read/write (RAM fast path + generic fallback).
+/* Bulk guest physical read/write restricted strictly to bounds-checked guest RAM
+   and writable PROM scratch SRAM (no arbitrary MMIO fallback).
    Caller MUST NOT hold hostfs_lock during writes that trigger SMC invalidation. */
+static t_bool hfs_is_prom_scratch(t_uint64 pa, uint32 len)
+{
+    t_uint64 base = U5_PHYS_PROM + (t_uint64)U5_PROM_SCRATCH_OFF;
+    t_uint64 end_excl = U5_PHYS_PROM + (t_uint64)U5_PROM_SIZE;
+    return (pa >= base && pa < end_excl && (t_uint64)len <= end_excl - pa);
+}
+
 static t_bool hfs_guest_read(t_uint64 pa, uint8 *dst, uint32 len)
 {
     uint32 i;
@@ -138,6 +148,8 @@ static t_bool hfs_guest_read(t_uint64 pa, uint8 *dst, uint32 len)
         memcpy(dst, sparc_mem + pa, len);
         return TRUE;
     }
+    if (!hfs_is_prom_scratch(pa, len))
+        return FALSE;
     for (i = 0; i < len; i++) {
         t_uint64 v = 0;
         if (!sparc_phys_read(pa + i, 1u, &v))
@@ -157,6 +169,8 @@ static t_bool hfs_guest_write(t_uint64 pa, const uint8 *src, uint32 len)
         sparc_jit_invalidate_phys(pa, len);
         return TRUE;
     }
+    if (!hfs_is_prom_scratch(pa, len))
+        return FALSE;
     for (i = 0; i < len; i++) {
         if (!sparc_phys_write(pa + i, 1u, src[i]))
             return FALSE;
@@ -791,13 +805,67 @@ t_bool sparc_hostfs_is_attached(void)
     return att;
 }
 
-t_bool sparc_hostfs_is_ro(void)
+static t_bool hfs_str_eq_ci(const char *a, const char *b)
 {
-    t_bool ro;
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'a' && ca <= 'z') ca = (unsigned char)(ca - 'a' + 'A');
+        if (cb >= 'a' && cb <= 'z') cb = (unsigned char)(cb - 'a' + 'A');
+        if (ca != cb)
+            return FALSE;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+static const char *hfs_canonical_os(const char *name)
+{
+    if (!name || !*name || hfs_str_eq_ci(name, "AUTO"))
+        return "SOLARIS";
+    if (hfs_str_eq_ci(name, "SOLARIS")) return "SOLARIS";
+    if (hfs_str_eq_ci(name, "NETBSD"))  return "NETBSD";
+    if (hfs_str_eq_ci(name, "OPENBSD")) return "OPENBSD";
+    if (hfs_str_eq_ci(name, "FREEBSD")) return "FREEBSD";
+    if (hfs_str_eq_ci(name, "LINUX"))   return "LINUX";
+    return NULL;
+}
+
+const char *sparc_hostfs_mount_cmd(const char *os_name)
+{
+    const char *canon = hfs_canonical_os(os_name);
+    if (!canon)
+        canon = "SOLARIS";
+    if (strcmp(canon, "NETBSD") == 0)
+        return "mount -t nfs -o nfsv2,udp 10.0.2.2:/hostfs /mnt";
+    if (strcmp(canon, "OPENBSD") == 0)
+        return "mount_nfs -2 -U 10.0.2.2:/hostfs /mnt";
+    if (strcmp(canon, "FREEBSD") == 0)
+        return "mount_nfs -o nfsv2,udp,nolockd 10.0.2.2:/hostfs /mnt";
+    if (strcmp(canon, "LINUX") == 0)
+        return "mount -t nfs -o vers=2,udp,nolock 10.0.2.2:/hostfs /mnt";
+    return "mount -F nfs -o vers=2,proto=udp 10.0.2.2:/hostfs /mnt";
+}
+
+const char *sparc_hostfs_get_os(void)
+{
+    const char *res;
     pthread_mutex_lock(&hostfs_lock);
-    ro = hfs.ro;
+    res = hfs.os_name[0] ? hfs_canonical_os(hfs.os_name) : "SOLARIS";
+    if (!res)
+        res = "SOLARIS";
     pthread_mutex_unlock(&hostfs_lock);
-    return ro;
+    return res;
+}
+
+void sparc_hostfs_set_os_name(const char *name)
+{
+    const char *canon = hfs_canonical_os(name);
+    if (!canon)
+        return;
+    pthread_mutex_lock(&hostfs_lock);
+    strncpy(hfs.os_name, canon, sizeof(hfs.os_name) - 1u);
+    hfs.os_name[sizeof(hfs.os_name) - 1u] = '\0';
+    pthread_mutex_unlock(&hostfs_lock);
 }
 
 t_bool sparc_hostfs_get_root_copy(char *out_buf, size_t out_len, t_bool *out_ro)
@@ -818,132 +886,6 @@ t_bool sparc_hostfs_get_root_copy(char *out_buf, size_t out_len, t_bool *out_ro)
     }
     pthread_mutex_unlock(&hostfs_lock);
     return att;
-}
-
-const char *sparc_hostfs_get_bootfile(void)
-{
-    static char bootfile_copy[HOSTFS_MAX_PATH];
-    pthread_mutex_lock(&hostfs_lock);
-    strncpy(bootfile_copy, hfs.bootfile, sizeof(bootfile_copy) - 1u);
-    bootfile_copy[sizeof(bootfile_copy) - 1u] = '\0';
-    pthread_mutex_unlock(&hostfs_lock);
-    return bootfile_copy;
-}
-
-t_stat sparc_hostfs_list_dir(const char *rel_path, void (*emit)(const char *line))
-{
-    char rel[HOSTFS_MAX_PATH];
-    char abs_dir[PATH_MAX];
-    DIR *dir;
-    struct dirent *de;
-    int32 rc;
-
-    if (rel_path == NULL)
-        rel_path = "";
-
-    pthread_mutex_lock(&hostfs_lock);
-    if (!hfs.attached) {
-        pthread_mutex_unlock(&hostfs_lock);
-        return SCPE_UNATT;
-    }
-    rc = hfs_sanitize_rel(rel_path, (uint32)strlen(rel_path), rel, sizeof(rel));
-    if (rc == HOSTFS_OK)
-        rc = hfs_resolve_locked(rel, FALSE, abs_dir, sizeof(abs_dir));
-    if (rc != HOSTFS_OK) {
-        pthread_mutex_unlock(&hostfs_lock);
-        return SCPE_ARG;
-    }
-    dir = opendir(abs_dir);
-    if (dir == NULL) {
-        pthread_mutex_unlock(&hostfs_lock);
-        return SCPE_OPENERR;
-    }
-    while ((de = readdir(dir)) != NULL) {
-        char entry_path[PATH_MAX];
-        char eres[PATH_MAX];
-        char line[HOSTFS_MAX_PATH + 64];
-        struct stat st;
-
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-            continue;
-        if (snprintf(entry_path, sizeof(entry_path), "%s/%s", abs_dir, de->d_name) >= (int)sizeof(entry_path))
-            continue;
-        if (realpath(entry_path, eres) == NULL ||
-            !hfs_path_within_root(hfs.root, hfs.root_len, eres) ||
-            stat(eres, &st) != 0)
-            continue;
-        if (emit != NULL) {
-            if (S_ISDIR(st.st_mode))
-                snprintf(line, sizeof(line), "%10s  %s/\n", "<DIR>", de->d_name);
-            else
-                snprintf(line, sizeof(line), "%10llu  %s\n", (unsigned long long)st.st_size, de->d_name);
-            emit(line);
-        }
-    }
-    closedir(dir);
-    pthread_mutex_unlock(&hostfs_lock);
-    return SCPE_OK;
-}
-
-t_stat sparc_hostfs_read_file(const char *rel_path, uint8 **out_buf, size_t *out_len)
-{
-    char rel[HOSTFS_MAX_PATH];
-    char abs_path[PATH_MAX];
-    int fd;
-    struct stat st;
-    uint8 *buf = NULL;
-    size_t got = 0, total = 0;
-    int32 rc;
-
-    if (rel_path == NULL || out_buf == NULL || out_len == NULL)
-        return SCPE_ARG;
-    *out_buf = NULL;
-    *out_len = 0;
-
-    pthread_mutex_lock(&hostfs_lock);
-    if (!hfs.attached) {
-        pthread_mutex_unlock(&hostfs_lock);
-        return SCPE_UNATT;
-    }
-    rc = hfs_sanitize_rel(rel_path, (uint32)strlen(rel_path), rel, sizeof(rel));
-    if (rc == HOSTFS_OK)
-        rc = hfs_resolve_locked(rel, FALSE, abs_path, sizeof(abs_path));
-    if (rc != HOSTFS_OK) {
-        pthread_mutex_unlock(&hostfs_lock);
-        return SCPE_OPENERR;
-    }
-    fd = open(abs_path, O_RDONLY
-#ifdef O_NOFOLLOW
-              | O_NOFOLLOW
-#endif
-              );
-    pthread_mutex_unlock(&hostfs_lock);
-    if (fd < 0)
-        return SCPE_OPENERR;
-
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
-        close(fd);
-        return SCPE_OPENERR;
-    }
-    total = (size_t)st.st_size;
-    buf = (uint8 *)malloc(total > 0 ? total : 1);
-    if (buf == NULL) {
-        close(fd);
-        return SCPE_MEM;
-    }
-    while (got < total) {
-        ssize_t n = read(fd, buf + got, total - got);
-        if (n <= 0) {
-            free(buf);
-            close(fd);
-            return SCPE_IOERR;
-        }
-        got += (size_t)n;
-    }
-    close(fd);
-    *out_buf = buf;
-    *out_len = total;
-    return SCPE_OK;
 }
 
 /* SIMH device handlers */
@@ -1066,6 +1008,26 @@ static t_stat hostfs_set_bootfile(UNIT *uptr, int32 val, CONST char *cptr, void 
     return SCPE_OK;
 }
 
+static t_stat hostfs_set_os(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    const char *canon;
+    (void)uptr;
+    (void)val;
+    (void)desc;
+    if (cptr == NULL || *cptr == '\0')
+        return SCPE_ARG;
+    canon = hfs_canonical_os(cptr);
+    if (canon == NULL)
+        return sim_messagef(SCPE_ARG,
+                            "HOSTFS: unknown OS '%s' (expected AUTO, SOLARIS, NETBSD, OPENBSD, FREEBSD, or LINUX)\n",
+                            cptr);
+    pthread_mutex_lock(&hostfs_lock);
+    strncpy(hfs.os_name, canon, sizeof(hfs.os_name) - 1u);
+    hfs.os_name[sizeof(hfs.os_name) - 1u] = '\0';
+    pthread_mutex_unlock(&hostfs_lock);
+    return SCPE_OK;
+}
+
 static t_stat hostfs_show_state(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
     uint32 open_cnt = 0, i;
@@ -1081,6 +1043,7 @@ static t_stat hostfs_show_state(FILE *st, UNIT *uptr, int32 val, CONST void *des
     fprintf(st, "HOSTFS state:\n");
     fprintf(st, "  attached : %s\n", hfs.attached ? hfs.root : "(detached)");
     fprintf(st, "  mode     : %s\n", hfs.ro ? "RO" : "RW");
+    fprintf(st, "  os       : %s\n", hfs.os_name[0] ? hfs.os_name : "AUTO (SOLARIS)");
     fprintf(st, "  trace    : %s\n", hfs.trace ? "ON" : "OFF");
     fprintf(st, "  mmio_pa  : 0x%llx (MAGIC=0x%08x)\n",
             (unsigned long long)SPARC_HOSTFS_PA,
@@ -1103,6 +1066,7 @@ static MTAB hostfs_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, NULL, "RW",       &hostfs_set_ro,       NULL, NULL, "Set HostFS read-write" },
     { MTAB_XTD | MTAB_VDV, 1, NULL, "TRACE",    &hostfs_set_trace,    NULL, NULL, "Enable HostFS trace logging" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOTRACE",  &hostfs_set_trace,    NULL, NULL, "Disable HostFS trace logging" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, NULL, "OS",       &hostfs_set_os,       NULL, NULL, "Set HostFS guest OS hint (AUTO/SOLARIS/NETBSD/OPENBSD/FREEBSD/LINUX)" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, NULL, "BOOTFILE", &hostfs_set_bootfile, NULL, NULL, "Set default boot host:<file>" },
     { MTAB_XTD | MTAB_VDV | MTAB_NMO,  0, "STATE", NULL, NULL, &hostfs_show_state, NULL, "Show HostFS state" },
     { 0 }

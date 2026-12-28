@@ -113,24 +113,20 @@ static int cs4231_trace_enabled(void)
     return cs4231.trace > 0;
 }
 
+/* Exact crystal divider table per [CS4231A] Table 5 (FS[3:0]):
+ *   FS[0] = 0 -> XTAL1 (24.576 MHz), FS[0] = 1 -> XTAL2 (16.9344 MHz). */
 static const uint16 cs4231_rates[8] = {
-    8000u, 5510u, 16000u, 11025u, 27420u, 18900u, 32000u, 22050u
+    8000u, 16000u, 27428u, 32000u, 0u, 0u, 48000u, 9600u
 };
 static const uint16 cs4231_rates_xtal2[8] = {
-    9600u, 6620u, 19200u, 13230u, 33075u, 22680u, 38400u, 26460u
+    5512u, 11025u, 18900u, 22050u, 37800u, 44100u, 33075u, 6615u
 };
-/* Standard CS4231A clock table also maps XTAL1=0 -> 44100 Hz for rate_sel=5?
- * Exact crystal divider table per [CS4231A] Table 5 (FS[3:0]): */
 static uint32 cs4231_sample_rate(void)
 {
     uint8 fs = cs4231.iregs[CS_I_FS_FORMAT];
     uint32 sel = (fs >> 1) & 7u;
-    if (fs & 0x01u) {
-        if (sel == 5u) return 44100u;
-        return cs4231_rates[sel];
-    }
-    if (sel == 6u) return 48000u;
-    return cs4231_rates_xtal2[sel];
+    uint32 rate = (fs & 0x01u) ? cs4231_rates_xtal2[sel] : cs4231_rates[sel];
+    return rate ? rate : 8000u;
 }
 
 /* [G711] Decode 8-bit u-law sample to signed 16-bit PCM */

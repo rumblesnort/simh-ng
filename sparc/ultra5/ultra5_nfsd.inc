@@ -151,13 +151,14 @@ typedef struct {
 
 typedef struct {
     t_bool  active;
+    t_bool  have_hdr;
+    t_bool  have_total;
     uint32  src_ip;
     uint16  ip_id;
     uint8   src_mac[6];
     uint8   dst_mac[6];
     uint32  total_len;
-    uint32  got_len;
-    t_bool  have_total;
+    uint8   bitmap[NFSD_MAX_UDP_PAYLOAD / 64u]; /* 1 bit per 8-byte IPv4 fragment block */
     uint8   buf[NFSD_MAX_UDP_PAYLOAD];
 } NFSD_FRAG_SLOT;
 
@@ -431,14 +432,25 @@ static void nfsd_fh_alloc(const char *rel, uint8 fh[NFSD_FH_SIZE])
     nfsd_lock_release();
 }
 
+static t_bool nfsd_is_dot_or_dotdot(const char *name)
+{
+    return (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')));
+}
+
 static void nfsd_fh_invalidate_rel(const char *rel)
 {
     uint32 i;
+    size_t rlen;
     if (rel[0] == '\0')
         return;
+    rlen = strlen(rel);
     nfsd_lock_acquire();
     for (i = 1u; i < NFSD_MAX_FH; i++) {
-        if (nfsd_state.fhs[i].in_use && strcmp(nfsd_state.fhs[i].rel, rel) == 0) {
+        if (!nfsd_state.fhs[i].in_use)
+            continue;
+        if (strcmp(nfsd_state.fhs[i].rel, rel) == 0 ||
+            (strncmp(nfsd_state.fhs[i].rel, rel, rlen) == 0 &&
+             nfsd_state.fhs[i].rel[rlen] == '/')) {
             nfsd_state.fhs[i].in_use = FALSE;
             nfsd_state.fhs[i].id = 0u;
             nfsd_state.fhs[i].rel[0] = '\0';
@@ -773,9 +785,18 @@ static uint32 nfsd_dispatch_nfs(const char *root, size_t root_len,
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
         status = nfsd_resolve_existing(root, root_len, rel, abs_p, sizeof(abs_p), FALSE);
         if (status != NFS_OK) { nfsd_out_u32(out, status); return 1u; }
+        if (lstat(abs_p, &st) != 0) { nfsd_out_u32(out, nfsd_errno_to_nfs(errno)); return 1u; }
+        if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) {
+            nfsd_out_u32(out, NFSERR_ACCES);
+            return 1u;
+        }
         if (mode != 0xFFFFFFFFu)
             (void)chmod(abs_p, (mode_t)(mode & 07777u));
         if (size != 0xFFFFFFFFu) {
+            if (S_ISDIR(st.st_mode)) {
+                nfsd_out_u32(out, NFSERR_ISDIR);
+                return 1u;
+            }
             if (truncate(abs_p, (off_t)size) != 0) {
                 nfsd_out_u32(out, nfsd_errno_to_nfs(errno));
                 return 1u;
@@ -783,13 +804,11 @@ static uint32 nfsd_dispatch_nfs(const char *root, size_t root_len,
         }
         if (at_sec != 0xFFFFFFFFu || mt_sec != 0xFFFFFFFFu) {
             struct timeval tv[2];
-            if (lstat(abs_p, &st) == 0) {
-                tv[0].tv_sec = (at_sec != 0xFFFFFFFFu) ? (time_t)at_sec : st.st_atime;
-                tv[0].tv_usec = (at_usec != 0xFFFFFFFFu) ? (suseconds_t)(at_usec % 1000000u) : 0;
-                tv[1].tv_sec = (mt_sec != 0xFFFFFFFFu) ? (time_t)mt_sec : st.st_mtime;
-                tv[1].tv_usec = (mt_usec != 0xFFFFFFFFu) ? (suseconds_t)(mt_usec % 1000000u) : 0;
-                (void)utimes(abs_p, tv);
-            }
+            tv[0].tv_sec = (at_sec != 0xFFFFFFFFu) ? (time_t)at_sec : st.st_atime;
+            tv[0].tv_usec = (at_usec != 0xFFFFFFFFu) ? (suseconds_t)(at_usec % 1000000u) : 0;
+            tv[1].tv_sec = (mt_sec != 0xFFFFFFFFu) ? (time_t)mt_sec : st.st_mtime;
+            tv[1].tv_usec = (mt_usec != 0xFFFFFFFFu) ? (suseconds_t)(mt_usec % 1000000u) : 0;
+            (void)utimes(abs_p, tv);
         }
         if (lstat(abs_p, &st) != 0)
             nfsd_out_u32(out, nfsd_errno_to_nfs(errno));
@@ -957,6 +976,7 @@ static uint32 nfsd_dispatch_nfs(const char *root, size_t root_len,
         (void)uid; (void)gid; (void)at_sec; (void)at_usec; (void)mt_sec; (void)mt_usec;
         nfsd_out_u32(out, NFSD_RPC_SUCCESS);
         if (ro) { nfsd_out_u32(out, NFSERR_ROFS); return 1u; }
+        if (nfsd_is_dot_or_dotdot(name)) { nfsd_out_u32(out, NFSERR_EXIST); return 1u; }
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
         status = nfsd_child_rel(rel, name, rel2, sizeof(rel2));
         if (status == NFS_OK)
@@ -1010,6 +1030,7 @@ static uint32 nfsd_dispatch_nfs(const char *root, size_t root_len,
         }
         nfsd_out_u32(out, NFSD_RPC_SUCCESS);
         if (ro) { nfsd_out_u32(out, NFSERR_ROFS); return 1u; }
+        if (nfsd_is_dot_or_dotdot(name)) { nfsd_out_u32(out, NFSERR_ACCES); return 1u; }
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
         status = nfsd_child_rel(rel, name, rel2, sizeof(rel2));
         if (status == NFS_OK)
@@ -1029,6 +1050,10 @@ static uint32 nfsd_dispatch_nfs(const char *root, size_t root_len,
         }
         nfsd_out_u32(out, NFSD_RPC_SUCCESS);
         if (ro) { nfsd_out_u32(out, NFSERR_ROFS); return 1u; }
+        if (nfsd_is_dot_or_dotdot(name) || nfsd_is_dot_or_dotdot(name2)) {
+            nfsd_out_u32(out, NFSERR_ACCES);
+            return 1u;
+        }
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel)) || !nfsd_fh_lookup(fh2, rel2, sizeof(rel2))) {
             nfsd_out_u32(out, NFSERR_STALE);
             return 1u;
@@ -1056,6 +1081,7 @@ static uint32 nfsd_dispatch_nfs(const char *root, size_t root_len,
         }
         nfsd_out_u32(out, NFSD_RPC_SUCCESS);
         if (ro) { nfsd_out_u32(out, NFSERR_ROFS); return 1u; }
+        if (nfsd_is_dot_or_dotdot(name2)) { nfsd_out_u32(out, NFSERR_EXIST); return 1u; }
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel)) || !nfsd_fh_lookup(fh2, rel2, sizeof(rel2))) {
             nfsd_out_u32(out, NFSERR_STALE);
             return 1u;
@@ -1064,6 +1090,12 @@ static uint32 nfsd_dispatch_nfs(const char *root, size_t root_len,
             char dst_rel[HOSTFS_MAX_PATH];
             status = nfsd_child_rel(rel2, name2, dst_rel, sizeof(dst_rel));
             if (status == NFS_OK) status = nfsd_resolve_existing(root, root_len, rel, abs_p, sizeof(abs_p), FALSE);
+            if (status == NFS_OK) {
+                if (lstat(abs_p, &st) != 0)
+                    status = nfsd_errno_to_nfs(errno);
+                else if (S_ISLNK(st.st_mode))
+                    status = NFSERR_ACCES;
+            }
             if (status == NFS_OK) status = nfsd_resolve_existing(root, root_len, dst_rel, abs_p2, sizeof(abs_p2), FALSE);
             if (status == NFS_OK && link(abs_p, abs_p2) != 0)
                 status = nfsd_errno_to_nfs(errno);
@@ -1085,6 +1117,7 @@ static uint32 nfsd_dispatch_nfs(const char *root, size_t root_len,
         (void)mode; (void)uid; (void)gid; (void)size; (void)at_sec; (void)at_usec; (void)mt_sec; (void)mt_usec;
         nfsd_out_u32(out, NFSD_RPC_SUCCESS);
         if (ro) { nfsd_out_u32(out, NFSERR_ROFS); return 1u; }
+        if (nfsd_is_dot_or_dotdot(name)) { nfsd_out_u32(out, NFSERR_EXIST); return 1u; }
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
         status = nfsd_child_rel(rel, name, rel2, sizeof(rel2));
         if (status == NFS_OK)
@@ -1107,6 +1140,7 @@ static uint32 nfsd_dispatch_nfs(const char *root, size_t root_len,
         (void)uid; (void)gid; (void)size; (void)at_sec; (void)at_usec; (void)mt_sec; (void)mt_usec;
         nfsd_out_u32(out, NFSD_RPC_SUCCESS);
         if (ro) { nfsd_out_u32(out, NFSERR_ROFS); return 1u; }
+        if (nfsd_is_dot_or_dotdot(name)) { nfsd_out_u32(out, NFSERR_EXIST); return 1u; }
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
         status = nfsd_child_rel(rel, name, rel2, sizeof(rel2));
         if (status == NFS_OK)
@@ -1131,6 +1165,7 @@ static uint32 nfsd_dispatch_nfs(const char *root, size_t root_len,
         }
         nfsd_out_u32(out, NFSD_RPC_SUCCESS);
         if (ro) { nfsd_out_u32(out, NFSERR_ROFS); return 1u; }
+        if (nfsd_is_dot_or_dotdot(name)) { nfsd_out_u32(out, NFSERR_ACCES); return 1u; }
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
         status = nfsd_child_rel(rel, name, rel2, sizeof(rel2));
         if (status == NFS_OK)
@@ -1436,24 +1471,25 @@ static t_bool ultra5_nfsd_handle_tx(const uint8 *pkt, uint32 pkt_len,
                 break;
             }
         }
-        if (frag_off == 0u) {
-            const uint8 *udp = ip + ihl;
-            if (seg_len < 8u || !nfsd_is_our_port(nfsd_rd16(udp + 2))) {
-                nfsd_lock_release();
-                return FALSE;
-            }
-            if (slot == NULL) {
-                slot = &nfsd_state.frags[nfsd_state.frag_rr++ % NFSD_FRAG_SLOTS];
-            }
+        if (slot == NULL) {
+            slot = &nfsd_state.frags[nfsd_state.frag_rr++ % NFSD_FRAG_SLOTS];
             memset(slot, 0, sizeof(*slot));
             slot->active = TRUE;
             slot->src_ip = src_ip;
             slot->ip_id = ip_id;
             memcpy(slot->src_mac, pkt + 6, 6u);
             memcpy(slot->dst_mac, pkt + 0, 6u);
-        } else if (slot == NULL) {
-            nfsd_lock_release();
-            return FALSE;
+        }
+        if (frag_off == 0u) {
+            const uint8 *udp = ip + ihl;
+            if (seg_len < 8u || !nfsd_is_our_port(nfsd_rd16(udp + 2))) {
+                slot->active = FALSE;
+                nfsd_lock_release();
+                return FALSE;
+            }
+            slot->have_hdr = TRUE;
+            memcpy(slot->src_mac, pkt + 6, 6u);
+            memcpy(slot->dst_mac, pkt + 0, 6u);
         }
 
         if ((uint32)frag_off + seg_len > sizeof(slot->buf)) {
@@ -1462,18 +1498,33 @@ static t_bool ultra5_nfsd_handle_tx(const uint8 *pkt, uint32 pkt_len,
             return TRUE;
         }
         memcpy(slot->buf + frag_off, ip + ihl, seg_len);
-        slot->got_len += seg_len;
+        {
+            uint32 blk_start = (uint32)frag_off >> 3;
+            uint32 blk_end = ((uint32)frag_off + seg_len + 7u) >> 3;
+            uint32 b;
+            for (b = blk_start; b < blk_end && b < (NFSD_MAX_UDP_PAYLOAD >> 3); b++)
+                slot->bitmap[b >> 3] |= (uint8)(1u << (b & 7u));
+        }
         if (!mf) {
             slot->total_len = (uint32)frag_off + seg_len;
             slot->have_total = TRUE;
         }
-        if (slot->have_total && slot->got_len >= slot->total_len) {
-            total = slot->total_len;
-            memcpy(smac, slot->src_mac, 6u);
-            memcpy(dmac, slot->dst_mac, 6u);
-            memcpy(udp_copy, slot->buf, total);
-            slot->active = FALSE;
-            ready = TRUE;
+        if (slot->have_total && slot->have_hdr) {
+            uint32 need_blks = (slot->total_len + 7u) >> 3;
+            uint32 b;
+            t_bool complete = (slot->total_len > 0u && need_blks <= (NFSD_MAX_UDP_PAYLOAD >> 3));
+            for (b = 0u; complete && b < need_blks; b++) {
+                if ((slot->bitmap[b >> 3] & (uint8)(1u << (b & 7u))) == 0u)
+                    complete = FALSE;
+            }
+            if (complete) {
+                total = slot->total_len;
+                memcpy(smac, slot->src_mac, 6u);
+                memcpy(dmac, slot->dst_mac, 6u);
+                memcpy(udp_copy, slot->buf, total);
+                slot->active = FALSE;
+                ready = TRUE;
+            }
         }
         nfsd_lock_release();
 

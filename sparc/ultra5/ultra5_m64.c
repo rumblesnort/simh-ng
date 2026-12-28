@@ -32,6 +32,7 @@
 */
 
 #include "ultra5_defs.h"
+#include "sparc_machines.h"
 #include "sparc_hostfs.h"
 #include "sparc_macos_menu.h"
 #ifdef USE_SIM_VIDEO
@@ -261,6 +262,7 @@ static void m64_gui_exec(void)
     uint32 dst_off_pitch = m64.regs[0x100u >> 2];
     uint32 dst_yx = m64.regs[0x10Cu >> 2];
     uint32 dst_hw = m64.regs[0x118u >> 2];
+    uint32 src_off_pitch = m64.regs[0x180u >> 2];
     uint32 src_yx = m64.regs[0x18Cu >> 2];
     uint32 dst_cntl = m64.regs[0x130u >> 2];
     uint32 dp_bkgd = m64.regs[0x2C0u >> 2];
@@ -269,6 +271,8 @@ static void m64_gui_exec(void)
     uint32 dp_src = m64.regs[0x2D8u >> 2]; /* [MACH64] DP_SRC is 0x2D8, not 0x2CC */
     uint32 pitch = ((dst_off_pitch >> 22) & 0x3FFu) * 8u;
     uint32 base_off = (dst_off_pitch & 0xFFFFFu) * 8u;
+    uint32 spitch = ((src_off_pitch >> 22) & 0x3FFu) * 8u;
+    uint32 sbase_off = (src_off_pitch & 0xFFFFFu) * 8u;
     int32 dx = (int32)(int16)(dst_yx >> 16);
     int32 dy = (int32)(int16)(dst_yx & 0xFFFFu);
     int32 w = (int32)(dst_hw >> 16);
@@ -277,11 +281,19 @@ static void m64_gui_exec(void)
     int32 sy = (int32)(int16)(src_yx & 0xFFFFu);
     uint32 mono_src = (dp_src >> 16) & 0x7u;
     uint32 frgd_src = (dp_src >> 8) & 0x7u;
+    uint32 lr = m64.regs[0x2A8u >> 2];
+    uint32 tb = m64.regs[0x2B4u >> 2];
+    int32 sc_l = (int32)(lr & 0x1FFFu);
+    int32 sc_r = (int32)((lr >> 16) & 0x1FFFu);
+    int32 sc_t = (int32)(tb & 0x3FFFu);
+    int32 sc_b = (int32)((tb >> 16) & 0x3FFFu);
     int32 y, x;
 
     m64_ensure_vram();
     if (m64.vram == NULL || pitch == 0u || w <= 0 || h <= 0)
         return;
+    if (spitch == 0u)
+        spitch = pitch;
 
     if (mono_src == 2u || frgd_src == 2u) {
         /* [MACH64] MONO_SRC_HOST or FRGD_SRC_HOST: arm HOST_DATA0..15 transfer */
@@ -303,41 +315,54 @@ static void m64_gui_exec(void)
     }
 
     if (frgd_src == 1u) {
-        /* Solid fill using DP_FRGD_CLR */
+        /* Solid fill using DP_FRGD_CLR, clamped to active scissor rectangle */
         uint8 c = (uint8)(dp_frgd & 0xFFu);
-        for (y = 0; y < h; y++) {
-            int32 py = dy + y;
-            uint32 row;
-            if (py < 0) continue;
-            row = base_off + (uint32)py * pitch;
-            for (x = 0; x < w; x++) {
-                int32 px = dx + x;
-                uint32 idx;
-                if (!m64_scissor_ok(px, py)) continue;
-                idx = row + (uint32)px;
+        int32 x0 = (dx > sc_l) ? dx : sc_l;
+        int32 x1 = (dx + w - 1 < sc_r) ? (dx + w - 1) : sc_r;
+        int32 y0 = (dy > sc_t) ? dy : sc_t;
+        int32 y1 = (dy + h - 1 < sc_b) ? (dy + h - 1) : sc_b;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x0 > x1 || y0 > y1)
+            return;
+        for (y = y0; y <= y1; y++) {
+            uint32 row = base_off + (uint32)y * pitch;
+            for (x = x0; x <= x1; x++) {
+                uint32 idx = row + (uint32)x;
                 if (idx < M64_VRAM_SIZE)
                     m64.vram[idx] = c;
             }
         }
         m64.dirty = TRUE;
     } else if (frgd_src == 3u) {
-        /* Screen-to-screen blit respecting DST_CNTL X/Y direction bits */
+        /* Screen-to-screen blit respecting SRC_OFF_PITCH and DST_CNTL X/Y dirs,
+         * clamped to active scissor rectangle to prevent 65535x65535 stalls. */
         int32 x_dir = (dst_cntl & 0x01u) ? 1 : -1;
         int32 y_dir = (dst_cntl & 0x02u) ? 1 : -1;
-        for (y = 0; y < h; y++) {
+        int32 y_lo = (y_dir > 0) ? (sc_t - dy) : (dy - sc_b);
+        int32 y_hi = (y_dir > 0) ? (sc_b - dy) : (dy - sc_t);
+        int32 x_lo = (x_dir > 0) ? (sc_l - dx) : (dx - sc_r);
+        int32 x_hi = (x_dir > 0) ? (sc_r - dx) : (dx - sc_l);
+        if (y_lo < 0) y_lo = 0;
+        if (y_hi >= h) y_hi = h - 1;
+        if (x_lo < 0) x_lo = 0;
+        if (x_hi >= w) x_hi = w - 1;
+        if (x_lo > x_hi || y_lo > y_hi)
+            return;
+        for (y = y_lo; y <= y_hi; y++) {
             int32 ry = (y_dir > 0) ? y : -y;
             int32 py = dy + ry;
             int32 qy = sy + ry;
             uint32 drow, srow;
             if (py < 0 || qy < 0) continue;
             drow = base_off + (uint32)py * pitch;
-            srow = base_off + (uint32)qy * pitch;
-            for (x = 0; x < w; x++) {
+            srow = sbase_off + (uint32)qy * spitch;
+            for (x = x_lo; x <= x_hi; x++) {
                 int32 rx = (x_dir > 0) ? x : -x;
                 int32 px = dx + rx;
                 int32 qx = sx + rx;
                 uint32 didx, sidx;
-                if (qx < 0 || !m64_scissor_ok(px, py)) continue;
+                if (px < 0 || qx < 0 || !m64_scissor_ok(px, py)) continue;
                 didx = drow + (uint32)px;
                 sidx = srow + (uint32)qx;
                 if (didx < M64_VRAM_SIZE && sidx < M64_VRAM_SIZE)
@@ -757,8 +782,19 @@ void ultra5_m64_handle_close(void)
 }
 
 #ifdef USE_SIM_VIDEO
+#if SPARC_MACH_ID == SPARC_MACH_ID_BLADE100
+#define M64_WIN_TITLE   "Sun Blade 100 Mach64 (m64B)"
+#define M64_PNG_DEFAULT "blade100-screenshot.png"
+#elif SPARC_MACH_ID == SPARC_MACH_ID_BLADE150
+#define M64_WIN_TITLE   "Sun Blade 150 Mach64 (m64B)"
+#define M64_PNG_DEFAULT "blade150-screenshot.png"
+#else
+#define M64_WIN_TITLE   "Sun Ultra 5 Mach64 (m64B)"
+#define M64_PNG_DEFAULT "ultra5-screenshot.png"
+#endif
+
 static const SparcMenuConfig m64_menu_cfg = {
-    "ultra5-screenshot.png",
+    M64_PNG_DEFAULT,
     "IDE2",
     1, /* has_stop_a */
     1, /* has_ctrl_c */
@@ -778,7 +814,7 @@ static void m64_quit_callback(void)
 
 static t_bool m64_open_window(void)
 {
-    if (vid_open(&m64_dev, "Sun Ultra 5 Mach64 (m64B)", m64.width, m64.height,
+    if (vid_open(&m64_dev, M64_WIN_TITLE, m64.width, m64.height,
                  SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED) == SCPE_OK) {
         m64.vid_open = TRUE;
         m64.mse_have_pos = FALSE;
@@ -820,6 +856,7 @@ static void m64_poll_menu(void)
         case SPARC_MENU_MOUNT_CD: {
             UNIT *cd = &ide_dev.units[2];
             t_stat st;
+            ultra5_io_quiesce();
             if (cd->flags & UNIT_ATT)
                 detach_unit(cd);
             st = ide_dev.attach ? ide_dev.attach(cd, path) : attach_unit(cd, path);
@@ -832,6 +869,7 @@ static void m64_poll_menu(void)
         case SPARC_MENU_EJECT_CD: {
             UNIT *cd = &ide_dev.units[2];
             if (cd->flags & UNIT_ATT) {
+                ultra5_io_quiesce();
                 detach_unit(cd);
                 sim_printf("\nM64: Ejected CD-ROM (IDE2)\n");
             }

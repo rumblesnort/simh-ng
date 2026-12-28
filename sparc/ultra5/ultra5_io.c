@@ -163,17 +163,6 @@ uint32 ultra5_prom_read_u32(uint32 off)
            ((uint32)prom_buf[off + 3u]);
 }
 
-t_uint64 ultra5_prom_read_u64(uint32 off)
-{
-    t_uint64 v = 0;
-    uint32 i;
-    if (off + 8u > U5_PROM_SIZE)
-        return 0;
-    for (i = 0; i < 8u; i++)
-        v = (v << 8) | prom_buf[off + i];
-    return v;
-}
-
 void ultra5_prom_write_bytes(uint32 off, const void *src, uint32 len)
 {
     if (len == 0 || off > U5_PROM_SIZE || len > U5_PROM_SIZE - off)
@@ -540,7 +529,10 @@ void sparc_check_irqs(SPARC_CPU *cpu)
 
 t_bool ultra5_iommu_translate(t_uint64 dma_addr, t_uint64 *pa)
 {
-    t_uint64 ctrl = sabre.iommu_ctrl;
+    t_uint64 ctrl;
+    IOMMU_LOCK();
+    ctrl = sabre.iommu_ctrl;
+    IOMMU_UNLOCK();
     if (!(ctrl & 1ULL)) {
         *pa = dma_addr & 0xFFFFFFFFULL;
         return TRUE;
@@ -577,8 +569,19 @@ t_bool ultra5_iommu_translate(t_uint64 dma_addr, t_uint64 *pa)
         idx = vpn & ((1024ULL << tsbsz) - 1ULL);
         IOMMU_UNLOCK();
 
-        if (!sparc_phys_read(tsb + (idx << 3), 8, &tte))
-            return FALSE;
+        {
+            t_uint64 tte_pa = tsb + (idx << 3);
+            if (sparc_mem == NULL || tte_pa + 8ULL > sparc_mem_size)
+                return FALSE;
+            tte = ((t_uint64)sparc_mem[tte_pa + 0] << 56) |
+                  ((t_uint64)sparc_mem[tte_pa + 1] << 48) |
+                  ((t_uint64)sparc_mem[tte_pa + 2] << 40) |
+                  ((t_uint64)sparc_mem[tte_pa + 3] << 32) |
+                  ((t_uint64)sparc_mem[tte_pa + 4] << 24) |
+                  ((t_uint64)sparc_mem[tte_pa + 5] << 16) |
+                  ((t_uint64)sparc_mem[tte_pa + 6] << 8)  |
+                  ((t_uint64)sparc_mem[tte_pa + 7]);
+        }
         if (!(tte & (1ULL << 63)))
             return FALSE;
         pbase = tte & 0x000001FFFFFFE000ULL & ~page_mask;
@@ -690,9 +693,15 @@ static uint8 rtc_read(uint32 off)
         time_t now = rtc_read_locked ? rtc_latched_time : rtc_current_time();
         struct tm *tm = &rtc_cached_tm;
         if (now != rtc_cached_now) {
+#if defined(_WIN32)
             struct tm *tmp = gmtime(&now);
             if (tmp)
                 rtc_cached_tm = *tmp;
+#else
+            struct tm tmp;
+            if (gmtime_r(&now, &tmp) != NULL)
+                rtc_cached_tm = tmp;
+#endif
             rtc_cached_now = now;
         }
         switch (off) {
@@ -997,6 +1006,9 @@ static t_stat se_reset(DEVICE *dptr)
     ultra5_set_irq(U5_INO_SU_KBD, FALSE);
     ultra5_set_irq(U5_INO_SU_MSE, FALSE);
     cs4231_reset();
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS
+    sbus_zs_reset();
+#endif
     sim_activate(&se_unit, se_unit.wait);
     return SCPE_OK;
 }
@@ -1638,6 +1650,9 @@ static t_stat ide_reset(DEVICE *dptr)
     ide_ch.lba1[1] = 0x14;
     ide_ch.lba2[1] = 0xEB;
     ide_ch.error[1] = 0x01;
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS
+    sbus_esp_reset();
+#endif
     return SCPE_OK;
 }
 
@@ -1674,10 +1689,14 @@ t_bool ultra5_ide_read_sectors(int unit, t_uint64 lba, uint32 count, uint8 *buf)
 t_bool ultra5_ide_write_sectors(int unit, t_uint64 lba, uint32 count, const uint8 *buf)
 {
     UNIT *uptr;
+    t_uint64 cap_secs;
     if (unit < 0 || unit >= 4 || unit == 2)
         return FALSE;
     uptr = &ide_units[unit];
     if (!(uptr->flags & UNIT_ATT) || !uptr->fileref || (uptr->flags & UNIT_RO))
+        return FALSE;
+    cap_secs = (t_uint64)uptr->capac;
+    if (lba >= cap_secs || (t_uint64)count > cap_secs - lba)
         return FALSE;
     if (fseeko(uptr->fileref, (off_t)(lba * 512ULL), SEEK_SET) != 0)
         return FALSE;
@@ -1851,12 +1870,10 @@ t_bool ultra5_dma_copy_to_guest(uint32 dma_addr, const uint8 *src, uint32 len)
         if (chunk > page_rem) chunk = page_rem;
         if (!ultra5_iommu_translate(cur, &pa))
             return FALSE;
-        if (sparc_mem != NULL && pa + (t_uint64)chunk <= sparc_mem_size) {
+        if (sparc_mem != NULL && pa <= sparc_mem_size && (t_uint64)chunk <= sparc_mem_size - pa) {
             memcpy(sparc_mem + pa, src + off, chunk);
         } else {
-            uint32 i;
-            for (i = 0; i < chunk; i++)
-                sparc_phys_write(pa + i, 1, src[off + i]);
+            return FALSE;
         }
         sparc_jit_invalidate_phys(pa, chunk);
         off += chunk;
@@ -1875,15 +1892,10 @@ t_bool ultra5_dma_copy_from_guest(uint32 dma_addr, uint8 *dst, uint32 len)
         if (chunk > page_rem) chunk = page_rem;
         if (!ultra5_iommu_translate(cur, &pa))
             return FALSE;
-        if (sparc_mem != NULL && pa + (t_uint64)chunk <= sparc_mem_size) {
+        if (sparc_mem != NULL && pa <= sparc_mem_size && (t_uint64)chunk <= sparc_mem_size - pa) {
             memcpy(dst + off, sparc_mem + pa, chunk);
         } else {
-            uint32 i;
-            for (i = 0; i < chunk; i++) {
-                t_uint64 b = 0;
-                sparc_phys_read(pa + i, 1, &b);
-                dst[off + i] = (uint8)b;
-            }
+            return FALSE;
         }
         off += chunk;
     }
@@ -2036,7 +2048,18 @@ static void ide_atapi_exec(int ch)
     ide_raise_irq(ch);
 }
 
-static void ide_bmdma_run_job(int ch, int unit, t_uint64 lba, t_bool to_mem,
+static t_bool u5_dma_read_prdt_le32(t_uint64 pa, uint32 *out)
+{
+    if (sparc_mem == NULL || pa > sparc_mem_size || 4ULL > sparc_mem_size - pa)
+        return FALSE;
+    *out = (uint32)sparc_mem[pa + 0] |
+           ((uint32)sparc_mem[pa + 1] << 8) |
+           ((uint32)sparc_mem[pa + 2] << 16) |
+           ((uint32)sparc_mem[pa + 3] << 24);
+    return TRUE;
+}
+
+static void ide_bmdma_run_job(int ch, int unit, t_uint64 lba, uint32 nsect, t_bool to_mem,
                               uint32 prdt, t_bool is_atapi, uint32 atapi_len)
 {
     uint32 prd_off = 0;
@@ -2046,24 +2069,18 @@ static void ide_bmdma_run_job(int ch, int unit, t_uint64 lba, t_bool to_mem,
         uint32 copied = 0;
         t_bool err = FALSE;
         for (;;) {
-            t_uint64 entry_pa = 0, addr_lo = 0, cnt_eot = 0;
-            uint32 dma_addr, len, n;
+            t_uint64 entry_pa = 0;
+            uint32 dma_addr = 0, ce = 0, len, n;
             t_bool eot;
             if (!ultra5_iommu_translate(prdt + prd_off, &entry_pa) ||
-                !sparc_phys_read(entry_pa, 4, &addr_lo) ||
-                !sparc_phys_read(entry_pa + 4ULL, 4, &cnt_eot)) {
+                !u5_dma_read_prdt_le32(entry_pa, &dma_addr) ||
+                !u5_dma_read_prdt_le32(entry_pa + 4ULL, &ce)) {
                 err = TRUE;
                 break;
             }
-            dma_addr = (uint32)(((addr_lo & 0xFFu) << 24) | ((addr_lo & 0xFF00u) << 8) |
-                                ((addr_lo >> 8) & 0xFF00u) | ((addr_lo >> 24) & 0xFFu));
-            {
-                uint32 ce = (uint32)(((cnt_eot & 0xFFu) << 24) | ((cnt_eot & 0xFF00u) << 8) |
-                                     ((cnt_eot >> 8) & 0xFF00u) | ((cnt_eot >> 24) & 0xFFu));
-                len = ce & 0xFFFFu;
-                if (len == 0u) len = 65536u;
-                eot = (ce & 0x80000000u) != 0u;
-            }
+            len = ce & 0xFFFFu;
+            if (len == 0u) len = 65536u;
+            eot = (ce & 0x80000000u) != 0u;
             n = atapi_len - copied;
             if (n > len) n = len;
             if (n > 0u && !ultra5_dma_copy_to_guest(dma_addr, ide_ch.buf[ch] + copied, n)) {
@@ -2096,7 +2113,7 @@ static void ide_bmdma_run_job(int ch, int unit, t_uint64 lba, t_bool to_mem,
         return;
 
     {
-        uint32 total_sec = ide_ch.nsect[ch] ? (uint32)ide_ch.nsect[ch] : 256u;
+        uint32 total_sec = nsect ? nsect : 256u;
         uint32 total_bytes = total_sec * 512u;
         uint32 copied = 0;
         t_bool err = FALSE;
@@ -2111,25 +2128,19 @@ static void ide_bmdma_run_job(int ch, int unit, t_uint64 lba, t_bool to_mem,
         }
         if (!err) {
             for (;;) {
-                t_uint64 entry_pa = 0, addr_lo = 0, cnt_eot = 0;
-                uint32 dma_addr, len, n;
+                t_uint64 entry_pa = 0;
+                uint32 dma_addr = 0, ce = 0, len, n;
                 t_bool eot;
                 if (!ultra5_iommu_translate(prdt + prd_off, &entry_pa) ||
-                    !sparc_phys_read(entry_pa, 4, &addr_lo) ||
-                    !sparc_phys_read(entry_pa + 4ULL, 4, &cnt_eot)) {
+                    !u5_dma_read_prdt_le32(entry_pa, &dma_addr) ||
+                    !u5_dma_read_prdt_le32(entry_pa + 4ULL, &ce)) {
                     err = TRUE;
                     break;
                 }
                 /* PCI PRDT entries are little-endian */
-                dma_addr = (uint32)(((addr_lo & 0xFFu) << 24) | ((addr_lo & 0xFF00u) << 8) |
-                                    ((addr_lo >> 8) & 0xFF00u) | ((addr_lo >> 24) & 0xFFu));
-                {
-                    uint32 ce = (uint32)(((cnt_eot & 0xFFu) << 24) | ((cnt_eot & 0xFF00u) << 8) |
-                                         ((cnt_eot >> 8) & 0xFF00u) | ((cnt_eot >> 24) & 0xFFu));
-                    len = ce & 0xFFFFu;
-                    if (len == 0u) len = 65536u;
-                    eot = (ce & 0x80000000u) != 0u;
-                }
+                len = ce & 0xFFFFu;
+                if (len == 0u) len = 65536u;
+                eot = (ce & 0x80000000u) != 0u;
                 n = total_bytes - copied;
                 if (n > len) n = len;
                 if (n > 0u) {
@@ -2172,6 +2183,7 @@ typedef struct {
     int      ch;
     int      unit;
     t_uint64 lba;
+    uint32   nsect;
     t_bool   to_mem;
     uint32   prdt;
     t_bool   is_atapi;
@@ -2209,7 +2221,7 @@ static void *bmdma_worker(void *arg)
         pthread_mutex_unlock(&bmdma_lock);
 
         /* Execute host file I/O + bulk DMA + atomic SMC invalidation unlocked. */
-        ide_bmdma_run_job(job.ch, job.unit, job.lba, job.to_mem,
+        ide_bmdma_run_job(job.ch, job.unit, job.lba, job.nsect, job.to_mem,
                           job.prdt, job.is_atapi, job.atapi_len);
 
         pthread_mutex_lock(&bmdma_lock);
@@ -2259,6 +2271,7 @@ static void ide_bmdma_exec(int ch)
     t_uint64 lba = ((t_uint64)(ide_ch.dev[ch] & 0x0Fu) << 24) |
                    ((t_uint64)ide_ch.lba2[ch] << 16) |
                    ((t_uint64)ide_ch.lba1[ch] << 8) | ide_ch.lba0[ch];
+    uint32 nsect = ide_ch.nsect[ch];
     t_bool to_mem = (ide_ch.bm_cmd[ch] & 0x08u) != 0u;
     uint32 prdt = ide_ch.bm_prdt[ch];
     t_bool is_atapi = ide_ch.atapi_dma[ch];
@@ -2288,6 +2301,7 @@ static void ide_bmdma_exec(int ch)
             j->ch = ch;
             j->unit = unit;
             j->lba = lba;
+            j->nsect = nsect;
             j->to_mem = to_mem;
             j->prdt = prdt;
             j->is_atapi = is_atapi;
@@ -2303,7 +2317,7 @@ static void ide_bmdma_exec(int ch)
         pthread_mutex_unlock(&bmdma_lock);
     }
 #endif
-    ide_bmdma_run_job(ch, unit, lba, to_mem, prdt, is_atapi, atapi_len);
+    ide_bmdma_run_job(ch, unit, lba, nsect, to_mem, prdt, is_atapi, atapi_len);
 }
 
 static void ide_exec_cmd(int ch, uint8 cmd)
@@ -2450,6 +2464,7 @@ static void ide_exec_cmd(int ch, uint8 cmd)
 
 static uint32 ide_io_read(int ch, uint32 reg, uint32 size)
 {
+    bmdma_flush();
     if (reg == 0) {
         uint32 val = 0, i;
         uint32 stop = ide_ch.atapi_data[ch] ? ide_ch.atapi_drq_end[ch] : ide_ch.buf_len[ch];
@@ -2523,6 +2538,7 @@ static uint32 ide_io_read(int ch, uint32 reg, uint32 size)
 
 static void ide_io_write(int ch, uint32 reg, uint32 size, uint32 val)
 {
+    bmdma_flush();
     if (reg == 0 && ide_ch.atapi_pkt[ch]) {
         uint32 i;
         for (i = 0; i < size && ide_ch.buf_pos[ch] < 12; i++)
@@ -2672,8 +2688,11 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
             if (c[0] != 0 || c[1] != 0) {
                 t_uint64 v = 0;
                 uint32 i;
+                t_bool lock_ide = (bus * 32 + dev == U5_IDE_CFG_SLOT && fn == 0);
+                if (lock_ide) IDE_REG_LOCK();
                 for (i = 0; i < size; i++)
                     v = (v << 8) | c[reg + i];
+                if (lock_ide) IDE_REG_UNLOCK();
                 res = v;
             }
         }
@@ -2944,8 +2963,8 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             }
         }
         if (off == 0x0000) sabre.pbm_ctrl = val;
-        else if (off == 0x0200) { sabre.iommu_ctrl = val; ultra5_iommu_tlb_flush(); }
-        else if (off == 0x0208) { sabre.tsb_base = val; ultra5_iommu_tlb_flush(); }
+        else if (off == 0x0200) { IOMMU_LOCK(); sabre.iommu_ctrl = val; IOMMU_UNLOCK(); ultra5_iommu_tlb_flush(); }
+        else if (off == 0x0208) { IOMMU_LOCK(); sabre.tsb_base = val; IOMMU_UNLOCK(); ultra5_iommu_tlb_flush(); }
         else if (off == 0x0210) { ultra5_iommu_tlb_flush(); }
         else if (off >= 0x0C00 && off < 0x0C40) {
             uint32 base = (uint32)(((off - 0x0C00ULL) >> 3) * 4u);
@@ -2996,8 +3015,8 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
         else if (off == 0x4800) sabre.stc_ctrl[1] = val;
 #if SPARC_MACH_BUS == SPARC_BUS_SBUS
         /* [US12] SysIO STP2220 IOMMU (0x2400/08/10) and SBus/onboard IMR/ICR */
-        else if (off == 0x2400) { sabre.iommu_ctrl = val; ultra5_iommu_tlb_flush(); }
-        else if (off == 0x2408) { sabre.tsb_base = val; ultra5_iommu_tlb_flush(); }
+        else if (off == 0x2400) { IOMMU_LOCK(); sabre.iommu_ctrl = val; IOMMU_UNLOCK(); ultra5_iommu_tlb_flush(); }
+        else if (off == 0x2408) { IOMMU_LOCK(); sabre.tsb_base = val; IOMMU_UNLOCK(); ultra5_iommu_tlb_flush(); }
         else if (off == 0x2410) { ultra5_iommu_tlb_flush(); }
         else if (off >= 0x2C00 && off < 0x2C80) {
             sabre.imr[(off - 0x2C00) >> 3] = val;
@@ -3129,7 +3148,10 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
         if (port >= 0x1F0 && port <= 0x1F7) { ide_io_write(0, port - 0x1F0, size, (uint32)val); return TRUE; }
         if (port == 0x3F6 || port == 0x376) {
             int ch = (port == 0x376) ? 1 : 0;
-            uint8 prev = ide_ch.devctl[ch];
+            uint8 prev;
+            bmdma_flush();
+            IDE_REG_LOCK();
+            prev = ide_ch.devctl[ch];
             ide_ch.devctl[ch] = (uint8)val;
             if ((val & 4u) || ((prev & 4u) && !(val & 4u))) {
                 ide_ch.dev[ch] = 0xA0;
@@ -3146,6 +3168,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                     ide_ch.status[ch] = ultra5_ide_is_attached(ch * 2) ? 0x50u : 0x7Fu;
                 }
             }
+            IDE_REG_UNLOCK();
             return TRUE;
         }
         if (port >= 0x170 && port <= 0x177) { ide_io_write(1, port - 0x170, size, (uint32)val); return TRUE; }

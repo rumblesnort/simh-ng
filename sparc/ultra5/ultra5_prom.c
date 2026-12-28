@@ -51,8 +51,6 @@
 #define OF_IH_STDOUT    0xE0000002u
 #define OF_IH_MEMORY    0xE0000003u
 #define OF_IH_MMU       0xE0000004u
-#define OF_IH_BOOTFS    0xE0000005u
-#define OF_IH_DYN_START 6
 #define U5_OFW_EEPROM_VA 0xF0800000ULL
 
 typedef struct {
@@ -82,10 +80,7 @@ static uint32  of_vmem_ph = 0;
 static uint32  of_cd_ph = 0;
 static uint32  of_disk_ph = 0;
 static uint32  of_rd_ph = 0;
-static t_uint64 of_rd_pa = 0;
-static t_uint64 of_rd_size = 0;
-static t_bool   of_want_rd_node = FALSE;
-#define OF_MAX_MAPS    1024u
+static t_bool  of_want_rd_node = FALSE;
 #define OFW_TREE_MAGIC 0x4F465754u /* "OFWT" */
 
 /*
@@ -111,14 +106,7 @@ static t_bool   of_want_rd_node = FALSE;
  *   +0x800: of_maps[1024]      (32 B each: va, pa, size [0=free], mode)
  */
 #define OF_SRAM_MEM_SIZE    (U5_PROM_SCRATCH_OFF + 0x000u)
-#define OF_SRAM_MYSELF      (U5_PROM_SCRATCH_OFF + 0x008u)
-#define OF_SRAM_KMEM64_BASE (U5_PROM_SCRATCH_OFF + 0x010u)
-#define OF_SRAM_KMEM64_END  (U5_PROM_SCRATCH_OFF + 0x018u)
-#define OF_SRAM_KMEM64_MASK (U5_PROM_SCRATCH_OFF + 0x020u)
-#define OF_SRAM_KMEM64_TMPL (U5_PROM_SCRATCH_OFF + 0x028u)
-#define OF_SRAM_MAP_COUNT   (U5_PROM_SCRATCH_OFF + 0x030u)
 #define OF_SRAM_CLOCK_KHZ   (U5_PROM_SCRATCH_OFF + 0x034u)
-#define OF_SRAM_CALLBACK    (U5_PROM_SCRATCH_OFF + 0x038u)
 #define OF_SRAM_IDE_SECTS   (U5_PROM_SCRATCH_OFF + 0x040u)
 #define OF_SRAM_TREE_OFF    (U5_PROM_SCRATCH_OFF + 0x060u)
 #define OF_SRAM_BOARD_ID    (U5_PROM_SCRATCH_OFF + 0x064u)
@@ -127,34 +115,18 @@ static t_bool   of_want_rd_node = FALSE;
 #define OF_SRAM_IH_STRIDE   32u
 #define OF_SRAM_PHYS_NEXT   (U5_PROM_SCRATCH_OFF + 0x500u)
 #define OF_SRAM_VIRT_NEXT   (U5_PROM_SCRATCH_OFF + 0x508u)
-#define OF_SRAM_PHYS_LIMIT  (U5_PROM_SCRATCH_OFF + 0x510u)
 #define OF_SRAM_ALIGN_4M    (U5_PROM_SCRATCH_OFF + 0x518u)
 #define OF_SRAM_MEM_PH      (U5_PROM_SCRATCH_OFF + 0x51Cu)
 #define OF_SRAM_VMEM_PH     (U5_PROM_SCRATCH_OFF + 0x520u)
-#define OF_SRAM_N_PHYS_USED (U5_PROM_SCRATCH_OFF + 0x524u)
-#define OF_SRAM_N_VIRT_USED (U5_PROM_SCRATCH_OFF + 0x528u)
-#define OF_SRAM_N_DYN_PROPS (U5_PROM_SCRATCH_OFF + 0x52Cu)
 #define OF_SRAM_BOARD_FLAGS (U5_PROM_SCRATCH_OFF + 0x600u)
 #define OF_SRAM_DISK_PH     (U5_PROM_SCRATCH_OFF + 0x604u)
 #define OF_SRAM_CD_PH       (U5_PROM_SCRATCH_OFF + 0x608u)
 #define OF_SRAM_RD_PH       (U5_PROM_SCRATCH_OFF + 0x60Cu)
-#define OF_SRAM_RD_PA       (U5_PROM_SCRATCH_OFF + 0x610u)
-#define OF_SRAM_RD_SIZE     (U5_PROM_SCRATCH_OFF + 0x618u)
 #define OF_SRAM_CHOSEN_PH   (U5_PROM_SCRATCH_OFF + 0x620u)
 #define OF_SRAM_BOOT_MODE   (U5_PROM_SCRATCH_OFF + 0x624u)
 #define OF_SRAM_BOOT_UNIT   (U5_PROM_SCRATCH_OFF + 0x628u)
 #define OF_SRAM_BOOT_GO     (U5_PROM_SCRATCH_OFF + 0x62Cu)
 #define OF_SRAM_BOOT_PATH   (U5_PROM_SCRATCH_OFF + 0x630u)
-#define OF_SRAM_BOOTFS_MODE (U5_PROM_SCRATCH_OFF + 0x700u)
-#define OF_SRAM_BOOTFS_UNIT (U5_PROM_SCRATCH_OFF + 0x704u)
-#define OF_SRAM_BOOTFS_PA   (U5_PROM_SCRATCH_OFF + 0x708u)
-#define OF_SRAM_BOOTFS_SIZE (U5_PROM_SCRATCH_OFF + 0x710u)
-#define OF_SRAM_BOOTFS_FBOF (U5_PROM_SCRATCH_OFF + 0x718u)
-#define OF_SRAM_BOOTFS_FBTY (U5_PROM_SCRATCH_OFF + 0x720u)
-#define OF_SRAM_MAPS        (U5_PROM_SCRATCH_OFF + 0x800u)
-#define OF_SRAM_MAP_STRIDE  32u
-#define OF_SRAM_PHYS_USED   (U5_PROM_SCRATCH_OFF + 0x8800u)
-#define OF_MAX_PHYS_USED    128u
 
 static void of_sram_refresh_board_header(void)
 {
@@ -174,8 +146,6 @@ static void of_sram_refresh_board_header(void)
     ultra5_prom_patch_u32(OF_SRAM_DISK_PH,     of_disk_ph);
     ultra5_prom_patch_u32(OF_SRAM_CD_PH,       of_cd_ph);
     ultra5_prom_patch_u32(OF_SRAM_RD_PH,       of_rd_ph);
-    ultra5_prom_patch_u64(OF_SRAM_RD_PA,       of_rd_pa);
-    ultra5_prom_patch_u64(OF_SRAM_RD_SIZE,     of_rd_size);
     ultra5_prom_patch_u32(OF_SRAM_CHOSEN_PH,   (of_chosen_id < of_nnodes) ? of_nodes[of_chosen_id].phandle : 0u);
     for (u = 0; u < 4u; u++)
         ultra5_prom_patch_u64(OF_SRAM_IDE_SECTS + u * 8u,
@@ -282,8 +252,6 @@ static void of_build_tree(void)
 
     of_nnodes = 0;
     of_rd_ph = 0;
-    of_rd_pa = 0;
-    of_rd_size = 0;
     ultra5_prom_patch_u32(0x2024u, 0u);
     ultra5_prom_patch_u64(0x2028u, 0ULL);
     ultra5_prom_zero_scratch();

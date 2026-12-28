@@ -751,14 +751,20 @@ static void exec_format3_alu(SPARC_CPU *cpu, uint32 insn)
         sparc_set_reg(cpu, rd, q);
         break;
     }
-    case 0x0F: case 0x1F: { /* SDIV / SDIVcc */
-        t_int64 num = ((t_int64)(int32)cpu->y << 32) | (uint32)a;
+    case 0x0F: case 0x1F: { /* SDIV / SDIVcc [SPARCV9] A.48 */
+        t_int64 num = (t_int64)(((t_uint64)(uint32)cpu->y << 32) | (uint32)a);
         int32 den = (int32)b;
         t_bool ovf = FALSE;
+        t_int64 q;
         if (den == 0) { sparc_trap(cpu, TT_DIV_ZERO); return; }
-        t_int64 q = num / den;
-        if (q > 0x7FFFFFFFLL) { q = 0x7FFFFFFFLL; ovf = TRUE; }
-        if (q < -0x80000000LL) { q = -0x80000000LL; ovf = TRUE; }
+        if (num == (-0x7FFFFFFFFFFFFFFFLL - 1LL) && den == -1) {
+            q = 0x7FFFFFFFLL;
+            ovf = TRUE;
+        } else {
+            q = num / den;
+            if (q > 0x7FFFFFFFLL) { q = 0x7FFFFFFFLL; ovf = TRUE; }
+            if (q < -0x80000000LL) { q = -0x80000000LL; ovf = TRUE; }
+        }
         if (op3 == 0x1F) {
             cpu->ccr = compute_logic_ccr((t_uint64)q);
             if (ovf) cpu->ccr |= CCR_ICC_V;

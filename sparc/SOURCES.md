@@ -87,6 +87,21 @@ All source files, definitions, Open Firmware PROM, assembler tooling, and tests 
 24. **`[RFC1950]` & `[RFC1951]` — _ZLIB Compressed Data Format Specification v3.3_ & _DEFLATE Compressed Data Format Specification v1.3_**
     - P. Deutsch & J-L. Gailly (May 1996) — clean-room SPARC v9 canonical Huffman / LZ77 DEFLATE decompressor (`ofw_inflate.S`) supporting stored, fixed-Huffman, and dynamic-Huffman blocks for transparent Solaris `fiocompress`/`DCFS` (`'Zcmp'` v1) decompression inside `OF_IH_BOOTFS` (`ofw_bootfs.S`).
 
+25. **`[US2E]` — _UltraSPARC-IIe User's Manual_**
+    - Sun Microsystems, Inc. (Part No. `806-1398-10`, 2000) — Sun Blade 100/150 CPU core (`VER.impl = 0x13`), `STICK`/`STICK_CMPR` registers, and integrated PCI bridge topology.
+
+26. **`[STP2002QFP]` — _STP2002QFP Fast Ethernet, Parallel, SCSI (FEPS) Data Sheet_**
+    - Sun Microsystems, Inc. — Happy Meal Ethernet (`SUNW,hme`) global/ETX/ERX/MAC/MIF register model used alongside `[PCIO]` in `sparc/ultra5/ultra5_hme.c`.
+
+27. **`[DP83840]` — _National Semiconductor DP83840 10/100 Mb/s Ethernet Physical Layer Data Sheet_**
+    - National Semiconductor — MII management register interface (`BMCR`, `BMSR`, `ANAR`, `ANLPAR`) emulated for `hme0` link negotiation.
+
+28. **`[MACH64]` — _ATI Mach64 Programmer's Guide_**
+    - ATI Technologies — GUI engine, scissor registers (`SC_LEFT_RIGHT`/`SC_TOP_BOTTOM`), `SRC_OFF_PITCH`, `DST_OFF_PITCH`, `DP_SRC`, and `HOST_DATA` registers used alongside `[ATYM64]` in `sparc/ultra5/ultra5_m64.c`.
+
+29. **`[RFC768]` — _User Datagram Protocol (UDP)_**
+    - J. Postel (August 1980) — IPv4 UDP datagram framing and checksum handling used by `sparc/ultra5/ultra5_nfsd.inc`.
+
 ## Clean-Room SPARC v9 Assembler Firmware (`sparc/ultra5/firmware/`)
 
 - **`src/ultra5_prom.S`**, **`src/ofw_cif.S`**, **`src/ofw_tree.S`**, **`src/ofw_hostfs.S`**, **`src/ofw_blk.S`**, **`src/ofw_fs.S`**, **`src/ofw_boot.S`**, **`src/ofw_devboot.S`**, **`src/ofw_inflate.S`**, **`src/ofw_bootfs.S`**, assembled by **`tools/sparc_asm.py`** into **`build/ultra5_prom.bin`**:
