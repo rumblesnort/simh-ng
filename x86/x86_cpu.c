@@ -37,6 +37,7 @@ static struct {
 static _Atomic t_bool x86_smp_stop = FALSE;
 static _Atomic int32  x86_ap_stop_reason = SCPE_OK;
 static _Atomic t_bool x86_ap_online = FALSE;
+static _Atomic t_bool x86_ap_parked = TRUE;
 
 void x86_cpu_wake (uint32 cpu_id)
 {
@@ -480,12 +481,23 @@ void   x86_jit_mem_wr32 (X86_CPU_CTX *ctx, uint32 lin, uint32 val) { x86_lin_wr3
 
 static pthread_mutex_t x86_atomic_fallback_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* [B6] AArch64 TSO memory ordering barrier helper: no-op on UP or when AP is parked */
+static inline void x86_smp_tso_mb (void)
+{
+#if defined(__aarch64__)
+    if (x86_sys.ncpus > 1u && atomic_load_explicit (&x86_ap_online, memory_order_relaxed))
+        __asm__ volatile ("dmb ish" ::: "memory");
+#endif
+}
+
 static uint32 x86_lock_apply_val (uint32 cur, uint32 lock_op, uint32 src, uint32 exp, t_bool *do_write)
 {
     *do_write = TRUE;
     switch (lock_op) {
     case X86_LOCK_ADD:  return cur + src;
     case X86_LOCK_OR:   return cur | src;
+    case X86_LOCK_ADC:  return cur + src + (exp & 1u);
+    case X86_LOCK_SBB:  return cur - src - (exp & 1u);
     case X86_LOCK_AND:  return cur & src;
     case X86_LOCK_SUB:  return cur - src;
     case X86_LOCK_XOR:  return cur ^ src;
@@ -500,6 +512,8 @@ static uint32 x86_lock_apply_val (uint32 cur, uint32 lock_op, uint32 src, uint32
     case X86_LOCK_BTC:  return cur ^ (1u << (src & 31u));
     case X86_LOCK_INC:  return cur + 1u;
     case X86_LOCK_DEC:  return cur - 1u;
+    case X86_LOCK_NEG:  return 0u - cur;
+    case X86_LOCK_NOT:  return ~cur;
     default:            *do_write = FALSE; return cur;
     }
 }
@@ -513,9 +527,24 @@ static uint32 x86_atomic_rmw32 (X86_CPU_CTX *ctx, uint32 lin, uint32 lock_op, ui
     if ((pa & 3u) == 0u && tlb_is_direct_ram_page (pa & 0xFFFFF000u)) {
         uint32 *ptr = (uint32 *)(void *)(x86_sys.mem + pa);
         uint32 old = 0u;
+        uint32 cf_in = (ctx->eflags & FL_CF) ? 1u : 0u;
         switch (lock_op) {
         case X86_LOCK_ADD:
         case X86_LOCK_XADD: old = __atomic_fetch_add (ptr, src_val, __ATOMIC_SEQ_CST); break;
+        case X86_LOCK_ADC: {
+            old = __atomic_load_n (ptr, __ATOMIC_SEQ_CST);
+            while (!__atomic_compare_exchange_n (ptr, &old, old + src_val + cf_in, 1,
+                                                 __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                ;
+            break;
+        }
+        case X86_LOCK_SBB: {
+            old = __atomic_load_n (ptr, __ATOMIC_SEQ_CST);
+            while (!__atomic_compare_exchange_n (ptr, &old, old - src_val - cf_in, 1,
+                                                 __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                ;
+            break;
+        }
         case X86_LOCK_SUB:  old = __atomic_fetch_sub (ptr, src_val, __ATOMIC_SEQ_CST); break;
         case X86_LOCK_OR:   old = __atomic_fetch_or  (ptr, src_val, __ATOMIC_SEQ_CST); break;
         case X86_LOCK_AND:  old = __atomic_fetch_and (ptr, src_val, __ATOMIC_SEQ_CST); break;
@@ -532,15 +561,26 @@ static uint32 x86_atomic_rmw32 (X86_CPU_CTX *ctx, uint32 lin, uint32 lock_op, ui
         case X86_LOCK_BTC:  old = __atomic_fetch_xor (ptr,  (1u << (src_val & 31u)), __ATOMIC_SEQ_CST); break;
         case X86_LOCK_INC:  old = __atomic_fetch_add (ptr, 1u, __ATOMIC_SEQ_CST); break;
         case X86_LOCK_DEC:  old = __atomic_fetch_sub (ptr, 1u, __ATOMIC_SEQ_CST); break;
+        case X86_LOCK_NEG: {
+            old = __atomic_load_n (ptr, __ATOMIC_SEQ_CST);
+            while (!__atomic_compare_exchange_n (ptr, &old, 0u - old, 1,
+                                                 __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                ;
+            break;
+        }
+        case X86_LOCK_NOT:  old = __atomic_fetch_xor (ptr, 0xFFFFFFFFu, __ATOMIC_SEQ_CST); break;
         default:            old = __atomic_load_n (ptr, __ATOMIC_SEQ_CST); break;
         }
+        x86_smp_tso_mb ();
         x86_jit_invalidate_phys (pa);
         return old;
     }
     pthread_mutex_lock (&x86_atomic_fallback_lock);
     uint32 old = x86_lin_rd32 (ctx, lin);
     t_bool do_wr = FALSE;
-    uint32 nv = x86_lock_apply_val (old, lock_op, src_val, ctx->er[REG_AX], &do_wr);
+    uint32 exp = (lock_op == X86_LOCK_ADC || lock_op == X86_LOCK_SBB)
+                 ? ((ctx->eflags & FL_CF) ? 1u : 0u) : ctx->er[REG_AX];
+    uint32 nv = x86_lock_apply_val (old, lock_op, src_val, exp, &do_wr);
     if (do_wr)
         x86_lin_wr32 (ctx, lin, nv);
     pthread_mutex_unlock (&x86_atomic_fallback_lock);
@@ -556,9 +596,24 @@ static uint16 x86_atomic_rmw16 (X86_CPU_CTX *ctx, uint32 lin, uint32 lock_op, ui
     if ((pa & 1u) == 0u && tlb_is_direct_ram_page (pa & 0xFFFFF000u)) {
         uint16 *ptr = (uint16 *)(void *)(x86_sys.mem + pa);
         uint16 old = 0u;
+        uint16 cf_in = (ctx->eflags & FL_CF) ? 1u : 0u;
         switch (lock_op) {
         case X86_LOCK_ADD:
         case X86_LOCK_XADD: old = __atomic_fetch_add (ptr, src_val, __ATOMIC_SEQ_CST); break;
+        case X86_LOCK_ADC: {
+            old = __atomic_load_n (ptr, __ATOMIC_SEQ_CST);
+            while (!__atomic_compare_exchange_n (ptr, &old, (uint16)(old + src_val + cf_in), 1,
+                                                 __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                ;
+            break;
+        }
+        case X86_LOCK_SBB: {
+            old = __atomic_load_n (ptr, __ATOMIC_SEQ_CST);
+            while (!__atomic_compare_exchange_n (ptr, &old, (uint16)(old - src_val - cf_in), 1,
+                                                 __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                ;
+            break;
+        }
         case X86_LOCK_SUB:  old = __atomic_fetch_sub (ptr, src_val, __ATOMIC_SEQ_CST); break;
         case X86_LOCK_OR:   old = __atomic_fetch_or  (ptr, src_val, __ATOMIC_SEQ_CST); break;
         case X86_LOCK_AND:  old = __atomic_fetch_and (ptr, src_val, __ATOMIC_SEQ_CST); break;
@@ -575,15 +630,26 @@ static uint16 x86_atomic_rmw16 (X86_CPU_CTX *ctx, uint32 lin, uint32 lock_op, ui
         case X86_LOCK_BTC:  old = __atomic_fetch_xor (ptr, (uint16)(1u << (src_val & 15u)), __ATOMIC_SEQ_CST); break;
         case X86_LOCK_INC:  old = __atomic_fetch_add (ptr, 1u, __ATOMIC_SEQ_CST); break;
         case X86_LOCK_DEC:  old = __atomic_fetch_sub (ptr, 1u, __ATOMIC_SEQ_CST); break;
+        case X86_LOCK_NEG: {
+            old = __atomic_load_n (ptr, __ATOMIC_SEQ_CST);
+            while (!__atomic_compare_exchange_n (ptr, &old, (uint16)(0u - old), 1,
+                                                 __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                ;
+            break;
+        }
+        case X86_LOCK_NOT:  old = __atomic_fetch_xor (ptr, (uint16)0xFFFFu, __ATOMIC_SEQ_CST); break;
         default:            old = __atomic_load_n (ptr, __ATOMIC_SEQ_CST); break;
         }
+        x86_smp_tso_mb ();
         x86_jit_invalidate_phys (pa);
         return old;
     }
     pthread_mutex_lock (&x86_atomic_fallback_lock);
     uint16 old = x86_lin_rd16 (ctx, lin);
     t_bool do_wr = FALSE;
-    uint16 nv = (uint16)x86_lock_apply_val (old, lock_op, src_val, (uint16)ctx->er[REG_AX], &do_wr);
+    uint32 exp = (lock_op == X86_LOCK_ADC || lock_op == X86_LOCK_SBB)
+                 ? ((ctx->eflags & FL_CF) ? 1u : 0u) : (uint16)ctx->er[REG_AX];
+    uint16 nv = (uint16)x86_lock_apply_val (old, lock_op, src_val, exp, &do_wr);
     if (do_wr)
         x86_lin_wr16 (ctx, lin, nv);
     pthread_mutex_unlock (&x86_atomic_fallback_lock);
@@ -599,9 +665,24 @@ static uint8 x86_atomic_rmw8 (X86_CPU_CTX *ctx, uint32 lin, uint32 lock_op, uint
     if (tlb_is_direct_ram_page (pa & 0xFFFFF000u)) {
         uint8 *ptr = x86_sys.mem + pa;
         uint8 old = 0u;
+        uint8 cf_in = (ctx->eflags & FL_CF) ? 1u : 0u;
         switch (lock_op) {
         case X86_LOCK_ADD:
         case X86_LOCK_XADD: old = __atomic_fetch_add (ptr, src_val, __ATOMIC_SEQ_CST); break;
+        case X86_LOCK_ADC: {
+            old = __atomic_load_n (ptr, __ATOMIC_SEQ_CST);
+            while (!__atomic_compare_exchange_n (ptr, &old, (uint8)(old + src_val + cf_in), 1,
+                                                 __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                ;
+            break;
+        }
+        case X86_LOCK_SBB: {
+            old = __atomic_load_n (ptr, __ATOMIC_SEQ_CST);
+            while (!__atomic_compare_exchange_n (ptr, &old, (uint8)(old - src_val - cf_in), 1,
+                                                 __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                ;
+            break;
+        }
         case X86_LOCK_SUB:  old = __atomic_fetch_sub (ptr, src_val, __ATOMIC_SEQ_CST); break;
         case X86_LOCK_OR:   old = __atomic_fetch_or  (ptr, src_val, __ATOMIC_SEQ_CST); break;
         case X86_LOCK_AND:  old = __atomic_fetch_and (ptr, src_val, __ATOMIC_SEQ_CST); break;
@@ -615,15 +696,26 @@ static uint8 x86_atomic_rmw8 (X86_CPU_CTX *ctx, uint32 lin, uint32 lock_op, uint
         }
         case X86_LOCK_INC:  old = __atomic_fetch_add (ptr, 1u, __ATOMIC_SEQ_CST); break;
         case X86_LOCK_DEC:  old = __atomic_fetch_sub (ptr, 1u, __ATOMIC_SEQ_CST); break;
+        case X86_LOCK_NEG: {
+            old = __atomic_load_n (ptr, __ATOMIC_SEQ_CST);
+            while (!__atomic_compare_exchange_n (ptr, &old, (uint8)(0u - old), 1,
+                                                 __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                ;
+            break;
+        }
+        case X86_LOCK_NOT:  old = __atomic_fetch_xor (ptr, (uint8)0xFFu, __ATOMIC_SEQ_CST); break;
         default:            old = __atomic_load_n (ptr, __ATOMIC_SEQ_CST); break;
         }
+        x86_smp_tso_mb ();
         x86_jit_invalidate_phys (pa);
         return old;
     }
     pthread_mutex_lock (&x86_atomic_fallback_lock);
     uint8 old = x86_lin_rd8 (ctx, lin);
     t_bool do_wr = FALSE;
-    uint8 nv = (uint8)x86_lock_apply_val (old, lock_op, src_val, (uint8)ctx->er[REG_AX], &do_wr);
+    uint32 exp = (lock_op == X86_LOCK_ADC || lock_op == X86_LOCK_SBB)
+                 ? ((ctx->eflags & FL_CF) ? 1u : 0u) : (uint8)ctx->er[REG_AX];
+    uint8 nv = (uint8)x86_lock_apply_val (old, lock_op, src_val, exp, &do_wr);
     if (do_wr)
         x86_lin_wr8 (ctx, lin, nv);
     pthread_mutex_unlock (&x86_atomic_fallback_lock);
@@ -633,6 +725,39 @@ static uint8 x86_atomic_rmw8 (X86_CPU_CTX *ctx, uint32 lin, uint32 lock_op, uint
 uint32 x86_jit_lock_rmw32 (X86_CPU_CTX *ctx, uint32 lin, uint32 lock_op, uint32 src_val)
 {
     return x86_atomic_rmw32 (ctx, lin, lock_op, src_val);
+}
+
+/* [B8] Atomic PDE/PTE A/D bit update: re-checks P so a concurrent vCPU unmap is never resurrected. */
+static inline t_bool x86_pte_set_bits_atomic (uint32 pa, uint32 bits, uint32 *out_val)
+{
+    uint32 a20 = x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
+    uint32 apa = pa & a20;
+    if ((apa & 3u) == 0u && tlb_is_direct_ram_page (apa & 0xFFFFF000u)) {
+        uint32 *ptr = (uint32 *)(void *)(x86_sys.mem + apa);
+        uint32 cur = __atomic_load_n (ptr, __ATOMIC_ACQUIRE);
+        for (;;) {
+            if (!(cur & 1u))
+                return FALSE;
+            if ((cur & bits) == bits) {
+                *out_val = cur;
+                return TRUE;
+            }
+            uint32 next = cur | bits;
+            if (__atomic_compare_exchange_n (ptr, &cur, next, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                *out_val = next;
+                return TRUE;
+            }
+        }
+    }
+    uint32 cur = x86_phys_rd32 (pa);
+    if (!(cur & 1u))
+        return FALSE;
+    if ((cur & bits) != bits) {
+        cur |= bits;
+        x86_phys_wr32 (pa, cur);
+    }
+    *out_val = cur;
+    return TRUE;
 }
 
 /* Non-faulting linear->physical translation probe for JIT code fetch */
@@ -647,21 +772,30 @@ t_bool x86_jit_translate_code (X86_CPU_CTX *ctx, uint32 lin, uint32 *out_pa)
                  (ctx->segc[SEG_CS].access & 0x08u)) ? (uint8)(ctx->seg[SEG_CS] & 3u) : 0u;
     uint32 pd_base = ctx->cr3 & 0xFFFFF000u;
     uint32 pdi = (lin >> 22) & 0x3FFu;
-    uint32 pde = x86_phys_rd32 (pd_base + pdi * 4u);
+    uint32 pde_pa = pd_base + pdi * 4u;
+    uint32 pde = x86_phys_rd32 (pde_pa);
     if (!(pde & 1u))
         return FALSE;
     if ((ctx->cr4 & CR4_PSE) && (pde & (1u << 7))) {
         if (cpl == 3u && !(pde & 4u))
             return FALSE;
+        /* [C16] Set Accessed bit atomically on JIT code fetch */
+        if (!x86_pte_set_bits_atomic (pde_pa, (1u << 5), &pde))
+            return FALSE;
         *out_pa = ((pde & 0xFFC00000u) | (lin & 0x003FFFFFu)) & a20;
         return TRUE;
     }
+    if (!(pde & (1u << 5)) && !x86_pte_set_bits_atomic (pde_pa, (1u << 5), &pde))
+        return FALSE;
     uint32 pt_base = pde & 0xFFFFF000u;
     uint32 pti = (lin >> 12) & 0x3FFu;
-    uint32 pte = x86_phys_rd32 (pt_base + pti * 4u);
+    uint32 pte_pa = pt_base + pti * 4u;
+    uint32 pte = x86_phys_rd32 (pte_pa);
     if (!(pte & 1u))
         return FALSE;
     if (cpl == 3u && (!(pde & 4u) || !(pte & 4u)))
+        return FALSE;
+    if (!x86_pte_set_bits_atomic (pte_pa, (1u << 5), &pte))
         return FALSE;
     *out_pa = ((pte & 0xFFFFF000u) | (lin & 0x00000FFFu)) & a20;
     return TRUE;
@@ -1119,7 +1253,8 @@ static t_bool lin_to_phys (X86_CPU_CTX *ctx, uint32 lin, t_bool is_write, uint32
     uint32 wbit = is_write ? 2u : 0u;
     uint32 pd_base = ctx->cr3 & 0xFFFFF000u;
     uint32 pdi = (lin >> 22) & 0x3FFu;
-    uint32 pde = x86_phys_rd32 (pd_base + pdi * 4u);
+    uint32 pde_pa = pd_base + pdi * 4u;
+    uint32 pde = x86_phys_rd32 (pde_pa);
     if (!(pde & 1u)) {
         /* Not present -> #PF (vector 14) with error code [W/R | U/S] */
         ctx->cr2 = lin;
@@ -1134,18 +1269,25 @@ static t_bool lin_to_phys (X86_CPU_CTX *ctx, uint32 lin, t_bool is_write, uint32
             x86_exception (ctx, 14, 1u | wbit | ubit, TRUE);
             return FALSE;
         }
-        uint32 new_pde = pde | (1u << 5) | (is_write ? (1u << 6) : 0u);
-        if (new_pde != pde)
-            x86_cpu_phys_wr32 (ctx, pd_base + pdi * 4u, new_pde);
+        uint32 ad_bits = (1u << 5) | (is_write ? (1u << 6) : 0u);
+        if ((pde & ad_bits) != ad_bits && !x86_pte_set_bits_atomic (pde_pa, ad_bits, &pde)) {
+            ctx->cr2 = lin;
+            x86_exception (ctx, 14, wbit | ubit, TRUE);
+            return FALSE;
+        }
         *out_pa = (pde & 0xFFC00000u) | (lin & 0x003FFFFFu);
         ctx->tlb_last_global = ((ctx->cr4 & CR4_PGE) != 0) && ((pde & (1u << 8)) != 0);
         return TRUE;
     }
-    if (!(pde & (1u << 5)))
-        x86_cpu_phys_wr32 (ctx, pd_base + pdi * 4u, pde | (1u << 5));
+    if (!(pde & (1u << 5)) && !x86_pte_set_bits_atomic (pde_pa, (1u << 5), &pde)) {
+        ctx->cr2 = lin;
+        x86_exception (ctx, 14, wbit | ubit, TRUE);
+        return FALSE;
+    }
     uint32 pt_base = pde & 0xFFFFF000u;
     uint32 pti = (lin >> 12) & 0x3FFu;
-    uint32 pte = x86_phys_rd32 (pt_base + pti * 4u);
+    uint32 pte_pa = pt_base + pti * 4u;
+    uint32 pte = x86_phys_rd32 (pte_pa);
     if (!(pte & 1u)) {
         ctx->cr2 = lin;
         x86_exception (ctx, 14, wbit | ubit, TRUE);
@@ -1157,9 +1299,12 @@ static t_bool lin_to_phys (X86_CPU_CTX *ctx, uint32 lin, t_bool is_write, uint32
         x86_exception (ctx, 14, 1u | wbit | ubit, TRUE);
         return FALSE;
     }
-    uint32 new_pte = pte | (1u << 5) | (is_write ? (1u << 6) : 0u);
-    if (new_pte != pte)
-        x86_cpu_phys_wr32 (ctx, pt_base + pti * 4u, new_pte);
+    uint32 ad_bits = (1u << 5) | (is_write ? (1u << 6) : 0u);
+    if ((pte & ad_bits) != ad_bits && !x86_pte_set_bits_atomic (pte_pa, ad_bits, &pte)) {
+        ctx->cr2 = lin;
+        x86_exception (ctx, 14, wbit | ubit, TRUE);
+        return FALSE;
+    }
     *out_pa = (pte & 0xFFFFF000u) | (lin & 0x00000FFFu);
     ctx->tlb_last_global = ((ctx->cr4 & CR4_PGE) != 0) && ((pte & (1u << 8)) != 0);
     return TRUE;
@@ -1345,7 +1490,12 @@ static void fpu_wr_f80 (X86_CPU_CTX *ctx, uint32 ea, double d)
 
 static t_int64 fpu_round_int (X86_CPU_CTX *ctx, double v)
 {
+    /* [D19] True IEEE-754 round-to-nearest-even without C UB on out-of-range values */
     int rc = (ctx->fpu.fcw >> 10) & 3;
+    if (v != v)
+        return 0;
+    if (v >= 9223372036854775808.0 || v < -9223372036854775808.0)
+        return (t_int64)0x8000000000000000ull;
     if (rc == 1) { /* floor */
         t_int64 t = (t_int64)v;
         return (v < (double)t) ? (t - 1) : t;
@@ -1355,8 +1505,62 @@ static t_int64 fpu_round_int (X86_CPU_CTX *ctx, double v)
     } else if (rc == 3) { /* truncate */
         return (t_int64)v;
     }
-    /* round to nearest */
-    return (v >= 0.0) ? (t_int64)(v + 0.5) : (t_int64)(v - 0.5);
+    /* round to nearest even */
+    double av = (v < 0.0) ? -v : v;
+    t_int64 t = (t_int64)av;
+    double frac = av - (double)t;
+    if (frac > 0.5 || (frac == 0.5 && (t & 1)))
+        t++;
+    return (v < 0.0) ? -t : t;
+}
+
+static int16 fpu_to_i16 (X86_CPU_CTX *ctx, double v)
+{
+    if (v != v || v >= 32768.0 || v < -32769.0) {
+        ctx->fpu.fsw |= 0x0001u; /* IE */
+        return (int16)0x8000;
+    }
+    t_int64 r = fpu_round_int (ctx, v);
+    if (r < -32768 || r > 32767) {
+        ctx->fpu.fsw |= 0x0001u;
+        return (int16)0x8000;
+    }
+    return (int16)r;
+}
+
+static int32 fpu_to_i32 (X86_CPU_CTX *ctx, double v)
+{
+    if (v != v || v >= 2147483648.0 || v < -2147483649.0) {
+        ctx->fpu.fsw |= 0x0001u; /* IE */
+        return (int32)0x80000000u;
+    }
+    t_int64 r = fpu_round_int (ctx, v);
+    if (r < -(t_int64)0x80000000ll || r > (t_int64)0x7FFFFFFFll) {
+        ctx->fpu.fsw |= 0x0001u;
+        return (int32)0x80000000u;
+    }
+    return (int32)r;
+}
+
+static t_uint64 fpu_to_i64 (X86_CPU_CTX *ctx, double v)
+{
+    if (v != v || v >= 9223372036854775808.0 || v < -9223372036854775808.0) {
+        ctx->fpu.fsw |= 0x0001u; /* IE */
+        return 0x8000000000000000ull;
+    }
+    return (t_uint64)fpu_round_int (ctx, v);
+}
+
+static void fpu_cmpi (X86_CPU_CTX *ctx, double a, double b)
+{
+    /* [D19] FCOMI/FCOMIP/FUCOMI/FUCOMIP: update EFLAGS ZF/PF/CF, clear OF/AF/SF */
+    ctx->eflags &= ~(FL_OF | FL_SF | FL_ZF | FL_AF | FL_PF | FL_CF);
+    if (a != a || b != b)
+        ctx->eflags |= (FL_ZF | FL_PF | FL_CF);
+    else if (a < b)
+        ctx->eflags |= FL_CF;
+    else if (a == b)
+        ctx->eflags |= FL_ZF;
 }
 
 static void fpu_fprem (X86_CPU_CTX *ctx, t_bool ieee)
@@ -1541,12 +1745,15 @@ static void x86_exec_fpu (X86_CPU_CTX *ctx, uint8 op)
             case 0xF5: fpu_fprem (ctx, TRUE); break;  /* FPREM1 */
             case 0xF8: fpu_fprem (ctx, FALSE); break; /* FPREM */
             case 0xFC: ctx->fpu.st[fpu_idx (ctx, 0)] = (double)fpu_round_int (ctx, ctx->fpu.st[fpu_idx (ctx, 0)]); break;
-            case 0xFA: { /* FSQRT (Newton-Raphson, no -lm required) */
+            case 0xF6: ctx->fpu.top = (ctx->fpu.top - 1) & 7; ctx->fpu.fsw = (uint16)((ctx->fpu.fsw & ~0x3800u) | (ctx->fpu.top << 11)); break; /* FDECSTP */
+            case 0xF7: ctx->fpu.top = (ctx->fpu.top + 1) & 7; ctx->fpu.fsw = (uint16)((ctx->fpu.fsw & ~0x3800u) | (ctx->fpu.top << 11)); break; /* FINCSTP */
+            case 0xFA: { /* FSQRT [D19] accurate IEEE sqrt without Newton domain limits */
                 double x = ctx->fpu.st[fpu_idx (ctx, 0)];
-                if (x > 0.0) {
-                    double g = x > 1.0 ? x * 0.5 : 1.0;
-                    for (int k = 0; k < 40; k++) g = 0.5 * (g + x / g);
-                    ctx->fpu.st[fpu_idx (ctx, 0)] = g;
+                if (x < 0.0) {
+                    ctx->fpu.fsw |= 0x0001u; /* IE */
+                    ctx->fpu.st[fpu_idx (ctx, 0)] = 0.0 / 0.0;
+                } else {
+                    ctx->fpu.st[fpu_idx (ctx, 0)] = __builtin_sqrt (x);
                 }
                 break;
             }
@@ -1606,6 +1813,17 @@ static void x86_exec_fpu (X86_CPU_CTX *ctx, uint8 op)
             fpu_cmp (ctx, ctx->fpu.st[fpu_idx (ctx, 0)], ctx->fpu.st[fpu_idx (ctx, 1)]);
             (void)fpu_pop (ctx);
             (void)fpu_pop (ctx);
+        } else if (modrm >= 0xC0u && modrm <= 0xDFu) { /* FCMOVB/E/BE/U */
+            t_bool take = FALSE;
+            switch (sub) {
+            case 0: take = (ctx->eflags & FL_CF) != 0; break;              /* FCMOVB */
+            case 1: take = (ctx->eflags & FL_ZF) != 0; break;              /* FCMOVE */
+            case 2: take = (ctx->eflags & (FL_CF | FL_ZF)) != 0; break;    /* FCMOVBE */
+            case 3: take = (ctx->eflags & FL_PF) != 0; break;              /* FCMOVU */
+            default: break;
+            }
+            if (take)
+                ctx->fpu.st[fpu_idx (ctx, 0)] = ctx->fpu.st[fpu_idx (ctx, rm)];
         }
         break;
 
@@ -1613,8 +1831,8 @@ static void x86_exec_fpu (X86_CPU_CTX *ctx, uint8 op)
         if (mod != 3) {
             switch (sub) {
             case 0: fpu_push (ctx, (double)(int32)x86_lin_rd32 (ctx, ea)); break;
-            case 2: x86_lin_wr32 (ctx, ea, (uint32)(int32)fpu_round_int (ctx, ctx->fpu.st[fpu_idx (ctx, 0)])); break;
-            case 3: x86_lin_wr32 (ctx, ea, (uint32)(int32)fpu_round_int (ctx, ctx->fpu.st[fpu_idx (ctx, 0)])); (void)fpu_pop (ctx); break;
+            case 2: x86_lin_wr32 (ctx, ea, (uint32)fpu_to_i32 (ctx, ctx->fpu.st[fpu_idx (ctx, 0)])); break;
+            case 3: x86_lin_wr32 (ctx, ea, (uint32)fpu_to_i32 (ctx, ctx->fpu.st[fpu_idx (ctx, 0)])); (void)fpu_pop (ctx); break;
             case 5: fpu_push (ctx, fpu_rd_f80 (ctx, ea)); break;
             case 7: fpu_wr_f80 (ctx, ea, ctx->fpu.st[fpu_idx (ctx, 0)]); (void)fpu_pop (ctx); break;
             default: break;
@@ -1623,6 +1841,19 @@ static void x86_exec_fpu (X86_CPU_CTX *ctx, uint8 op)
             ctx->fpu.fsw &= (uint16)~0x80FFu; /* FNCLEX */
         } else if (modrm == 0xE3) {
             fpu_reset (ctx);
+        } else if (modrm >= 0xC0u && modrm <= 0xDFu) { /* FCMOVNB/NE/NBE/NU */
+            t_bool take = FALSE;
+            switch (sub) {
+            case 0: take = (ctx->eflags & FL_CF) == 0; break;              /* FCMOVNB */
+            case 1: take = (ctx->eflags & FL_ZF) == 0; break;              /* FCMOVNE */
+            case 2: take = (ctx->eflags & (FL_CF | FL_ZF)) == 0; break;    /* FCMOVNBE */
+            case 3: take = (ctx->eflags & FL_PF) == 0; break;              /* FCMOVNU */
+            default: break;
+            }
+            if (take)
+                ctx->fpu.st[fpu_idx (ctx, 0)] = ctx->fpu.st[fpu_idx (ctx, rm)];
+        } else if (modrm >= 0xE8u && modrm <= 0xF7u) { /* FUCOMI / FCOMI */
+            fpu_cmpi (ctx, ctx->fpu.st[fpu_idx (ctx, 0)], ctx->fpu.st[fpu_idx (ctx, rm)]);
         }
         break;
 
@@ -1716,15 +1947,15 @@ static void x86_exec_fpu (X86_CPU_CTX *ctx, uint8 op)
         if (mod != 3) {
             switch (sub) {
             case 0: fpu_push (ctx, (double)(int16)x86_lin_rd16 (ctx, ea)); break;
-            case 2: x86_lin_wr16 (ctx, ea, (uint16)(int16)fpu_round_int (ctx, ctx->fpu.st[fpu_idx (ctx, 0)])); break;
-            case 3: x86_lin_wr16 (ctx, ea, (uint16)(int16)fpu_round_int (ctx, ctx->fpu.st[fpu_idx (ctx, 0)])); (void)fpu_pop (ctx); break;
+            case 2: x86_lin_wr16 (ctx, ea, (uint16)fpu_to_i16 (ctx, ctx->fpu.st[fpu_idx (ctx, 0)])); break;
+            case 3: x86_lin_wr16 (ctx, ea, (uint16)fpu_to_i16 (ctx, ctx->fpu.st[fpu_idx (ctx, 0)])); (void)fpu_pop (ctx); break;
             case 5: { /* FILD m64int */
                 t_uint64 u = (t_uint64)x86_lin_rd32 (ctx, ea) | ((t_uint64)x86_lin_rd32 (ctx, ea + 4u) << 32);
                 fpu_push (ctx, (double)(t_int64)u);
                 break;
             }
             case 7: { /* FISTP m64int */
-                t_uint64 u = (t_uint64)fpu_round_int (ctx, ctx->fpu.st[fpu_idx (ctx, 0)]);
+                t_uint64 u = fpu_to_i64 (ctx, ctx->fpu.st[fpu_idx (ctx, 0)]);
                 x86_lin_wr32 (ctx, ea, (uint32)(u & 0xFFFFFFFFu));
                 x86_lin_wr32 (ctx, ea + 4u, (uint32)(u >> 32));
                 (void)fpu_pop (ctx);
@@ -1734,6 +1965,12 @@ static void x86_exec_fpu (X86_CPU_CTX *ctx, uint8 op)
             }
         } else if (modrm == 0xE0) {
             set_r16 (ctx, REG_AX, ctx->fpu.fsw);
+        } else if (modrm >= 0xC0u && modrm <= 0xC7u) { /* FFREEP ST(i) */
+            ctx->fpu.ftw |= (uint16)(3u << (fpu_idx (ctx, rm) * 2));
+            (void)fpu_pop (ctx);
+        } else if (modrm >= 0xE8u && modrm <= 0xF7u) { /* FUCOMIP / FCOMIP */
+            fpu_cmpi (ctx, ctx->fpu.st[fpu_idx (ctx, 0)], ctx->fpu.st[fpu_idx (ctx, rm)]);
+            (void)fpu_pop (ctx);
         }
         break;
     }
@@ -2232,7 +2469,9 @@ static void x86_intr_ex (X86_CPU_CTX *ctx, uint8 vec, uint32 err_code, t_bool ha
 
 void x86_intr (X86_CPU_CTX *ctx, uint8 vec)
 {
+    ctx->intr_depth = 1u;
     x86_intr_ex (ctx, vec, 0u, FALSE, FALSE);
+    ctx->intr_depth = 0u;
 }
 
 /* CPU DEV_DEBUG flags: user-mode (CPL 3, non-V86) exception tracing.  Used to
@@ -2250,10 +2489,29 @@ static DEBTAB cpu_deb[] = {
 static void x86_exception (X86_CPU_CTX *ctx, uint8 vec, uint32 err_code, t_bool has_err)
 {
     t_bool was_in_step = ctx->in_step;
+    /* [A4] Escalate faults occurring during exception/IRQ delivery to #DF,
+     * and escalate a fault during #DF delivery to a triple-fault reset. */
+    if (ctx->intr_depth >= 2u) {
+        ctx->intr_depth = 0u;
+        ctx->in_step = FALSE;
+        ctx->sup_access = FALSE;
+        x86_request_reset ();
+        longjmp (ctx->fault_jb, 1);
+    }
+    if (ctx->intr_depth == 1u && vec != 8u) {
+        ctx->intr_depth = 2u;
+        ctx->sup_access = FALSE;
+        x86_intr_ex (ctx, 8u, 0u, TRUE, FALSE);
+        ctx->intr_depth = 0u;
+        longjmp (ctx->fault_jb, 1);
+    }
     ctx->in_step = FALSE;
     ctx->sup_access = FALSE;
-    ctx->eip = ctx->step_eip;
-    ctx->er[REG_SP] = ctx->step_esp;
+    if (was_in_step) {
+        ctx->eip = ctx->step_eip;
+        ctx->er[REG_SP] = ctx->step_esp;
+        ctx->eflags = ctx->step_eflags;
+    }
     if (cpu_dev.dctrl && !is_v86 (ctx) && x86_cpl (ctx) == 3u) {
         uint32 m = (vec == 14u) ? DBG_CPU_PF : DBG_CPU_EXC;
         if (cpu_dev.dctrl & m)
@@ -2264,9 +2522,10 @@ static void x86_exception (X86_CPU_CTX *ctx, uint8 vec, uint32 err_code, t_bool 
                        ctx->er[REG_AX], ctx->er[REG_BX], ctx->er[REG_CX], ctx->er[REG_DX],
                        ctx->er[REG_SI], ctx->er[REG_DI], ctx->er[REG_BP], ctx->er[REG_SP]);
     }
+    ctx->intr_depth++;
     x86_intr_ex (ctx, vec, err_code, has_err, FALSE);
-    if (was_in_step)
-        longjmp (ctx->fault_jb, 1);
+    ctx->intr_depth--;
+    longjmp (ctx->fault_jb, 1);
 }
 
 /* =========================================================================
@@ -2879,11 +3138,17 @@ static t_stat x86_exec_0f (X86_CPU_CTX *ctx)
                 uint32 ea = ea_calc (ctx, modrm, NULL, NULL);
                 int32 words = (bidx - (int32)bit) / 16;
                 ea += (uint32)(words * 2);
-                uint16 v = x86_lin_rd16 (ctx, ea);
+                uint16 v;
+                if (ctx->lock_pfx && b_op != 4) {
+                    uint32 lop = (b_op == 5) ? X86_LOCK_BTS : (b_op == 6) ? X86_LOCK_BTR : X86_LOCK_BTC;
+                    v = x86_atomic_rmw16 (ctx, ea, lop, (uint16)bit);
+                } else {
+                    v = x86_lin_rd16 (ctx, ea);
+                    if (b_op == 5) x86_lin_wr16 (ctx, ea, (uint16)(v | (1u << bit)));
+                    else if (b_op == 6) x86_lin_wr16 (ctx, ea, (uint16)(v & ~(1u << bit)));
+                    else if (b_op == 7) x86_lin_wr16 (ctx, ea, (uint16)(v ^ (1u << bit)));
+                }
                 if ((v >> bit) & 1u) ctx->eflags |= FL_CF; else ctx->eflags &= ~FL_CF;
-                if (b_op == 5) x86_lin_wr16 (ctx, ea, (uint16)(v | (1u << bit)));
-                else if (b_op == 6) x86_lin_wr16 (ctx, ea, (uint16)(v & ~(1u << bit)));
-                else if (b_op == 7) x86_lin_wr16 (ctx, ea, (uint16)(v ^ (1u << bit)));
             }
         }
         return SCPE_OK;
@@ -3096,6 +3361,7 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
 {
     ctx->step_eip = ctx->eip;
     ctx->step_esp = ctx->er[REG_SP];
+    ctx->step_eflags = ctx->eflags;
     ctx->seg_ovr = -1;
     ctx->rep = 0;
     ctx->op32 = ctx->segc[SEG_CS].db32;
@@ -3136,7 +3402,7 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
         if (mode == 0) {
             modrm = fetch_u8 (ctx);
             uint8 s = get_r8 (ctx, (modrm >> 3) & 7);
-            if (ctx->lock_pfx && (modrm >> 6) != 3 && (aop == 0 || aop == 1 || aop == 4 || aop == 5 || aop == 6)) {
+            if (ctx->lock_pfx && (modrm >> 6) != 3 && aop != 7) {
                 uint8 d = x86_atomic_rmw8 (ctx, ea_calc (ctx, modrm, NULL, NULL), (uint32)aop, s);
                 (void)alu8 (ctx, aop, d, s);
             } else {
@@ -3148,7 +3414,7 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
             modrm = fetch_u8 (ctx);
             if (ctx->op32) {
                 uint32 s = ctx->er[(modrm >> 3) & 7];
-                if (ctx->lock_pfx && (modrm >> 6) != 3 && (aop == 0 || aop == 1 || aop == 4 || aop == 5 || aop == 6)) {
+                if (ctx->lock_pfx && (modrm >> 6) != 3 && aop != 7) {
                     uint32 d = x86_atomic_rmw32 (ctx, ea_calc (ctx, modrm, NULL, NULL), (uint32)aop, s);
                     (void)alu32 (ctx, aop, d, s);
                 } else {
@@ -3158,7 +3424,7 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
                 }
             } else {
                 uint16 s = get_r16 (ctx, (modrm >> 3) & 7);
-                if (ctx->lock_pfx && (modrm >> 6) != 3 && (aop == 0 || aop == 1 || aop == 4 || aop == 5 || aop == 6)) {
+                if (ctx->lock_pfx && (modrm >> 6) != 3 && aop != 7) {
                     uint16 d = x86_atomic_rmw16 (ctx, ea_calc (ctx, modrm, NULL, NULL), (uint32)aop, s);
                     (void)alu16 (ctx, aop, d, s);
                 } else {
@@ -3481,25 +3747,46 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
     case 0x82: {
         modrm = fetch_u8 (ctx);
         int aop = (modrm >> 3) & 7;
-        uint8 d = rd_rm8 (ctx, modrm, &ea);
-        uint8 imm = fetch_u8 (ctx);
-        uint8 r = alu8 (ctx, aop, d, imm);
-        if (aop != 7) wr_rm8 (ctx, modrm, r, ea, TRUE);
+        if (ctx->lock_pfx && (modrm >> 6) != 3 && aop != 7) {
+            uint32 addr = ea_calc (ctx, modrm, NULL, NULL);
+            uint8 imm = fetch_u8 (ctx);
+            uint8 d = x86_atomic_rmw8 (ctx, addr, (uint32)aop, imm);
+            (void)alu8 (ctx, aop, d, imm);
+        } else {
+            uint8 d = rd_rm8 (ctx, modrm, &ea);
+            uint8 imm = fetch_u8 (ctx);
+            uint8 r = alu8 (ctx, aop, d, imm);
+            if (aop != 7) wr_rm8 (ctx, modrm, r, ea, TRUE);
+        }
         break;
     }
     case 0x81: {
         modrm = fetch_u8 (ctx);
         int aop = (modrm >> 3) & 7;
         if (ctx->op32) {
-            uint32 d = rd_rm32 (ctx, modrm, &ea);
-            uint32 imm = fetch_u32 (ctx);
-            uint32 r = alu32 (ctx, aop, d, imm);
-            if (aop != 7) wr_rm32 (ctx, modrm, r, ea, TRUE);
+            if (ctx->lock_pfx && (modrm >> 6) != 3 && aop != 7) {
+                uint32 addr = ea_calc (ctx, modrm, NULL, NULL);
+                uint32 imm = fetch_u32 (ctx);
+                uint32 d = x86_atomic_rmw32 (ctx, addr, (uint32)aop, imm);
+                (void)alu32 (ctx, aop, d, imm);
+            } else {
+                uint32 d = rd_rm32 (ctx, modrm, &ea);
+                uint32 imm = fetch_u32 (ctx);
+                uint32 r = alu32 (ctx, aop, d, imm);
+                if (aop != 7) wr_rm32 (ctx, modrm, r, ea, TRUE);
+            }
         } else {
-            uint16 d = rd_rm16 (ctx, modrm, &ea);
-            uint16 imm = fetch_u16 (ctx);
-            uint16 r = alu16 (ctx, aop, d, imm);
-            if (aop != 7) wr_rm16 (ctx, modrm, r, ea, TRUE);
+            if (ctx->lock_pfx && (modrm >> 6) != 3 && aop != 7) {
+                uint32 addr = ea_calc (ctx, modrm, NULL, NULL);
+                uint16 imm = fetch_u16 (ctx);
+                uint16 d = x86_atomic_rmw16 (ctx, addr, (uint32)aop, imm);
+                (void)alu16 (ctx, aop, d, imm);
+            } else {
+                uint16 d = rd_rm16 (ctx, modrm, &ea);
+                uint16 imm = fetch_u16 (ctx);
+                uint16 r = alu16 (ctx, aop, d, imm);
+                if (aop != 7) wr_rm16 (ctx, modrm, r, ea, TRUE);
+            }
         }
         break;
     }
@@ -3507,15 +3794,29 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
         modrm = fetch_u8 (ctx);
         int aop = (modrm >> 3) & 7;
         if (ctx->op32) {
-            uint32 d = rd_rm32 (ctx, modrm, &ea);
-            uint32 imm = (uint32)(int32)fetch_s8 (ctx);
-            uint32 r = alu32 (ctx, aop, d, imm);
-            if (aop != 7) wr_rm32 (ctx, modrm, r, ea, TRUE);
+            if (ctx->lock_pfx && (modrm >> 6) != 3 && aop != 7) {
+                uint32 addr = ea_calc (ctx, modrm, NULL, NULL);
+                uint32 imm = (uint32)(int32)fetch_s8 (ctx);
+                uint32 d = x86_atomic_rmw32 (ctx, addr, (uint32)aop, imm);
+                (void)alu32 (ctx, aop, d, imm);
+            } else {
+                uint32 d = rd_rm32 (ctx, modrm, &ea);
+                uint32 imm = (uint32)(int32)fetch_s8 (ctx);
+                uint32 r = alu32 (ctx, aop, d, imm);
+                if (aop != 7) wr_rm32 (ctx, modrm, r, ea, TRUE);
+            }
         } else {
-            uint16 d = rd_rm16 (ctx, modrm, &ea);
-            uint16 imm = (uint16)fetch_s8 (ctx);
-            uint16 r = alu16 (ctx, aop, d, imm);
-            if (aop != 7) wr_rm16 (ctx, modrm, r, ea, TRUE);
+            if (ctx->lock_pfx && (modrm >> 6) != 3 && aop != 7) {
+                uint32 addr = ea_calc (ctx, modrm, NULL, NULL);
+                uint16 imm = (uint16)fetch_s8 (ctx);
+                uint16 d = x86_atomic_rmw16 (ctx, addr, (uint32)aop, imm);
+                (void)alu16 (ctx, aop, d, imm);
+            } else {
+                uint16 d = rd_rm16 (ctx, modrm, &ea);
+                uint16 imm = (uint16)fetch_s8 (ctx);
+                uint16 r = alu16 (ctx, aop, d, imm);
+                if (aop != 7) wr_rm16 (ctx, modrm, r, ea, TRUE);
+            }
         }
         break;
     }
@@ -4236,8 +4537,18 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
             set_szp8 (ctx, r);
             break;
         }
-        case 2: wr_rm8 (ctx, modrm, (uint8)~v, ea, TRUE); break;
-        case 3: wr_rm8 (ctx, modrm, alu8 (ctx, 5, 0, v), ea, TRUE); break;
+        case 2:
+            if (ctx->lock_pfx && (modrm >> 6) != 3)
+                (void)x86_atomic_rmw8 (ctx, ea, X86_LOCK_NOT, 0u);
+            else
+                wr_rm8 (ctx, modrm, (uint8)~v, ea, TRUE);
+            break;
+        case 3:
+            if (ctx->lock_pfx && (modrm >> 6) != 3)
+                (void)alu8 (ctx, 5, 0, x86_atomic_rmw8 (ctx, ea, X86_LOCK_NEG, 0u));
+            else
+                wr_rm8 (ctx, modrm, alu8 (ctx, 5, 0, v), ea, TRUE);
+            break;
         case 4: {
             uint16 p = (uint16)((uint16)get_r8 (ctx, REG_AX) * v);
             set_r16 (ctx, REG_AX, p);
@@ -4285,8 +4596,18 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
                 set_szp32 (ctx, r);
                 break;
             }
-            case 2: wr_rm32 (ctx, modrm, ~v, ea, TRUE); break;
-            case 3: wr_rm32 (ctx, modrm, alu32 (ctx, 5, 0, v), ea, TRUE); break;
+            case 2:
+                if (ctx->lock_pfx && (modrm >> 6) != 3)
+                    (void)x86_atomic_rmw32 (ctx, ea, X86_LOCK_NOT, 0u);
+                else
+                    wr_rm32 (ctx, modrm, ~v, ea, TRUE);
+                break;
+            case 3:
+                if (ctx->lock_pfx && (modrm >> 6) != 3)
+                    (void)alu32 (ctx, 5, 0, x86_atomic_rmw32 (ctx, ea, X86_LOCK_NEG, 0u));
+                else
+                    wr_rm32 (ctx, modrm, alu32 (ctx, 5, 0, v), ea, TRUE);
+                break;
             case 4: {
                 t_uint64 p = (t_uint64)ctx->er[REG_AX] * v;
                 ctx->er[REG_AX] = (uint32)p;
@@ -4333,8 +4654,18 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
             set_szp16 (ctx, r);
             break;
         }
-        case 2: wr_rm16 (ctx, modrm, (uint16)~v, ea, TRUE); break;
-        case 3: wr_rm16 (ctx, modrm, alu16 (ctx, 5, 0, v), ea, TRUE); break;
+        case 2:
+            if (ctx->lock_pfx && (modrm >> 6) != 3)
+                (void)x86_atomic_rmw16 (ctx, ea, X86_LOCK_NOT, 0u);
+            else
+                wr_rm16 (ctx, modrm, (uint16)~v, ea, TRUE);
+            break;
+        case 3:
+            if (ctx->lock_pfx && (modrm >> 6) != 3)
+                (void)alu16 (ctx, 5, 0, x86_atomic_rmw16 (ctx, ea, X86_LOCK_NEG, 0u));
+            else
+                wr_rm16 (ctx, modrm, alu16 (ctx, 5, 0, v), ea, TRUE);
+            break;
         case 4: {
             uint32 p = (uint32)get_r16 (ctx, REG_AX) * v;
             set_r16 (ctx, REG_AX, (uint16)p);
@@ -4384,10 +4715,16 @@ static t_stat x86_step (X86_CPU_CTX *ctx)
             x86_exception (ctx, 6, 0u, FALSE);
             break;
         }
-        uint8 v = rd_rm8 (ctx, modrm, &ea);
         uint32 cf = ctx->eflags & FL_CF;
-        if (sub == 0) wr_rm8 (ctx, modrm, alu8 (ctx, 0, v, 1u), ea, TRUE);
-        else          wr_rm8 (ctx, modrm, alu8 (ctx, 5, v, 1u), ea, TRUE);
+        if (ctx->lock_pfx && (modrm >> 6) != 3) {
+            uint32 lop = (sub == 0) ? X86_LOCK_INC : X86_LOCK_DEC;
+            uint8 v = x86_atomic_rmw8 (ctx, ea_calc (ctx, modrm, NULL, NULL), lop, 1u);
+            (void)alu8 (ctx, (sub == 0) ? 0 : 5, v, 1u);
+        } else {
+            uint8 v = rd_rm8 (ctx, modrm, &ea);
+            if (sub == 0) wr_rm8 (ctx, modrm, alu8 (ctx, 0, v, 1u), ea, TRUE);
+            else          wr_rm8 (ctx, modrm, alu8 (ctx, 5, v, 1u), ea, TRUE);
+        }
         ctx->eflags = (ctx->eflags & ~FL_CF) | cf;
         break;
     }
@@ -4484,7 +4821,11 @@ void x86_ap_init (uint32 apic_id)
 {
     if (apic_id == 0 || apic_id >= x86_sys.ncpus)
         return;
+    /* [B11] Stop and wait for a live AP thread to park before zeroing its ctx/TLB */
     atomic_store_explicit (&x86_ap_online, FALSE, memory_order_release);
+    x86_cpu_wake (apic_id);
+    for (int w = 0; w < 200000 && !atomic_load_explicit (&x86_ap_parked, memory_order_acquire); w++)
+        __asm__ volatile ("" ::: "memory");
     X86_CPU_CTX *ap = &x86_cpus[apic_id];
     jmp_buf saved_jb;
     memcpy (saved_jb, ap->fault_jb, sizeof (saved_jb));
@@ -4574,12 +4915,14 @@ static void *x86_ap_thread_fn (void *arg)
 
     if (setjmp (ap->fault_jb) != 0) {
         ap->in_step = FALSE;
+        ap->intr_depth = 0u;
         ap->insn_count++;
         ap->tsc++;
     }
 
     while (!atomic_load_explicit (&x86_smp_stop, memory_order_acquire)) {
         if (!atomic_load_explicit (&x86_ap_online, memory_order_acquire)) {
+            atomic_store_explicit (&x86_ap_parked, TRUE, memory_order_release);
             uint32 seq = atomic_load_explicit (&x86_wake[1].seq, memory_order_acquire);
             pthread_mutex_lock (&x86_wake[1].mu);
             if (!atomic_load_explicit (&x86_ap_online, memory_order_acquire) &&
@@ -4595,6 +4938,7 @@ static void *x86_ap_thread_fn (void *arg)
             pthread_mutex_unlock (&x86_wake[1].mu);
             continue;
         }
+        atomic_store_explicit (&x86_ap_parked, FALSE, memory_order_release);
 
         if (atomic_exchange_explicit (&ap->tlb_flush_all_req, 0u, memory_order_acquire))
             x86_tlb_flush_all (ap);
@@ -4682,6 +5026,7 @@ t_stat sim_instr (void)
      * via longjmp(ctx->fault_jb, 1) and resume at the top of the dispatch loop. */
     if (setjmp (ctx->fault_jb) != 0) {
         ctx->in_step = FALSE;
+        ctx->intr_depth = 0u;
         ctx->insn_count++;
         ctx->tsc++;
         last_steps = 1u;
@@ -4726,6 +5071,11 @@ t_stat sim_instr (void)
             if (x86_sys.ncpus > 1u &&
                 pthread_create (&ap_thread, NULL, x86_ap_thread_fn, NULL) == 0)
                 ap_started = TRUE;
+            /* [A4] Check stop_cpu before continuing so tight reset loops remain breakable */
+            if (stop_cpu) {
+                reason = SCPE_STOP;
+                break;
+            }
             continue;
         }
 

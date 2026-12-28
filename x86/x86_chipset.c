@@ -93,6 +93,8 @@ static void pic_reset (void)
 static void   lapic_try_route_irq (uint32 irq);
 static t_bool lapic_has_pending_irq (const X86_CPU_CTX *ctx);
 static uint8  lapic_ack_pending_irq (X86_CPU_CTX *ctx);
+static void   x86_ioapic_set_level (uint32 irq, t_bool level);
+static _Atomic uint8 ioapic_line_level[24];    /* [B10] Current asserted state of each GSI 0..23 */
 static inline t_uint64 x86_monotonic_ns (void);
 
 void x86_pic_set_irq (uint32 irq, t_bool level)
@@ -100,7 +102,9 @@ void x86_pic_set_irq (uint32 irq, t_bool level)
     if (irq >= 16u)
         return;
     if (level)
-        lapic_try_route_irq (irq);
+        x86_ioapic_set_level (irq, TRUE);
+    else
+        atomic_store_explicit (&ioapic_line_level[irq], 0u, memory_order_release);
     x86_io_lock_acquire ();
     PIC8259 *p = &pic[irq >> 3];
     uint8 bit = (uint8)(1u << (irq & 7u));
@@ -2328,6 +2332,13 @@ static void lapic_try_route_irq (uint32 irq)
         pthread_mutex_unlock (&x86_apic_lock);
         return; /* masked in I/O APIC */
     }
+    if ((lo & (1u << 15)) != 0u) {
+        if ((lo & (1u << 14)) != 0u) {
+            pthread_mutex_unlock (&x86_apic_lock);
+            return; /* Remote-IRR already in flight for level-triggered IRQ */
+        }
+        ioapic_redir[irq * 2u] |= (1u << 14); /* Set Remote-IRR */
+    }
     uint8 vec = (uint8)(lo & 0xFFu);
     uint32 dmode = (lo >> 8) & 7u; /* [82093AA] §3.2.4: 0=Fixed, 1=LowestPri */
     t_bool logical = (lo & (1u << 11)) != 0u;
@@ -2376,6 +2387,23 @@ static void lapic_try_route_irq (uint32 irq)
         if (targets[c])
             x86_lapic_raise_vec (c, vec);
     }
+}
+
+static void x86_ioapic_set_level (uint32 irq, t_bool level)
+{
+    if (irq >= 24u)
+        return;
+    pthread_mutex_lock (&x86_apic_lock);
+    uint8 prev = atomic_exchange_explicit (&ioapic_line_level[irq], level ? 1u : 0u, memory_order_acq_rel);
+    uint32 lo = ioapic_redir[irq * 2u];
+    t_bool is_level = (lo & (1u << 15)) != 0u;
+    pthread_mutex_unlock (&x86_apic_lock);
+    if (!level)
+        return;
+    /* [B10] Edge-triggered IRQs only fire on rising edge; level-triggered fire while asserted */
+    if (!is_level && prev)
+        return;
+    lapic_try_route_irq (irq);
 }
 
 /* Return TRUE if legacy IRQ (0..15) is unmasked on either the 8259 PIC or
@@ -2518,11 +2546,28 @@ static void lapic_wr32 (X86_CPU_CTX *ctx, uint32 off, uint32 val)
         lapic_tpr[cpu] = val;
         break;
     case 0x0B0: {
-        /* [INTEL-SDM] EOI clears highest-priority bit in ISR */
+        /* [INTEL-SDM] EOI clears highest-priority bit in ISR.
+         * [B10] Also clear IOAPIC Remote-IRR (bit 14) for level-triggered entries
+         * matching this vector, and re-assert if the line is still high. */
         int top = lapic_highest_bit (lapic_isr[cpu]);
-        if (top >= 0)
+        uint32 reassert_mask = 0u;
+        if (top >= 0) {
             lapic_isr[cpu][top >> 5] &= ~(1u << (top & 31));
-        break;
+            for (uint32 q = 0; q < 24u; q++) {
+                uint32 lo = ioapic_redir[q * 2u];
+                if ((lo & (1u << 15)) && (lo & (1u << 14)) && ((lo & 0xFFu) == (uint32)top)) {
+                    ioapic_redir[q * 2u] = lo & ~(1u << 14);
+                    if (atomic_load_explicit (&ioapic_line_level[q], memory_order_acquire) && !(lo & (1u << 16)))
+                        reassert_mask |= (1u << q);
+                }
+            }
+        }
+        pthread_mutex_unlock (&x86_apic_lock);
+        for (uint32 q = 0; reassert_mask && q < 24u; q++) {
+            if (reassert_mask & (1u << q))
+                lapic_try_route_irq (q);
+        }
+        return;
     }
     case 0x0D0:
         lapic_ldr[cpu] = val & 0xFF000000u;
@@ -3565,6 +3610,8 @@ void x86_chipset_reset (void)
     memset (lapic_tmr_start_ns, 0, sizeof (lapic_tmr_start_ns));
     memset (lapic_tmr_next_ns, 0, sizeof (lapic_tmr_next_ns));
     memset (ioapic_redir, 0, sizeof (ioapic_redir));
+    for (uint32 q = 0; q < 24u; q++)
+        atomic_store_explicit (&ioapic_line_level[q], 0u, memory_order_release);
     ioapic_sel = 0;
     ioapic_id = 0x02000000u;
     memset ((void *)lapic_irr, 0, sizeof (lapic_irr));

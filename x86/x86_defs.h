@@ -207,6 +207,8 @@ typedef struct x86_cpu_ctx {
     uint32 eflags;
     uint32 step_eip;        /* EIP at start of current insn (for #PF/#GP recovery) */
     uint32 step_esp;        /* ESP at start of current insn (for #PF/#GP recovery) */
+    uint32 step_eflags;     /* EFLAGS at start of current insn (for #PF/#GP recovery) */
+    uint32 intr_depth;      /* Nested exception/IRQ delivery depth (for #DF / triple-fault) */
     X86_TLB_ENTRY *tlb_rd;  /* Per-CPU 4096-entry read TLB (direct RAM pages) */
     X86_TLB_ENTRY *tlb_wr;  /* Per-CPU 4096-entry write TLB (non-code RAM pages) */
     uint32 cr0, cr2, cr3, cr4;
@@ -326,6 +328,8 @@ extern void   x86_jit_mem_wr32 (X86_CPU_CTX *ctx, uint32 lin, uint32 val);
 enum {
     X86_LOCK_ADD = 0u,
     X86_LOCK_OR  = 1u,
+    X86_LOCK_ADC = 2u,
+    X86_LOCK_SBB = 3u,
     X86_LOCK_AND = 4u,
     X86_LOCK_SUB = 5u,
     X86_LOCK_XOR = 6u,
@@ -336,7 +340,9 @@ enum {
     X86_LOCK_BTR = 11u,
     X86_LOCK_BTC = 12u,
     X86_LOCK_INC = 13u,
-    X86_LOCK_DEC = 14u
+    X86_LOCK_DEC = 14u,
+    X86_LOCK_NEG = 15u,
+    X86_LOCK_NOT = 16u
 };
 
 extern uint32 x86_jit_lock_rmw32 (X86_CPU_CTX *ctx, uint32 lin, uint32 lock_op, uint32 src_val);

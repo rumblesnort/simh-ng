@@ -278,8 +278,12 @@ static inline void jit_invalidate_page_mask (uint32 pg, t_uint64 lmask)
         uint32 cd = JIT_SMC_COOLDOWN << (st - 1u);
         atomic_store_explicit (&jit_page_cooldown[pg], (cd > 65535u) ? 65535u : (uint16)cd, memory_order_relaxed);
     }
-    if (rem == 0)
-        atomic_fetch_and_explicit (&jit_code_bitmap[pg >> 6], ~(1ull << (pg & 63u)), memory_order_release);
+    if (rem == 0) {
+        atomic_fetch_and_explicit (&jit_code_bitmap[pg >> 6], ~(1ull << (pg & 63u)), memory_order_acq_rel);
+        /* [B9] Re-read jit_page_lines so a concurrent jit_mark_page() cannot lose its bitmap bit */
+        if (atomic_load_explicit (&jit_page_lines[pg], memory_order_acquire) != 0)
+            atomic_fetch_or_explicit (&jit_code_bitmap[pg >> 6], (1ull << (pg & 63u)), memory_order_release);
+    }
     atomic_fetch_add_explicit (&jit_stat_invals, 1ull, memory_order_relaxed);
 }
 
@@ -350,12 +354,15 @@ typedef struct {
     uint32 *buf;
     uint32  n;
     uint32  max;
+    t_bool  overflow;
 } EMIT;
 
 static inline void em (EMIT *e, uint32 insn)
 {
     if (e->n < e->max)
         e->buf[e->n++] = insn;
+    else
+        e->overflow = TRUE;
 }
 
 static inline void em_movz_w (EMIT *e, uint32 rd, uint32 imm16, uint32 shift)
@@ -2331,7 +2338,7 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
         jit_flush_vcpu (jv);
 
     uint32 code_buf[JIT_MAX_EMIT];
-    EMIT em_s = { code_buf, 0, JIT_MAX_EMIT };
+    EMIT em_s = { code_buf, 0, JIT_MAX_EMIT, FALSE };
 
     uint32 pa_page = start_pa & 0xFFFFF000u;
     uint32 pg = pa_page >> 12;
@@ -3476,7 +3483,7 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
         break;
     }
 
-    if (n_insns == 0)
+    if (n_insns == 0 || em_s.overflow)
         return 0;
 
     if (!term_wrote_eip) {
@@ -3487,11 +3494,21 @@ static uint32 jit_compile_pm32 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
     for (uint32 ep = 0; ep < n_exit_patches; ep++)
         em_patch_b (&em_s, exit_patches[ep], exit_lbl);
     em_leave_pm32 (&em_s);
+    if (em_s.overflow)
+        return 0;
 
     size_t byte_len = (size_t)em_s.n * 4u;
     if (jv->arena_used + byte_len + 16u > JIT_ARENA_SIZE)
         jit_flush_vcpu (jv);
-    jit_mark_page (ctx, start_pa, off - (start_eip & 0xFFFu));
+    /* [B9/C13] Mark lines before install & cover at least 16 B past last decoded start for terminators */
+    {
+        uint32 span = (off > (start_eip & 0xFFFu)) ? (off - (start_eip & 0xFFFu)) : 1u;
+        if (span < 16u) span = 16u;
+        jit_mark_page (ctx, start_pa, span);
+        if (pg < JIT_BITMAP_PAGES &&
+            atomic_load_explicit (&jit_page_gen[pg], memory_order_acquire) != cur_pgen)
+            return 0;
+    }
     uint8 *dst = jv->arena + jv->arena_used;
     void *dst_body = (void *)(dst + loop_top_idx * 4u);
 
@@ -3892,7 +3909,7 @@ static uint32 jit_compile_rm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
         jit_flush_vcpu (jv);
 
     uint32 code_buf[JIT_MAX_EMIT];
-    EMIT em_s = { code_buf, 0, JIT_MAX_EMIT };
+    EMIT em_s = { code_buf, 0, JIT_MAX_EMIT, FALSE };
     uint32 a20 = x86_sys.a20_enabled ? X86_A20_MASK_ON : X86_A20_MASK_OFF;
     uint32 start_pa = (cs_base + start_eip) & a20;
     uint32 pg1 = start_pa >> 12;
@@ -4039,6 +4056,12 @@ static uint32 jit_compile_rm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             eip = (eip + 1u) & 0xFFFFu;
             em_add_w_imm (&em_s, A64_W20, A64_W20, 1u);
             n_insns++;
+            /* [C16] POP SS creates a 1-instruction interrupt shadow; break block cleanly */
+            if (op == 0x17u) {
+                em_mov_imm32 (&em_s, A64_W9, 1u);
+                em_str_w (&em_s, A64_W9, A64_X19, (uint32)offsetof (X86_CPU_CTX, irq_shadow));
+                break;
+            }
             continue;
         }
         /* XCHG AX, r16 (0x91..0x97) */
@@ -4534,10 +4557,14 @@ static uint32 jit_compile_rm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
             em_mov_x_imm64 (&em_s, A64_X11, (t_uint64)(uintptr_t)jit_rm16_cond_eval);
             em_blr (&em_s, A64_X11);
             if (target == start_eip && !have_loop) {
+                /* [C12] When taken and 4095-insn budget expires, exit to target (start_eip), not next_eip */
                 uint32 b_done = em_cbz_placeholder (&em_s, A64_W0, FALSE);
                 em_subs_w_imm (&em_s, A64_WZR, A64_W20, 4095u);
                 int32 rel = (int32)loop_top_idx - (int32)em_s.n;
                 em (&em_s, 0x54000000u | (((uint32)rel & 0x7FFFFu) << 5) | A64_LS);
+                em_mov_imm32 (&em_s, A64_W9, target);
+                em_str_w (&em_s, A64_W9, A64_X19, eip_off);
+                exit_patches[n_exit_patches++] = em_b_placeholder (&em_s);
                 em_patch_cbz (&em_s, b_done, em_s.n);
                 eip = next_eip;
                 have_loop = TRUE;
@@ -4631,6 +4658,10 @@ static uint32 jit_compile_rm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
                 em_subs_w_imm (&em_s, A64_WZR, A64_W20, 4095u);
                 int32 rel = (int32)loop_top_idx - (int32)em_s.n;
                 em (&em_s, 0x54000000u | (((uint32)rel & 0x7FFFFu) << 5) | A64_LS);
+                /* [C12] When CX != 0 and 4095-insn budget expires, exit to loop target */
+                em_mov_imm32 (&em_s, A64_W9, target);
+                em_str_w (&em_s, A64_W9, A64_X19, eip_off);
+                exit_patches[n_exit_patches++] = em_b_placeholder (&em_s);
                 em_patch_cbz (&em_s, b_done, em_s.n);
                 eip = next_eip;
                 n_insns++;
@@ -4642,7 +4673,7 @@ static uint32 jit_compile_rm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
         break;
     }
 
-    if (n_insns == 0 || (n_insns < 2u && !have_loop))
+    if (n_insns == 0 || (n_insns < 2u && !have_loop) || em_s.overflow)
         return 0;
 
     if (!term_wrote_eip) {
@@ -4653,11 +4684,20 @@ static uint32 jit_compile_rm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
     for (uint32 ep = 0; ep < n_exit_patches; ep++)
         em_patch_b (&em_s, exit_patches[ep], exit_lbl);
     em_leave (&em_s);
+    if (em_s.overflow)
+        return 0;
 
     size_t byte_len = (size_t)em_s.n * 4u;
     if (jv->arena_used + byte_len + 16u > JIT_ARENA_SIZE)
         jit_flush_vcpu (jv);
-    jit_mark_page (ctx, start_pa, (eip - start_eip) & 0xFFFFu);
+    {
+        uint32 span = (eip - start_eip) & 0xFFFFu;
+        if (span < 16u) span = 16u;
+        jit_mark_page (ctx, start_pa, span);
+        if (pg1 < JIT_BITMAP_PAGES &&
+            atomic_load_explicit (&jit_page_gen[pg1], memory_order_acquire) != cur_pgen)
+            return 0;
+    }
     uint8 *dst = jv->arena + jv->arena_used;
     void *dst_body = (void *)(dst + loop_top_idx * 4u);
 
@@ -4809,7 +4849,7 @@ static uint32 jit_compile_pm16 (X86_CPU_CTX *ctx, X86_JIT_SLOT *slot,
         jit_flush_vcpu (jv);
 
     uint32 code_buf[JIT_MAX_EMIT];
-    EMIT em_s = { code_buf, 0, JIT_MAX_EMIT };
+    EMIT em_s = { code_buf, 0, JIT_MAX_EMIT, FALSE };
 
     uint32 pa_page = start_pa & 0xFFFFF000u;
     uint32 pg = pa_page >> 12;
