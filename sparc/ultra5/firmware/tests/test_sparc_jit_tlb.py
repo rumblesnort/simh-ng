@@ -40,7 +40,7 @@ import sparc_asm
 from test_timeout import install_watchdog
 
 
-def run_asm(simh_bin, asm_src, extra_cmds=None):
+def run_asm(simh_bin, asm_src, extra_cmds=None, env_extra=None):
     with tempfile.TemporaryDirectory() as td:
         bin_path = os.path.join(td, "test.bin")
         data = sparc_asm.assemble(asm_src.splitlines(), 0x1FFF0000000)
@@ -49,9 +49,12 @@ def run_asm(simh_bin, asm_src, extra_cmds=None):
         cmds = [f"attach rom {bin_path}", "reset all"]
         if extra_cmds:
             cmds.extend(extra_cmds)
-        cmds.extend(["run", "ex g1", "ex g2", "ex g3", "ex g4", "quit"])
+        cmds.extend(["run", "ex g1", "ex g2", "ex g3", "ex g4", "show cpu jit", "quit"])
+        env = os.environ.copy()
+        if env_extra:
+            env.update(env_extra)
         proc = subprocess.run([simh_bin], input="\n".join(cmds) + "\n",
-                              text=True, capture_output=True, timeout=15)
+                              text=True, capture_output=True, timeout=15, env=env)
         assert proc.returncode == 0, f"rc={proc.returncode} err={proc.stderr}"
         return proc.stdout
 
@@ -755,6 +758,326 @@ f_s8:
     assert parse_reg(out, "G3") == 1, f"G3={parse_reg(out, 'G3')}"
     assert parse_reg(out, "G1") == 8, f"G1={parse_reg(out, 'G1')}"
     print("[PASS] jit_subpage_smc_filter")
+
+    # 12. PSTATE_AM=1 32-bit VA & branch/JMPL wrapping in ARM64 JIT (and NOJIT parity)
+    am_src = """
+    .org 0x1FFF0000020
+    wrpr    %g0, 0x14, %pstate      ! PRIV | PEF, AM=0
+    wrpr    %g0, 0, %tl
+    set     0x00100000, %g5         ! code page
+    set     0x00104000, %g6         ! data page
+    ! Copy am_fn to 0x100000
+    sethi   %hi(0x1FFF0000), %g7
+    sllx    %g7, 12, %g7
+    set     am_fn & 0xFFFFFFFF, %o0
+    or      %o0, %g7, %o0
+    mov     0, %o2
+am_cp:
+    lduw    [%o0 + %o2], %o3
+    stw     %o3, [%g5 + %o2]
+    add     %o2, 4, %o2
+    cmp     %o2, 64
+    bl      am_cp
+    nop
+    ! Store sentinel 0xCAFEBABE at 0x00104000
+    set     0xCAFEBABE, %o0
+    stw     %o0, [%g6]
+    ! Put garbage in upper 32 bits of data pointer (%o1) and function pointer (%o3)
+    set     0xDEADBEEF, %o4
+    sllx    %o4, 32, %o4
+    or      %g6, %o4, %o1           ! %o1 = 0xDEADBEEF_00104000
+    or      %g5, %o4, %o3           ! %o3 = 0xDEADBEEF_00100000
+    ! Jump into RAM at 0x100000 with PSTATE_AM=1 (0x1C = PRIV|PEF|AM) via DONE
+    wrpr    %g0, 1, %tl
+    wrpr    %g5, 0, %tnpc
+    mov     0x1C, %o5               ! PSTATE = PRIV|PEF|AM
+    sllx    %o5, 8, %o5
+    wrpr    %o5, 0, %tstate
+    mov     0, %g1
+    mov     0, %g2
+    mov     40, %o2                 ! 40 iterations -> compiles & runs in ARM64 JIT under AM=1!
+    done
+
+am_fn:
+    ! Load via %o1 (upper 32 bits = 0xDEADBEEF must be masked off under AM=1!)
+    lduw    [%o1], %l0
+    add     %l0, 1, %l0
+    stw     %l0, [%o1]
+    add     %g1, 1, %g1
+    ! Test JMPL with upper 32 bits set in target register (%o3 + 28 = am_next)
+    add     %o3, 28, %l1
+    jmpl    [%l1], %l2
+    nop
+am_next:
+    ! %l2 holds PC of JMPL (0x00100014; upper 32 bits == 0)
+    mov     %l2, %g2
+    subcc   %o2, 1, %o2
+    bne     am_fn
+    nop
+    lduw    [%o1], %g3
+    hcall   2
+"""
+    for mode_name, env_ex in [("JIT", None), ("NOJIT", {"SPARC_NO_JIT": "1"})]:
+        out = run_asm(args.simh, am_src, env_extra=env_ex)
+        assert parse_reg(out, "G1") == 40, f"{mode_name} G1={parse_reg(out, 'G1')}"
+        assert parse_reg(out, "G2") == 0x00100014, f"{mode_name} G2={hex(parse_reg(out, 'G2'))}"
+        assert parse_reg(out, "G3") == (0xCAFEBABE + 40), f"{mode_name} G3={hex(parse_reg(out, 'G3'))}"
+        if mode_name == "JIT" and "jit=on" in out and not os.environ.get("SPARC_NO_JIT"):
+            assert "compiled=0," not in out, f"Expected AM=1 JIT compilation, got:\n{out}"
+    print("[PASS] jit_pstate_am_32bit")
+
+    # 13. JIT ISA expansion: CASA/CASXA, LDD/STD, LDDF/STDF, scalar FP, RD %ccr/%y/%tick, MEMBAR
+    isa_src = """
+    .org 0x1FFF0000020
+    wrpr    %g0, 0x14, %pstate      ! PRIV | PEF
+    wrpr    %g0, 0, %tl
+    wr      %g0, 4, %fprs           ! FEF=1
+    set     0x00100000, %g5         ! code page
+    set     0x00104000, %g6         ! data buffer
+    sethi   %hi(0x1FFF0000), %g7
+    sllx    %g7, 12, %g7
+    set     isa_fn & 0xFFFFFFFF, %o0
+    or      %o0, %g7, %o0
+    mov     0, %o2
+isa_cp:
+    lduw    [%o0 + %o2], %o3
+    stw     %o3, [%g5 + %o2]
+    add     %o2, 4, %o2
+    cmp     %o2, 128
+    bl      isa_cp
+    nop
+    ! Seed memory: [0]=0x11223344, [4]=0x55667788, [8]=0 (CASA word), [16]=1.5 (double), [24]=2.5 (double)
+    set     0x11223344, %o0
+    stw     %o0, [%g6 + 0]
+    set     0x55667788, %o0
+    stw     %o0, [%g6 + 4]
+    stw     %g0, [%g6 + 8]
+    set     0x3FF80000, %o0         ! 1.5 double hi
+    stw     %o0, [%g6 + 16]
+    stw     %g0, [%g6 + 20]
+    set     0x40040000, %o0         ! 2.5 double hi
+    stw     %o0, [%g6 + 24]
+    stw     %g0, [%g6 + 28]
+    wr      %g0, 0x77, %y
+    mov     20, %o5
+    mov     0, %g1
+    jmpl    [%g5], %o7
+    nop
+    lduw    [%g6 + 8], %g1          ! CASA counter == 20
+    ldx     [%g6 + 32], %g2         ! STD copied 0x1122334455667788
+    ldx     [%g6 + 40], %g3         ! STDF result of (1.5 + 2.5) * 2.5 = 10.0 = 0x4024000000000000
+    hcall   2
+
+isa_fn:
+    ! LDD / STD
+    ldd     [%g6 + 0], %l0
+    std     %l0, [%g6 + 32]
+    ! CASA increment loop step
+    add     %g6, 8, %l2
+    lduw    [%l2], %l3
+    add     %l3, 1, %l4
+    casa    [%l2] 0x80, %l3, %l4
+    membar  #LoadLoad | #StoreStore
+    ! LDDF / FADDD / FMULD / STDF
+    lddf    [%g6 + 16], %f0
+    lddf    [%g6 + 24], %f2
+    faddd   %f0, %f2, %f4           ! 4.0
+    fmuld   %f4, %f2, %f6           ! 10.0
+    stdf    %f6, [%g6 + 40]
+    ! RD %y + RD %tick monotonicity check
+    rd      %y, %l5
+    rd      %tick, %l6
+    mov     %l5, %g4
+    subcc   %o5, 1, %o5
+    bne     isa_fn
+    nop
+    retl
+    nop
+"""
+    for mode_name, env_ex in [("JIT", None), ("NOJIT", {"SPARC_NO_JIT": "1"})]:
+        out = run_asm(args.simh, isa_src, env_extra=env_ex)
+        assert parse_reg(out, "G1") == 20, f"{mode_name} G1={parse_reg(out, 'G1')}"
+        assert parse_reg(out, "G2") == 0x1122334455667788, f"{mode_name} G2={hex(parse_reg(out, 'G2'))}"
+        assert parse_reg(out, "G3") == 0x4024000000000000, f"{mode_name} G3={hex(parse_reg(out, 'G3'))}"
+        assert parse_reg(out, "G4") == 0x77, f"{mode_name} G4={hex(parse_reg(out, 'G4'))}"
+    print("[PASS] jit_isa_casa_ldd_fp_rd")
+
+    # 14. RESTORED increments CLEANWIN up to SPARC_MAXWIN (CPU-P1-2)
+    restored_src = """
+    .org 0x1FFF0000020
+    wrpr    %g0, 0x14, %pstate
+    wrpr    %g0, 0, %otherwin
+    wrpr    %g0, 5, %cansave
+    wrpr    %g0, 0, %canrestore
+    wrpr    %g0, 2, %cleanwin
+    restored
+    rdpr    %cleanwin, %g1          ! must be 3
+    rdpr    %canrestore, %g2        ! must be 1
+    wrpr    %g0, 7, %cleanwin
+    restored
+    rdpr    %cleanwin, %g3          ! must clamp at 7 (SPARC_MAXWIN)
+    hcall   2
+"""
+    out = run_asm(args.simh, restored_src)
+    assert parse_reg(out, "G1") == 3, f"G1={parse_reg(out, 'G1')}"
+    assert parse_reg(out, "G2") == 1, f"G2={parse_reg(out, 'G2')}"
+    assert parse_reg(out, "G3") == 7, f"G3={parse_reg(out, 'G3')}"
+    print("[PASS] restored_cleanwin_inc")
+
+    # 15. Unprivileged restricted ASI -> TT_PRIV_ACT (MMU-P1-1) & TICK.NPT / ASR 22 -> TT_PRIV_OP (CPU-P1-1)
+    priv_src = """
+    .org 0x1FFF0000020
+    wrpr    %g0, 0x14, %pstate
+    wrpr    %g0, 0, %tl
+    sethi   %hi(0x1FFF0000), %g5
+    sllx    %g5, 12, %g5
+    wrpr    %g5, 0, %tba
+    ! Set TICK.NPT = 1 (bit 63)
+    mov     1, %o0
+    sllx    %o0, 63, %o0
+    wrpr    %o0, 0, %tick
+    ! Drop to user mode (PRIV=0, PEF=1 -> PSTATE=0x10) via DONE to user_entry
+    sethi   %hi(0x1FFF0000), %o1
+    sllx    %o1, 12, %o1
+    set     user_entry & 0xFFFFFFFF, %o2
+    or      %o1, %o2, %o1
+    wrpr    %g0, 1, %tl
+    wrpr    %o1, 0, %tnpc
+    mov     0x10, %o3
+    sllx    %o3, 8, %o3
+    wrpr    %o3, 0, %tstate
+    mov     0, %g1                  ! bitmask of caught traps
+    done
+
+user_entry:
+    ! (a) Restricted ASI 0x45 (LSU) -> TT_PRIV_ACT (0x37)
+    ldxa    [%g0] 0x45, %o0
+    ! (b) Restricted ASI 0x14 (PHYS) -> TT_PRIV_ACT (0x37)
+    ldxa    [%g0] 0x14, %o0
+    ! (c) RD %tick with NPT=1 -> TT_PRIV_OP (0x11)
+    rd      %tick, %o0
+    ! (d) RD %softint (ASR 22) -> TT_PRIV_OP (0x11)
+    rd      %softint, %o0
+    ! (e) WR %softint (ASR 22) -> TT_PRIV_OP (0x11)
+    wr      %g0, 0, %softint
+    hcall   2
+
+    .org 0x1FFF0000220              ! TT_PRIV_OP = 0x11 * 32 = 0x220
+    add     %g2, 1, %g2             ! Note: AG bank! Store count in RAM [0x104100]
+    set     0x00104100, %g6
+    lduw    [%g6], %g7
+    add     %g7, 1, %g7
+    stw     %g7, [%g6]
+    done
+
+    .org 0x1FFF00006E0              ! TT_PRIV_ACT = 0x37 * 32 = 0x6E0
+    set     0x00104104, %g6
+    lduw    [%g6], %g7
+    add     %g7, 1, %g7
+    stw     %g7, [%g6]
+    done
+"""
+    # Read trap counts from RAM via extra ex commands? Simpler: hcall 2 returns from user_entry;
+    # let's jump to a privileged finish or read RAM in user_entry (LSU_DM=0 so PA works in normal load!).
+    priv_src = priv_src.replace(
+        "    hcall   2",
+        "    set     0x00104100, %o4\n    lduw    [%o4], %g1\n    lduw    [%o4 + 4], %g2\n    hcall   2",
+        1,
+    )
+    out = run_asm(args.simh, priv_src)
+    assert parse_reg(out, "G1") == 3, f"Expected 3 TT_PRIV_OP, got G1={parse_reg(out, 'G1')}"
+    assert parse_reg(out, "G2") == 2, f"Expected 2 TT_PRIV_ACT, got G2={parse_reg(out, 'G2')}"
+    print("[PASS] priv_act_and_priv_op")
+
+    # 16. Natural alignment traps: TT_MEM_ALIGN (0x34), TT_LDDF_ALIGN (0x35), TT_STDF_ALIGN (0x36) + D-SFAR
+    align_src = """
+    .org 0x1FFF0000020
+    wrpr    %g0, 0x14, %pstate      ! PRIV | PEF
+    wrpr    %g0, 0, %tl
+    wr      %g0, 4, %fprs           ! FEF=1
+    sethi   %hi(0x1FFF0000), %g5
+    sllx    %g5, 12, %g5
+    wrpr    %g5, 0, %tba
+    set     0x00104200, %o0
+    stw     %g0, [%o0 + 0]          ! count 0x34
+    stw     %g0, [%o0 + 4]          ! count 0x35
+    stw     %g0, [%o0 + 8]          ! count 0x36
+    ! Trigger TT_MEM_ALIGN (lduw at +2)
+    lduw    [%o0 + 2], %o1
+    ! Trigger TT_LDDF_ALIGN (lddf at +4)
+    lddf    [%o0 + 4], %f0
+    ! Trigger TT_STDF_ALIGN (stdf at +4)
+    stdf    %f0, [%o0 + 4]
+    lduw    [%o0 + 0], %g1
+    lduw    [%o0 + 4], %g2
+    lduw    [%o0 + 8], %g3
+    mov     0x20, %o2
+    ldxa    [%o2] 0x58, %g4         ! D-SFAR must equal 0x00104204
+    hcall   2
+
+    .org 0x1FFF0000680              ! TT_MEM_ALIGN = 0x34 * 32 = 0x680
+    set     0x00104200, %g6
+    lduw    [%g6], %g7
+    add     %g7, 1, %g7
+    stw     %g7, [%g6]
+    done
+
+    .org 0x1FFF00006A0              ! TT_LDDF_ALIGN = 0x35 * 32 = 0x6A0
+    set     0x00104204, %g6
+    lduw    [%g6], %g7
+    add     %g7, 1, %g7
+    stw     %g7, [%g6]
+    done
+
+    .org 0x1FFF00006C0              ! TT_STDF_ALIGN = 0x36 * 32 = 0x6C0
+    set     0x00104208, %g6
+    lduw    [%g6], %g7
+    add     %g7, 1, %g7
+    stw     %g7, [%g6]
+    done
+"""
+    out = run_asm(args.simh, align_src)
+    assert parse_reg(out, "G1") == 1, f"G1={parse_reg(out, 'G1')}"
+    assert parse_reg(out, "G2") == 1, f"G2={parse_reg(out, 'G2')}"
+    assert parse_reg(out, "G3") == 1, f"G3={parse_reg(out, 'G3')}"
+    assert parse_reg(out, "G4") == 0x00104204, f"D-SFAR={hex(parse_reg(out, 'G4'))}"
+    print("[PASS] mem_lddf_stdf_align_traps")
+
+    # 17. FsTOx/FdTOx/FsTOi/FdTOi NaN and +/-Inf saturation (FPU-P1-1)
+    ftoi_src = """
+    .org 0x1FFF0000020
+    wrpr    %g0, 0x14, %pstate      ! PRIV | PEF
+    wr      %g0, 4, %fprs           ! FEF=1
+    set     0x00104300, %o0
+    ! Single qNaN = 0x7FC00000 -> fstoi == 0x7FFFFFFF, fstox == 0x7FFFFFFFFFFFFFFF
+    set     0x7FC00000, %o1
+    stw     %o1, [%o0 + 0]
+    ldf     [%o0 + 0], %f0
+    fstoi   %f0, %f1
+    stf     %f1, [%o0 + 16]
+    lduw    [%o0 + 16], %g1
+    .word   0x85A01020              ! fstox %f0, %f2
+    stdf    %f2, [%o0 + 24]
+    ldx     [%o0 + 24], %g2
+    ! Double -Inf = 0xFFF00000_00000000 -> fdtoi == 0x80000000, fdtox == 0x8000000000000000
+    set     0xFFF00000, %o1
+    stw     %o1, [%o0 + 8]
+    stw     %g0, [%o0 + 12]
+    lddf    [%o0 + 8], %f4
+    fdtoi   %f4, %f3
+    stf     %f3, [%o0 + 32]
+    lduw    [%o0 + 32], %g3
+    .word   0x8DA01044              ! fdtox %f4, %f6
+    stdf    %f6, [%o0 + 40]
+    ldx     [%o0 + 40], %g4
+    hcall   2
+"""
+    out = run_asm(args.simh, ftoi_src)
+    assert parse_reg(out, "G1") == 0x7FFFFFFF, f"G1={hex(parse_reg(out, 'G1'))}"
+    assert parse_reg(out, "G2") == 0x7FFFFFFFFFFFFFFF, f"G2={hex(parse_reg(out, 'G2'))}"
+    assert parse_reg(out, "G3") == 0x80000000, f"G3={hex(parse_reg(out, 'G3'))}"
+    assert parse_reg(out, "G4") == 0x8000000000000000, f"G4={hex(parse_reg(out, 'G4'))}"
+    print("[PASS] fpu_ftoi_ftox_saturation")
 
     print("All SPARC JIT/TLB/CPU tests PASSED.")
 

@@ -104,6 +104,25 @@ static SIM_INLINE void set_f64_bits(SPARC_CPU *cpu, uint32 r, t_uint64 bits)
     cpu->fprs |= (idx < 32) ? FPRS_DL : FPRS_DU;
 }
 
+/* [SPARCV9] A.15: Saturating float/double-to-int conversions (always RZ; NaN -> MAX). */
+static SIM_INLINE int32 sparc_ftoi(double v)
+{
+    if (isnan(v) || v >= 2147483648.0)
+        return 0x7FFFFFFF;
+    if (v <= -2147483649.0)
+        return (-0x7FFFFFFF - 1);
+    return (int32)trunc(v);
+}
+
+static SIM_INLINE t_int64 sparc_ftox(double v)
+{
+    if (isnan(v) || v >= 9223372036854775808.0)
+        return 0x7FFFFFFFFFFFFFFFLL;
+    if (v < -9223372036854775808.0)
+        return (-0x7FFFFFFFFFFFFFFFLL - 1LL);
+    return (t_int64)trunc(v);
+}
+
 static t_bool check_fp_enabled(SPARC_CPU *cpu)
 {
     /*
@@ -234,8 +253,8 @@ void sparc_exec_fpop1(SPARC_CPU *cpu, uint32 insn)
         set_f64(cpu, rd, r);
         break;
     }
-    case 0x081: set_f64_bits(cpu, rd, (t_uint64)(t_int64)get_f32(cpu, rs2)); break; /* FsTOx (always RZ) */
-    case 0x082: set_f64_bits(cpu, rd, (t_uint64)(t_int64)get_f64(cpu, rs2)); break; /* FdTOx (always RZ) */
+    case 0x081: set_f64_bits(cpu, rd, (t_uint64)sparc_ftox((double)get_f32(cpu, rs2))); break; /* FsTOx (always RZ) [SPARCV9 A.15] */
+    case 0x082: set_f64_bits(cpu, rd, (t_uint64)sparc_ftox(get_f64(cpu, rs2))); break; /* FdTOx (always RZ) [SPARCV9 A.15] */
     case 0x084: { /* FxTOs */
         int chg = sparc_fpu_begin_round(cpu);
         volatile t_int64 iv = (t_int64)get_f64_bits(cpu, rs2);
@@ -270,8 +289,8 @@ void sparc_exec_fpop1(SPARC_CPU *cpu, uint32 insn)
     }
     case 0x0C8: set_f64(cpu, rd, (double)(int32)cpu->f[rs2 & 0x1Fu]); break; /* FiTOd (exact) */
     case 0x0C9: set_f64(cpu, rd, (double)get_f32(cpu, rs2)); break; /* FsTOd (exact) */
-    case 0x0D1: { int32 iv = (int32)get_f32(cpu, rs2); memcpy(&cpu->f[rd & 0x1Fu], &iv, 4); cpu->fprs |= FPRS_DL; break; } /* FsTOi */
-    case 0x0D2: { int32 iv = (int32)get_f64(cpu, rs2); memcpy(&cpu->f[rd & 0x1Fu], &iv, 4); cpu->fprs |= FPRS_DL; break; } /* FdTOi */
+    case 0x0D1: { int32 iv = sparc_ftoi((double)get_f32(cpu, rs2)); memcpy(&cpu->f[rd & 0x1Fu], &iv, 4); cpu->fprs |= FPRS_DL; break; } /* FsTOi [SPARCV9 A.15] */
+    case 0x0D2: { int32 iv = sparc_ftoi(get_f64(cpu, rs2)); memcpy(&cpu->f[rd & 0x1Fu], &iv, 4); cpu->fprs |= FPRS_DL; break; } /* FdTOi [SPARCV9 A.15] */
     case 0x003: case 0x007: case 0x00B: case 0x02B:
     case 0x043: case 0x047: case 0x04B: case 0x04F:
     case 0x06E: case 0x083: case 0x08C: case 0x0C7:

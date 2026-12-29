@@ -33,10 +33,10 @@
 
 #include "sparc_defs.h"
 
-#define SPARC_JIT_MAX_INSNS   32u
-#define SPARC_JIT_HOT_THRESH  12u
+#define SPARC_JIT_MAX_INSNS   64u
+#define SPARC_JIT_HOT_THRESH  8u
 #define SPARC_JIT_CACHE_SETS  32768u
-#define SPARC_JIT_CACHE_WAYS  2u
+#define SPARC_JIT_CACHE_WAYS  4u
 #define SPARC_JIT_CACHE_SIZE  (SPARC_JIT_CACHE_SETS * SPARC_JIT_CACHE_WAYS)
 /* 128 MB virtual arena (demand-paged): backward B imm26 reaches -(128MB - 4). */
 #define SPARC_JIT_CODE_SIZE   (128u * 1024u * 1024u)

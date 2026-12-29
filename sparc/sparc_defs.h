@@ -348,6 +348,7 @@ typedef struct {
     uint32   pstate;
     uint32   ccr;
     uint32   asi;
+    volatile uint32 irq_dirty;
     t_uint64 y;
     uint32   pil;
     t_uint64 tick;
@@ -368,6 +369,10 @@ typedef struct {
     SPARC_TLB_ENTRY dtlb[SPARC_TLB_ENTRIES];
     uint32   itlb_rr;
     uint32   dtlb_rr;
+    uint8    isuper_cnt;
+    uint8    dsuper_cnt;
+    int8     isuper_idx[4];
+    int8     dsuper_idx[4];
 
     t_uint64 intr_rx_reg;
     t_uint64 intr_data[3];
@@ -395,6 +400,13 @@ typedef struct {
     volatile uint32 smc_tail;
     volatile uint32 smc_overflow;
 
+    /* Per-vCPU instruction step state */
+    t_bool   trap_taken;
+    t_bool   ctrl_transfer;
+    t_uint64 next_pc_val;
+    t_uint64 next_npc_val;
+    uint32   last_insn;
+
     /* Per-vCPU idle detection state */
     t_bool   idle_enabled;
     t_bool   idle_uart_poll;
@@ -406,7 +418,7 @@ typedef struct {
 
 extern SPARC_CPU sparc_cpu;
 extern volatile t_bool sparc_halt_req;
-extern volatile uint32 sparc_irq_dirty;
+#define sparc_irq_dirty (sparc_cpu.irq_dirty)
 extern volatile t_bool sparc_idle_default;
 extern uint8 *sparc_mem;
 extern t_uint64 sparc_mem_size;
@@ -493,6 +505,7 @@ static SIM_INLINE void sparc_ram_store_be(uint8 *p, uint32 size, t_uint64 val)
 
 /* Core functions */
 void sparc_trap(SPARC_CPU *cpu, uint32 tt);
+void sparc_mem_align_trap(SPARC_CPU *cpu, t_uint64 va, uint32 asi, t_bool write, uint32 tt);
 t_bool sparc_immu_translate(SPARC_CPU *cpu, t_uint64 va, t_uint64 *pa);
 t_bool sparc_dmmu_translate(SPARC_CPU *cpu, t_uint64 va, uint32 asi, t_bool write, t_bool *le, t_bool *nofault, t_uint64 *pa);
 t_bool sparc_asi_load(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_uint64 *val);

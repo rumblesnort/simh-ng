@@ -82,15 +82,44 @@ static t_uint64 tte_page_mask(t_uint64 tte)
     }
 }
 
-static int tlb_lookup(const SPARC_TLB_ENTRY *tlb, t_uint64 va, uint32 ctx)
+static SIM_INLINE t_bool tte_is_4m(t_uint64 tte)
+{
+    return (((tte >> TTE_SIZE_SHIFT) & 3u) == 3u);
+}
+
+static void tlb_rebuild_super(const SPARC_TLB_ENTRY *tlb, int8 super_idx[4], uint8 *super_cnt)
 {
     int i;
+    uint8 cnt = 0;
+    for (i = 0; i < SPARC_TLB_ENTRIES && cnt < 4u; i++) {
+        if (tlb[i].valid && (tlb[i].data & TTE_VALID) && tte_is_4m(tlb[i].data))
+            super_idx[cnt++] = (int8)i;
+    }
+    *super_cnt = cnt;
+}
+
+static int tlb_lookup(const SPARC_TLB_ENTRY *tlb, const int8 super_idx[4], uint8 super_cnt,
+                      t_uint64 va, uint32 ctx)
+{
+    int i;
+    uint32 s;
+    uint32 ctx_m = ctx & 0x1FFFu;
+    t_uint64 va_4m = va & ~0x3FFFFFULL;
+    /* 4-entry 4 MB superpage mini-TLB fast check before 64-entry walk */
+    for (s = 0; s < super_cnt; s++) {
+        int idx = super_idx[s];
+        t_uint64 td = tlb[idx].data;
+        t_uint64 tg = tlb[idx].tag;
+        if (((tg & ~0x3FFFFFULL) == va_4m) &&
+            ((td & TTE_GLOBAL) || ((tg & 0x1FFFULL) == ctx_m)))
+            return idx;
+    }
     for (i = 0; i < SPARC_TLB_ENTRIES; i++) {
         t_uint64 tag, mask, va_tag;
         if (!tlb[i].valid || !(tlb[i].data & TTE_VALID))
             continue;
         tag = tlb[i].tag;
-        if (!(tlb[i].data & TTE_GLOBAL) && ((tag & 0x1FFFULL) != (ctx & 0x1FFFu)))
+        if (!(tlb[i].data & TTE_GLOBAL) && ((tag & 0x1FFFULL) != ctx_m))
             continue;
         mask = tte_page_mask(tlb[i].data);
         va_tag = va & ~mask;
@@ -227,6 +256,44 @@ static void record_mmu_fault(SPARC_MMU_REGS *regs, t_uint64 va, uint32 ctx, uint
                  1ULL; /* FV */
 }
 
+/* [US2I] Sec. 6.10.2: Record D-SFAR/D-SFSR and raise alignment trap. */
+void sparc_mem_align_trap(SPARC_CPU *cpu, t_uint64 va, uint32 asi, t_bool write, uint32 tt)
+{
+    uint32 ctx;
+    uint32 ct;
+    t_bool eff_priv = (cpu->pstate & PSTATE_PRIV) != 0;
+
+    switch (asi) {
+    case ASI_N:
+    case ASI_NL:
+        ctx = 0u; ct = 2u; eff_priv = TRUE; break;
+    case ASI_AIUP:
+    case ASI_AIUPL:
+    case ASI_BLK_AIUP:
+    case ASI_BLK_AIUP_L:
+        ctx = (uint32)cpu->dmmu.primary_ctx; ct = 0u; eff_priv = FALSE; break;
+    case ASI_AIUS:
+    case ASI_AIUSL:
+    case ASI_BLK_AIUS:
+    case ASI_BLK_AIUS_L:
+        ctx = (uint32)cpu->dmmu.secondary_ctx; ct = 1u; eff_priv = FALSE; break;
+    case ASI_S:
+    case ASI_SL:
+    case ASI_SNF:
+    case ASI_SNFL:
+    case ASI_BLK_S:
+    case ASI_BLK_COMMIT_S:
+    case ASI_BLK_SL:
+        ctx = (uint32)cpu->dmmu.secondary_ctx; ct = 1u; break;
+    default:
+        if (cpu->tl > 0) { ctx = 0u; ct = 2u; }
+        else { ctx = (uint32)cpu->dmmu.primary_ctx; ct = 0u; }
+        break;
+    }
+    record_mmu_fault(&cpu->dmmu, va, ctx, ct, asi, 0u, write, eff_priv);
+    sparc_trap(cpu, tt);
+}
+
 t_bool sparc_immu_translate(SPARC_CPU *cpu, t_uint64 va, t_uint64 *pa)
 {
     uint32 ctx;
@@ -239,7 +306,7 @@ t_bool sparc_immu_translate(SPARC_CPU *cpu, t_uint64 va, t_uint64 *pa)
     }
 
     ctx = (cpu->tl > 0) ? 0u : (uint32)(cpu->immu.primary_ctx & 0x1FFFu);
-    idx = tlb_lookup(cpu->itlb, va, ctx);
+    idx = tlb_lookup(cpu->itlb, cpu->isuper_idx, cpu->isuper_cnt, va, ctx);
     if (idx < 0) {
         record_mmu_fault(&cpu->immu, va, ctx, ct, 0u, 0u, FALSE, (cpu->pstate & PSTATE_PRIV) != 0);
         sparc_trap(cpu, TT_FAST_IMMU_MISS);
@@ -268,6 +335,12 @@ t_bool sparc_dmmu_translate(SPARC_CPU *cpu, t_uint64 va, uint32 asi, t_bool writ
 
     *le = (cpu->pstate & PSTATE_CLE) != 0;
     *nofault = FALSE;
+
+    /* [SPARCV9] Sec. 6.3.1.3: Restricted ASIs 0x00..0x7F require PSTATE.PRIV=1. */
+    if (asi < 0x80u && !eff_priv) {
+        sparc_trap(cpu, TT_PRIV_ACT);
+        return FALSE;
+    }
 
     switch (asi) {
     case ASI_PHYS_USE_EC:
@@ -336,7 +409,7 @@ t_bool sparc_dmmu_translate(SPARC_CPU *cpu, t_uint64 va, uint32 asi, t_bool writ
         return TRUE;
     }
 
-    idx = tlb_lookup(cpu->dtlb, va, ctx & 0x1FFFu);
+    idx = tlb_lookup(cpu->dtlb, cpu->dsuper_idx, cpu->dsuper_cnt, va, ctx & 0x1FFFu);
     if (idx < 0) {
         /*
          * Per [US2I] Ch. 6, non-faulting loads (ASI_PNF/PNFL/SNF/SNFL) still
@@ -586,6 +659,12 @@ t_bool sparc_asi_load(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_ui
     t_uint64 pa = 0;
     t_bool le = FALSE, nofault = FALSE;
 
+    /* [SPARCV9] Sec. 6.3.1.3: Restricted ASIs 0x00..0x7F require PSTATE.PRIV=1. */
+    if (asi < 0x80u && !(cpu->pstate & PSTATE_PRIV)) {
+        sparc_trap(cpu, TT_PRIV_ACT);
+        return FALSE;
+    }
+
     switch (asi) {
     case ASI_LSU_CONTROL_REG:
         *val = cpu->lsu_ctrl;
@@ -670,9 +749,17 @@ t_bool sparc_asi_load(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_ui
         break;
     }
 
+    /* [SPARCV9] Sec. 6.3.1.1: Natural alignment check for non-register ASIs. */
+    if (size > 1u && (va & (t_uint64)(size - 1u)) != 0ULL) {
+        sparc_mem_align_trap(cpu, va, asi, FALSE, TT_MEM_ALIGN);
+        return FALSE;
+    }
+
 #if SPARC_FAST_TLB
-    if (asi == ASI_P || asi == ASI_N) {
-        uint32 ctx = (asi == ASI_N || cpu->tl > 0) ? 0u : (uint32)(cpu->dmmu.primary_ctx & 0x1FFFu);
+    if (asi == ASI_P || asi == ASI_N || asi == ASI_S) {
+        uint32 ctx = (asi == ASI_S) ? (uint32)(cpu->dmmu.secondary_ctx & 0x1FFFu)
+                   : (asi == ASI_N || cpu->tl > 0) ? 0u
+                   : (uint32)(cpu->dmmu.primary_ctx & 0x1FFFu);
         t_bool cle = (cpu->pstate & PSTATE_CLE) != 0;
         uint16 key = sparc_dmmu_ctx_key(cpu, ctx, cle);
         t_uint64 vpage = va & ~SPARC_PAGE_MASK;
@@ -706,9 +793,11 @@ t_bool sparc_asi_load(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_ui
         return FALSE;
     }
 #if SPARC_FAST_TLB
-    if ((asi == ASI_P || asi == ASI_N) && !nofault && pa + size <= sparc_mem_size &&
+    if ((asi == ASI_P || asi == ASI_N || asi == ASI_S) && !nofault && pa + size <= sparc_mem_size &&
         (pa & SPARC_PAGE_MASK) + size <= SPARC_PAGE_SIZE) {
-        uint32 ctx = (asi == ASI_N || cpu->tl > 0) ? 0u : (uint32)(cpu->dmmu.primary_ctx & 0x1FFFu);
+        uint32 ctx = (asi == ASI_S) ? (uint32)(cpu->dmmu.secondary_ctx & 0x1FFFu)
+                   : (asi == ASI_N || cpu->tl > 0) ? 0u
+                   : (uint32)(cpu->dmmu.primary_ctx & 0x1FFFu);
         t_bool cle = (cpu->pstate & PSTATE_CLE) != 0;
         uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_D_MASK);
         SPARC_UTLB_ENTRY *u = &cpu->utlb_read[uidx];
@@ -729,6 +818,12 @@ t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_u
 {
     t_uint64 pa = 0;
     t_bool le = FALSE, nofault = FALSE;
+
+    /* [SPARCV9] Sec. 6.3.1.3: Restricted ASIs 0x00..0x7F require PSTATE.PRIV=1. */
+    if (asi < 0x80u && !(cpu->pstate & PSTATE_PRIV)) {
+        sparc_trap(cpu, TT_PRIV_ACT);
+        return FALSE;
+    }
 
     switch (asi) {
     case ASI_LSU_CONTROL_REG:
@@ -772,6 +867,8 @@ t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_u
     case ASI_ITLB_DATA_IN: {
         t_uint64 etag = 0, edata = 0;
         int rc = tlb_insert(cpu->itlb, &cpu->itlb_rr, cpu->immu.tag_access, val, &etag, &edata);
+        if (tte_is_4m(val) || (rc != 0 && tte_is_4m(edata)))
+            tlb_rebuild_super(cpu->itlb, cpu->isuper_idx, &cpu->isuper_cnt);
         if (rc == 1) utlb_evict_va_i(cpu, etag);
         else if (rc == 2) sparc_utlb_invalidate_i(cpu);
         return TRUE;
@@ -784,6 +881,8 @@ t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_u
         cpu->itlb[idx].tag = cpu->immu.tag_access;
         cpu->itlb[idx].data = val;
         cpu->itlb[idx].valid = (val & TTE_VALID) ? 1 : 0;
+        if (tte_is_4m(val) || (was_valid && tte_is_4m(old_data)))
+            tlb_rebuild_super(cpu->itlb, cpu->isuper_idx, &cpu->isuper_cnt);
         if (was_valid) {
             if (tte_page_mask(old_data) == SPARC_PAGE_MASK)
                 utlb_evict_va_i(cpu, old_tag);
@@ -795,6 +894,8 @@ t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_u
     case ASI_IMMU_DEMAP: {
         t_uint64 eva = 0;
         int rc = tlb_demap(cpu->itlb, &cpu->immu, va, &eva);
+        if (rc == 2)
+            tlb_rebuild_super(cpu->itlb, cpu->isuper_idx, &cpu->isuper_cnt);
         if (rc == 1) utlb_evict_va_i(cpu, eva);
         else if (rc == 2) sparc_utlb_invalidate_i(cpu);
         return TRUE;
@@ -805,6 +906,8 @@ t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_u
     case ASI_DTLB_DATA_IN: {
         t_uint64 etag = 0, edata = 0;
         int rc = tlb_insert(cpu->dtlb, &cpu->dtlb_rr, cpu->dmmu.tag_access, val, &etag, &edata);
+        if (tte_is_4m(val) || (rc != 0 && tte_is_4m(edata)))
+            tlb_rebuild_super(cpu->dtlb, cpu->dsuper_idx, &cpu->dsuper_cnt);
         if (rc == 1) utlb_evict_va_d(cpu, etag);
         else if (rc == 2) sparc_utlb_invalidate_d(cpu);
         return TRUE;
@@ -817,6 +920,8 @@ t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_u
         cpu->dtlb[idx].tag = cpu->dmmu.tag_access;
         cpu->dtlb[idx].data = val;
         cpu->dtlb[idx].valid = (val & TTE_VALID) ? 1 : 0;
+        if (tte_is_4m(val) || (was_valid && tte_is_4m(old_data)))
+            tlb_rebuild_super(cpu->dtlb, cpu->dsuper_idx, &cpu->dsuper_cnt);
         if (was_valid) {
             if (tte_page_mask(old_data) == SPARC_PAGE_MASK)
                 utlb_evict_va_d(cpu, old_tag);
@@ -828,6 +933,8 @@ t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_u
     case ASI_DMMU_DEMAP: {
         t_uint64 eva = 0;
         int rc = tlb_demap(cpu->dtlb, &cpu->dmmu, va, &eva);
+        if (rc == 2)
+            tlb_rebuild_super(cpu->dtlb, cpu->dsuper_idx, &cpu->dsuper_cnt);
         if (rc == 1) utlb_evict_va_d(cpu, eva);
         else if (rc == 2) sparc_utlb_invalidate_d(cpu);
         return TRUE;
@@ -846,9 +953,17 @@ t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_u
         break;
     }
 
+    /* [SPARCV9] Sec. 6.3.1.1: Natural alignment check for non-register ASIs. */
+    if (size > 1u && (va & (t_uint64)(size - 1u)) != 0ULL) {
+        sparc_mem_align_trap(cpu, va, asi, TRUE, TT_MEM_ALIGN);
+        return FALSE;
+    }
+
 #if SPARC_FAST_TLB
-    if (asi == ASI_P || asi == ASI_N) {
-        uint32 ctx = (asi == ASI_N || cpu->tl > 0) ? 0u : (uint32)(cpu->dmmu.primary_ctx & 0x1FFFu);
+    if (asi == ASI_P || asi == ASI_N || asi == ASI_S) {
+        uint32 ctx = (asi == ASI_S) ? (uint32)(cpu->dmmu.secondary_ctx & 0x1FFFu)
+                   : (asi == ASI_N || cpu->tl > 0) ? 0u
+                   : (uint32)(cpu->dmmu.primary_ctx & 0x1FFFu);
         t_bool cle = (cpu->pstate & PSTATE_CLE) != 0;
         uint16 key = sparc_dmmu_ctx_key(cpu, ctx, cle);
         t_uint64 vpage = va & ~SPARC_PAGE_MASK;
@@ -884,10 +999,12 @@ t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_u
     }
     sparc_jit_invalidate_phys(pa, size);
 #if SPARC_FAST_TLB
-    if ((asi == ASI_P || asi == ASI_N) && pa + size <= sparc_mem_size &&
+    if ((asi == ASI_P || asi == ASI_N || asi == ASI_S) && pa + size <= sparc_mem_size &&
         (pa & SPARC_PAGE_MASK) + size <= SPARC_PAGE_SIZE &&
         !sparc_jit_is_code_page(pa & ~SPARC_PAGE_MASK)) {
-        uint32 ctx = (asi == ASI_N || cpu->tl > 0) ? 0u : (uint32)(cpu->dmmu.primary_ctx & 0x1FFFu);
+        uint32 ctx = (asi == ASI_S) ? (uint32)(cpu->dmmu.secondary_ctx & 0x1FFFu)
+                   : (asi == ASI_N || cpu->tl > 0) ? 0u
+                   : (uint32)(cpu->dmmu.primary_ctx & 0x1FFFu);
         t_bool cle = (cpu->pstate & PSTATE_CLE) != 0;
         uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_D_MASK);
         SPARC_UTLB_ENTRY *u = &cpu->utlb_write[uidx];
@@ -912,7 +1029,16 @@ t_bool sparc_asi_blk_load(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 base_f
     t_bool le = FALSE, nofault = FALSE;
     t_uint64 pa = 0;
 
-    if ((va & 0x3FULL) == 0ULL && base_freg <= 48u) {
+    if (asi < 0x80u && !(cpu->pstate & PSTATE_PRIV)) {
+        sparc_trap(cpu, TT_PRIV_ACT);
+        return FALSE;
+    }
+    if ((va & 0x3FULL) != 0ULL) {
+        sparc_mem_align_trap(cpu, va, asi, FALSE, TT_MEM_ALIGN);
+        return FALSE;
+    }
+
+    if (base_freg <= 48u) {
         if (!sparc_dmmu_translate(cpu, va, asi, FALSE, &le, &nofault, &pa))
             return FALSE; /* Trap already raised; do NOT fall through! */
         if (!le && pa + 64ULL <= sparc_mem_size) {
@@ -971,7 +1097,16 @@ t_bool sparc_asi_blk_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 base_
     t_bool le = FALSE, nofault = FALSE;
     t_uint64 pa = 0;
 
-    if ((va & 0x3FULL) == 0ULL && base_freg <= 48u) {
+    if (asi < 0x80u && !(cpu->pstate & PSTATE_PRIV)) {
+        sparc_trap(cpu, TT_PRIV_ACT);
+        return FALSE;
+    }
+    if ((va & 0x3FULL) != 0ULL) {
+        sparc_mem_align_trap(cpu, va, asi, TRUE, TT_MEM_ALIGN);
+        return FALSE;
+    }
+
+    if (base_freg <= 48u) {
         if (!sparc_dmmu_translate(cpu, va, asi, TRUE, &le, &nofault, &pa))
             return FALSE; /* Trap already raised; do NOT fall through! */
         if (!le && pa + 64ULL <= sparc_mem_size) {

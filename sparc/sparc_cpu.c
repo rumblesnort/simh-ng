@@ -47,16 +47,9 @@ static pthread_mutex_t sparc_intr_lock = PTHREAD_MUTEX_INITIALIZER;
 
 SPARC_CPU sparc_cpu;
 volatile t_bool sparc_halt_req = FALSE;
-volatile uint32 sparc_irq_dirty = 1u;
 volatile t_bool sparc_idle_default = FALSE;
 uint8 *sparc_mem = NULL;
 t_uint64 sparc_mem_size = SPARC_INITMEMSIZE;
-
-static t_bool trap_taken = FALSE;
-static t_bool ctrl_transfer = FALSE;
-static t_uint64 next_pc_val = 0;
-static t_uint64 next_npc_val = 0;
-static uint32 last_insn = 0;
 
 static t_stat cpu_ex(t_value *vptr, t_addr addr, UNIT *uptr, int32 sw);
 static t_stat cpu_dep(t_value val, t_addr addr, UNIT *uptr, int32 sw);
@@ -229,6 +222,8 @@ static t_stat mmu_reset(DEVICE *dptr)
     memset(sparc_cpu.dtlb, 0, sizeof(sparc_cpu.dtlb));
     sparc_cpu.itlb_rr = 0;
     sparc_cpu.dtlb_rr = 0;
+    sparc_cpu.isuper_cnt = 0;
+    sparc_cpu.dsuper_cnt = 0;
     sparc_cpu.lsu_ctrl = 0;
     sparc_utlb_invalidate(&sparc_cpu);
     return SCPE_OK;
@@ -309,11 +304,11 @@ void sparc_trap(SPARC_CPU *cpu, uint32 tt)
                 ex_cnt++;
                 fprintf(stderr,
                         "[TRAP] tt=0x%x pc=0x%llx insn=0x%08x pstate=0x%x tl=%u asi=0x%x dsfar=0x%llx dsfsr=0x%llx isfar=0x%llx isfsr=0x%llx pctx=0x%llx\n",
-                        tt, (unsigned long long)cpu->pc, last_insn, cpu->pstate, cpu->tl, cpu->asi,
+                        tt, (unsigned long long)cpu->pc, cpu->last_insn, cpu->pstate, cpu->tl, cpu->asi,
                         (unsigned long long)cpu->dmmu.sfar, (unsigned long long)cpu->dmmu.sfsr,
                         (unsigned long long)cpu->immu.sfar, (unsigned long long)cpu->immu.sfsr,
                         (unsigned long long)cpu->dmmu.primary_ctx);
-                if (tt == TT_ILL_INSN && last_insn == 0u) {
+                if (tt == TT_ILL_INSN && cpu->last_insn == 0u) {
                     int ti;
                     uint32 ctx = (cpu->tl > 0) ? 0u : (uint32)(cpu->immu.primary_ctx & 0x1FFFu);
                     for (ti = 0; ti < SPARC_TLB_ENTRIES; ti++) {
@@ -366,7 +361,7 @@ void sparc_trap(SPARC_CPU *cpu, uint32 tt)
          */
         fprintf(stderr, "[SPARC] RED_state: PC=0x%016llx NPC=0x%016llx new_tt=0x%x (tpc1=0x%llx insn=0x%08x tt1=0x%x sfar=0x%llx o7=0x%llx i7=0x%llx sp=0x%llx)\n",
                 (unsigned long long)cpu->pc, (unsigned long long)cpu->npc, tt,
-                (unsigned long long)cpu->tpc[1], last_insn, cpu->tt[1], (unsigned long long)cpu->dmmu.sfar,
+                (unsigned long long)cpu->tpc[1], cpu->last_insn, cpu->tt[1], (unsigned long long)cpu->dmmu.sfar,
                 (unsigned long long)sparc_get_reg(cpu, 15),
                 (unsigned long long)sparc_get_reg(cpu, 31),
                 (unsigned long long)sparc_get_reg(cpu, 14));
@@ -381,7 +376,7 @@ void sparc_trap(SPARC_CPU *cpu, uint32 tt)
         cpu->tl = SPARC_MAXTL;
         cpu->pc = 0x1FFF0000000ULL + ((t_uint64)TT_RED_EX << 5);
         cpu->npc = cpu->pc + 4;
-        trap_taken = TRUE;
+        cpu->trap_taken = TRUE;
         sparc_halt_req = TRUE;
         return;
     }
@@ -432,7 +427,7 @@ void sparc_trap(SPARC_CPU *cpu, uint32 tt)
         cpu->pc = (cpu->tba & ~0x7FFFULL) | ((tl > 1 ? 0x4000ULL : 0ULL)) | ((t_uint64)(tt & 0x1FFu) << 5);
     cpu->npc = cpu->pc + 4;
     sparc_ifetch_invalidate(cpu);
-    trap_taken = TRUE;
+    cpu->trap_taken = TRUE;
 }
 
 t_bool sparc_eval_icc_xcc(uint32 ccr, uint32 cond, t_bool use_xcc)
@@ -537,17 +532,17 @@ static void exec_branch(SPARC_CPU *cpu, t_bool take, t_bool annul, t_uint64 targ
     if (cpu->pstate & PSTATE_AM)
         target &= 0xFFFFFFFFULL;
     if (take) {
-        ctrl_transfer = TRUE;
-        next_pc_val = cpu->npc;
-        next_npc_val = target;
+        cpu->ctrl_transfer = TRUE;
+        cpu->next_pc_val = cpu->npc;
+        cpu->next_npc_val = target;
     } else if (annul) {
-        ctrl_transfer = TRUE;
-        next_pc_val = cpu->npc + 4;
+        cpu->ctrl_transfer = TRUE;
+        cpu->next_pc_val = cpu->npc + 4;
         if (cpu->pstate & PSTATE_AM)
-            next_pc_val &= 0xFFFFFFFFULL;
-        next_npc_val = next_pc_val + 4;
+            cpu->next_pc_val &= 0xFFFFFFFFULL;
+        cpu->next_npc_val = cpu->next_pc_val + 4;
         if (cpu->pstate & PSTATE_AM)
-            next_npc_val &= 0xFFFFFFFFULL;
+            cpu->next_npc_val &= 0xFFFFFFFFULL;
     }
 }
 
@@ -565,9 +560,11 @@ static void exec_format2(SPARC_CPU *cpu, uint32 insn)
         t_bool take = sparc_eval_icc_xcc(cpu->ccr, cond, SPARC_BP_CC1(insn) != 0);
         t_uint64 target = cpu->pc + (SEXT19(insn) << 2);
         if (cond == 8 && SPARC_A(insn)) {
-            ctrl_transfer = TRUE;
-            next_pc_val = (cpu->pstate & PSTATE_AM) ? (target & 0xFFFFFFFFULL) : target;
-            next_npc_val = next_pc_val + 4;
+            cpu->ctrl_transfer = TRUE;
+            cpu->next_pc_val = (cpu->pstate & PSTATE_AM) ? (target & 0xFFFFFFFFULL) : target;
+            cpu->next_npc_val = cpu->next_pc_val + 4;
+            if (cpu->pstate & PSTATE_AM)
+                cpu->next_npc_val &= 0xFFFFFFFFULL;
         } else {
             exec_branch(cpu, take, SPARC_A(insn) != 0, target);
         }
@@ -578,9 +575,11 @@ static void exec_format2(SPARC_CPU *cpu, uint32 insn)
         t_bool take = sparc_eval_icc_xcc(cpu->ccr, cond, FALSE);
         t_uint64 target = cpu->pc + (SEXT22(insn) << 2);
         if (cond == 8 && SPARC_A(insn)) { /* BA,a annuls delay slot */
-            ctrl_transfer = TRUE;
-            next_pc_val = (cpu->pstate & PSTATE_AM) ? (target & 0xFFFFFFFFULL) : target;
-            next_npc_val = next_pc_val + 4;
+            cpu->ctrl_transfer = TRUE;
+            cpu->next_pc_val = (cpu->pstate & PSTATE_AM) ? (target & 0xFFFFFFFFULL) : target;
+            cpu->next_npc_val = cpu->next_pc_val + 4;
+            if (cpu->pstate & PSTATE_AM)
+                cpu->next_npc_val &= 0xFFFFFFFFULL;
         } else {
             exec_branch(cpu, take, SPARC_A(insn) != 0, target);
         }
@@ -616,9 +615,11 @@ static void exec_format2(SPARC_CPU *cpu, uint32 insn)
         take = sparc_eval_fcc(cpu->fsr, cc, cond);
         target = cpu->pc + (SEXT19(insn) << 2);
         if (cond == 8 && SPARC_A(insn)) {
-            ctrl_transfer = TRUE;
-            next_pc_val = (cpu->pstate & PSTATE_AM) ? (target & 0xFFFFFFFFULL) : target;
-            next_npc_val = next_pc_val + 4;
+            cpu->ctrl_transfer = TRUE;
+            cpu->next_pc_val = (cpu->pstate & PSTATE_AM) ? (target & 0xFFFFFFFFULL) : target;
+            cpu->next_npc_val = cpu->next_pc_val + 4;
+            if (cpu->pstate & PSTATE_AM)
+                cpu->next_npc_val &= 0xFFFFFFFFULL;
         } else {
             exec_branch(cpu, take, SPARC_A(insn) != 0, target);
         }
@@ -632,9 +633,11 @@ static void exec_format2(SPARC_CPU *cpu, uint32 insn)
         take = sparc_eval_fcc(cpu->fsr, 0, cond);
         target = cpu->pc + (SEXT22(insn) << 2);
         if (cond == 8 && SPARC_A(insn)) {
-            ctrl_transfer = TRUE;
-            next_pc_val = (cpu->pstate & PSTATE_AM) ? (target & 0xFFFFFFFFULL) : target;
-            next_npc_val = next_pc_val + 4;
+            cpu->ctrl_transfer = TRUE;
+            cpu->next_pc_val = (cpu->pstate & PSTATE_AM) ? (target & 0xFFFFFFFFULL) : target;
+            cpu->next_npc_val = cpu->next_pc_val + 4;
+            if (cpu->pstate & PSTATE_AM)
+                cpu->next_npc_val &= 0xFFFFFFFFULL;
         } else {
             exec_branch(cpu, take, SPARC_A(insn) != 0, target);
         }
@@ -845,20 +848,43 @@ static void exec_format3_alu(SPARC_CPU *cpu, uint32 insn)
         else
             sparc_set_reg(cpu, rd, (t_uint64)(t_int64)((int32)a >> (b & 0x1Fu)));
         break;
-    case 0x28: /* RD */
+    case 0x28: /* RD [SPARCV9 A.43, US2I Sec. 11.1] */
         switch (rs1) {
         case 0:  sparc_set_reg(cpu, rd, cpu->y); break;
         case 2:  sparc_set_reg(cpu, rd, cpu->ccr); break;
         case 3:  sparc_set_reg(cpu, rd, cpu->asi); break;
-        case 4:  sparc_set_reg(cpu, rd, cpu->tick); break;
+        case 4:
+            if (!(cpu->pstate & PSTATE_PRIV) && (cpu->tick & (1ULL << 63))) {
+                sparc_trap(cpu, TT_PRIV_OP);
+                return;
+            }
+            sparc_set_reg(cpu, rd, cpu->tick);
+            break;
         case 5:  sparc_set_reg(cpu, rd, cpu->pc); break;
         case 6:  sparc_set_reg(cpu, rd, cpu->fprs); break;
         case 15: break; /* MEMBAR / STBAR */
         case 19: sparc_set_reg(cpu, rd, cpu->gsr); break;
-        case 22: sparc_set_reg(cpu, rd, cpu->softint); break;
-        case 23: sparc_set_reg(cpu, rd, cpu->tick_cmpr); break;
-        case 24: sparc_set_reg(cpu, rd, cpu->tick); break;       /* [US2E] STICK */
-        case 25: sparc_set_reg(cpu, rd, cpu->stick_cmpr); break; /* [US2E] STICK_CMPR */
+        case 20:
+        case 21:
+            if (!(cpu->pstate & PSTATE_PRIV)) { sparc_trap(cpu, TT_PRIV_OP); return; }
+            sparc_set_reg(cpu, rd, 0);
+            break;
+        case 22:
+            if (!(cpu->pstate & PSTATE_PRIV)) { sparc_trap(cpu, TT_PRIV_OP); return; }
+            sparc_set_reg(cpu, rd, cpu->softint);
+            break;
+        case 23:
+            if (!(cpu->pstate & PSTATE_PRIV)) { sparc_trap(cpu, TT_PRIV_OP); return; }
+            sparc_set_reg(cpu, rd, cpu->tick_cmpr);
+            break;
+        case 24:
+            if (!(cpu->pstate & PSTATE_PRIV)) { sparc_trap(cpu, TT_PRIV_OP); return; }
+            sparc_set_reg(cpu, rd, cpu->tick);       /* [US2E] STICK */
+            break;
+        case 25:
+            if (!(cpu->pstate & PSTATE_PRIV)) { sparc_trap(cpu, TT_PRIV_OP); return; }
+            sparc_set_reg(cpu, rd, cpu->stick_cmpr); /* [US2E] STICK_CMPR */
+            break;
         default: sparc_set_reg(cpu, rd, 0); break;
         }
         break;
@@ -882,6 +908,10 @@ static void exec_format3_alu(SPARC_CPU *cpu, uint32 insn)
             if (cc1 == 1 && cc0 == 0) take = sparc_eval_icc_xcc(cpu->ccr, cond, TRUE);
             else if (cc1 == 0 && cc0 == 0) take = sparc_eval_icc_xcc(cpu->ccr, cond, FALSE);
         } else {
+            if (!(cpu->pstate & PSTATE_PEF) || !(cpu->fprs & FPRS_FEF)) {
+                sparc_trap(cpu, TT_FP_DIS);
+                return;
+            }
             take = sparc_eval_fcc(cpu->fsr, (cc1 << 1) | cc0, cond);
         }
         if (take) sparc_set_reg(cpu, rd, mv);
@@ -915,8 +945,12 @@ static void exec_format3_alu(SPARC_CPU *cpu, uint32 insn)
         if (take) sparc_set_reg(cpu, rd, mv);
         break;
     }
-    case 0x30: { /* WR */
+    case 0x30: { /* WR [SPARCV9 A.61, US2I Sec. 11.1] */
         t_uint64 v = a ^ b;
+        if (rd >= 20u && rd <= 25u && !(cpu->pstate & PSTATE_PRIV)) {
+            sparc_trap(cpu, TT_PRIV_OP);
+            return;
+        }
         switch (rd) {
         case 0:  cpu->y = v; break;
         case 2:  cpu->ccr = (uint32)(v & 0xFFu); break;
@@ -933,7 +967,7 @@ static void exec_format3_alu(SPARC_CPU *cpu, uint32 insn)
         }
         break;
     }
-    case 0x31: /* SAVED / RESTORED */
+    case 0x31: /* SAVED / RESTORED [SPARCV9 A.45] */
         if (!(cpu->pstate & PSTATE_PRIV)) { sparc_trap(cpu, TT_PRIV_OP); return; }
         if (rd == 0) { /* SAVED */
             cpu->cansave++;
@@ -943,6 +977,8 @@ static void exec_format3_alu(SPARC_CPU *cpu, uint32 insn)
             cpu->canrestore++;
             if (cpu->otherwin == 0) cpu->cansave--;
             else cpu->otherwin--;
+            if (cpu->cleanwin < SPARC_MAXWIN)
+                cpu->cleanwin++;
         }
         break;
     case 0x32: /* WRPR */
@@ -957,7 +993,7 @@ static void exec_format3_alu(SPARC_CPU *cpu, uint32 insn)
         sparc_prom_hypercall(cpu, insn & 0x1FFFu);
         if (cpu->pc != pre_pc) {
             sparc_ifetch_invalidate(cpu);
-            trap_taken = TRUE;
+            cpu->trap_taken = TRUE;
         }
         break;
     }
@@ -966,9 +1002,9 @@ static void exec_format3_alu(SPARC_CPU *cpu, uint32 insn)
         if (cpu->pstate & PSTATE_AM) target &= 0xFFFFFFFFULL;
         if (target & 3ULL) { sparc_trap(cpu, TT_MEM_ALIGN); return; }
         sparc_set_reg(cpu, rd, cpu->pc);
-        ctrl_transfer = TRUE;
-        next_pc_val = cpu->npc;
-        next_npc_val = target;
+        cpu->ctrl_transfer = TRUE;
+        cpu->next_pc_val = cpu->npc;
+        cpu->next_npc_val = target;
         break;
     }
     case 0x39: { /* RETURN */
@@ -983,9 +1019,9 @@ static void exec_format3_alu(SPARC_CPU *cpu, uint32 insn)
         cpu->cwp = (cpu->cwp - 1u) & SPARC_MAXWIN;
         cpu->canrestore--;
         cpu->cansave++;
-        ctrl_transfer = TRUE;
-        next_pc_val = cpu->npc;
-        next_npc_val = target;
+        cpu->ctrl_transfer = TRUE;
+        cpu->next_pc_val = cpu->npc;
+        cpu->next_npc_val = target;
         break;
     }
     case 0x3A: { /* Tcc */
@@ -1039,17 +1075,17 @@ static void exec_format3_alu(SPARC_CPU *cpu, uint32 insn)
         cpu->asi = (uint32)((ts >> 24) & 0xFFu);
         cpu->pstate = (uint32)((ts >> 8) & PSTATE_MASK);
         cpu->cwp = (uint32)(ts & SPARC_MAXWIN);
-        ctrl_transfer = TRUE;
+        cpu->ctrl_transfer = TRUE;
         if (SPARC_RD(insn) == 0) { /* DONE */
-            next_pc_val = cpu->tnpc[tl];
-            next_npc_val = cpu->tnpc[tl] + 4;
+            cpu->next_pc_val = cpu->tnpc[tl];
+            cpu->next_npc_val = cpu->tnpc[tl] + 4;
         } else { /* RETRY */
-            next_pc_val = cpu->tpc[tl];
-            next_npc_val = cpu->tnpc[tl];
+            cpu->next_pc_val = cpu->tpc[tl];
+            cpu->next_npc_val = cpu->tnpc[tl];
         }
         if (cpu->pstate & PSTATE_AM) {
-            next_pc_val &= 0xFFFFFFFFULL;
-            next_npc_val &= 0xFFFFFFFFULL;
+            cpu->next_pc_val &= 0xFFFFFFFFULL;
+            cpu->next_npc_val &= 0xFFFFFFFFULL;
         }
         cpu->tl = tl - 1u;
         sparc_ifetch_invalidate(cpu);
@@ -1103,7 +1139,7 @@ static void exec_format3_mem(SPARC_CPU *cpu, uint32 insn)
                 break;
             }
             if ((addr & 0xFULL) != 0ULL) {
-                sparc_trap(cpu, TT_MEM_ALIGN);
+                sparc_mem_align_trap(cpu, addr, eff_asi, FALSE, TT_MEM_ALIGN);
                 break;
             }
             if (sparc_asi_load(cpu, addr, eff_asi, 8, &v0) &&
@@ -1176,18 +1212,32 @@ static void exec_format3_mem(SPARC_CPU *cpu, uint32 insn)
                 cpu->fsr = val;
         }
         break;
-    case 0x23: case 0x33: { /* LDDF / LDDFA (including 64-byte VIS block load) */
+    case 0x23: case 0x33: { /* LDDF / LDDFA (including 64-byte VIS block load) [SPARCV9 A.26] */
         if (!(cpu->pstate & PSTATE_PEF) || !(cpu->fprs & FPRS_FEF)) { sparc_trap(cpu, TT_FP_DIS); return; }
         if (use_asi && (asi == ASI_BLK_P || asi == ASI_BLK_S || asi == ASI_BLK_AIUP || asi == ASI_BLK_AIUS ||
                         asi == ASI_BLK_PL || asi == ASI_BLK_SL || asi == ASI_BLK_AIUP_L || asi == ASI_BLK_AIUS_L)) {
             uint32 base_idx = SPARC_DFREG(rd);
             if (sparc_asi_blk_load(cpu, addr, asi, base_idx))
                 cpu->fprs |= (base_idx < 32) ? FPRS_DL : FPRS_DU;
-        } else if (sparc_asi_load(cpu, addr, asi, 8, &val)) {
-            uint32 idx = SPARC_DFREG(rd);
-            cpu->f[idx] = (uint32)(val >> 32);
-            cpu->f[idx + 1] = (uint32)val;
-            cpu->fprs |= (idx < 32) ? FPRS_DL : FPRS_DU;
+        } else {
+            if (asi < 0x80u && !(cpu->pstate & PSTATE_PRIV)) {
+                sparc_trap(cpu, TT_PRIV_ACT);
+                break;
+            }
+            if ((addr & 3ULL) != 0ULL) {
+                sparc_mem_align_trap(cpu, addr, asi, FALSE, TT_MEM_ALIGN);
+                break;
+            }
+            if ((addr & 7ULL) != 0ULL) {
+                sparc_mem_align_trap(cpu, addr, asi, FALSE, TT_LDDF_ALIGN);
+                break;
+            }
+            if (sparc_asi_load(cpu, addr, asi, 8, &val)) {
+                uint32 idx = SPARC_DFREG(rd);
+                cpu->f[idx] = (uint32)(val >> 32);
+                cpu->f[idx + 1] = (uint32)val;
+                cpu->fprs |= (idx < 32) ? FPRS_DL : FPRS_DU;
+            }
         }
         break;
     }
@@ -1241,6 +1291,18 @@ static void exec_format3_mem(SPARC_CPU *cpu, uint32 insn)
             sparc_asi_blk_store(cpu, addr, asi, base_idx);
         } else {
             uint32 idx = SPARC_DFREG(rd);
+            if (asi < 0x80u && !(cpu->pstate & PSTATE_PRIV)) {
+                sparc_trap(cpu, TT_PRIV_ACT);
+                break;
+            }
+            if ((addr & 3ULL) != 0ULL) {
+                sparc_mem_align_trap(cpu, addr, asi, TRUE, TT_MEM_ALIGN);
+                break;
+            }
+            if ((addr & 7ULL) != 0ULL) {
+                sparc_mem_align_trap(cpu, addr, asi, TRUE, TT_STDF_ALIGN);
+                break;
+            }
             val = ((t_uint64)cpu->f[idx] << 32) | (t_uint64)cpu->f[idx + 1];
             sparc_asi_store(cpu, addr, asi, 8, val);
         }
@@ -1366,7 +1428,7 @@ t_stat sim_instr(void)
             sparc_check_irqs(&sparc_cpu);
             if (sparc_cpu.intr_rx_reg & (1ULL << 5)) {
                 sparc_trap(&sparc_cpu, TT_INT_VEC);
-                trap_taken = FALSE;
+                sparc_cpu.trap_taken = FALSE;
                 continue;
             }
             {
@@ -1377,7 +1439,7 @@ t_stat sim_instr(void)
                     for (lvl = 15; lvl > (int)sparc_cpu.pil; lvl--) {
                         if (pending & (1u << lvl)) {
                             sparc_trap(&sparc_cpu, TT_INT_LVL1 + (uint32)(lvl - 1));
-                            trap_taken = FALSE;
+                            sparc_cpu.trap_taken = FALSE;
                             goto next_iter;
                         }
                     }
@@ -1388,12 +1450,12 @@ t_stat sim_instr(void)
 
 #if SPARC_HAS_ARM64_JIT
         if (sparc_cpu.npc == sparc_cpu.pc + 4 && !sim_brk_summ &&
-            !(sparc_cpu.pstate & (PSTATE_AM | PSTATE_RED | PSTATE_CLE)) &&
+            !(sparc_cpu.pstate & (PSTATE_RED | PSTATE_CLE)) &&
             (((sparc_cpu.lsu_ctrl & LSU_IM) != 0) == ((sparc_cpu.lsu_ctrl & LSU_DM) != 0)) &&
             sim_interval >= (int32)SPARC_JIT_MAX_INSNS) {
             int32 max_budget = sim_interval;
-            if (max_budget > 4096)
-                max_budget = 4096;
+            if (max_budget > 16384)
+                max_budget = 16384;
             if (!(sparc_cpu.tick_cmpr & (1ULL << 63))) {
                 t_uint64 delta = (sparc_cpu.tick_cmpr - sparc_cpu.tick) & 0x7FFFFFFFFFFFFFFFULL;
                 if (delta <= (t_uint64)SPARC_JIT_MAX_INSNS)
@@ -1431,6 +1493,12 @@ t_stat sim_instr(void)
                         sparc_irq_dirty = 1u;
                     }
                     sim_interval -= (int32)n;
+                    if (stop_cpu) {
+                        extern void ultra5_m64_handle_close(void);
+                        ultra5_m64_handle_close();
+                        reason = SCPE_STOP;
+                        break;
+                    }
                     if (sparc_cpu.idle_enabled) {
                         if (sparc_cpu.idle_uart_poll) {
                             sparc_cpu.idle_uart_poll = FALSE;
@@ -1466,13 +1534,13 @@ t_stat sim_instr(void)
         }
 
         if (!sparc_ifetch_fast(&sparc_cpu, sparc_cpu.pc, &insn)) {
-            trap_taken = FALSE;
+            sparc_cpu.trap_taken = FALSE;
             goto tick_advance;
         }
-        last_insn = insn;
+        sparc_cpu.last_insn = insn;
 
-        trap_taken = FALSE;
-        ctrl_transfer = FALSE;
+        sparc_cpu.trap_taken = FALSE;
+        sparc_cpu.ctrl_transfer = FALSE;
 
         switch (SPARC_OP(insn)) {
         case 0: exec_format2(&sparc_cpu, insn); break;
@@ -1481,19 +1549,19 @@ t_stat sim_instr(void)
             t_uint64 target = sparc_cpu.pc + (t_uint64)disp30;
             if (sparc_cpu.pstate & PSTATE_AM) target &= 0xFFFFFFFFULL;
             sparc_set_reg(&sparc_cpu, 15, sparc_cpu.pc);
-            ctrl_transfer = TRUE;
-            next_pc_val = sparc_cpu.npc;
-            next_npc_val = target;
+            sparc_cpu.ctrl_transfer = TRUE;
+            sparc_cpu.next_pc_val = sparc_cpu.npc;
+            sparc_cpu.next_npc_val = target;
             break;
         }
         case 2: exec_format3_alu(&sparc_cpu, insn); break;
         case 3: exec_format3_mem(&sparc_cpu, insn); break;
         }
 
-        if (!trap_taken) {
-            if (ctrl_transfer) {
-                sparc_cpu.pc = next_pc_val;
-                sparc_cpu.npc = next_npc_val;
+        if (!sparc_cpu.trap_taken) {
+            if (sparc_cpu.ctrl_transfer) {
+                sparc_cpu.pc = sparc_cpu.next_pc_val;
+                sparc_cpu.npc = sparc_cpu.next_npc_val;
             } else {
                 sparc_cpu.pc = sparc_cpu.npc;
                 sparc_cpu.npc = sparc_cpu.npc + 4;
@@ -1501,7 +1569,7 @@ t_stat sim_instr(void)
                     sparc_cpu.npc &= 0xFFFFFFFFULL;
             }
         }
-        trap_taken = FALSE;
+        sparc_cpu.trap_taken = FALSE;
 
 tick_advance:
         sparc_cpu.tick++;

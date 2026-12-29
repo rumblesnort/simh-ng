@@ -241,7 +241,12 @@ static t_stat rom_reset(DEVICE *dptr)
 }
 
 /* ==================== Sabre PBM, IOMMU & Interrupts ==================== */
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS
+/* [US12] STP2220 SysIO has a 16-entry fully-associative IOTLB. */
+#define U5_IOMMU_TLB_SIZE 16u
+#else
 #define U5_IOMMU_TLB_SIZE 64u
+#endif
 #define U5_IOMMU_TLB_MASK (U5_IOMMU_TLB_SIZE - 1u)
 
 typedef struct {
@@ -263,6 +268,7 @@ static struct {
     t_uint64 iommu_ctrl;
     t_uint64 tsb_base;
     uint32   iommu_tlb_gen;
+    uint32   iommu_tlb_rr;
     U5_IOMMU_TLB_ENTRY iommu_tlb[U5_IOMMU_TLB_SIZE];
     t_uint64 imr[64];
     t_uint64 icr[64];
@@ -305,6 +311,7 @@ static void ultra5_iommu_tlb_flush(void)
 {
     IOMMU_LOCK();
     sabre.iommu_tlb_gen++;
+    sabre.iommu_tlb_rr = 0u;
     if (sabre.iommu_tlb_gen == 0u) {
         memset(sabre.iommu_tlb, 0, sizeof(sabre.iommu_tlb));
         sabre.iommu_tlb_gen = 1u;
@@ -546,14 +553,23 @@ t_bool ultra5_iommu_translate(t_uint64 dma_addr, t_uint64 *pa)
         t_uint64 tsb, idx, tte = 0, pbase;
 
         IOMMU_LOCK();
-#if SPARC_MACH_BUS != SPARC_BUS_SBUS
-        /*
-         * [US12] On STP2220 SysIO (Ultra 1/1E/2), bypass the 64-entry software
-         * IOTLB cache and walk the TSB directly. Solaris 8 sun4u DVMA reuse
-         * across large transfers (e.g. 647 KB FAS366 reads) can leave stale
-         * entries in the 64-entry cache (real SysIO TLB is 16 entries),
-         * corrupting userland/libc reads until evicted.
-         */
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS
+        /* [US12] STP2220 SysIO 16-entry fully-associative FIFO IOTLB cache. */
+        {
+            uint32 i;
+            for (i = 0u; i < U5_IOMMU_TLB_SIZE; i++) {
+                if (sabre.iommu_tlb[i].valid &&
+                    sabre.iommu_tlb[i].gen == sabre.iommu_tlb_gen &&
+                    sabre.iommu_tlb[i].vpn == vpn &&
+                    sabre.iommu_tlb[i].page_shift == page_shift) {
+                    *pa = sabre.iommu_tlb[i].pbase | (dma_addr & page_mask);
+                    IOMMU_UNLOCK();
+                    return TRUE;
+                }
+            }
+        }
+        (void)slot;
+#else
         if (sabre.iommu_tlb[slot].valid &&
             sabre.iommu_tlb[slot].gen == sabre.iommu_tlb_gen &&
             sabre.iommu_tlb[slot].vpn == vpn &&
@@ -562,8 +578,6 @@ t_bool ultra5_iommu_translate(t_uint64 dma_addr, t_uint64 *pa)
             IOMMU_UNLOCK();
             return TRUE;
         }
-#else
-        (void)slot;
 #endif
         tsb = sabre.tsb_base & ~0x1FFFULL;
         idx = vpn & ((1024ULL << tsbsz) - 1ULL);
@@ -586,11 +600,36 @@ t_bool ultra5_iommu_translate(t_uint64 dma_addr, t_uint64 *pa)
             return FALSE;
         pbase = tte & 0x000001FFFFFFE000ULL & ~page_mask;
         IOMMU_LOCK();
+#if SPARC_MACH_BUS == SPARC_BUS_SBUS
+        {
+            uint32 ins = U5_IOMMU_TLB_SIZE;
+            uint32 i;
+            for (i = 0u; i < U5_IOMMU_TLB_SIZE; i++) {
+                if (sabre.iommu_tlb[i].valid &&
+                    sabre.iommu_tlb[i].gen == sabre.iommu_tlb_gen &&
+                    sabre.iommu_tlb[i].vpn == vpn &&
+                    sabre.iommu_tlb[i].page_shift == page_shift) {
+                    ins = i;
+                    break;
+                }
+            }
+            if (ins >= U5_IOMMU_TLB_SIZE) {
+                ins = sabre.iommu_tlb_rr & U5_IOMMU_TLB_MASK;
+                sabre.iommu_tlb_rr = (sabre.iommu_tlb_rr + 1u) & U5_IOMMU_TLB_MASK;
+            }
+            sabre.iommu_tlb[ins].vpn = vpn;
+            sabre.iommu_tlb[ins].pbase = pbase;
+            sabre.iommu_tlb[ins].gen = sabre.iommu_tlb_gen;
+            sabre.iommu_tlb[ins].page_shift = (uint8)page_shift;
+            sabre.iommu_tlb[ins].valid = 1u;
+        }
+#else
         sabre.iommu_tlb[slot].vpn = vpn;
         sabre.iommu_tlb[slot].pbase = pbase;
         sabre.iommu_tlb[slot].gen = sabre.iommu_tlb_gen;
         sabre.iommu_tlb[slot].page_shift = (uint8)page_shift;
         sabre.iommu_tlb[slot].valid = 1u;
+#endif
         IOMMU_UNLOCK();
         *pa = pbase | (dma_addr & page_mask);
         return TRUE;
