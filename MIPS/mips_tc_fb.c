@@ -103,6 +103,7 @@ static t_stat fb_show_type(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat fb_set_display(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat fb_show_display(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat fb_set_capture(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat fb_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
 static UNIT fb_unit = { UDATA(&fb_svc, 0, 0), 16667 };
 
@@ -134,6 +135,7 @@ static MTAB fb_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, NULL, "HEADLESS", &fb_set_display, NULL, NULL, "Use headless framebuffer" },
     { MTAB_XTD | MTAB_VDV, 1, NULL, "CAPTURE",  &fb_set_capture, NULL, NULL, "Capture mouse/keyboard in SDL2 window" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOCAPTURE",&fb_set_capture, NULL, NULL, "Do not capture mouse/keyboard" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, NULL, "SCREENSHOT", &fb_set_screenshot, NULL, NULL, "Save framebuffer to PPM file" },
     { 0 }
 };
 
@@ -686,6 +688,58 @@ static t_stat fb_set_capture(UNIT *uptr, int32 val, CONST char *cptr, void *desc
     (void)uptr; (void)cptr; (void)desc;
     fb_capture_en = (val != 0);
     return fb_reset(&fb_dev);
+}
+
+static t_stat fb_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    uint32 w = (fb_type == FB_TYPE_PMAG_AA || fb_type == FB_TYPE_PMAGB_BA) ? 1280u : 1024u;
+    uint32 h = (fb_type == FB_TYPE_PMAG_AA || fb_type == FB_TYPE_PMAGB_BA) ? 1024u : 864u;
+    uint32 stride = (fb_type == FB_TYPE_PMAG_AA) ? 2048u :
+                    (fb_type == FB_TYPE_PMAGB_BA) ? 1280u : 1024u;
+    t_bool cur_en = (fb_type != FB_TYPE_PMAG_AA) && ((fb_bt459_ctl[0x0300] & 0xC0u) != 0u);
+    int32 cx = cur_en ? ((int32)(((uint32)fb_bt459_ctl[0x0302] << 8) | fb_bt459_ctl[0x0301]) - 219) : -100;
+    int32 cy = cur_en ? ((int32)(((uint32)fb_bt459_ctl[0x0304] << 8) | fb_bt459_ctl[0x0303]) - 34) : -100;
+    uint8 row[1280u * 3u];
+    uint32 y, x, nz_pixels = 0;
+    FILE *fp;
+
+    (void)uptr; (void)val; (void)desc;
+    if (cptr == NULL || *cptr == '\0')
+        return SCPE_ARG;
+    if (fb_vram == NULL)
+        return SCPE_UNATT;
+    fp = fopen(cptr, "wb");
+    if (fp == NULL)
+        return SCPE_OPENERR;
+    fprintf(fp, "P6\n%u %u\n255\n", w, h);
+    for (y = 0; y < h; y++) {
+        const uint8 *src = &fb_vram[y * stride];
+        for (x = 0; x < w; x++) {
+            uint8 idx = src[x];
+            uint32 rgb = (fb_type == FB_TYPE_PMAG_AA)
+                ? ((idx & 1u) ? fb_bt455_cmap[1] : fb_bt455_cmap[0])
+                : fb_cmap[idx];
+            if (idx != 0u)
+                nz_pixels++;
+            if (cur_en && (int32)y >= cy && (int32)y < cy + 64 &&
+                (int32)x >= cx && (int32)x < cx + 64) {
+                uint32 crow = (uint32)((int32)y - cy);
+                uint32 ccol = (uint32)((int32)x - cx);
+                uint8 cbyte = fb_bt459_ctl[0x0400u + crow * 16u + (ccol >> 2)];
+                uint8 cpix = (uint8)((cbyte >> ((ccol & 3u) * 2u)) & 3u);
+                if (cpix != 0u)
+                    rgb = fb_cur_cmap[cpix - 1u];
+            }
+            row[x * 3u + 0u] = (uint8)((rgb >> 16) & 0xFFu);
+            row[x * 3u + 1u] = (uint8)((rgb >> 8) & 0xFFu);
+            row[x * 3u + 2u] = (uint8)(rgb & 0xFFu);
+        }
+        fwrite(row, 1, (size_t)w * 3u, fp);
+    }
+    fclose(fp);
+    sim_printf("%%FB: screenshot saved (%s, %s, %ux%u, nz_pixels=%u, vram_writes=%u)\n",
+               cptr, mips_tc_fb_rom_name(), w, h, nz_pixels, fb_vram_writes);
+    return SCPE_OK;
 }
 
 static t_stat fb_show_display(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
