@@ -88,6 +88,7 @@ static t_bool fb_dirty[1024];
 static t_bool fb_cmap_dirty = TRUE;
 static uint32 sfb_regs[64];
 static t_bool sfb_intr_en = FALSE;
+static t_bool mfb_intr_en = FALSE;
 #ifdef USE_SIM_VIDEO
 static uint32 fb_scan_buf[1280u * 1024u];
 static uint32 fb_mapped_pal[256];
@@ -305,6 +306,11 @@ uint32 mips_tc_fb_read(uint32 slot_off, uint32 width)
             return fb_tc_rom_read(slot_off);
         if (slot_off >= 0x200000u && slot_off < 0x400000u)
             return vram_read(slot_off - 0x200000u, width);
+        /* PMAG-AA (MX): reading MX_IREQ_OFFSET (0x080000) acknowledges/clears pending VBL IRQ. */
+        if (slot_off >= 0x080000u && slot_off < 0x080010u) {
+            mips_tc_irq_clr(0u);
+            return mfb_intr_en ? 1u : 0u;
+        }
         if (slot_off >= 0x100000u && slot_off < 0x100010u)
             return fb_bt455_regs[(slot_off >> 2) & 0xFu];
         if (slot_off >= 0x180000u && slot_off < 0x180010u)
@@ -360,9 +366,12 @@ void mips_tc_fb_write(uint32 slot_off, uint32 width, uint32 data)
             vram_write(slot_off - 0x200000u, width, data, 11u);
             return;
         }
-        /* PMAG-AA (MX): IREQ at 0x080000, Bt455 at 0x100000, Bt431 at 0x180000. */
+        /* PMAG-AA (MX): IREQ at 0x080000 (write bit 0 enables/disables VBL IRQ; read clears IRQ),
+         * Bt455 at 0x100000, Bt431 at 0x180000. */
         if (slot_off >= 0x080000u && slot_off < 0x080010u) {
-            mips_tc_irq_clr(0u);
+            mfb_intr_en = ((data & 1u) != 0u);
+            if (!mfb_intr_en)
+                mips_tc_irq_clr(0u);
             return;
         }
         if (slot_off >= 0x100000u && slot_off < 0x100010u) {
@@ -373,7 +382,7 @@ void mips_tc_fb_write(uint32 slot_off, uint32 width, uint32 data)
                 fb_bt455_rgb_idx = 0;
             } else if (reg == 1u) {
                 uint32 c = fb_bt455_cmap[fb_bt455_idx];
-                uint32 b = (data & 0x0Fu) << 4;
+                uint32 b = (data & 0x0Fu) * 0x11u;
                 if (fb_bt455_rgb_idx == 0u) c = (c & 0x00FFFFu) | (b << 16);
                 else if (fb_bt455_rgb_idx == 1u) c = (c & 0xFF00FFu) | (b << 8);
                 else c = (c & 0xFFFF00u) | b;
@@ -480,9 +489,14 @@ static void tc_fb_process_menu_actions(void)
                     for (y = 0; y < h; y++) {
                         const uint8 *src = &fb_vram[y * stride];
                         for (x = 0; x < w; x++) {
-                            uint32 rgb = (fb_type == FB_TYPE_PMAG_AA)
-                                ? ((src[x] & 1u) ? fb_bt455_cmap[1] : fb_bt455_cmap[0])
-                                : fb_cmap[src[x]];
+                            uint32 rgb;
+                            if (fb_type == FB_TYPE_PMAG_AA) {
+                                /* [PMAG] VR319 monochrome monitor is driven by Bt455 green DAC. */
+                                uint32 g = (fb_bt455_cmap[src[x] & 1u] >> 8) & 0xFFu;
+                                rgb = (g << 16) | (g << 8) | g;
+                            } else {
+                                rgb = fb_cmap[src[x]];
+                            }
                             argb[y * w + x] = 0xFF000000u | rgb;
                         }
                     }
@@ -531,8 +545,8 @@ static t_stat fb_svc(UNIT *uptr)
                     fb_mapped_pal[i] = vid_map_rgb((uint8)(rgb >> 16), (uint8)(rgb >> 8), (uint8)rgb);
                 }
                 for (i = 0; i < 2u; i++) {
-                    uint32 rgb = fb_bt455_cmap[i];
-                    fb_mapped_bt455[i] = vid_map_rgb((uint8)(rgb >> 16), (uint8)(rgb >> 8), (uint8)rgb);
+                    uint8 g = (uint8)((fb_bt455_cmap[i] >> 8) & 0xFFu);
+                    fb_mapped_bt455[i] = vid_map_rgb(g, g, g);
                 }
                 for (i = 0; i < 3u; i++) {
                     uint32 rgb = fb_cur_cmap[i];
@@ -595,10 +609,11 @@ static t_stat fb_svc(UNIT *uptr)
         }
 #endif
         /* PMAG-BA (CFB) uses unconditional 60 Hz VBL IRQ for Bt459 colormap/cursor updates.
-         * PMAGB-BA (SFB) gates VBL IRQ on sfb_intr_en.
-         * PMAG-AA (MX/mfb) VBL IRQ causes NetBSD 11.1 mfb0 to stall in its 2 MB VRAM clear
-         * loop when enabled continuously; keep VBL IRQ scoped to CFB/SFB until mfb_intr is traced. */
-        if (fb_type == FB_TYPE_PMAG_BA || (fb_type == FB_TYPE_PMAGB_BA && sfb_intr_en))
+         * PMAG-AA (MX/mfb) gates VBL IRQ on MX_IREQ_OFFSET bit 0 (mfb_intr_en; read clears IRQ).
+         * PMAGB-BA (SFB) gates VBL IRQ on sfb_intr_en. */
+        if (fb_type == FB_TYPE_PMAG_BA ||
+            (fb_type == FB_TYPE_PMAG_AA && mfb_intr_en) ||
+            (fb_type == FB_TYPE_PMAGB_BA && sfb_intr_en))
             mips_tc_irq_set(0u);
         sim_activate_after(uptr, uptr->wait);
     }
@@ -639,6 +654,7 @@ static t_stat fb_reset(DEVICE *dptr)
     sfb_regs[0x68 / 4] = 1024u;         /* VIDEO_VSETUP */
     sfb_regs[0x70 / 4] = 1u;            /* VIDEO_VALID */
     sfb_intr_en = FALSE;
+    mfb_intr_en = FALSE;
 
 #ifdef USE_SIM_VIDEO
     if (!(fb_dev.flags & DEV_DIS) && fb_window_en && !fb_vid_open) {
@@ -721,9 +737,13 @@ static t_stat fb_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *d
         const uint8 *src = &fb_vram[y * stride];
         for (x = 0; x < w; x++) {
             uint8 idx = src[x];
-            uint32 rgb = (fb_type == FB_TYPE_PMAG_AA)
-                ? ((idx & 1u) ? fb_bt455_cmap[1] : fb_bt455_cmap[0])
-                : fb_cmap[idx];
+            uint32 rgb;
+            if (fb_type == FB_TYPE_PMAG_AA) {
+                uint32 g = (fb_bt455_cmap[idx & 1u] >> 8) & 0xFFu;
+                rgb = (g << 16) | (g << 8) | g;
+            } else {
+                rgb = fb_cmap[idx];
+            }
             if (idx != 0u)
                 nz_pixels++;
             if (cur_en && (int32)y >= cy && (int32)y < cy + 64 &&

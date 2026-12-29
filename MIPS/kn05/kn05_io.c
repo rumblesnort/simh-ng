@@ -204,15 +204,37 @@ void ioasic_irq_clr(uint32 bit)
 
 void mips_tc_irq_set(uint32 slot)
 {
+#if defined(MIPS_MACH_3MIN)
+    /* [NETBSD] KN02-BA/KN04-BA (3MIN): TC option slots 0..2 wire directly to CPU IP2..IP4. */
+    if (slot < 3u)
+        mips_irq_set(0, CAUSE_IP2 << slot);
+#elif defined(MIPS_MACH_MAXINE)
+    /* [NETBSD] KN02-CA/KN04-CA (MAXINE): TC slot 0 = IOASIC bit 12, slot 1 = bit 5. */
+    if (slot == 0u)
+        ioasic_irq_set(1u << 12);
+    else if (slot == 1u)
+        ioasic_irq_set(1u << 5);
+#else
     /* KN03/KN05 IOASIC_INTR TC option slots 0..2 are bits 11..13 (0x0800/0x1000/0x2000). */
     if (slot < 3u)
         ioasic_irq_set(1u << (11u + slot));
+#endif
 }
 
 void mips_tc_irq_clr(uint32 slot)
 {
+#if defined(MIPS_MACH_3MIN)
+    if (slot < 3u)
+        mips_irq_clr(0, CAUSE_IP2 << slot);
+#elif defined(MIPS_MACH_MAXINE)
+    if (slot == 0u)
+        ioasic_irq_clr(1u << 12);
+    else if (slot == 1u)
+        ioasic_irq_clr(1u << 5);
+#else
     if (slot < 3u)
         ioasic_irq_clr(1u << (11u + slot));
+#endif
 }
 
 static t_stat ioasic_reset(DEVICE *dptr)

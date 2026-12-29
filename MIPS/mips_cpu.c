@@ -1591,6 +1591,7 @@ static t_stat mips_cpu_run_loop(MIPS_CPU *c, t_bool is_secondary)
                             idle_last_gpr_sig[id] = gsig;
                             idle_last_store_epoch[id] = idle_store_epoch[id];
                             idle_jit_streak[id] = 0u;
+                            idle_interp_streak[id] = 0u;
                         }
                     }
                     uint32 adv = jn - 1u;
@@ -1634,6 +1635,9 @@ static t_stat mips_cpu_run_loop(MIPS_CPU *c, t_bool is_secondary)
                     idle_last_store_epoch[id] = idle_store_epoch[id];
                     idle_last_gpr_sig[id] = gsig;
                     idle_interp_streak[id] = 0u;
+#if MIPS_JIT_ENABLE
+                    idle_jit_streak[id] = 0u;
+#endif
                 }
                 idle_last_pc[id] = pc;
             }

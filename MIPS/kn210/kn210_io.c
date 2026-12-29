@@ -75,7 +75,7 @@ uint32 cpu_idle_mask = 0;
 uint32 kn210_qbus_int_req = 0;
 
 #define KN210_ROM_SIZE      (256u * 1024u)
-#define KN210_LANCE_SIZE    (128u * 1024u)
+#define KN210_LANCE_SIZE    (256u * 1024u)
 
 #define KN210_IRQ_CLK       0x01u   /* SCB 0x0C0 */
 #define KN210_IRQ_RX        0x02u   /* SCB 0x0F8 */
@@ -404,25 +404,21 @@ t_stat set_vec(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
     return SCPE_NOFNC;
 }
 
-/* LANCE SRAM hooks for mips_lance.c */
+/* [KN210SYS] KN210 onboard LANCE buffer RAM (PA 0x10100000..0x1013FFFF) is
+   contiguous linear memory (no KN01 GAP2 stride); LANCE DMA addresses map
+   into the 256KB window via (laddr & 0x3FFFF). */
 void kn01_lance_sram_read(uint32 laddr, uint8 *buf, uint32 len)
 {
     uint32 i;
-    for (i = 0; i < len; i++) {
-        uint32 a = (laddr + i) & 0xFFFFu;
-        uint32 idx = ((a & ~1u) << 1) | (a & 1u);
-        buf[i] = kn210_lance_sram[idx & (KN210_LANCE_SIZE - 1u)];
-    }
+    for (i = 0; i < len; i++)
+        buf[i] = kn210_lance_sram[(laddr + i) & (KN210_LANCE_SIZE - 1u)];
 }
 
 void kn01_lance_sram_write(uint32 laddr, const uint8 *buf, uint32 len)
 {
     uint32 i;
-    for (i = 0; i < len; i++) {
-        uint32 a = (laddr + i) & 0xFFFFu;
-        uint32 idx = ((a & ~1u) << 1) | (a & 1u);
-        kn210_lance_sram[idx & (KN210_LANCE_SIZE - 1u)] = buf[i];
-    }
+    for (i = 0; i < len; i++)
+        kn210_lance_sram[(laddr + i) & (KN210_LANCE_SIZE - 1u)] = buf[i];
 }
 
 t_bool ioasic_scc1_rx_dma_put(uint8 ch) { (void)ch; return FALSE; }
