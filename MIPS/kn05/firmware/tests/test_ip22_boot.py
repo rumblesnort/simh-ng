@@ -42,8 +42,10 @@ from test_timeout import break_to_sim, install_watchdog, popen_tracked, safe_clo
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../.."))
 SIMH = os.path.join(ROOT, "BIN/ip22")
 ROM = os.path.join(ROOT, "MIPS/kn05/firmware/build/ip22_arcs.bin")
+SIMH_IMG_DIR = os.environ.get("SIMH_IMG_DIR", "/Volumes/Games/Atlas")
+SIMH_MIPS_DIR = os.environ.get("SIMH_IMAGES_DIR", os.path.join(SIMH_IMG_DIR, "MIPS"))
 ISO = os.path.abspath(os.path.join(ROOT, "../simh-images/netbsd/sgimips/NetBSD-11.1-sgimips.iso"))
-IRIX_DISK = os.environ.get("IRIX_DISK_IMG", "/Volumes/Games/Atlas/MIPS/irix_rz1.dsk")
+IRIX_DISK = os.environ.get("IRIX_DISK_IMG", os.path.join(SIMH_MIPS_DIR, "irix_rz1.dsk"))
 
 MODELS = [
     "INDY-R4400", "INDY-R4600", "INDY-R5000", "INDY-R4000",
@@ -237,7 +239,8 @@ def test_irix_ng1_x11_and_reboot():
         out_h = buf[m:].decode("latin1", "replace")
         assert "Graphics board: Indy 24-bit" in out_h, f"Missing NG1 24-bit in hinv:\n{out_h}"
 
-    clone_disk = f"/Volumes/Games/Atlas/MIPS/irix_rz1_test_{os.getpid()}.dsk"
+    os.makedirs(SIMH_MIPS_DIR, exist_ok=True)
+    clone_disk = os.path.join(SIMH_MIPS_DIR, f"irix_rz1_test_{os.getpid()}.dsk")
     try:
         try:
             subprocess.run(["cp", "-c", IRIX_DISK, clone_disk], check=True, timeout=60)
