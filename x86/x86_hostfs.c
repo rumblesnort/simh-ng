@@ -3717,7 +3717,7 @@ static uint8 handle_nt (void)
             hfs.nt_files[idx].delete_on_close = (aux64 != 0u);
             status = NT_STATUS_SUCCESS;
         } else if (aux32 == HFS_NT_SET_RENAME) {
-            char raw_rel[260], dst_rel[260];
+            char raw_rel[260], dst_rel[524];
             if (!nt_utf16le_to_utf8_rel (buf_lin, buf_len, raw_rel, sizeof (raw_rel)) ||
                 raw_rel[0] == '\0') {
                 status = NT_STATUS_OBJECT_NAME_INVALID;

@@ -359,6 +359,7 @@ typedef struct {
     uint16   count[3];
     uint16   latch[3];
     t_uint64 start_ns[3];
+    t_uint64 start_insn[3];
     t_bool   latched[3];
     t_bool   wr_hi[3];
     t_bool   rd_hi[3];
@@ -377,11 +378,24 @@ static void pit_reset (void)
 static inline t_uint64 pit_elapsed_ticks (int ch)
 {
     t_uint64 now = x86_monotonic_ns ();
-    if (pit.start_ns[ch] == 0ull)
+    t_uint64 insn = x86_cpus[0].insn_count;
+    if (pit.start_ns[ch] == 0ull) {
         pit.start_ns[ch] = now;
+        pit.start_insn[ch] = insn;
+    }
     t_uint64 ns = (now >= pit.start_ns[ch]) ? (now - pit.start_ns[ch]) : 0ull;
-    return (ns / 1000000000ull) * 1193182ull +
-           ((ns % 1000000000ull) * 1193182ull) / 1000000000ull;
+    t_uint64 wall_ticks = (ns / 1000000000ull) * 1193182ull +
+                          ((ns % 1000000000ull) * 1193182ull) / 1000000000ull;
+    if (ch == 0) {
+        /* [8254] Enforce a 200 MHz PPro ceiling (at most 128 guest insns per
+         * 1.193 MHz PIT tick) on ch0 so tight JIT polling loops (Win95C IOS/NDIS
+         * KB192841) never divide-overflow while normal execution stays locked
+         * to monotonic wall-clock time. */
+        t_uint64 insn_delta = (insn >= pit.start_insn[0]) ? (insn - pit.start_insn[0]) : 0ull;
+        t_uint64 insn_ticks = insn_delta >> 7;
+        return (insn_ticks > wall_ticks) ? insn_ticks : wall_ticks;
+    }
+    return wall_ticks;
 }
 
 static uint16 pit_current_count (int ch)
@@ -471,6 +485,7 @@ static void pit_wr (uint16 port, uint8 val)
     }
     if (loaded) {
         pit.start_ns[ch] = x86_monotonic_ns ();
+        pit.start_insn[ch] = x86_cpus[0].insn_count;
         if (ch == 0)
             atomic_store_explicit (&x86_pit_steps, 0u, memory_order_release);
     }
@@ -4258,32 +4273,29 @@ t_stat x86_chipset_tick (uint32 steps)
         return stop_st;
 
     /*
-     * Workaround (Windows 95 OSR 2.5 NDIS.VXD fast-CPU calibration):
-     * At default 18.2 Hz (reload == 0 or >= 32768), pure wall-clock 54.9 ms
-     * lets >2M JIT instructions run between ticks, overflowing NDIS.VXD's
-     * calibration loop ("While initializing device NDIS: Windows protection
-     * error"). Cap max instructions between IRQ 0 ticks at 200,000 ONLY for
-     * slow (>= 32768) PIT dividers and push x86_next_pit_ns forward so the
-     * monotonic I/O thread never double-fires IRQ 0 back-to-back (which
-     * otherwise expires OpenBSD's 10ms/2-tick wdc_atapi_the_machine timer
-     * before status is read).
+     * Workaround (Windows 95 OSR 2.5 IOS/NDIS fast-CPU calibration & NT 4.0 HAL):
+     * Pure wall-clock PIT IRQ 0 lets >2M tight-loop JIT instructions run between
+     * ticks, overflowing Win95C IOS/NDIS (KB192841) and NT 4.0 HAL
+     * HalpInitializeStallExecution. Cap max instructions between IRQ 0 ticks at
+     * 200,000 and push x86_next_pit_ns forward so the monotonic I/O thread never
+     * double-fires IRQ 0 back-to-back (preserving OpenBSD ATAPI timeouts).
      */
     if (steps == 0)
         steps = 1u;
     if (ide_irq_delay[0] | ide_irq_delay[1])
         ide_irq_advance (steps);
     uint32 reload = pit.reload[0] ? (uint32)pit.reload[0] : 65536u;
-    if (reload >= 32768u) {
-        uint32 cur = atomic_fetch_add_explicit (&x86_pit_steps, steps, memory_order_acq_rel) + steps;
-        if (cur >= 200000u) {
-            atomic_store_explicit (&x86_pit_steps, 0u, memory_order_release);
-            x86_io_lock_acquire ();
-            t_uint64 period_ns = ((t_uint64)reload * 1000000000ull) / 1193182ull;
-            x86_next_pit_ns = x86_monotonic_ns () + period_ns;
-            x86_io_lock_release ();
-            x86_pic_set_irq (0, FALSE);
-            x86_pic_set_irq (0, TRUE);
-        }
+    uint32 cur = atomic_fetch_add_explicit (&x86_pit_steps, steps, memory_order_acq_rel) + steps;
+    if (cur >= 200000u) {
+        atomic_store_explicit (&x86_pit_steps, 0u, memory_order_release);
+        x86_io_lock_acquire ();
+        t_uint64 period_ns = ((t_uint64)reload * 1000000000ull) / 1193182ull;
+        if (period_ns < 1000000ull)
+            period_ns = 1000000ull;
+        x86_next_pit_ns = x86_monotonic_ns () + period_ns;
+        x86_io_lock_release ();
+        x86_pic_set_irq (0, FALSE);
+        x86_pic_set_irq (0, TRUE);
     }
     return SCPE_OK;
 }
