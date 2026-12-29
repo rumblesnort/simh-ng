@@ -63,6 +63,80 @@
 #define HOSTFS_CMD_VXD_INIT 0x03u
 #define HOSTFS_CMD_VXD_W32  0x04u
 #define HOSTFS_CMD_VXD_V86  0x05u
+#define HOSTFS_CMD_NT       0x06u
+
+/* Clean-room Windows NT/2000/XP kernel driver protocol (HFS_NT_REQ, 64 bytes) */
+#define HFS_NT_MAGIC              0x4E544846u /* "FHTN" */
+#define HFS_NT_VERSION            1u
+#define HFS_NT_REQ_SIZE           64u
+#define HFS_NT_FINFO_SIZE         40u
+#define HFS_NT_VOLINFO_SIZE       24u
+
+#define HFS_NT_OP_PING            0u
+#define HFS_NT_OP_OPEN            1u
+#define HFS_NT_OP_CLOSE           2u
+#define HFS_NT_OP_READ            3u
+#define HFS_NT_OP_WRITE           4u
+#define HFS_NT_OP_QUERY_INFO      5u
+#define HFS_NT_OP_SET_INFO        6u
+#define HFS_NT_OP_READDIR         7u
+#define HFS_NT_OP_QUERY_VOL       8u
+#define HFS_NT_OP_FLUSH           9u
+#define HFS_NT_OP_TRUNCATE        10u
+
+#define HFS_NT_CAP_READONLY       0x0001u
+
+/* Open dispositions (NT FILE_SUPERSEDE..FILE_OVERWRITE_IF) */
+#define HFS_NT_DISP_SUPERSEDE     0u
+#define HFS_NT_DISP_OPEN          1u
+#define HFS_NT_DISP_CREATE        2u
+#define HFS_NT_DISP_OPEN_IF       3u
+#define HFS_NT_DISP_OVERWRITE     4u
+#define HFS_NT_DISP_OVERWRITE_IF  5u
+
+/* Open flags (req.flags >> 8) */
+#define HFS_NT_OF_DIRECTORY       0x0001u
+#define HFS_NT_OF_NON_DIR         0x0002u
+#define HFS_NT_OF_DELETE_CLOSE    0x0004u
+#define HFS_NT_OF_READ            0x0008u
+#define HFS_NT_OF_WRITE           0x0010u
+#define HFS_NT_OF_TARGET_DIR      0x0020u
+#define HFS_NT_RF_RESTART         0x0001u /* req.flags >> 16 for READDIR */
+
+/* NT info sub-ops (SET_INFO req.aux32) */
+#define HFS_NT_SET_EOF            1u
+#define HFS_NT_SET_DELETE         2u
+#define HFS_NT_SET_RENAME         3u
+#define HFS_NT_SET_BASIC          4u
+
+/* NT FILE_ATTRIBUTE_* flags */
+#define NT_ATTR_READONLY          0x00000001u
+#define NT_ATTR_HIDDEN            0x00000002u
+#define NT_ATTR_SYSTEM            0x00000004u
+#define NT_ATTR_DIRECTORY         0x00000010u
+#define NT_ATTR_ARCHIVE           0x00000020u
+#define NT_ATTR_NORMAL            0x00000080u
+
+/* NTSTATUS return codes */
+#define NT_STATUS_SUCCESS               0x00000000u
+#define NT_STATUS_NO_MORE_FILES         0x80000006u
+#define NT_STATUS_UNSUCCESSFUL          0xC0000001u
+#define NT_STATUS_INVALID_PARAMETER     0xC000000Du
+#define NT_STATUS_NO_SUCH_FILE          0xC000000Fu
+#define NT_STATUS_END_OF_FILE           0xC0000011u
+#define NT_STATUS_ACCESS_DENIED         0xC0000022u
+#define NT_STATUS_OBJECT_NAME_INVALID   0xC0000033u
+#define NT_STATUS_OBJECT_NAME_NOT_FOUND 0xC0000034u
+#define NT_STATUS_OBJECT_NAME_COLLISION 0xC0000035u
+#define NT_STATUS_OBJECT_PATH_NOT_FOUND 0xC000003Au
+#define NT_STATUS_DISK_FULL             0xC000007Fu
+#define NT_STATUS_MEDIA_WRITE_PROTECTED 0xC00000A2u
+#define NT_STATUS_FILE_IS_A_DIRECTORY   0xC00000BAu
+#define NT_STATUS_NOT_SAME_DEVICE       0xC00000D4u
+#define NT_STATUS_DIRECTORY_NOT_EMPTY   0xC0000101u
+#define NT_STATUS_NOT_A_DIRECTORY       0xC0000103u
+#define NT_STATUS_TOO_MANY_OPENED_FILES 0xC000011Fu
+#define NT_STATUS_INVALID_HANDLE        0xC0000008u
 
 /* DOS Swappable Data Area (SDA) offsets, MS-DOS 4.0-7.1 ([UNDOC-DOS], [RBIL]) */
 #define SDA_OFF_DTA         0x000Cu /* DWORD far ptr: current DTA */
@@ -153,6 +227,21 @@ typedef struct hostfs_file_slot {
     int    fd;
 } HOSTFS_FILE_SLOT;
 
+typedef struct hostfs_nt_slot {
+    t_bool          in_use;
+    t_bool          closing;
+    uint32          refcnt;
+    int             fd;
+    t_bool          is_dir;
+    t_bool          delete_on_close;
+    t_bool          writable;
+    char            host_path[PATH_MAX];
+    char            rel_path[260];
+    HOSTFS_DIR_LIST dir_list;
+    t_bool          dir_loaded;
+    char            dir_pat[260];
+} HOSTFS_NT_SLOT;
+
 typedef struct hostfs_dir_cache_ent {
     t_bool          valid;
     char            dir_path[PATH_MAX];
@@ -192,16 +281,19 @@ typedef struct hostfs_state {
     uint16   frame_seg, frame_off;
     uint32   lin_arg;
     t_bool   vxd_active;
+    t_bool   nt_active;
     uint16   last_w32_err;
     uint8    last_result;
     uint32   search_seq;
     HOSTFS_FILE_SLOT   files[HOSTFS_MAX_FILES];
+    HOSTFS_NT_SLOT     nt_files[HOSTFS_MAX_FILES];
     HOSTFS_SEARCH_SLOT sfn_srch[HOSTFS_MAX_SFN_SRCH];
     HOSTFS_SEARCH_SLOT lfn_srch[HOSTFS_MAX_LFN_SRCH];
     /* Stats for SHOW HOSTFS STATE */
     t_uint64 int2f_calls;
     t_uint64 lfn_calls;
     t_uint64 w32_lfn_calls;
+    t_uint64 nt_calls;
     t_uint64 bytes_read;
     t_uint64 bytes_written;
 } HOSTFS_STATE;
@@ -1165,6 +1257,21 @@ static void close_all_slots (void)
                 hfs.files[i].fd = -1;
             } else {
                 hfs.files[i].closing = TRUE;
+            }
+        }
+        if (hfs.nt_files[i].in_use) {
+            if (hfs.nt_files[i].refcnt == 0) {
+                if (hfs.nt_files[i].fd >= 0)
+                    close (hfs.nt_files[i].fd);
+                hfs.nt_files[i].fd = -1;
+                if (hfs.nt_files[i].dir_loaded) {
+                    dir_list_free (&hfs.nt_files[i].dir_list);
+                    hfs.nt_files[i].dir_loaded = FALSE;
+                }
+                hfs.nt_files[i].in_use = FALSE;
+                hfs.nt_files[i].closing = FALSE;
+            } else {
+                hfs.nt_files[i].closing = TRUE;
             }
         }
     }
@@ -2894,6 +3001,955 @@ static uint8 handle_vxd_v86 (void)
     return 1u;
 }
 
+/* =========================================================================
+ * Windows NT / 2000 / XP Kernel Driver Doorbell (HOSTFS_CMD_NT = 0x06)
+ *
+ * Uses a flat 64-byte HFS_NT_REQ structure passed by linear address in
+ * HOSTFS_PORT_MAGIC (0x5640). Completely independent of DOS SDA/CDS/SFT and
+ * Win9x VWIN32 so the same clean-room hostfs.sys works across NT 4.0,
+ * Windows 2000, Windows XP (x86), and Windows Server 2003 (x86).
+ * ========================================================================= */
+
+static uint32 errno_to_nt (int e)
+{
+    switch (e) {
+    case ENOENT:    return NT_STATUS_OBJECT_NAME_NOT_FOUND;
+    case ENOTDIR:   return NT_STATUS_NOT_A_DIRECTORY;
+    case EISDIR:    return NT_STATUS_FILE_IS_A_DIRECTORY;
+    case EEXIST:    return NT_STATUS_OBJECT_NAME_COLLISION;
+    case ENOTEMPTY: return NT_STATUS_DIRECTORY_NOT_EMPTY;
+    case EXDEV:     return NT_STATUS_NOT_SAME_DEVICE;
+    case EMFILE:
+    case ENFILE:    return NT_STATUS_TOO_MANY_OPENED_FILES;
+    case EROFS:     return NT_STATUS_MEDIA_WRITE_PROTECTED;
+    case ENOSPC:
+#ifdef EDQUOT
+    case EDQUOT:
+#endif
+                    return NT_STATUS_DISK_FULL;
+    case EACCES:
+    case EPERM:     return NT_STATUS_ACCESS_DENIED;
+    default:        return NT_STATUS_UNSUCCESSFUL;
+    }
+}
+
+static uint32 stat_to_nt_attr (const struct stat *st, const char *name)
+{
+    uint32 attr = 0u;
+    if (S_ISDIR (st->st_mode))
+        attr |= NT_ATTR_DIRECTORY;
+    else
+        attr |= NT_ATTR_ARCHIVE;
+    if ((st->st_mode & 0222u) == 0u || hfs.read_only)
+        attr |= NT_ATTR_READONLY;
+    if (name && name[0] == '.' && name[1] != '\0' &&
+        !(name[1] == '.' && name[2] == '\0'))
+        attr |= NT_ATTR_HIDDEN;
+    if (attr == 0u)
+        attr = NT_ATTR_NORMAL;
+    return attr;
+}
+
+static t_bool nt_utf16le_to_utf8_rel (uint32 lin, uint32 byte_len,
+                                      char *out, size_t out_sz)
+{
+    if (out_sz == 0)
+        return FALSE;
+    out[0] = '\0';
+    if (byte_len == 0)
+        return TRUE;
+    if (byte_len > 1024u || (byte_len & 1u) != 0u)
+        return FALSE;
+
+    uint8 raw[1024];
+    if (!x86_lin_rd_buf (&x86_cpus[0], lin, raw, byte_len))
+        return FALSE;
+
+    size_t pos = 0;
+    uint32 nchars = byte_len / 2u;
+    for (uint32 i = 0; i < nchars; i++) {
+        uint16 ch = (uint16)((uint16)raw[i * 2] | ((uint16)raw[i * 2 + 1] << 8));
+        if (ch == 0u)
+            break;
+        if (ch == '\\')
+            ch = '/';
+        /* Reject host-escape characters */
+        if (ch == ':')
+            return FALSE;
+        if (ch < 0x80u) {
+            if (pos + 2u > out_sz) return FALSE;
+            out[pos++] = (char)ch;
+        } else if (ch < 0x800u) {
+            if (pos + 3u > out_sz) return FALSE;
+            out[pos++] = (char)(0xC0u | (ch >> 6));
+            out[pos++] = (char)(0x80u | (ch & 0x3Fu));
+        } else {
+            if (pos + 4u > out_sz) return FALSE;
+            out[pos++] = (char)(0xE0u | (ch >> 12));
+            out[pos++] = (char)(0x80u | ((ch >> 6) & 0x3Fu));
+            out[pos++] = (char)(0x80u | (ch & 0x3Fu));
+        }
+    }
+    out[pos] = '\0';
+
+    /* Strip leading '/' and collapse duplicate '/', reject ".." segments */
+    char clean[520];
+    size_t cl = 0;
+    char *p = out;
+    while (*p == '/') p++;
+    while (*p) {
+        char *slash = strchr (p, '/');
+        size_t sl = slash ? (size_t)(slash - p) : strlen (p);
+        if (sl == 1u && p[0] == '.') {
+            /* skip */
+        } else if (sl == 2u && p[0] == '.' && p[1] == '.') {
+            return FALSE;
+        } else if (sl > 0) {
+            if (cl > 0) {
+                if (cl + 2u > sizeof (clean)) return FALSE;
+                clean[cl++] = '/';
+            }
+            if (cl + sl + 1u > sizeof (clean)) return FALSE;
+            memcpy (clean + cl, p, sl);
+            cl += sl;
+        }
+        if (!slash) break;
+        p = slash + 1;
+        while (*p == '/') p++;
+    }
+    clean[cl] = '\0';
+    if (cl + 1u > out_sz) return FALSE;
+    memcpy (out, clean, cl + 1u);
+    return TRUE;
+}
+
+static uint32 utf8_to_utf16le (const char *src, uint8 *dst, uint32 max_bytes)
+{
+    uint32 pos = 0;
+    const unsigned char *p = (const unsigned char *)src;
+    while (*p && pos + 2u <= max_bytes) {
+        uint16 ch = '?';
+        if (*p < 0x80u) {
+            ch = *p++;
+        } else if ((*p & 0xE0u) == 0xC0u && p[1]) {
+            ch = (uint16)(((p[0] & 0x1Fu) << 6) | (p[1] & 0x3Fu));
+            p += 2;
+        } else if ((*p & 0xF0u) == 0xE0u && p[1] && p[2]) {
+            ch = (uint16)(((p[0] & 0x0Fu) << 12) | ((p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu));
+            p += 3;
+        } else {
+            p++;
+        }
+        dst[pos++] = (uint8)(ch & 0xFFu);
+        dst[pos++] = (uint8)(ch >> 8);
+    }
+    return pos;
+}
+
+static void nt_pack_finfo (uint8 buf[HFS_NT_FINFO_SIZE], const struct stat *st,
+                           const char *name, uint32 name_bytes)
+{
+    t_uint64 ct = unix_to_filetime (st->st_ctime);
+    t_uint64 at = unix_to_filetime (st->st_atime);
+    t_uint64 wt = unix_to_filetime (st->st_mtime);
+    t_uint64 sz = S_ISDIR (st->st_mode) ? 0ULL : (t_uint64)st->st_size;
+    uint32 attr = stat_to_nt_attr (st, name);
+    memcpy (buf + 0x00, &ct, 8);
+    memcpy (buf + 0x08, &at, 8);
+    memcpy (buf + 0x10, &wt, 8);
+    memcpy (buf + 0x18, &sz, 8);
+    memcpy (buf + 0x20, &attr, 4);
+    memcpy (buf + 0x24, &name_bytes, 4);
+}
+
+static int nt_alloc_slot (void)
+{
+    int res = -1;
+    pthread_mutex_lock (&hostfs_slot_lock);
+    for (uint32 i = 0; i < HOSTFS_MAX_FILES; i++) {
+        if (!hfs.nt_files[i].in_use) {
+            memset (&hfs.nt_files[i], 0, sizeof (hfs.nt_files[i]));
+            hfs.nt_files[i].fd = -1;
+            hfs.nt_files[i].in_use = TRUE;
+            res = (int)i;
+            break;
+        }
+    }
+    pthread_mutex_unlock (&hostfs_slot_lock);
+    return res;
+}
+
+static uint32 nt_req_rd32 (const uint8 *b, uint32 off)
+{
+    uint32 v;
+    memcpy (&v, b + off, 4);
+    return v;
+}
+
+static uint16 nt_req_rd16 (const uint8 *b, uint32 off)
+{
+    uint16 v;
+    memcpy (&v, b + off, 2);
+    return v;
+}
+
+static t_uint64 nt_req_rd64 (const uint8 *b, uint32 off)
+{
+    t_uint64 v;
+    memcpy (&v, b + off, 8);
+    return v;
+}
+
+static void nt_req_wr32 (uint8 *b, uint32 off, uint32 v)
+{
+    memcpy (b + off, &v, 4);
+}
+
+static void nt_req_wr64 (uint8 *b, uint32 off, t_uint64 v)
+{
+    memcpy (b + off, &v, 8);
+}
+
+static int nt_slot_acquire_fd (uint32 handle, t_bool *out_is_dir)
+{
+    if (handle == 0u || handle > HOSTFS_MAX_FILES)
+        return -1;
+    uint32 idx = handle - 1u;
+    int fd = -1;
+    pthread_mutex_lock (&hostfs_slot_lock);
+    if (hfs.nt_files[idx].in_use && !hfs.nt_files[idx].closing) {
+        hfs.nt_files[idx].refcnt++;
+        fd = hfs.nt_files[idx].fd;
+        if (out_is_dir) *out_is_dir = hfs.nt_files[idx].is_dir;
+    }
+    pthread_mutex_unlock (&hostfs_slot_lock);
+    return fd;
+}
+
+static void nt_slot_release_fd (uint32 handle)
+{
+    if (handle == 0u || handle > HOSTFS_MAX_FILES)
+        return;
+    uint32 idx = handle - 1u;
+    int close_fd = -1;
+    t_bool do_free = FALSE;
+    t_bool do_unlink = FALSE;
+    t_bool is_dir = FALSE;
+    char upath[PATH_MAX];
+    HOSTFS_DIR_LIST old_dl = { NULL, 0, 0 };
+
+    pthread_mutex_lock (&hostfs_slot_lock);
+    if (hfs.nt_files[idx].in_use && hfs.nt_files[idx].refcnt > 0u) {
+        hfs.nt_files[idx].refcnt--;
+        if (hfs.nt_files[idx].refcnt == 0u && hfs.nt_files[idx].closing) {
+            close_fd = hfs.nt_files[idx].fd;
+            hfs.nt_files[idx].fd = -1;
+            if (hfs.nt_files[idx].dir_loaded) {
+                old_dl = hfs.nt_files[idx].dir_list;
+                memset (&hfs.nt_files[idx].dir_list, 0, sizeof (HOSTFS_DIR_LIST));
+                hfs.nt_files[idx].dir_loaded = FALSE;
+            }
+            if (hfs.nt_files[idx].delete_on_close && !hfs.read_only &&
+                hfs.nt_files[idx].rel_path[0] != '\0') {
+                do_unlink = TRUE;
+                is_dir = hfs.nt_files[idx].is_dir;
+                strcpy (upath, hfs.nt_files[idx].host_path);
+            }
+            hfs.nt_files[idx].in_use = FALSE;
+            hfs.nt_files[idx].closing = FALSE;
+            do_free = TRUE;
+        }
+    }
+    pthread_mutex_unlock (&hostfs_slot_lock);
+
+    if (close_fd >= 0)
+        close (close_fd);
+    if (old_dl.items)
+        dir_list_free (&old_dl);
+    if (do_unlink) {
+        if (is_dir)
+            rmdir (upath);
+        else
+            unlink (upath);
+        hostfs_dir_cache_invalidate ();
+    }
+    (void)do_free;
+}
+
+static uint8 handle_nt (void)
+{
+    uint32 req_lin = hfs.lin_arg;
+    uint8 req[HFS_NT_REQ_SIZE];
+    if (!x86_lin_rd_buf (&x86_cpus[0], req_lin, req, sizeof (req)))
+        return 0u;
+    if (nt_req_rd32 (req, 0x00) != HFS_NT_MAGIC || nt_req_rd16 (req, 0x04) != HFS_NT_VERSION) {
+        nt_req_wr32 (req, 0x08, NT_STATUS_INVALID_PARAMETER);
+        x86_lin_wr_buf (&x86_cpus[0], req_lin, req, sizeof (req));
+        return 0u;
+    }
+
+    uint16 op       = nt_req_rd16 (req, 0x06);
+    uint32 handle   = nt_req_rd32 (req, 0x10);
+    uint32 flags    = nt_req_rd32 (req, 0x14);
+    uint32 path_lin = nt_req_rd32 (req, 0x18);
+    uint32 path_len = nt_req_rd32 (req, 0x1C);
+    uint32 buf_lin  = nt_req_rd32 (req, 0x20);
+    uint32 buf_len  = nt_req_rd32 (req, 0x24);
+    t_uint64 offset = nt_req_rd64 (req, 0x28);
+    t_uint64 aux64  = nt_req_rd64 (req, 0x30);
+    uint32 aux32    = nt_req_rd32 (req, 0x38);
+
+    uint32 status = NT_STATUS_SUCCESS;
+    uint32 info   = 0u;
+    hfs.nt_calls++;
+
+    if (!hfs.attached) {
+        status = NT_STATUS_UNSUCCESSFUL;
+        goto done;
+    }
+
+    switch (op) {
+    case HFS_NT_OP_PING:
+        hfs.nt_active = TRUE;
+        info = hfs.read_only ? HFS_NT_CAP_READONLY : 0u;
+        status = NT_STATUS_SUCCESS;
+        break;
+
+    case HFS_NT_OP_OPEN: {
+        char rel[260];
+        if (!nt_utf16le_to_utf8_rel (path_lin, path_len, rel, sizeof (rel))) {
+            status = NT_STATUS_OBJECT_NAME_INVALID;
+            break;
+        }
+        uint32 disp  = flags & 0xFFu;
+        uint32 oflag = (flags >> 8) & 0xFFFFu;
+        t_bool want_dir    = (oflag & HFS_NT_OF_DIRECTORY) != 0u;
+        t_bool want_nondir = (oflag & HFS_NT_OF_NON_DIR) != 0u;
+        t_bool want_write  = (oflag & HFS_NT_OF_WRITE) != 0u;
+        t_bool del_close   = (oflag & HFS_NT_OF_DELETE_CLOSE) != 0u;
+        t_bool target_dir  = (oflag & HFS_NT_OF_TARGET_DIR) != 0u;
+
+        if (target_dir) {
+            /* SL_OPEN_TARGET_DIRECTORY (NtSetInformationFile rename target):
+             * open parent directory and report FILE_EXISTS(4) / FILE_DOES_NOT_EXIST(5). */
+            char parent_rel[260], leaf[260], hparent[PATH_MAX], parent_lfn[260];
+            split_rel_parent_leaf (rel, parent_rel, sizeof (parent_rel), leaf, sizeof (leaf));
+            if (!hostfs_resolve_rel (parent_rel, FALSE, hparent, sizeof (hparent),
+                                     parent_lfn, sizeof (parent_lfn), NULL, 0)) {
+                status = NT_STATUS_OBJECT_PATH_NOT_FOUND;
+                break;
+            }
+            struct stat pst;
+            if (lstat (hparent, &pst) != 0 || !S_ISDIR (pst.st_mode)) {
+                status = NT_STATUS_NOT_A_DIRECTORY;
+                break;
+            }
+            char htarget[PATH_MAX];
+            t_bool target_exists = hostfs_resolve_rel (rel, FALSE, htarget, sizeof (htarget),
+                                                       NULL, 0, NULL, 0);
+            int slot = nt_alloc_slot ();
+            if (slot < 0) {
+                status = NT_STATUS_TOO_MANY_OPENED_FILES;
+                break;
+            }
+            pthread_mutex_lock (&hostfs_slot_lock);
+            hfs.nt_files[slot].fd = -1;
+            hfs.nt_files[slot].is_dir = TRUE;
+            hfs.nt_files[slot].writable = !hfs.read_only;
+            hfs.nt_files[slot].delete_on_close = FALSE;
+            strcpy (hfs.nt_files[slot].host_path, hparent);
+            strcpy (hfs.nt_files[slot].rel_path, parent_lfn);
+            pthread_mutex_unlock (&hostfs_slot_lock);
+            handle = (uint32)slot + 1u;
+            info = target_exists ? 4u : 5u; /* FILE_EXISTS / FILE_DOES_NOT_EXIST */
+            status = NT_STATUS_SUCCESS;
+            break;
+        }
+
+        if (hfs.read_only && (want_write || del_close ||
+            disp == HFS_NT_DISP_CREATE || disp == HFS_NT_DISP_SUPERSEDE ||
+            disp == HFS_NT_DISP_OVERWRITE || disp == HFS_NT_DISP_OVERWRITE_IF)) {
+            if (disp != HFS_NT_DISP_OPEN && disp != HFS_NT_DISP_OPEN_IF) {
+                status = NT_STATUS_MEDIA_WRITE_PROTECTED;
+                break;
+            }
+            want_write = FALSE;
+        }
+
+        char host_path[PATH_MAX];
+        char lfn_rel[260];
+        if (!hostfs_resolve_rel (rel, TRUE, host_path, sizeof (host_path),
+                                 lfn_rel, sizeof (lfn_rel), NULL, 0)) {
+            status = NT_STATUS_OBJECT_PATH_NOT_FOUND;
+            break;
+        }
+
+        struct stat st;
+        t_bool exists = (lstat (host_path, &st) == 0);
+        if (exists && (S_ISLNK (st.st_mode) || !is_regular_or_dir_mode (st.st_mode))) {
+            status = NT_STATUS_ACCESS_DENIED;
+            break;
+        }
+
+        uint32 io_info = 1u; /* FILE_OPENED */
+        if (exists) {
+            t_bool is_dir = S_ISDIR (st.st_mode);
+            if (disp == HFS_NT_DISP_CREATE) {
+                status = NT_STATUS_OBJECT_NAME_COLLISION;
+                break;
+            }
+            if (want_dir && !is_dir) {
+                status = NT_STATUS_NOT_A_DIRECTORY;
+                break;
+            }
+            if (want_nondir && is_dir) {
+                status = NT_STATUS_FILE_IS_A_DIRECTORY;
+                break;
+            }
+            int fd = -1;
+            if (!is_dir) {
+                int of = (want_write ? O_RDWR : O_RDONLY) | HOSTFS_OPEN_SAFE_FLAGS;
+                if (disp == HFS_NT_DISP_SUPERSEDE ||
+                    disp == HFS_NT_DISP_OVERWRITE ||
+                    disp == HFS_NT_DISP_OVERWRITE_IF) {
+                    of |= O_TRUNC;
+                    io_info = 3u; /* FILE_OVERWRITTEN */
+                }
+                fd = open (host_path, of);
+                if (fd < 0) {
+                    status = errno_to_nt (errno);
+                    break;
+                }
+                struct stat fst;
+                if (fstat (fd, &fst) != 0 || !S_ISREG (fst.st_mode)) {
+                    close (fd);
+                    status = NT_STATUS_ACCESS_DENIED;
+                    break;
+                }
+            }
+            int slot = nt_alloc_slot ();
+            if (slot < 0) {
+                if (fd >= 0) close (fd);
+                status = NT_STATUS_TOO_MANY_OPENED_FILES;
+                break;
+            }
+            pthread_mutex_lock (&hostfs_slot_lock);
+            hfs.nt_files[slot].fd = fd;
+            hfs.nt_files[slot].is_dir = is_dir;
+            hfs.nt_files[slot].writable = want_write && !hfs.read_only;
+            hfs.nt_files[slot].delete_on_close = del_close;
+            strcpy (hfs.nt_files[slot].host_path, host_path);
+            strcpy (hfs.nt_files[slot].rel_path, lfn_rel);
+            pthread_mutex_unlock (&hostfs_slot_lock);
+            handle = (uint32)slot + 1u;
+            info = io_info;
+            status = NT_STATUS_SUCCESS;
+        } else {
+            if (disp == HFS_NT_DISP_OPEN || disp == HFS_NT_DISP_OVERWRITE) {
+                status = NT_STATUS_OBJECT_NAME_NOT_FOUND;
+                break;
+            }
+            if (hfs.read_only) {
+                status = NT_STATUS_MEDIA_WRITE_PROTECTED;
+                break;
+            }
+            if (want_dir) {
+                if (mkdir (host_path, 0755) != 0) {
+                    status = errno_to_nt (errno);
+                    break;
+                }
+                hostfs_dir_cache_invalidate ();
+                int slot = nt_alloc_slot ();
+                if (slot < 0) {
+                    status = NT_STATUS_TOO_MANY_OPENED_FILES;
+                    break;
+                }
+                pthread_mutex_lock (&hostfs_slot_lock);
+                hfs.nt_files[slot].fd = -1;
+                hfs.nt_files[slot].is_dir = TRUE;
+                hfs.nt_files[slot].writable = TRUE;
+                hfs.nt_files[slot].delete_on_close = del_close;
+                strcpy (hfs.nt_files[slot].host_path, host_path);
+                strcpy (hfs.nt_files[slot].rel_path, lfn_rel);
+                pthread_mutex_unlock (&hostfs_slot_lock);
+                handle = (uint32)slot + 1u;
+                info = 2u; /* FILE_CREATED */
+                status = NT_STATUS_SUCCESS;
+            } else {
+                int of = O_RDWR | O_CREAT | O_EXCL | HOSTFS_OPEN_SAFE_FLAGS;
+                int fd = open (host_path, of, 0644);
+                if (fd < 0) {
+                    status = errno_to_nt (errno);
+                    break;
+                }
+                hostfs_dir_cache_invalidate ();
+                int slot = nt_alloc_slot ();
+                if (slot < 0) {
+                    close (fd);
+                    status = NT_STATUS_TOO_MANY_OPENED_FILES;
+                    break;
+                }
+                pthread_mutex_lock (&hostfs_slot_lock);
+                hfs.nt_files[slot].fd = fd;
+                hfs.nt_files[slot].is_dir = FALSE;
+                hfs.nt_files[slot].writable = TRUE;
+                hfs.nt_files[slot].delete_on_close = del_close;
+                strcpy (hfs.nt_files[slot].host_path, host_path);
+                strcpy (hfs.nt_files[slot].rel_path, lfn_rel);
+                pthread_mutex_unlock (&hostfs_slot_lock);
+                handle = (uint32)slot + 1u;
+                info = 2u; /* FILE_CREATED */
+                status = NT_STATUS_SUCCESS;
+            }
+        }
+        break;
+    }
+
+    case HFS_NT_OP_CLOSE: {
+        if (handle == 0u || handle > HOSTFS_MAX_FILES) {
+            status = NT_STATUS_INVALID_HANDLE;
+            break;
+        }
+        uint32 idx = handle - 1u;
+        int close_fd = -1;
+        t_bool do_unlink = FALSE;
+        t_bool is_dir = FALSE;
+        char upath[PATH_MAX];
+        HOSTFS_DIR_LIST old_dl = { NULL, 0, 0 };
+
+        pthread_mutex_lock (&hostfs_slot_lock);
+        if (!hfs.nt_files[idx].in_use) {
+            pthread_mutex_unlock (&hostfs_slot_lock);
+            status = NT_STATUS_INVALID_HANDLE;
+            break;
+        }
+        if (hfs.nt_files[idx].refcnt == 0u) {
+            close_fd = hfs.nt_files[idx].fd;
+            hfs.nt_files[idx].fd = -1;
+            if (hfs.nt_files[idx].dir_loaded) {
+                old_dl = hfs.nt_files[idx].dir_list;
+                memset (&hfs.nt_files[idx].dir_list, 0, sizeof (HOSTFS_DIR_LIST));
+                hfs.nt_files[idx].dir_loaded = FALSE;
+            }
+            if (hfs.nt_files[idx].delete_on_close && !hfs.read_only &&
+                hfs.nt_files[idx].rel_path[0] != '\0') {
+                do_unlink = TRUE;
+                is_dir = hfs.nt_files[idx].is_dir;
+                strcpy (upath, hfs.nt_files[idx].host_path);
+            }
+            hfs.nt_files[idx].in_use = FALSE;
+            hfs.nt_files[idx].closing = FALSE;
+        } else {
+            hfs.nt_files[idx].closing = TRUE;
+        }
+        pthread_mutex_unlock (&hostfs_slot_lock);
+
+        if (close_fd >= 0) close (close_fd);
+        if (old_dl.items) dir_list_free (&old_dl);
+        if (do_unlink) {
+            if (is_dir)
+                rmdir (upath);
+            else
+                unlink (upath);
+            hostfs_dir_cache_invalidate ();
+        }
+        status = NT_STATUS_SUCCESS;
+        break;
+    }
+
+    case HFS_NT_OP_READ: {
+        t_bool is_dir = FALSE;
+        int fd = nt_slot_acquire_fd (handle, &is_dir);
+        if (fd < 0) {
+            status = is_dir ? NT_STATUS_FILE_IS_A_DIRECTORY : NT_STATUS_INVALID_HANDLE;
+            if (is_dir) nt_slot_release_fd (handle);
+            break;
+        }
+        uint32 chunk = buf_len;
+        if (chunk > 65536u) chunk = 65536u;
+        uint8 *kbuf = (uint8 *)malloc (chunk ? chunk : 1u);
+        if (!kbuf) {
+            nt_slot_release_fd (handle);
+            status = NT_STATUS_UNSUCCESSFUL;
+            break;
+        }
+        x86_io_lock_release ();
+        ssize_t n = pread (fd, kbuf, chunk, (off_t)offset);
+        int saved_err = errno;
+        x86_io_lock_acquire ();
+        nt_slot_release_fd (handle);
+        if (n < 0) {
+            status = errno_to_nt (saved_err);
+        } else if (n == 0) {
+            status = NT_STATUS_END_OF_FILE;
+        } else {
+            if (!x86_lin_wr_buf (&x86_cpus[0], buf_lin, kbuf, (uint32)n))
+                status = NT_STATUS_ACCESS_DENIED;
+            else {
+                info = (uint32)n;
+                hfs.bytes_read += (t_uint64)n;
+                status = NT_STATUS_SUCCESS;
+            }
+        }
+        free (kbuf);
+        break;
+    }
+
+    case HFS_NT_OP_WRITE: {
+        if (hfs.read_only) {
+            status = NT_STATUS_MEDIA_WRITE_PROTECTED;
+            break;
+        }
+        t_bool is_dir = FALSE;
+        int fd = nt_slot_acquire_fd (handle, &is_dir);
+        if (fd < 0) {
+            status = is_dir ? NT_STATUS_FILE_IS_A_DIRECTORY : NT_STATUS_INVALID_HANDLE;
+            if (is_dir) nt_slot_release_fd (handle);
+            break;
+        }
+        uint32 chunk = buf_len;
+        if (chunk > 65536u) chunk = 65536u;
+        uint8 *kbuf = (uint8 *)malloc (chunk ? chunk : 1u);
+        if (!kbuf) {
+            nt_slot_release_fd (handle);
+            status = NT_STATUS_UNSUCCESSFUL;
+            break;
+        }
+        if (chunk > 0u && !x86_lin_rd_buf (&x86_cpus[0], buf_lin, kbuf, chunk)) {
+            free (kbuf);
+            nt_slot_release_fd (handle);
+            status = NT_STATUS_ACCESS_DENIED;
+            break;
+        }
+        x86_io_lock_release ();
+        off_t woff = (off_t)offset;
+        if (offset == 0xFFFFFFFFFFFFFFFFULL) {
+            struct stat wst;
+            woff = (fstat (fd, &wst) == 0) ? wst.st_size : 0;
+            offset = (t_uint64)woff;
+        }
+        ssize_t n = pwrite (fd, kbuf, chunk, woff);
+        int saved_err = errno;
+        x86_io_lock_acquire ();
+        nt_slot_release_fd (handle);
+        free (kbuf);
+        if (n < 0) {
+            status = errno_to_nt (saved_err);
+        } else {
+            info = (uint32)n;
+            hfs.bytes_written += (t_uint64)n;
+            hostfs_dir_cache_invalidate ();
+            status = NT_STATUS_SUCCESS;
+        }
+        break;
+    }
+
+    case HFS_NT_OP_QUERY_INFO: {
+        if (handle == 0u || handle > HOSTFS_MAX_FILES || buf_len < HFS_NT_FINFO_SIZE) {
+            status = NT_STATUS_INVALID_PARAMETER;
+            break;
+        }
+        uint32 idx = handle - 1u;
+        if (!hfs.nt_files[idx].in_use) {
+            status = NT_STATUS_INVALID_HANDLE;
+            break;
+        }
+        struct stat st;
+        int rc = (hfs.nt_files[idx].fd >= 0) ?
+                 fstat (hfs.nt_files[idx].fd, &st) :
+                 lstat (hfs.nt_files[idx].host_path, &st);
+        if (rc != 0) {
+            status = errno_to_nt (errno);
+            break;
+        }
+        const char *base = strrchr (hfs.nt_files[idx].rel_path, '/');
+        base = base ? base + 1 : hfs.nt_files[idx].rel_path;
+        uint8 finfo[HFS_NT_FINFO_SIZE];
+        nt_pack_finfo (finfo, &st, base, 0u);
+        if (!x86_lin_wr_buf (&x86_cpus[0], buf_lin, finfo, sizeof (finfo)))
+            status = NT_STATUS_ACCESS_DENIED;
+        else {
+            info = HFS_NT_FINFO_SIZE;
+            status = NT_STATUS_SUCCESS;
+        }
+        break;
+    }
+
+    case HFS_NT_OP_SET_INFO: {
+        if (handle == 0u || handle > HOSTFS_MAX_FILES) {
+            status = NT_STATUS_INVALID_HANDLE;
+            break;
+        }
+        uint32 idx = handle - 1u;
+        if (!hfs.nt_files[idx].in_use) {
+            status = NT_STATUS_INVALID_HANDLE;
+            break;
+        }
+        if (hfs.read_only) {
+            status = NT_STATUS_MEDIA_WRITE_PROTECTED;
+            break;
+        }
+        if (aux32 == HFS_NT_SET_EOF) {
+            t_bool is_dir = FALSE;
+            int fd = nt_slot_acquire_fd (handle, &is_dir);
+            if (fd < 0) {
+                status = is_dir ? NT_STATUS_FILE_IS_A_DIRECTORY : NT_STATUS_INVALID_HANDLE;
+                if (is_dir) nt_slot_release_fd (handle);
+                break;
+            }
+            x86_io_lock_release ();
+            int rc = ftruncate (fd, (off_t)offset);
+            int saved_err = errno;
+            x86_io_lock_acquire ();
+            nt_slot_release_fd (handle);
+            if (rc != 0)
+                status = errno_to_nt (saved_err);
+            else {
+                hostfs_dir_cache_invalidate ();
+                status = NT_STATUS_SUCCESS;
+            }
+        } else if (aux32 == HFS_NT_SET_DELETE) {
+            if (hfs.nt_files[idx].is_dir && hfs.nt_files[idx].rel_path[0] == '\0') {
+                status = NT_STATUS_ACCESS_DENIED;
+                break;
+            }
+            hfs.nt_files[idx].delete_on_close = (aux64 != 0u);
+            status = NT_STATUS_SUCCESS;
+        } else if (aux32 == HFS_NT_SET_RENAME) {
+            char raw_rel[260], dst_rel[260];
+            if (!nt_utf16le_to_utf8_rel (buf_lin, buf_len, raw_rel, sizeof (raw_rel)) ||
+                raw_rel[0] == '\0') {
+                status = NT_STATUS_OBJECT_NAME_INVALID;
+                break;
+            }
+            const char *p = raw_rel;
+            /* Strip NT namespace prefixes (\??\Z:\ or \Device\HostFS\) */
+            if (p[0] == '?' && p[1] == '?' && p[2] == '/' && p[3] && p[4] == ':' && p[5] == '/')
+                p += 6;
+            else if (strncasecmp (p, "Device/HostFS/", 14) == 0)
+                p += 14;
+            else if (p[0] && p[1] == ':' && p[2] == '/')
+                p += 3;
+            if (*p == '\0') {
+                status = NT_STATUS_OBJECT_NAME_INVALID;
+                break;
+            }
+            /* If TargetFileObject directory handle was supplied and name is relative, join */
+            uint32 tdir_h = (uint32)aux64;
+            if (tdir_h > 0u && tdir_h <= HOSTFS_MAX_FILES &&
+                hfs.nt_files[tdir_h - 1u].in_use && hfs.nt_files[tdir_h - 1u].is_dir &&
+                strchr (p, '/') == NULL) {
+                const char *trel = hfs.nt_files[tdir_h - 1u].rel_path;
+                if (trel[0] != '\0')
+                    snprintf (dst_rel, sizeof (dst_rel), "%s/%s", trel, p);
+                else
+                    snprintf (dst_rel, sizeof (dst_rel), "%s", p);
+            } else {
+                snprintf (dst_rel, sizeof (dst_rel), "%s", p);
+            }
+            char hdst[PATH_MAX], dst_lfn[260];
+            if (!hostfs_resolve_rel (dst_rel, TRUE, hdst, sizeof (hdst),
+                                     dst_lfn, sizeof (dst_lfn), NULL, 0)) {
+                status = NT_STATUS_OBJECT_PATH_NOT_FOUND;
+                break;
+            }
+            if ((flags & 1u) != 0u && strcmp (hfs.nt_files[idx].host_path, hdst) != 0) {
+                struct stat dst_st;
+                if (lstat (hdst, &dst_st) == 0 && S_ISREG (dst_st.st_mode))
+                    unlink (hdst);
+            }
+            uint16 dos_err = 0;
+            if (!hostfs_safe_rename (hfs.nt_files[idx].host_path, hdst, &dos_err)) {
+                status = (dos_err == DOS_ERR_ACCESS) ?
+                         NT_STATUS_OBJECT_NAME_COLLISION : NT_STATUS_UNSUCCESSFUL;
+            } else {
+                strcpy (hfs.nt_files[idx].host_path, hdst);
+                strcpy (hfs.nt_files[idx].rel_path, dst_lfn);
+                hostfs_dir_cache_invalidate ();
+                status = NT_STATUS_SUCCESS;
+            }
+        } else if (aux32 == HFS_NT_SET_BASIC) {
+            /* Update mtime if provided as non-zero FILETIME in offset */
+            if (offset != 0ULL && offset > 116444736000000000ULL) {
+                time_t wt = (time_t)((offset - 116444736000000000ULL) / 10000000ULL);
+                struct utimbuf ut;
+                ut.actime = wt;
+                ut.modtime = wt;
+                utime (hfs.nt_files[idx].host_path, &ut);
+            }
+            status = NT_STATUS_SUCCESS;
+        } else {
+            status = NT_STATUS_INVALID_PARAMETER;
+        }
+        break;
+    }
+
+    case HFS_NT_OP_READDIR: {
+        if (handle == 0u || handle > HOSTFS_MAX_FILES || buf_len < HFS_NT_FINFO_SIZE + 2u) {
+            status = NT_STATUS_INVALID_PARAMETER;
+            break;
+        }
+        uint32 idx = handle - 1u;
+        HOSTFS_NT_SLOT *s = &hfs.nt_files[idx];
+        if (!s->in_use || !s->is_dir) {
+            status = NT_STATUS_INVALID_HANDLE;
+            break;
+        }
+        t_bool restart = ((flags >> 16) & HFS_NT_RF_RESTART) != 0u;
+        if (restart || !s->dir_loaded) {
+            char pat[260];
+            if (path_len > 0u) {
+                if (!nt_utf16le_to_utf8_rel (path_lin, path_len, pat, sizeof (pat)))
+                    strcpy (pat, "*");
+            } else {
+                strcpy (pat, "*");
+            }
+            if (pat[0] == '\0')
+                strcpy (pat, "*");
+            strcpy (s->dir_pat, pat);
+            if (s->dir_loaded) {
+                dir_list_free (&s->dir_list);
+                s->dir_loaded = FALSE;
+            }
+            if (!hostfs_scan_dir (s->host_path, (s->rel_path[0] != '\0'), &s->dir_list)) {
+                status = NT_STATUS_ACCESS_DENIED;
+                break;
+            }
+            s->dir_loaded = TRUE;
+            aux32 = 0u;
+        }
+
+        uint32 cur = aux32;
+        t_bool found = FALSE;
+        while (cur < s->dir_list.count) {
+            const HOSTFS_DIR_ENT *e = &s->dir_list.items[cur++];
+            if (s->dir_pat[0] == '\0' || strcmp (s->dir_pat, "*") == 0 ||
+                strcmp (s->dir_pat, "*.*") == 0 ||
+                lfn_wildcard_match (s->dir_pat, e->lfn) ||
+                lfn_wildcard_match (s->dir_pat, e->sfn)) {
+                uint8 out[HFS_NT_FINFO_SIZE + 520];
+                struct stat st;
+                memset (&st, 0, sizeof (st));
+                st.st_mode = (e->attr & DOS_ATTR_DIR) ? (S_IFDIR | 0755) : (S_IFREG | 0644);
+                if (e->attr & DOS_ATTR_RO)
+                    st.st_mode &= ~0222u;
+                st.st_size  = (off_t)e->size;
+                st.st_mtime = e->mtime;
+                st.st_atime = e->atime;
+                st.st_ctime = e->ctime;
+                uint32 max_nb = buf_len - HFS_NT_FINFO_SIZE;
+                if (max_nb > 520u) max_nb = 520u;
+                uint32 nb = utf8_to_utf16le (e->lfn, out + HFS_NT_FINFO_SIZE, max_nb);
+                nt_pack_finfo (out, &st, e->lfn, nb);
+                if (!x86_lin_wr_buf (&x86_cpus[0], buf_lin, out, HFS_NT_FINFO_SIZE + nb)) {
+                    status = NT_STATUS_ACCESS_DENIED;
+                } else {
+                    info = HFS_NT_FINFO_SIZE + nb;
+                    status = NT_STATUS_SUCCESS;
+                }
+                found = TRUE;
+                break;
+            }
+        }
+        aux32 = cur;
+        if (!found)
+            status = NT_STATUS_NO_MORE_FILES;
+        break;
+    }
+
+    case HFS_NT_OP_QUERY_VOL: {
+        if (buf_len < HFS_NT_VOLINFO_SIZE) {
+            status = NT_STATUS_INVALID_PARAMETER;
+            break;
+        }
+        struct statvfs sv;
+        t_uint64 total = 2147483648ULL;
+        t_uint64 avail = 1073741824ULL;
+        if (statvfs (hfs.root, &sv) == 0) {
+            t_uint64 bsz = sv.f_frsize ? (t_uint64)sv.f_frsize : (t_uint64)sv.f_bsize;
+            total = (t_uint64)sv.f_blocks * bsz;
+            avail = (t_uint64)sv.f_bavail * bsz;
+            /* Clamp slightly below 2 GB? No, 64-bit AllocationUnits handles > 4 GB cleanly */
+        }
+        uint32 ssz = 512u;
+        uint32 spc = 8u;
+        uint8 vbuf[HFS_NT_VOLINFO_SIZE];
+        memcpy (vbuf + 0x00, &total, 8);
+        memcpy (vbuf + 0x08, &avail, 8);
+        memcpy (vbuf + 0x10, &ssz, 4);
+        memcpy (vbuf + 0x14, &spc, 4);
+        if (!x86_lin_wr_buf (&x86_cpus[0], buf_lin, vbuf, sizeof (vbuf)))
+            status = NT_STATUS_ACCESS_DENIED;
+        else {
+            info = HFS_NT_VOLINFO_SIZE;
+            status = NT_STATUS_SUCCESS;
+        }
+        break;
+    }
+
+    case HFS_NT_OP_FLUSH: {
+        t_bool is_dir = FALSE;
+        int fd = nt_slot_acquire_fd (handle, &is_dir);
+        if (fd < 0) {
+            if (is_dir) nt_slot_release_fd (handle);
+            status = is_dir ? NT_STATUS_SUCCESS : NT_STATUS_INVALID_HANDLE;
+            break;
+        }
+        x86_io_lock_release ();
+        fsync (fd);
+        x86_io_lock_acquire ();
+        nt_slot_release_fd (handle);
+        status = NT_STATUS_SUCCESS;
+        break;
+    }
+
+    case HFS_NT_OP_TRUNCATE: {
+        if (hfs.read_only) {
+            status = NT_STATUS_MEDIA_WRITE_PROTECTED;
+            break;
+        }
+        t_bool is_dir = FALSE;
+        int fd = nt_slot_acquire_fd (handle, &is_dir);
+        if (fd < 0) {
+            if (is_dir) nt_slot_release_fd (handle);
+            status = is_dir ? NT_STATUS_FILE_IS_A_DIRECTORY : NT_STATUS_INVALID_HANDLE;
+            break;
+        }
+        x86_io_lock_release ();
+        int rc = ftruncate (fd, (off_t)offset);
+        int saved_err = errno;
+        x86_io_lock_acquire ();
+        nt_slot_release_fd (handle);
+        if (rc != 0)
+            status = errno_to_nt (saved_err);
+        else {
+            hostfs_dir_cache_invalidate ();
+            status = NT_STATUS_SUCCESS;
+        }
+        break;
+    }
+
+    default:
+        status = NT_STATUS_INVALID_PARAMETER;
+        break;
+    }
+
+done:
+    if (hfs.trace)
+        fprintf (stderr,
+                 "HOSTFS-NT: op=%u h=%u flags=0x%x plen=%u blen=%u off=%llu aux32=%u -> st=0x%08x info=%u\n",
+                 op, handle, flags, path_len, buf_len,
+                 (unsigned long long)offset, aux32, status, info);
+    nt_req_wr32 (req, 0x08, status);
+    nt_req_wr32 (req, 0x0C, info);
+    nt_req_wr32 (req, 0x10, handle);
+    nt_req_wr32 (req, 0x28, (uint32)(offset & 0xFFFFFFFFULL));
+    nt_req_wr32 (req, 0x2C, (uint32)(offset >> 32));
+    nt_req_wr32 (req, 0x38, aux32);
+    x86_lin_wr_buf (&x86_cpus[0], req_lin, req, sizeof (req));
+    return (status == NT_STATUS_SUCCESS) ? 1u : 0u;
+}
+
 static t_bool hostfs_io_wr (uint16 port, uint32 val, uint32 size)
 {
     if (port < HOSTFS_PORT_BASE || port > HOSTFS_PORT_END)
@@ -2929,6 +3985,9 @@ static t_bool hostfs_io_wr (uint16 port, uint32 val, uint32 size)
         case HOSTFS_CMD_VXD_V86:
             hfs.last_result = handle_vxd_v86 ();
             break;
+        case HOSTFS_CMD_NT:
+            hfs.last_result = handle_nt ();
+            break;
         default:
             hfs.last_result = 0u;
             break;
@@ -2945,6 +4004,7 @@ static void hostfs_bus_reset (const X86_BUS_CB *cb)
     close_all_slots ();
     hfs.inited = FALSE;
     hfs.vxd_active = FALSE;
+    hfs.nt_active = FALSE;
     hfs.last_w32_err = 0u;
     hfs.cwd_rel[0] = '\0';
 }
@@ -3023,6 +4083,7 @@ static t_stat hostfs_reset (DEVICE *dptr)
     close_all_slots ();
     hfs.inited = FALSE;
     hfs.vxd_active = FALSE;
+    hfs.nt_active = FALSE;
     hfs.last_w32_err = 0u;
     hfs.cwd_rel[0] = '\0';
     return SCPE_OK;
@@ -3055,24 +4116,29 @@ static t_stat hostfs_show_state (FILE *st, UNIT *uptr, int32 val, CONST void *de
     (void)uptr;
     (void)val;
     (void)desc;
-    uint32 open_cnt = 0;
-    for (uint32 i = 0; i < HOSTFS_MAX_FILES; i++)
+    uint32 open_cnt = 0, nt_open = 0;
+    for (uint32 i = 0; i < HOSTFS_MAX_FILES; i++) {
         if (hfs.files[i].in_use) open_cnt++;
+        if (hfs.nt_files[i].in_use) nt_open++;
+    }
     fprintf (st, "HOSTFS: %s root='%s' mode=%s driver=%s",
              hfs.attached ? "attached" : "detached",
              hfs.attached ? hfs.root : "",
              hfs.read_only ? "RO" : "RW",
-             hfs.inited ? "active" : "not-loaded");
+             hfs.inited ? "active" : (hfs.nt_active ? "NT" : "not-loaded"));
     if (hfs.inited)
         fprintf (st, " drive=%c: dos=%u.%u cwd='\\%s'",
                  'A' + hfs.drive_idx, hfs.dos_major, hfs.dos_minor, hfs.cwd_rel);
     if (hfs.vxd_active)
         fprintf (st, " vxd=active");
-    fprintf (st, " open=%u int2f=%llu lfn=%llu w32_lfn=%llu rd=%lluB wr=%lluB\n",
-             open_cnt,
+    if (hfs.inited && hfs.nt_active)
+        fprintf (st, " nt_drv=active");
+    fprintf (st, " open=%u nt_open=%u int2f=%llu lfn=%llu w32_lfn=%llu nt=%llu rd=%lluB wr=%lluB\n",
+             open_cnt, nt_open,
              (unsigned long long)hfs.int2f_calls,
              (unsigned long long)hfs.lfn_calls,
              (unsigned long long)hfs.w32_lfn_calls,
+             (unsigned long long)hfs.nt_calls,
              (unsigned long long)hfs.bytes_read,
              (unsigned long long)hfs.bytes_written);
     return SCPE_OK;

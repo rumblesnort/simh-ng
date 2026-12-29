@@ -81,6 +81,10 @@ All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_ji
     - Public binary format and Windows 95 Ring-0 VxD ABI documentation
     - Used for: Clean-room ELF32-to-LE VxD linker (`x86/hostfs/mk_vxd.py`), Windows 4.00 `VxD_Desc_Block` (`DDB`) layout, `VMM` services (`Get_DDB` `0x00010146`, `Hook_V86_Int_Chain` `0x00010041`), `Client_Reg_Struc` register frame, and `VWIN32_Int21Dispatch` (`0x002A0010`) Win32 service table hook (`x86/hostfs/hostfs_vxd.asm`, `x86/x86_hostfs.c`).
 
+20. **`[PECOFF]` & `[NT-IO]` — _Microsoft PE/COFF Specification_ & _Windows NT/2000 I/O Manager ABI_**
+    - Public PE32 executable/relocation format and NT kernel-mode driver ABI documentation (`ntoskrnl.exe` base exports shared across NT 4.0, Windows 2000, Windows XP x86, and Windows Server 2003 x86)
+    - Used for: Clean-room ELF32-to-PE32 `IMAGE_SUBSYSTEM_NATIVE` driver linker (`x86/hostfs/mk_sys.py`), `hostfs.sys` (`x86/hostfs/hostfs_sys.asm`), and flat `HOSTFS_CMD_NT` (`0x06`) doorbell protocol (`x86/x86_hostfs.c`).
+
 ## 2. Vendored Permissive BIOS (`x86/BIOS/`, MIT License)
 
 - **Origin**: Vendored from MIT-licensed `b-dmitry1/BIOS` (`Copyright (c) 2025 b-dmitry1`, license preserved verbatim in `x86/BIOS/LICENSE`). Unused upstream FPGA hardware drivers (`chipselect`, `spi`, `pll`, `cache`, `compact_fpga_*`, `usb`, `sdcard`, `hdd_hyper`) and `_make.bat` were pruned in favor of a clean-room BSD-3-Clause `x86/BIOS/Makefile` (`NASM -f bin -Werror`, exact 65,536-byte assertion).
