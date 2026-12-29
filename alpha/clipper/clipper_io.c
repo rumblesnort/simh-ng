@@ -142,9 +142,11 @@ return SCPE_OK;
 
 #define TSUNAMI_DBG_ISP 0x0001u
 #define TSUNAMI_DBG_CCB 0x0002u
+#define TSUNAMI_DBG_PCI 0x0004u
 static DEBTAB tsunami_deb[] = {
     { "ISP", TSUNAMI_DBG_ISP, "ISP1020 & Pchip0 DMA" },
     { "CCB", TSUNAMI_DBG_CCB, "SRM Console Callback interceptions" },
+    { "PCI", TSUNAMI_DBG_PCI, "Unclaimed PCI/IO reads and writes" },
     { NULL, 0 }
     };
 static UNIT tsunami_unit = { UDATA (NULL, 0, 0) };
@@ -686,6 +688,8 @@ if ((isp_cfg[0x04] & 2u) && ((addr & ~0xFFFu) == isp_bar1 ())) return isp_reg_rd
 tv = tu_pci_mem_rd (addr, lnt, &hit); if (hit) return tv;
 tv = kz_pci_mem_rd (addr, lnt, &hit); if (hit) return tv;
 tv = vga_pci_mem_rd (addr, lnt, &hit); if (hit) return tv;
+sim_debug (TSUNAMI_DBG_PCI, &tsunami_dev, "unclaimed pci0_mem_rd addr=0x%08X lnt=%u pc=0x%llX\n",
+           addr, lnt, (unsigned long long) PC);
 return 0xFFFFFFFFu;
 }
 
@@ -696,6 +700,9 @@ if ((isp_cfg[0x04] & 2u) && ((addr & ~0xFFFu) == isp_bar1 ())) { isp_reg_wr (add
 tu_pci_mem_wr (addr, val, lnt, &hit); if (hit) return;
 kz_pci_mem_wr (addr, val, lnt, &hit); if (hit) return;
 vga_pci_mem_wr (addr, val, lnt, &hit);
+if (!hit)
+    sim_debug (TSUNAMI_DBG_PCI, &tsunami_dev, "unclaimed pci0_mem_wr addr=0x%08X val=0x%08X lnt=%u pc=0x%llX\n",
+               addr, val, lnt, (unsigned long long) PC);
 }
 
 #define CLIPPER_ROM_BYTES (2u * 1024u * 1024u)
@@ -706,6 +713,12 @@ t_stat ReadIO (t_uint64 pa, t_uint64 *val, uint32 lnt)
 *val = 0;
 if (alpha_hostfs_read (pa, val, lnt))
     return TRUE;
+/* [EV6HRM] §3.5.3 / [TSUNAMI] §2.1: 43-bit EV6 SPE[1] and Tru64 user-space
+   mmap() PFNs sign-extend PA[40]=1 across PA[43:41] (0xF00...), whereas
+   canonical 44-bit Tsunami I/O uses PA[43:40]=0x8 (0x800...). The 21272 Cchip
+   ignores PA[42:40] in I/O space; normalize so both decode identically. */
+if (pa & 0x0000080000000000ULL)
+    pa &= ~0x0000070000000000ULL;
 if (pa >= ROMBASE && pa < (ROMBASE + ROMSIZE)) {
     uint32 nbytes = 1u << (lnt & 3u), i;
     t_uint64 off = pa - ROMBASE, v = 0;
@@ -801,9 +814,14 @@ if ((pa >= TSUNAMI_PCI1_MEM_BASE && pa < TSUNAMI_PCI1_MEM_END) ||
     (pa >= TSUNAMI_PCI1_IACK_BASE && pa < TSUNAMI_PCI1_IACK_END) ||
     (pa >= TSUNAMI_PCI1_IO_BASE && pa < TSUNAMI_PCI1_IO_END) ||
     (pa >= TSUNAMI_PCI1_CFG_BASE && pa < TSUNAMI_PCI1_CFG_END)) {
+    if (pa >= TSUNAMI_PCI1_MEM_BASE && pa < TSUNAMI_PCI1_MEM_END)
+        sim_debug (TSUNAMI_DBG_PCI, &tsunami_dev, "unclaimed pci1_mem_rd pa=0x%llX lnt=%u pc=0x%llX\n",
+                   (unsigned long long) pa, lnt, (unsigned long long) PC);
     *val = 0xFFFFFFFFu;
     return TRUE;
     }
+sim_debug (TSUNAMI_DBG_PCI, &tsunami_dev, "unclaimed ReadIO pa=0x%llX lnt=%u pc=0x%llX\n",
+           (unsigned long long) pa, lnt, (unsigned long long) PC);
 return TRUE;
 }
 
@@ -811,6 +829,9 @@ t_stat WriteIO (t_uint64 pa, t_uint64 val, uint32 lnt)
 {
 if (alpha_hostfs_write (pa, val, lnt))
     return TRUE;
+/* [EV6HRM] §3.5.3 / [TSUNAMI] §2.1: normalize EV6 I/O PA[42:40] (0xF00.. -> 0x800..). */
+if (pa & 0x0000080000000000ULL)
+    pa &= ~0x0000070000000000ULL;
 if (pa >= TSUNAMI_PCI0_MEM_BASE && pa < TSUNAMI_PCI0_MEM_END) {
     uint32 off = (uint32) (pa - TSUNAMI_PCI0_MEM_BASE);
     if (lnt == L_QUAD) {
@@ -873,6 +894,8 @@ if (pa >= TSUNAMI_PCHIP1_BASE && pa < TSUNAMI_PCHIP1_END) {
     else if (off == 0x400u) p1_perrmask = val;
     return TRUE;
     }
+sim_debug (TSUNAMI_DBG_PCI, &tsunami_dev, "unclaimed WriteIO pa=0x%llX val=0x%llX lnt=%u pc=0x%llX\n",
+           (unsigned long long) pa, (unsigned long long) val, lnt, (unsigned long long) PC);
 return TRUE;
 }
 

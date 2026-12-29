@@ -6066,23 +6066,27 @@ if (vga_model_idx == VGA_MODEL_PBXGA) {
         else if (r == 0x0080u) tga_data = val;
         else if (r == 0x0098u) tga_dma_base = val;
         else if (r >= 0x0100u && r <= 0x013Cu) {
+            /* DEC 21030 TGA SLOPE0..7 (0x100..0x11C no-go, 0x120..0x13C go):
+               s<0>: dy>=0 (+stride/-stride), s<1>: dx>=0 (+1/-1),
+               s<2>: X-major (dx>=dy) vs Y-major (dy>=dx); MODE<15>=CAPENDS. */
             uint32 s = (r >> 2) & 7u;
             uint32 dx = val & 0x7FFu;
             uint32 dy = (val >> 16) & 0x7FFu;
-            uint32 w, h, dmaj, dmin;
-            int32 step_x, step_y, a1, a2;
-            vga_get_dims (&w, &h);
-            step_x = (s & 1u)? -1: 1;
-            step_y = (s & 2u)? -(int32) vga_pbxga_stride (): (int32) vga_pbxga_stride ();
-            dmaj = (s & 4u)? dy: dx;
-            dmin = (s & 4u)? dx: dy;
-            a1 = (s & 4u)? step_y: step_x;
+            uint32 dmaj, dmin, cap;
+            int32 step_x, step_y, a1, a2, e2x;
+            step_y = (s & 1u)? (int32) vga_pbxga_stride (): -(int32) vga_pbxga_stride ();
+            step_x = (s & 2u)? 1: -1;
+            dmaj = (s & 4u)? dx: dy;
+            dmin = (s & 4u)? dy: dx;
+            a1 = (s & 4u)? step_x: step_y;
             a2 = step_x + step_y;
             tga_bres1 = ((uint32) (uint16) (int16) a1 << 16) | (dmin & 0xFFFFu);
-            tga_bres2 = ((uint32) (uint16) (int16) a2 << 16) | ((dmaj - dmin) & 0xFFFFu);
-            tga_bres_err = (int32) (2u * dmin) - (int32) dmaj;
-            tga_bres_cnt = (dmaj + ((tga_mode & 0x40u)? 1u: 0u)) & 0xFu;
-            tga_bres_rem = dmaj + ((tga_mode & 0x40u)? 1u: 0u);
+            tga_bres2 = ((uint32) (uint16) (int16) a2 << 16) | ((dmaj >= dmin)? (dmaj - dmin) & 0xFFFFu: 0u);
+            e2x = (int32) (2u * dmin) - (int32) dmaj;
+            tga_bres_err = (e2x < 0)? -((-e2x + 1) / 2): (e2x / 2);
+            cap = ((tga_mode & 0x8000u) != 0u)? 1u: 0u;
+            tga_bres_cnt = (dmaj + cap) & 0xFu;
+            tga_bres_rem = dmaj + cap;
             if (r >= 0x0120u && tga_bres_rem > 0u)
                 tga_draw_line (0xFFFFu);
             }
@@ -6275,10 +6279,12 @@ if (vga_model_idx == VGA_MODEL_PBXGA && off >= 0x200000u) {
         tga_dma_base += len;
         }
     else if (mode == 0x02u || mode == 0x06u || mode == 0x42u || mode == 0x46u) {
-        uint32 n = (val >> 16) & 0xFu;
-        tga_address = foff;
-        tga_bres_cnt = n;
-        tga_bres_rem = (n == 0u)? 16u: n;
+        /* DEC 21030 TGA VRAM line write: val<17:16> is sub-longword pixel
+           offset (0..3), val<15:0> is 16-bit stipple mask; pixel count comes
+           from BRES3<3:0> / SLOPE (not val<19:16>). */
+        tga_address = (foff & ~3u) + ((val >> 16) & 3u);
+        if (tga_bres_rem == 0u)
+            tga_bres_rem = (tga_bres_cnt == 0u)? 16u: tga_bres_cnt;
         tga_draw_line (val & 0xFFFFu);
         }
     return;
