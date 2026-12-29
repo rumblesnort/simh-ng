@@ -3142,7 +3142,7 @@ ${BIN}blade150${EXE} : ${ULTRA5} ${SIM}
 	${MKDIRBIN}
 	${CC} ${ULTRA5} ${SIM} ${ULTRA5_OPT} -DSPARC_MACH_BLADE150 ${CC_OUTSPEC} ${LDFLAGS}
 
-sparc : ultra1 ultra1e ultra2 ultra5 blade100 blade150
+sparc : ultra5
 
 sage : ${BIN}sage${EXE}
 
