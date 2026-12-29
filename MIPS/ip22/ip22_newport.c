@@ -67,6 +67,7 @@ static void ng1_quit_callback(void)
 #define REX3_DM0_HOSTDATA   (1u << 6)
 #define REX3_DM0_STOPONX    (1u << 8)
 #define REX3_DM0_XYCONTINUE (1u << 11)
+#define REX3_DM0_ZPENAB     (1u << 12)
 #define REX3_DM0_LSENABLE   (1u << 13)
 #define REX3_DM0_L32        (1u << 15)
 #define REX3_DM0_ZOPQ       (1u << 16)
@@ -708,7 +709,7 @@ static void ng1_exec_go(void)
             ng1.pio_active = TRUE;
             return;
         }
-        if ((ng1.drawmode0 & REX3_DM0_L32) &&
+        if ((ng1.drawmode0 & (REX3_DM0_L32 | REX3_DM0_ZPENAB)) &&
             ((ng1.drawmode0 & REX3_DM0_ADDR_MASK) == REX3_DM0_BLOCK ||
              (ng1.drawmode0 & REX3_DM0_ADDR_MASK) == 0u)) {
             uint32 fg = ng1_cur_color();
