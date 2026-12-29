@@ -1877,7 +1877,29 @@ static t_stat ng1_reset(DEVICE *dptr)
     ng1.xywin = 0x10001000u;
     ng1.status = 0x00000001u; /* REX3 rev 1, FIFO empty, not busy */
     ip22_int_clr_local1(INT2_L1_GIO2);
+    ng1.vc2_regs[VC2_IREG_VIDEO_ENTRY] = 0x0000u;
     ng1.vc2_regs[0x1Fu] = 0x0021u; /* VC2_IREG_CONFIG rev 1 */
+    /* Clean-room default 1280x1024 VC2 video timing table ([NETBSD-SGI]):
+     * Frame table at word 0: (line_table_word=0x0010, repeat=1024), terminated by (0,0).
+     * Line table at word 0x0010: single-word active spans (bit7=1, bit0=0,
+     * width = ((w>>8)&0x7F)*2 px): 5*254 + 10 = 1280 px, end marker 0x8080. */
+    memset(ng1.vc2_ram, 0, sizeof(ng1.vc2_ram));
+    {
+        static const uint16 vc2_ft[] = { 0x0010u, NG1_H, 0x0000u, 0x0000u };
+        static const uint16 vc2_lt[] = {
+            0x7F80u, 0x7F80u, 0x7F80u, 0x7F80u, 0x7F80u, 0x0580u, 0x8080u
+        };
+        uint32 k;
+        for (k = 0; k < sizeof(vc2_ft) / sizeof(vc2_ft[0]); k++) {
+            ng1.vc2_ram[k * 2u]      = (uint8)(vc2_ft[k] >> 8);
+            ng1.vc2_ram[k * 2u + 1u] = (uint8)(vc2_ft[k] & 0xFFu);
+        }
+        for (k = 0; k < sizeof(vc2_lt) / sizeof(vc2_lt[0]); k++) {
+            uint32 a = (0x0010u + k) * 2u;
+            ng1.vc2_ram[a]      = (uint8)(vc2_lt[k] >> 8);
+            ng1.vc2_ram[a + 1u] = (uint8)(vc2_lt[k] & 0xFFu);
+        }
+    }
     ng1.xmap_cfg = ng1.is_8bit ? 0x01u : 0x00u;
     ng1.wrmask = 0xFFFFFFFFu;
     ng1.draw_ops = 0;
