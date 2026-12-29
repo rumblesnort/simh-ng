@@ -1065,7 +1065,8 @@ static t_bool s3_ge_io_rd (uint16 port, uint32 size, uint32 *val)
     case 0x4AE8u: *val = vga.s3_advfunc; return TRUE;   /* ADVFUNC_CNTL */
     case 0x82E8u: *val = (uint32)(vga.s3_cur_y & 0x0FFFu); return TRUE;
     case 0x86E8u: *val = (uint32)(vga.s3_cur_x & 0x0FFFu); return TRUE;
-    case 0x9AE8u: *val = 0x0000u; return TRUE;          /* GP_STAT: FIFO empty, GE idle */
+    case 0x9AE8u: *val = 0x0400u; return TRUE;          /* GP_STAT: AE=1 (all FIFO empty), GE idle [S3-TRIO64VP] §20.1 */
+    case 0x9AE9u: *val = 0x04u;   return TRUE;          /* GP_STAT high byte: AE=1 */
     case 0xA2E8u: *val = vga.s3_bkgd_color; return TRUE;
     case 0xA6E8u: *val = vga.s3_frgd_color; return TRUE;
     case 0xAAE8u: *val = vga.s3_wrt_mask; return TRUE;
@@ -1154,7 +1155,8 @@ static t_bool s3_mmio_rd (uint32 off, uint32 size, uint32 *val)
     if (off == 0x8504u) { *val = 0x0000u; return TRUE; }
     if (off == 0x850Cu) { *val = vga.s3_advfunc; return TRUE; }
     if (off == 0x8100u) { *val = (uint32)(vga.s3_cur_y & 0xFFFFu) | ((uint32)(vga.s3_cur_x & 0xFFFFu) << 16); return TRUE; }
-    if (off == 0x8118u) { *val = 0x0000u; return TRUE; } /* GP_STAT */
+    if (off == 0x8118u) { *val = 0x0400u; return TRUE; } /* GP_STAT: AE=1 (all FIFO empty), GE idle */
+    if (off == 0x8119u) { *val = 0x04u;   return TRUE; } /* GP_STAT high byte: AE=1 */
     if (s3_ge_io_rd ((uint16)(off & 0xFFFFu), size, val))
         return TRUE;
     *val = 0u;
@@ -1233,8 +1235,8 @@ static t_bool s3_mmio_wr (uint32 off, uint32 val, uint32 size)
 
 static t_bool vga_kbd_io_rd (uint16 port, uint32 size, uint32 *val)
 {
-    /* S3 Trio64V+ 8514/A Enhanced 2D ports (0x42E8..0xE2EA) */
-    if ((port & 0x03FFu) == 0x02E8u || port == 0xE2EAu) {
+    /* S3 Trio64V+ 8514/A Enhanced 2D ports (0x42E8..0xE2EA, incl. GP_STAT hi byte 0x9AE9) */
+    if ((port & 0x03FFu) == 0x02E8u || port == 0x9AE9u || port == 0xE2EAu) {
         if (s3_ge_io_rd (port, size, val))
             return TRUE;
     }
