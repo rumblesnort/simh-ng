@@ -204,14 +204,15 @@ void ioasic_irq_clr(uint32 bit)
 
 void mips_tc_irq_set(uint32 slot)
 {
+    /* KN03/KN05 IOASIC_INTR TC option slots 0..2 are bits 11..13 (0x0800/0x1000/0x2000). */
     if (slot < 3u)
-        ioasic_irq_set(1u << (10u + slot));
+        ioasic_irq_set(1u << (11u + slot));
 }
 
 void mips_tc_irq_clr(uint32 slot)
 {
     if (slot < 3u)
-        ioasic_irq_clr(1u << (10u + slot));
+        ioasic_irq_clr(1u << (11u + slot));
 }
 
 static t_stat ioasic_reset(DEVICE *dptr)

@@ -305,10 +305,10 @@ uint32 mips_tc_fb_read(uint32 slot_off, uint32 width)
             return fb_tc_rom_read(slot_off);
         if (slot_off >= 0x200000u && slot_off < 0x400000u)
             return vram_read(slot_off - 0x200000u, width);
-        if (slot_off >= 0x080000u && slot_off < 0x080010u)
-            return fb_bt431_regs[(slot_off >> 2) & 0xFu];
         if (slot_off >= 0x100000u && slot_off < 0x100010u)
             return fb_bt455_regs[(slot_off >> 2) & 0xFu];
+        if (slot_off >= 0x180000u && slot_off < 0x180010u)
+            return fb_bt431_regs[(slot_off >> 2) & 0xFu];
         return 0;
     }
 
@@ -360,8 +360,9 @@ void mips_tc_fb_write(uint32 slot_off, uint32 width, uint32 data)
             vram_write(slot_off - 0x200000u, width, data, 11u);
             return;
         }
+        /* PMAG-AA (MX): IREQ at 0x080000, Bt455 at 0x100000, Bt431 at 0x180000. */
         if (slot_off >= 0x080000u && slot_off < 0x080010u) {
-            fb_bt431_regs[(slot_off >> 2) & 0xFu] = (uint8)data;
+            mips_tc_irq_clr(0u);
             return;
         }
         if (slot_off >= 0x100000u && slot_off < 0x100010u) {
@@ -386,7 +387,7 @@ void mips_tc_fb_write(uint32 slot_off, uint32 width, uint32 data)
             return;
         }
         if (slot_off >= 0x180000u && slot_off < 0x180010u) {
-            mips_tc_irq_clr(0u);
+            fb_bt431_regs[(slot_off >> 2) & 0xFu] = (uint8)data;
             return;
         }
         return;
@@ -593,7 +594,11 @@ static t_stat fb_svc(UNIT *uptr)
                 vid_refresh();
         }
 #endif
-        if (fb_type != FB_TYPE_PMAGB_BA || sfb_intr_en)
+        /* PMAG-BA (CFB) uses unconditional 60 Hz VBL IRQ for Bt459 colormap/cursor updates.
+         * PMAGB-BA (SFB) gates VBL IRQ on sfb_intr_en.
+         * PMAG-AA (MX/mfb) VBL IRQ causes NetBSD 11.1 mfb0 to stall in its 2 MB VRAM clear
+         * loop when enabled continuously; keep VBL IRQ scoped to CFB/SFB until mfb_intr is traced. */
+        if (fb_type == FB_TYPE_PMAG_BA || (fb_type == FB_TYPE_PMAGB_BA && sfb_intr_en))
             mips_tc_irq_set(0u);
         sim_activate_after(uptr, uptr->wait);
     }
