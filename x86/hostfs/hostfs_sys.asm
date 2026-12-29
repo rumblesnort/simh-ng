@@ -25,6 +25,7 @@ extern imp_RtlInitUnicodeString
 extern imp_KeInitializeEvent
 extern imp_KeWaitForSingleObject
 extern imp_KeSetEvent
+extern imp_MmMapLockedPages
 
 global DriverEntry
 
@@ -96,11 +97,17 @@ global DriverEntry
 %define DRV_UNLOAD                      0x34
 %define DRV_MAJOR                       0x38
 %define DEV_FLAGS                       0x1C
+%define IRP_MDL                         0x04
+%define IRP_FLAGS                       0x08
 %define IRP_SYSBUF                      0x0C
 %define IRP_STATUS                      0x18
 %define IRP_INFO                        0x1C
 %define IRP_USERBUF                     0x3C
 %define IRP_STACK                       0x60
+%define IRP_PAGING_IO                   0x00000002
+%define MDL_FLAGS                       0x06
+%define MDL_MAPPED_VA                   0x0C
+%define MDL_MAPPED_OR_NONPAGED          0x0005
 %define IO_MAJOR                        0x00
 %define IO_MINOR                        0x01
 %define IO_FLAGS                        0x02
@@ -108,6 +115,7 @@ global DriverEntry
 %define IO_FILEOBJ                      0x18
 %define FO_FSCTX                        0x0C
 %define FO_FSCTX2                       0x10
+%define FO_SOP                          0x14
 %define FO_FILENAME_LEN                 0x30
 %define FO_FILENAME_BUF                 0x34
 %define FO_CURPOS                       0x38
@@ -136,6 +144,16 @@ global DriverEntry
 %define FI_ATTR                         0x20
 %define FI_NAMELEN                      0x24
 %define FI_SIZE                         0x28
+
+; Per-slot non-paged FCB (64 bytes): FSRTL_COMMON_FCB_HEADER + SECTION_OBJECT_POINTERS + handle
+%define FCB_SIZE                        64
+%define FCB_NODE_TYPE                   0x00
+%define FCB_NODE_SIZE                   0x02
+%define FCB_ALLOC_SIZE                  0x10
+%define FCB_FILE_SIZE                   0x18
+%define FCB_VALID_LEN                   0x20
+%define FCB_SOP                         0x28    ; SECTION_OBJECT_POINTERS (12 bytes)
+%define FCB_HANDLE                      0x34    ; 1-based HostFS handle
 
 section .text
 
@@ -192,6 +210,40 @@ hfs_doorbell:
     out dx, al
     mov eax, [g_req + REQ_STATUS]
     pop edx
+    ret
+
+; =========================================================================
+; Helper: extract 1-based HostFS handle from PFILE_OBJECT (ebx) -> eax
+; =========================================================================
+fo_get_handle:
+    mov eax, [ebx + FO_FSCTX]
+    test eax, eax
+    jz .ret
+    mov eax, [eax + FCB_HANDLE]
+.ret:
+    ret
+
+; =========================================================================
+; Helper: resolve kernel VA for an IRP's data buffer (MDL or SystemBuffer)
+; Input:  esi = Irp
+; Output: eax = kernel VA (0 if unavailable)
+; Clobbers: eax, ecx, edx (stdcall if MmMapLockedPages is invoked)
+; =========================================================================
+get_irp_buf:
+    mov eax, [esi + IRP_MDL]
+    test eax, eax
+    jz .try_sysbuf
+    test word [eax + MDL_FLAGS], MDL_MAPPED_OR_NONPAGED
+    jz .map_mdl
+    mov eax, [eax + MDL_MAPPED_VA]
+    ret
+.map_mdl:
+    push dword 0                ; AccessMode = KernelMode (0)
+    push eax                    ; MemoryDescriptorList
+    call dword [imp_MmMapLockedPages]
+    ret
+.try_sysbuf:
+    mov eax, [esi + IRP_SYSBUF]
     ret
 
 ; =========================================================================
@@ -413,20 +465,69 @@ disp_create:
     push eax
     mov ecx, [g_req + REQ_INFO]
     mov edx, [g_req + REQ_HANDLE]
+    push dword [g_req + REQ_OFFSET + 4] ; file size hi
+    push dword [g_req + REQ_OFFSET]     ; file size lo
     push ecx
     push edx
     call hfs_unlock
-    pop edx
-    pop ecx
-    pop eax
+    pop edx                     ; handle (1..64)
+    pop ecx                     ; io_info
+    pop eax                     ; size_lo (temporary; real status at [esp+4])
+    xchg eax, [esp + 4]         ; eax = NTSTATUS, [esp+4] = size_lo, [esp+0] = size_hi
     test eax, eax
-    js .done
+    js .fail_pop_sz
 
-    ; Store 1-based host handle in FileObject->FsContext
-    mov [ebx + FO_FSCTX], edx
+    ; Wire per-slot non-paged FSRTL_COMMON_FCB_HEADER (FileObject->FsContext)
+    ; and SECTION_OBJECT_POINTERS (FileObject->SectionObjectPointer) so
+    ; MmCreateSection(SEC_IMAGE) / CreateFileMapping work directly from Z:.
+    mov dword [ebx + FO_FSCTX], 0
     mov dword [ebx + FO_FSCTX2], 0
+    mov dword [ebx + FO_SOP], 0
     mov dword [ebx + FO_CURPOS], 0
     mov dword [ebx + FO_CURPOS + 4], 0
+
+    push eax                    ; save NTSTATUS
+    push ecx                    ; save io_info
+    lea eax, [edx - 1]
+    cmp eax, 64
+    jae .skip_fcb
+    shl eax, 6                  ; * 64 (FCB_SIZE)
+    add eax, g_fcb
+    ; Zero 64-byte FCB slot (Resource/PagingIoResource/SOP all NULL)
+    push edi
+    mov edi, eax
+    push eax
+    xor eax, eax
+    mov ecx, 16
+    rep stosd
+    pop eax
+    pop edi
+    mov word [eax + FCB_NODE_TYPE], 0x4846
+    mov word [eax + FCB_NODE_SIZE], FCB_SIZE
+    mov [eax + FCB_HANDLE], edx
+    ; Populate FileSize / ValidDataLength / page-aligned AllocationSize
+    mov edx, [esp + 12]         ; size_lo
+    mov ecx, [esp + 8]          ; size_hi
+    mov [eax + FCB_FILE_SIZE], edx
+    mov [eax + FCB_FILE_SIZE + 4], ecx
+    mov [eax + FCB_VALID_LEN], edx
+    mov [eax + FCB_VALID_LEN + 4], ecx
+    add edx, 4095
+    adc ecx, 0
+    and edx, ~4095
+    mov [eax + FCB_ALLOC_SIZE], edx
+    mov [eax + FCB_ALLOC_SIZE + 4], ecx
+    mov [ebx + FO_FSCTX], eax
+    lea edx, [eax + FCB_SOP]
+    mov [ebx + FO_SOP], edx
+.skip_fcb:
+    pop ecx                     ; io_info
+    pop eax                     ; NTSTATUS
+    add esp, 8                  ; discard size_hi, size_lo
+    jmp .done
+
+.fail_pop_sz:
+    add esp, 8
     jmp .done
 
 .bad_param:
@@ -455,18 +556,20 @@ disp_close:
     mov ebx, [edi + IO_FILEOBJ]
     test ebx, ebx
     jz .ok
-    mov edx, [ebx + FO_FSCTX]
-    test edx, edx
+    call fo_get_handle
+    test eax, eax
     jz .ok
 
     call hfs_lock
-    mov edx, [ebx + FO_FSCTX]
+    call fo_get_handle
+    mov edx, eax
     mov ax, OP_CLOSE
     call hfs_req_init
     mov [g_req + REQ_HANDLE], edx
     call hfs_doorbell
     call hfs_unlock
     mov dword [ebx + FO_FSCTX], 0
+    mov dword [ebx + FO_SOP], 0
 
 .ok:
     xor eax, eax
@@ -491,12 +594,13 @@ disp_flush:
     mov esi, [ebp + 12]
     mov edi, [esi + IRP_STACK]
     mov ebx, [edi + IO_FILEOBJ]
-    mov edx, [ebx + FO_FSCTX]
-    test edx, edx
+    call fo_get_handle
+    test eax, eax
     jz .ok
 
     call hfs_lock
-    mov edx, [ebx + FO_FSCTX]
+    call fo_get_handle
+    mov edx, eax
     mov ax, OP_FLUSH
     call hfs_req_init
     mov [g_req + REQ_HANDLE], edx
@@ -523,7 +627,7 @@ disp_flush:
     ret 8
 
 ; =========================================================================
-; IRP_MJ_READ (DO_BUFFERED_IO -> Irp->AssociatedIrp.SystemBuffer)
+; IRP_MJ_READ (SystemBuffer for buffered I/O, or MdlAddress for paging I/O)
 ; =========================================================================
 disp_read:
     push ebp
@@ -540,11 +644,12 @@ disp_read:
     test ecx, ecx
     jz .zero_ok
 
-    mov eax, [esi + IRP_SYSBUF]
+    call get_irp_buf
     test eax, eax
     jz .bad_buf
     push eax                    ; save current buf ptr on stack
 
+    mov ecx, [edi + IO_PARAMS + 0x00] ; reload Length after get_irp_buf
     mov dword [ebp - 4], 0
     mov [ebp - 8], ecx
     mov eax, [edi + IO_PARAMS + 0x08] ; ByteOffset.LowPart
@@ -570,7 +675,7 @@ disp_read:
     jbe .chunk_ok
     mov ecx, 65536
 .chunk_ok:
-    mov eax, [ebx + FO_FSCTX]
+    call fo_get_handle
     mov [g_req + REQ_HANDLE], eax
     mov eax, [esp]              ; buf ptr
     mov [g_req + REQ_BUF_LIN], eax
@@ -608,13 +713,32 @@ disp_read:
 .loop_done:
     xor eax, eax
 .loop_done_eax:
-    pop edx                     ; discard buf ptr
+    pop edx                     ; edx = remaining buf ptr (buf + total)
+    ; On partial paging-I/O reads (image/data page crossing EOF), zero-fill tail
+    test eax, eax
+    js .rd_skip_zpad
+    test dword [esi + IRP_FLAGS], IRP_PAGING_IO
+    jz .rd_skip_zpad
+    mov ecx, [ebp - 8]
+    test ecx, ecx
+    jz .rd_skip_zpad
+    push edi
+    push eax
+    mov edi, edx
+    xor eax, eax
+    rep stosb
+    pop eax
+    pop edi
+.rd_skip_zpad:
     mov ecx, [ebp - 4]
-    ; Update FileObject->CurrentByteOffset
+    ; Update FileObject->CurrentByteOffset only for non-paging I/O
+    test dword [esi + IRP_FLAGS], IRP_PAGING_IO
+    jnz .rd_skip_curpos
     mov edx, [ebp - 12]
     mov [ebx + FO_CURPOS], edx
     mov edx, [ebp - 16]
     mov [ebx + FO_CURPOS + 4], edx
+.rd_skip_curpos:
     call complete_irp
     jmp .out
 
@@ -636,7 +760,7 @@ disp_read:
     ret 8
 
 ; =========================================================================
-; IRP_MJ_WRITE (DO_BUFFERED_IO -> Irp->AssociatedIrp.SystemBuffer)
+; IRP_MJ_WRITE (SystemBuffer for buffered I/O, or MdlAddress for paging I/O)
 ; =========================================================================
 disp_write:
     push ebp
@@ -653,11 +777,12 @@ disp_write:
     test ecx, ecx
     jz .zero_ok
 
-    mov eax, [esi + IRP_SYSBUF]
+    call get_irp_buf
     test eax, eax
     jz .bad_buf
     push eax
 
+    mov ecx, [edi + IO_PARAMS + 0x00] ; reload Length after get_irp_buf
     mov dword [ebp - 4], 0
     mov [ebp - 8], ecx
     mov eax, [edi + IO_PARAMS + 0x08]
@@ -683,7 +808,7 @@ disp_write:
     jbe .chunk_ok
     mov ecx, 65536
 .chunk_ok:
-    mov eax, [ebx + FO_FSCTX]
+    call fo_get_handle
     mov [g_req + REQ_HANDLE], eax
     mov eax, [esp]
     mov [g_req + REQ_BUF_LIN], eax
@@ -731,10 +856,13 @@ disp_write:
 .loop_done_eax:
     pop edx
     mov ecx, [ebp - 4]
+    test dword [esi + IRP_FLAGS], IRP_PAGING_IO
+    jnz .wr_skip_curpos
     mov edx, [ebp - 12]
     mov [ebx + FO_CURPOS], edx
     mov edx, [ebp - 16]
     mov [ebx + FO_CURPOS + 4], edx
+.wr_skip_curpos:
     call complete_irp
     jmp .out
 
@@ -779,7 +907,7 @@ disp_query_info:
     call hfs_lock
     mov ax, OP_QUERY_INFO
     call hfs_req_init
-    mov eax, [ebx + FO_FSCTX]
+    call fo_get_handle
     mov [g_req + REQ_HANDLE], eax
     mov dword [g_req + REQ_BUF_LIN], g_finfo
     mov dword [g_req + REQ_BUF_LEN], FI_SIZE
@@ -802,6 +930,8 @@ disp_query_info:
     je .cls_internal
     cmp eax, 7
     je .cls_ea
+    cmp eax, 9
+    je .cls_name
     cmp eax, 14
     je .cls_pos
     cmp eax, 18
@@ -836,7 +966,7 @@ disp_query_info:
 .cls_internal:
     cmp ecx, 8
     jb .unlock_overflow
-    mov eax, [ebx + FO_FSCTX]
+    call fo_get_handle
     mov [edx], eax
     mov dword [edx + 4], 0
     call hfs_unlock
@@ -851,6 +981,48 @@ disp_query_info:
     call hfs_unlock
     xor eax, eax
     mov ecx, 4
+    jmp .done
+
+.cls_name:
+    ; FILE_NAME_INFORMATION: +0x00 FileNameLength, +0x04 FileName[]
+    cmp ecx, 4
+    jb .unlock_overflow
+    movzx eax, word [ebx + FO_FILENAME_LEN]
+    mov [edx], eax
+    sub ecx, 4                  ; available bytes for name
+    push esi
+    push edi
+    mov esi, [ebx + FO_FILENAME_BUF]
+    lea edi, [edx + 4]
+    cmp ecx, eax
+    jb .cls_name_trunc
+    mov ecx, eax
+    test esi, esi
+    jz .cls_name_nocopy
+    rep movsb
+.cls_name_nocopy:
+    pop edi
+    pop esi
+    push eax
+    call hfs_unlock
+    pop ecx
+    add ecx, 4
+    xor eax, eax
+    jmp .done
+.cls_name_trunc:
+    push ecx
+    test esi, esi
+    jz .cls_name_trunc_done
+    rep movsb
+.cls_name_trunc_done:
+    pop ecx
+    pop edi
+    pop esi
+    push ecx
+    call hfs_unlock
+    pop ecx
+    add ecx, 4
+    mov eax, STATUS_BUFFER_OVERFLOW
     jmp .done
 
 .cls_pos:
@@ -879,7 +1051,7 @@ disp_query_info:
     call fill_basic_info        ; +0..39 (40B)
     add edx, 40
     call fill_std_info          ; +40..63 (24B)
-    mov eax, [ebx + FO_FSCTX]
+    call fo_get_handle
     mov [edx + 24], eax         ; Internal +64..71 (8B)
     mov eax, [ebx + FO_CURPOS]
     mov [edx + 40], eax         ; Position +80..87 (8B)
@@ -982,11 +1154,15 @@ fill_basic_info:
 ; Fill FILE_STANDARD_INFORMATION (24 bytes) at [edx] from g_finfo
 fill_std_info:
     mov eax, [g_finfo + FI_EOF]
-    mov [edx + 0x00], eax
-    mov [edx + 0x08], eax
-    mov eax, [g_finfo + FI_EOF + 4]
-    mov [edx + 0x04], eax
-    mov [edx + 0x0C], eax
+    mov ecx, [g_finfo + FI_EOF + 4]
+    mov [edx + 0x08], eax       ; EndOfFile.LowPart
+    mov [edx + 0x0C], ecx       ; EndOfFile.HighPart
+    ; AllocationSize = EndOfFile rounded up to 4096-byte page boundary
+    add eax, 4095
+    adc ecx, 0
+    and eax, ~4095
+    mov [edx + 0x00], eax       ; AllocationSize.LowPart
+    mov [edx + 0x04], ecx       ; AllocationSize.HighPart
     mov dword [edx + 0x10], 1   ; NumberOfLinks = 1
     mov byte  [edx + 0x14], 0   ; DeletePending = 0
     mov eax, [g_finfo + FI_ATTR]
@@ -1046,7 +1222,7 @@ disp_set_info:
     mov ax, OP_SET_INFO
     call hfs_req_init
     mov edx, [esi + IRP_SYSBUF]
-    mov eax, [ebx + FO_FSCTX]
+    call fo_get_handle
     mov [g_req + REQ_HANDLE], eax
     mov dword [g_req + REQ_AUX32], HFS_SET_DELETE
     movzx eax, byte [edx]
@@ -1061,7 +1237,7 @@ disp_set_info:
     mov ax, OP_SET_INFO
     call hfs_req_init
     mov edx, [esi + IRP_SYSBUF]
-    mov eax, [ebx + FO_FSCTX]
+    call fo_get_handle
     mov [g_req + REQ_HANDLE], eax
     mov dword [g_req + REQ_AUX32], HFS_SET_EOF
     mov eax, [edx]
@@ -1078,7 +1254,7 @@ disp_set_info:
     mov ax, OP_SET_INFO
     call hfs_req_init
     mov edx, [esi + IRP_SYSBUF]
-    mov eax, [ebx + FO_FSCTX]
+    call fo_get_handle
     mov [g_req + REQ_HANDLE], eax
     mov dword [g_req + REQ_AUX32], HFS_SET_BASIC
     mov eax, [edx + 0x10]       ; LastWriteTime
@@ -1100,7 +1276,7 @@ disp_set_info:
     call hfs_lock
     mov ax, OP_SET_INFO
     call hfs_req_init
-    mov eax, [ebx + FO_FSCTX]
+    call fo_get_handle
     mov [g_req + REQ_HANDLE], eax
     mov dword [g_req + REQ_AUX32], HFS_SET_RENAME
     ; Pass target parent directory handle in REQ_AUX64 if TargetFileObject provided
@@ -1108,6 +1284,9 @@ disp_set_info:
     test edx, edx
     jz .ren_no_tdir
     mov edx, [edx + FO_FSCTX]
+    test edx, edx
+    jz .ren_no_tdir
+    mov edx, [edx + FCB_HANDLE]
     mov [g_req + REQ_AUX64], edx
 .ren_no_tdir:
     ; Pass ReplaceIfExists flag in REQ_FLAGS bit 0
@@ -1362,7 +1541,7 @@ disp_dir_ctrl:
     ; Setup READDIR request
     mov ax, OP_READDIR
     call hfs_req_init
-    mov eax, [ebx + FO_FSCTX]
+    call fo_get_handle
     mov [g_req + REQ_HANDLE], eax
     mov dword [g_req + REQ_BUF_LIN], g_finfo
     mov dword [g_req + REQ_BUF_LEN], FI_SIZE + 520
@@ -1569,3 +1748,5 @@ g_dev_obj:  dd 0
 g_mutex:    times 16 db 0
 g_req:      times 64 db 0
 g_finfo:    times 600 db 0
+align 16
+g_fcb:      times (64 * FCB_SIZE) db 0

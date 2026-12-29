@@ -3443,6 +3443,7 @@ static uint8 handle_nt (void)
             pthread_mutex_unlock (&hostfs_slot_lock);
             handle = (uint32)slot + 1u;
             info = io_info;
+            offset = (is_dir || io_info == 3u) ? 0ULL : (t_uint64)st.st_size;
             status = NT_STATUS_SUCCESS;
         } else {
             if (disp == HFS_NT_DISP_OPEN || disp == HFS_NT_DISP_OVERWRITE) {
