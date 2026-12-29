@@ -64,6 +64,9 @@ extern uint32 sb_io_rd (uint32 port, uint32 lnt, t_bool *hit);
 extern void sb_io_wr (uint32 port, uint32 val, uint32 lnt, t_bool *hit);
 extern uint32 kbd_io_rd (uint32 port, uint32 lnt, t_bool *hit);
 extern void kbd_io_wr (uint32 port, uint32 val, uint32 lnt, t_bool *hit);
+extern void kbd_ccb_set_int (t_bool aux, t_bool rx_en);
+extern void kbd_ccb_putc (t_bool aux, uint8 b);
+extern t_bool kbd_ccb_getc (t_bool aux, uint8 *out, t_bool *more);
 
 typedef uint32 (*isp_dma_fn)(const uint8 *iocb, uint8 *buf, uint32 len, t_bool to_host);
 typedef void (*isp_status_fn)(uint32 handle, uint16 scsi_st, uint16 comp_st, uint16 state, uint32 resid);
@@ -643,6 +646,8 @@ tv = ide_pci_io_rd (p, lnt, &hit); if (hit) return tv;
 tv = sb_io_rd (p, lnt, &hit); if (hit) return tv;
 tv = kbd_io_rd (p, lnt, &hit); if (hit) return tv;
 tv = vga_pci_io_rd (p, lnt, &hit); if (hit) return tv;
+sim_debug (TSUNAMI_DBG_PCI, &tsunami_dev, "unclaimed pci0_io_rd port=0x%04X lnt=%u pc=0x%llX\n",
+           p, lnt, (unsigned long long) PC);
 return 0xFFFFFFFFu;
 }
 
@@ -678,6 +683,9 @@ ide_pci_io_wr (p, val, lnt, &hit); if (hit) return;
 sb_io_wr (p, val, lnt, &hit); if (hit) return;
 kbd_io_wr (p, val, lnt, &hit); if (hit) return;
 vga_pci_io_wr (p, val, lnt, &hit);
+if (!hit)
+    sim_debug (TSUNAMI_DBG_PCI, &tsunami_dev, "unclaimed pci0_io_wr port=0x%04X val=0x%08X lnt=%u pc=0x%llX\n",
+               p, val, lnt, (unsigned long long) PC);
 }
 
 static uint32 pci_mem_rd (uint32 addr, uint32 lnt)
@@ -814,8 +822,9 @@ if ((pa >= TSUNAMI_PCI1_MEM_BASE && pa < TSUNAMI_PCI1_MEM_END) ||
     (pa >= TSUNAMI_PCI1_IACK_BASE && pa < TSUNAMI_PCI1_IACK_END) ||
     (pa >= TSUNAMI_PCI1_IO_BASE && pa < TSUNAMI_PCI1_IO_END) ||
     (pa >= TSUNAMI_PCI1_CFG_BASE && pa < TSUNAMI_PCI1_CFG_END)) {
-    if (pa >= TSUNAMI_PCI1_MEM_BASE && pa < TSUNAMI_PCI1_MEM_END)
-        sim_debug (TSUNAMI_DBG_PCI, &tsunami_dev, "unclaimed pci1_mem_rd pa=0x%llX lnt=%u pc=0x%llX\n",
+    if ((pa >= TSUNAMI_PCI1_MEM_BASE && pa < TSUNAMI_PCI1_MEM_END) ||
+        (pa >= TSUNAMI_PCI1_IO_BASE && pa < TSUNAMI_PCI1_IO_END))
+        sim_debug (TSUNAMI_DBG_PCI, &tsunami_dev, "unclaimed pci1_rd pa=0x%llX lnt=%u pc=0x%llX\n",
                    (unsigned long long) pa, lnt, (unsigned long long) PC);
     *val = 0xFFFFFFFFu;
     return TRUE;
@@ -1062,7 +1071,19 @@ if (ccb_op != 0x01u && ccb_op != 0x02u)
                (unsigned long long) R[19], (unsigned long long) R[20],
                (unsigned long long) R[23], (unsigned long long) PC);
 if (ccb_op == 0x01u) {                                  /* CCB_GETC */
-    if (uart[0].lsr & 1u) {
+    uint32 unit = (uint32) (R[17] & M32);
+    if (unit == 2u || unit == 3u) {
+        uint8 b = 0;
+        t_bool more = FALSE;
+        if (kbd_ccb_getc (unit == 3u, &b, &more)) {
+            R[0] = (t_uint64) b | (((t_uint64) unit) << 32) | (more ? 0x2000000000000000ULL : 0ULL);
+            alpha_smp_note_uart_activity ();
+            }
+        else {
+            R[0] = 0x8000000000000000ULL;
+            }
+        }
+    else if (uart[0].lsr & 1u) {
         R[0] = (t_uint64) uart_rd (0u, 0u);
         alpha_smp_note_uart_activity ();
         }
@@ -1080,9 +1101,16 @@ if (ccb_op == 0x01u) {                                  /* CCB_GETC */
         }
     }
 else if (ccb_op == 0x02u) {                             /* CCB_PUTS */
+    uint32 unit = (uint32) (R[17] & M32);
     t_uint64 va = R[18];
     uint32 len = (uint32) (R[19] & M32), k;
-    for (k = 0; k < len; k++) uart_wr (0u, 0u, (uint8) ReadPB (ccb_va_to_pa (va + k)));
+    if (unit == 2u || unit == 3u) {
+        for (k = 0; k < len; k++)
+            kbd_ccb_putc (unit == 3u, (uint8) ReadPB (ccb_va_to_pa (va + k)));
+        }
+    else {
+        for (k = 0; k < len; k++) uart_wr (0u, 0u, (uint8) ReadPB (ccb_va_to_pa (va + k)));
+        }
     R[0] = len;
     }
 else if (ccb_op == 0x22u) {                             /* CCB_GET_ENV */
@@ -1177,23 +1205,58 @@ else if (ccb_op == 0x10u) {                             /* CCB_OPEN */
     R[0] = (t_uint64) (boot_tid + 1u);
     }
 else if (ccb_op == 0x04u) {                             /* CCB_SET_TERM_INT */
+    uint32 unit = (uint32) (R[17] & M32);
     uint32 mask = (uint32) (R[18] & M32);
     uint32 tx_mode = mask & 3u;
     uint32 rx_mode = (mask >> 8) & 3u;
-    uint8 ier = uart[0].ier;
-    if (tx_mode == 0u) ier &= (uint8) ~0x02u;
-    else if (tx_mode != 3u) ier |= 0x02u;
-    if (rx_mode == 0u) ier &= (uint8) ~0x01u;
-    else if (rx_mode != 3u) ier |= 0x01u;
-    uart_wr (0u, 1u, ier);
-    if (ier != 0u) {
-        clipper_pic.chip[0].imr &= (uint8) ~0x10u;                   /* Unmask ISA IRQ 4 (COM1) */
-        cchip_dim[0] |= (1ULL << 55);                   /* Unmask Tsunami ISA cascade */
+    if (unit == 2u) {                                   /* OPA2: PS/2 Keyboard (IRQ 1) */
+        if (rx_mode != 3u) {
+            t_bool en = (rx_mode != 0u);
+            kbd_ccb_set_int (FALSE, en);
+            if (en) {
+                clipper_pic.chip[0].imr &= (uint8) ~0x02u;
+                cchip_dim[0] |= (1ULL << 55);
+                }
+            else {
+                clipper_pic.chip[0].imr |= 0x02u;
+                }
+            isa_eval_pic ();
+            }
+        }
+    else if (unit == 3u) {                              /* OPA3: PS/2 Mouse (IRQ 12) */
+        if (rx_mode != 3u) {
+            t_bool en = (rx_mode != 0u);
+            kbd_ccb_set_int (TRUE, en);
+            if (en) {
+                clipper_pic.chip[0].imr &= (uint8) ~0x04u;
+                clipper_pic.chip[1].imr &= (uint8) ~0x10u;
+                cchip_dim[0] |= (1ULL << 55);
+                }
+            else {
+                clipper_pic.chip[1].imr |= 0x10u;
+                }
+            isa_eval_pic ();
+            }
         }
     else {
-        clipper_pic.chip[0].imr |= 0x10u;                            /* Mask ISA IRQ 4 (COM1) */
+        t_bool gfx = alpha_vga_console_graphics () || (ReadPQ (0x80438ULL) == 3ULL);
+        if (!gfx) {
+            uint8 ier = uart[0].ier;
+            if (tx_mode == 0u) ier &= (uint8) ~0x02u;
+            else if (tx_mode != 3u) ier |= 0x02u;
+            if (rx_mode == 0u) ier &= (uint8) ~0x01u;
+            else if (rx_mode != 3u) ier |= 0x01u;
+            uart_wr (0u, 1u, ier);
+            if (ier != 0u) {
+                clipper_pic.chip[0].imr &= (uint8) ~0x10u;  /* Unmask ISA IRQ 4 (COM1) */
+                cchip_dim[0] |= (1ULL << 55);               /* Unmask Tsunami ISA cascade */
+                }
+            else {
+                clipper_pic.chip[0].imr |= 0x10u;           /* Mask ISA IRQ 4 (COM1) */
+                }
+            isa_eval_pic ();
+            }
         }
-    isa_eval_pic ();
     R[0] = 0;
     }
 else if (ccb_op == 0x20u) {                             /* CCB_SET_ENV */

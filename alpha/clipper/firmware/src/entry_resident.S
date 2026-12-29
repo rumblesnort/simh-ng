@@ -335,12 +335,10 @@ _resident_entry:
         subq    $3, 1, $3
         bne     $3, 52b
 
-        ; /* ISACFG at +0x1000 (COM1, COM2, LPT1, FLOPPY, plus MOUSE & KBD when graphics console active) */
+        ; /* ISACFG at +0x1000 (COM1, COM2, LPT1, FLOPPY, MOUSE, KBD) */
         lda     $11, 0x1000($10)
-        lda     $1, 4($31)
-        beq     $15, 70f
         lda     $1, 6($31)
-70:     hw_st/pl $1, 0x010($11)         ; /* num_entries = 4 (serial) or 6 (graphics) */
+        hw_st/pl $1, 0x010($11)         ; /* num_entries = 6 */
         lda     $1, 1($31)
         sll     $1, 63, $5              ; /* ISA_NOT_USED (64-bit) */
         lda     $1, 1($31)
@@ -415,7 +413,6 @@ _resident_entry:
         hw_st/pl $1, 0x0A8($4)
         LI      $1, 0x00005950504F4C46  ; /* "FLOPPY" */
         hw_st/pq $1, 0x0B8($4)
-        beq     $15, 71f
         ; /* Entry 4: MOUSE (i8042 PS/2 keyboard & mouse, iobase=0x60, irq0=12, irq1=1) */
         addq    $4, 0xC8, $4
         lda     $1, 1($31)
@@ -446,7 +443,6 @@ _resident_entry:
         hw_st/pl $1, 0x0A8($4)
         LI      $1, 0x000000000044424B  ; /* "KBD" */
         hw_st/pq $1, 0x0B8($4)
-71:
 
         ; /* Minimal clean-room GCT/FRU table at HWRPB + 0x0E00 (PA 0x80E00..0x80E7F) */
         lda     $11, 0xE00($10)

@@ -3511,13 +3511,20 @@ static MTAB kbd_mod[] = {
     { 0 }
     };
 
+#define KBD_DBG_IO 0x0001u
+
+static DEBTAB kbd_deb[] = {
+    { "IO", KBD_DBG_IO, "i8042 port 0x60/0x64 reads, writes, and aux packets" },
+    { NULL, 0 }
+    };
+
 DEVICE kbd_dev = {
     "KBD", &kbd_unit, kbd_reg, kbd_mod,
     1, 16, 8, 1, 16, 8,
     NULL, NULL, &kbd_reset,
     NULL, NULL, NULL,
-    NULL, DEV_DISABLE | DEV_DIS,                        /* Disabled by default (enabled with VGA or SET KBD ENABLE) */
-    0, NULL, NULL, NULL, NULL, NULL, NULL, &kbd_description
+    NULL, DEV_DISABLE | DEV_DIS | DEV_DEBUG,            /* Disabled by default (enabled with VGA or SET KBD ENABLE) */
+    0, kbd_deb, NULL, NULL, NULL, NULL, NULL, &kbd_description
     };
 
 uint32 kbd_io_rd (uint32 port, uint32 lnt, t_bool *hit)
@@ -3534,14 +3541,18 @@ if (p == 0x64u) {
         st |= 0x01u;
         if (kbd8042.obuf_aux[kbd8042.obuf_head]) st |= 0x20u;
         }
+    sim_debug (KBD_DBG_IO, &kbd_dev, "RD 0x64 -> 0x%02X\n", st);
     return st;
     }
 if (kbd8042.obuf_head != kbd8042.obuf_tail) {
     uint8 v = kbd8042.obuf[kbd8042.obuf_head];
+    uint8 a = kbd8042.obuf_aux[kbd8042.obuf_head];
     kbd8042.obuf_head = (kbd8042.obuf_head + 1u) & KBD_Q_MASK;
     kbd_update_irq ();
+    sim_debug (KBD_DBG_IO, &kbd_dev, "RD 0x60 -> 0x%02X (aux=%u)\n", v, a);
     return v;
     }
+sim_debug (KBD_DBG_IO, &kbd_dev, "RD 0x60 -> 0x00 (empty)\n");
 return 0x00u;
 }
 
@@ -3554,6 +3565,8 @@ uint8 b = (uint8) (val & 0xFFu);
 if (!kbd_is_enabled () || (p != 0x60u && p != 0x64u))
     return;
 *hit = TRUE;
+sim_debug (KBD_DBG_IO, &kbd_dev, "WR 0x%02X <- 0x%02X (cmd=0x%02X exp=%d aux_exp=%d)\n",
+           p, b, kbd8042.cmd, kbd8042.expect_param, kbd8042.aux_expect_arg);
 if (p == 0x64u) {
     kbd8042.cmd = b;
     kbd8042.expect_param = FALSE;
@@ -3644,6 +3657,7 @@ if (kbd8042.kbd_expect_arg) {
 if (b == 0xFFu) { kbd8042.kbd_scancode_set = 2u; kbd_push (0xFAu, FALSE); kbd_push (0xAAu, FALSE); }
 else if (b == 0xF6u) { kbd8042.kbd_scancode_set = 2u; kbd_push (0xFAu, FALSE); }
 else if (b == 0xF2u) { kbd_push (0xFAu, FALSE); kbd_push (0xABu, FALSE); kbd_push (0x83u, FALSE); }
+else if (b == 0xABu) { kbd_push (0xFEu, FALSE); }       /* Not a DEC LK411; tell OpenVMS to probe PS/2 0xF2 */
 else if (b == 0xEEu) { kbd_push (0xEEu, FALSE); }
 else if (b == 0xEDu || b == 0xF0u || b == 0xF3u || b == 0xFBu || b == 0xFCu || b == 0xFDu) {
     kbd8042.kbd_expect_arg = TRUE;
@@ -3651,6 +3665,70 @@ else if (b == 0xEDu || b == 0xF0u || b == 0xF3u || b == 0xFBu || b == 0xFCu || b
     kbd_push (0xFAu, FALSE);
     }
 else kbd_push (0xFAu, FALSE);
+}
+
+/* SRM Console Callback (CCB) accessors for OpenVMS SYS$OPDRIVER OPA2: (aux=FALSE)
+   and OPA3: (aux=TRUE), which drive PS/2 keyboard & mouse via CCB_GETC/PUTS/SET_TERM_INT. */
+void kbd_ccb_set_int (t_bool aux, t_bool rx_en)
+{
+if (aux) {
+    if (rx_en) { kbd8042.ccb |= 0x02u; kbd8042.ccb &= (uint8) ~0x20u; }
+    else         kbd8042.ccb &= (uint8) ~0x02u;
+    }
+else {
+    if (rx_en) {
+        /* SRM OPA2: delivers raw PS/2 scancodes (Set 2/3, no i8042 Set-1 XLAT). */
+        kbd8042.ccb |= 0x01u;
+        kbd8042.ccb &= (uint8) ~(0x10u | 0x40u);
+        }
+    else
+        kbd8042.ccb &= (uint8) ~0x01u;
+    }
+sim_debug (KBD_DBG_IO, &kbd_dev, "CCB SET_INT aux=%u rx=%u ccb=0x%02X\n",
+           aux ? 1u : 0u, rx_en ? 1u : 0u, kbd8042.ccb);
+kbd_update_irq ();
+}
+
+void kbd_ccb_putc (t_bool aux, uint8 b)
+{
+t_bool hit = FALSE;
+if (!kbd_is_enabled ())
+    return;
+if (aux)
+    kbd_io_wr (0x64u, 0xD4u, L_BYTE, &hit);
+kbd_io_wr (0x60u, b, L_BYTE, &hit);
+}
+
+t_bool kbd_ccb_getc (t_bool aux, uint8 *out, t_bool *more)
+{
+uint8 idx, next;
+uint8 want = aux ? 1u : 0u;
+*more = FALSE;
+if (!kbd_is_enabled () || kbd8042.obuf_head == kbd8042.obuf_tail)
+    return FALSE;
+for (idx = kbd8042.obuf_head; idx != kbd8042.obuf_tail; idx = (uint8) ((idx + 1u) & KBD_Q_MASK)) {
+    if (kbd8042.obuf_aux[idx] == want) {
+        *out = kbd8042.obuf[idx];
+        while (idx != kbd8042.obuf_head) {
+            uint8 prev = (uint8) ((idx - 1u) & KBD_Q_MASK);
+            kbd8042.obuf[idx] = kbd8042.obuf[prev];
+            kbd8042.obuf_aux[idx] = kbd8042.obuf_aux[prev];
+            idx = prev;
+            }
+        kbd8042.obuf_head = (uint8) ((kbd8042.obuf_head + 1u) & KBD_Q_MASK);
+        for (next = kbd8042.obuf_head; next != kbd8042.obuf_tail; next = (uint8) ((next + 1u) & KBD_Q_MASK)) {
+            if (kbd8042.obuf_aux[next] == want) {
+                *more = TRUE;
+                break;
+                }
+            }
+        sim_debug (KBD_DBG_IO, &kbd_dev, "CCB GETC aux=%u -> 0x%02X (more=%u)\n",
+                   want, *out, *more ? 1u : 0u);
+        kbd_update_irq ();
+        return TRUE;
+        }
+    }
+return FALSE;
 }
 
 #ifdef USE_SIM_VIDEO
