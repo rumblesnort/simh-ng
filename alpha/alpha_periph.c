@@ -5338,6 +5338,7 @@ static DEBTAB vga_debug[] = {
     { "REG",   0x0001, "VGA/TGA register accesses" },
     { "COPY",  0x0002, "TGA COPY/COPY64/PIXELSHIFT operations" },
     { "BT485", 0x0004, "Bt485 RAMDAC cursor control writes" },
+    { "VRAM",  0x0008, "Sampled VGA/TGA VRAM writes" },
     { 0 }
     };
 
@@ -5904,6 +5905,17 @@ if (bar0 != 0 && addr >= bar0 && addr < (bar0 + m->bar0_size)) {
         *fb_off = 0x200000u + (rel & 0x1FFFFFu);
         return TRUE;
         }
+    /* OS QUIRK (NetBSD 11.1 tga0 + xf86-video-wsfb): NetBSD tga_mmap() returns
+       BAR0 + offset (0x000000..0x0BFFFF) without adding the +0x200000 TGA VRAM
+       base, while wsfb falls back to old probe and mmaps offset 0 as a 768KB
+       linear framebuffer. Real 21030 BAR0 + 0x000000..0x0FFFFF is read-only
+       Alt ROM (unpopulated here); aliasing it to VRAM (+0x200000) lets NetBSD
+       wsfb render onto the 1024x768 framebuffer without affecting Tru64/DU
+       Xdec, OpenVMS, NT 4.0, or Linux tgafb (which use +0x100000/+0x200000). */
+    if (vga_model_idx == VGA_MODEL_PBXGA && rel < 0x100000u) {
+        *fb_off = 0x200000u + rel;
+        return TRUE;
+        }
     /* ATI Mach64 places MMIO registers at end of aperture (+0x7FFC00 / +0xFFFC00) */
     if (vga_model_idx == VGA_MODEL_MACH64 && (rel & 0x00FFFC00u) == 0x00FFFC00u) {
         *is_mmio = TRUE;
@@ -6040,7 +6052,8 @@ if (vga_model_idx == VGA_MODEL_PBXGA) {
         else if (r == 0x0024u) tga_back = val;
         else if (r == 0x0028u) tga_planemask = val;
         else if (r == 0x002Cu) tga_pmask_oneshot = val;
-        else if (r == 0x00B4u) { tga_pmask_persist = val; tga_pmask_oneshot = val; }
+        /* [21030-HRM] §5.4: 0x005C = GPXR_P (persistent pixel mask); keep 0x00B4 alias. */
+        else if (r == 0x005Cu || r == 0x00B4u) { tga_pmask_persist = val; tga_pmask_oneshot = val; }
         else if (r == 0x0030u) {
             uint32 m7 = val & 0x7Fu;
             tga_mode = val;
@@ -6164,6 +6177,9 @@ if (vga_model_idx == VGA_MODEL_PBXGA && off >= 0x200000u) {
     if (mode != 0x00u)
         tga_record_log (mode, foff, val,
                         (mode == 0x07u)? (((uint32) tga_copy_phase << 16) | ((uint32) tga_pixelshift & 0xFFFFu)): tga_block_color[0]);
+    if ((vga_vram_writes & 0x3FFFu) == 1u)
+        sim_debug (0x0008u, &vga_dev, "tga_vram_wr addr=0x%08X off=0x%06X foff=0x%06X lnt=%u mode=0x%02X val=0x%08X pm=0x%02X pmo=0x%08X rop=%u\n",
+                   addr, off, foff, lnt, mode, val, pm, tga_pmask_oneshot, rop);
     if (mode == 0x00u) { /* SIMPLE */
         uint32 nb = (lnt >= L_LONG)? 4u: (lnt >= L_WORD)? 2u: 1u;
         uint32 pmo = (lnt >= L_LONG)? tga_pmask_oneshot: 0xFFFFFFFFu;
@@ -6319,6 +6335,9 @@ if (lnt >= L_LONG && (off + 3u) < VGA_FB_SIZE) {
     vga_fb[off + 3u] = (uint8) ((val >> 24) & 0xFFu);
     }
 vga_vram_writes++;
+if ((vga_vram_writes & 0x3FFFu) == 1u)
+    sim_debug (0x0008u, &vga_dev, "lfb_vram_wr addr=0x%08X off=0x%06X lnt=%u val=0x%08X\n",
+               addr, off, lnt, val);
 if (addr >= 0xB8000u && addr < 0xC0000u && (vga_gr[6] & 1u) == 0u) {
     uint32 row = (addr - 0xB8000u) / 160u;
     uint32 gy;
