@@ -104,6 +104,16 @@ int10_svga:
 	je int10_svga_set_mode
 	cmp ax, 0x4F03
 	je int10_svga_get_mode
+	cmp ax, 0x4F04
+	je int10_svga_state_sr
+	cmp ax, 0x4F06
+	je int10_svga_scanline
+	cmp ax, 0x4F07
+	je int10_svga_disp_start
+	cmp ax, 0x4F08
+	je int10_svga_dac_fmt
+	cmp ax, 0x4F09
+	je int10_svga_palette
 
 	mov ax, 0x014F
 	jmp int10_done_no_update
@@ -396,5 +406,53 @@ int10_svga_select_window:
 	out dx, al
 	pop ax
 	pop dx
+	mov ax, 0x004F
+	jmp int10_done_no_update
+
+; AX=4F04h: Save/Restore State (DL=0 query -> BX=1 64B block, DL=1/2 no-op OK)
+int10_svga_state_sr:
+	cmp dl, 0
+	jne .sr_ok
+	mov bx, 1
+.sr_ok:
+	mov ax, 0x004F
+	jmp int10_done_no_update
+
+; AX=4F06h: Set/Get Logical Scan Line Length
+int10_svga_scanline:
+	push si
+	mov ax, [bios_temp]
+	call svga_find_mode
+	jc .sl_fail
+	mov bx, [cs:si + 6]	; BytesPerScanLine
+	mov cx, [cs:si + 2]	; PixelsPerScanLine
+	mov dx, [cs:si + 4]	; MaxNumberOfScanLines
+	pop si
+	mov ax, 0x004F
+	jmp int10_done_no_update
+.sl_fail:
+	pop si
+	mov ax, 0x014F
+	jmp int10_done_no_update
+
+; AX=4F07h: Set/Get Display Start
+int10_svga_disp_start:
+	cmp bl, 1
+	jne .ds_ok
+	xor bx, bx
+	xor cx, cx
+	xor dx, dx
+.ds_ok:
+	mov ax, 0x004F
+	jmp int10_done_no_update
+
+; AX=4F08h: Set/Get DAC Palette Format (6-bit VGA DAC)
+int10_svga_dac_fmt:
+	mov bh, 6
+	mov ax, 0x004F
+	jmp int10_done_no_update
+
+; AX=4F09h: Set/Get Palette Data (no-op success for direct-color modes)
+int10_svga_palette:
 	mov ax, 0x004F
 	jmp int10_done_no_update

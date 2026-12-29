@@ -66,7 +66,7 @@ static _Atomic uint8 x86_io_wr8_tab[65536];
 static _Atomic uint8 x86_io_rd16_tab[65536];
 static _Atomic uint8 x86_io_wr16_tab[65536];
 
-static void x86_io_port_tabs_clear (void)
+void x86_io_port_tabs_clear (void)
 {
     memset ((void *)x86_io_rd8_tab,  0, sizeof (x86_io_rd8_tab));
     memset ((void *)x86_io_wr8_tab,  0, sizeof (x86_io_wr8_tab));
@@ -173,7 +173,6 @@ static t_bool lapic_has_pending_irq (const X86_CPU_CTX *ctx);
 static uint8  lapic_ack_pending_irq (X86_CPU_CTX *ctx);
 static void   x86_ioapic_set_level (uint32 irq, t_bool level);
 static _Atomic uint8 ioapic_line_level[24];    /* [B10] Current asserted state of each GSI 0..23 */
-static inline t_uint64 x86_monotonic_ns (void);
 
 void x86_pic_set_irq (uint32 irq, t_bool level)
 {
@@ -356,29 +355,65 @@ static void pic_wr (int idx, uint16 off, uint8 val)
  * 8254 Programmable Interval Timer (0x40-0x43)
  * ========================================================================= */
 typedef struct {
-    uint16 reload[3];
-    uint16 count[3];
-    uint16 latch[3];
-    t_bool latched[3];
-    t_bool wr_hi[3];
-    t_bool rd_hi[3];
-    uint8  ctrl[3];
+    uint16   reload[3];
+    uint16   count[3];
+    uint16   latch[3];
+    t_uint64 start_ns[3];
+    t_bool   latched[3];
+    t_bool   wr_hi[3];
+    t_bool   rd_hi[3];
+    uint8    ctrl[3];
 } PIT8254;
 
 static PIT8254 pit;
+static _Atomic uint32 x86_pit_steps = 0u;
 
 static void pit_reset (void)
 {
     memset (&pit, 0, sizeof (pit));
+    atomic_store_explicit (&x86_pit_steps, 0u, memory_order_release);
+}
+
+static inline t_uint64 pit_elapsed_ticks (int ch)
+{
+    t_uint64 now = x86_monotonic_ns ();
+    if (pit.start_ns[ch] == 0ull)
+        pit.start_ns[ch] = now;
+    t_uint64 ns = (now >= pit.start_ns[ch]) ? (now - pit.start_ns[ch]) : 0ull;
+    return (ns / 1000000000ull) * 1193182ull +
+           ((ns % 1000000000ull) * 1193182ull) / 1000000000ull;
 }
 
 static uint16 pit_current_count (int ch)
 {
     uint32 reload = pit.reload[ch] ? (uint32)pit.reload[ch] : 65536u;
-    /* Advance ~1 PIT tick (1.193 MHz) per 8 guest instructions so hardware
-     * detection microsecond delay/timeout loops polling port 0x40/0x42 progress. */
-    uint32 elapsed = (uint32)((x86_cpus[0].insn_count >> 3) % reload);
+    /* [8254] Drive all 3 PIT channels from the same monotonic wall-clock
+     * 1.193182 MHz timebase as x86_io_thread_fn and the 200 MHz RDTSC so
+     * Linux/BSD TSC calibration and timecounters stay phase-locked across
+     * JIT/NOJIT and never drift or jump backwards. */
+    t_uint64 delta = pit_elapsed_ticks (ch);
+    uint8 mode = (uint8)((pit.ctrl[ch] >> 1) & 7u);
+    if (mode == 0u || mode == 4u) {
+        if (delta >= (t_uint64)reload)
+            return 0u;
+        return (uint16)((reload - (uint32)delta) & 0xFFFFu);
+    }
+    uint32 elapsed = (uint32)(delta % reload);
     return (uint16)((reload - elapsed) & 0xFFFFu);
+}
+
+/* [IBM-PCAT] Port 61h bit 5 reflects 8254 PIT channel 2 OUT2 state, polled by
+ * Linux/BSD TSC calibration loops (pit_calibrate_tsc / delay()). */
+static t_bool pit_ch2_out (void)
+{
+    uint32 reload = pit.reload[2] ? (uint32)pit.reload[2] : 65536u;
+    uint8 mode = (uint8)((pit.ctrl[2] >> 1) & 7u);
+    t_uint64 delta = pit_elapsed_ticks (2);
+    if (mode == 0u || mode == 4u)
+        return (delta >= (t_uint64)reload);
+    if (mode == 3u)
+        return ((delta % reload) < (reload >> 1));
+    return TRUE;
 }
 
 static uint8 pit_rd (uint16 port)
@@ -414,12 +449,15 @@ static void pit_wr (uint16 port, uint8 val)
         return;
     }
     int rw = (pit.ctrl[ch] >> 4) & 3;
+    t_bool loaded = FALSE;
     if (rw == 1) {
         pit.reload[ch] = (uint16)((pit.reload[ch] & 0xFF00u) | val);
         pit.count[ch] = pit.reload[ch];
+        loaded = TRUE;
     } else if (rw == 2) {
         pit.reload[ch] = (uint16)((pit.reload[ch] & 0x00FFu) | ((uint16)val << 8));
         pit.count[ch] = pit.reload[ch];
+        loaded = TRUE;
     } else {
         if (!pit.wr_hi[ch]) {
             pit.reload[ch] = (uint16)((pit.reload[ch] & 0xFF00u) | val);
@@ -428,7 +466,13 @@ static void pit_wr (uint16 port, uint8 val)
             pit.reload[ch] = (uint16)((pit.reload[ch] & 0x00FFu) | ((uint16)val << 8));
             pit.count[ch] = pit.reload[ch];
             pit.wr_hi[ch] = FALSE;
+            loaded = TRUE;
         }
+    }
+    if (loaded) {
+        pit.start_ns[ch] = x86_monotonic_ns ();
+        if (ch == 0)
+            atomic_store_explicit (&x86_pit_steps, 0u, memory_order_release);
     }
 }
 
@@ -619,6 +663,7 @@ static const uint32 uart_irqs[X86_NUM_UARTS]  = { 4u, 3u, 4u, 3u };
 
 typedef struct {
     uint8  ier, iir, lcr, mcr, scr, dll, dlm;
+    t_bool tx_irq_pending;
     uint8  rx_buf[MODEM_BUF_SIZE];
     uint32 rx_head, rx_tail;
 } X86_UART;
@@ -754,6 +799,19 @@ static void uarts_reset (void)
     modem_reset ();
 }
 
+static void uart_update_irq (int idx)
+{
+    X86_UART *u = &uarts[idx];
+    t_bool rx = (u->rx_head != u->rx_tail) && ((u->ier & 0x01u) != 0);
+    t_bool tx = u->tx_irq_pending && ((u->ier & 0x02u) != 0);
+    if (rx || tx) {
+        if ((u->mcr & 0x08u) || idx == 0)
+            x86_pic_set_irq (uart_irqs[idx], TRUE);
+    } else {
+        x86_pic_set_irq (uart_irqs[idx], FALSE);
+    }
+}
+
 static uint8 uart_rd (int idx, uint16 off)
 {
     X86_UART *u = &uarts[idx];
@@ -770,7 +828,15 @@ static uint8 uart_rd (int idx, uint16 off)
     case 1:
         return (u->lcr & 0x80u) ? u->dlm : u->ier;
     case 2:
-        return (uart_rx_has (idx) && (u->ier & 0x01u)) ? 0xC4u : 0xC1u;
+        if (uart_rx_has (idx) && (u->ier & 0x01u))
+            return 0xC4u;
+        if (u->tx_irq_pending && (u->ier & 0x02u)) {
+            /* [NS16550D] §8.6.2 reading IIR clears THRE interrupt */
+            u->tx_irq_pending = FALSE;
+            uart_update_irq (idx);
+            return 0xC2u;
+        }
+        return 0xC1u;
     case 3:
         return u->lcr;
     case 4:
@@ -806,15 +872,26 @@ static void uart_wr (int idx, uint16 off, uint8 val)
             uart_rx_push (idx, val);    /* 16550 local loopback mode */
         } else if (idx == 0) {
             sim_putchar (val);
+            u->tx_irq_pending = TRUE;
+            uart_update_irq (idx);
         } else if (idx == 1) {
             modem_tx_byte (val);
+            u->tx_irq_pending = TRUE;
+            uart_update_irq (idx);
         }
         break;
     case 1:
-        if (u->lcr & 0x80u)
+        if (u->lcr & 0x80u) {
             u->dlm = val;
-        else
+        } else {
+            uint8 old_ier = u->ier;
             u->ier = val;
+            if ((val & 0x02u) && !(old_ier & 0x02u))
+                u->tx_irq_pending = TRUE;
+            else if (!(val & 0x02u))
+                u->tx_irq_pending = FALSE;
+            uart_update_irq (idx);
+        }
         break;
     case 3:
         u->lcr = val;
@@ -887,6 +964,7 @@ typedef struct {
     t_bool buf_write;
     t_bool atapi_cdb_wait;
     t_bool atapi_data_read;
+    t_bool sig_valid;       /* per-drive reset/diag signature active on 0x1F6 switch */
     uint32 sec_rem;
     t_uint64 cur_lba;
     uint8  sense_key;
@@ -1026,7 +1104,9 @@ static void ide_reset_ch (int ch)
         return;
     }
     ide->drive_head = 0xA0u;
+    ide->error = 0x01u;     /* [ATA2] §8.10 reset diagnostic passed */
     ide->status = IDE_SR_DRDY | IDE_SR_DSC;
+    ide->sig_valid = TRUE;
     ide_load_sig (ch);
 }
 
@@ -1200,6 +1280,14 @@ static void atapi_exec_cdb (int ch, UNIT *u, const uint8 *cdb)
         atapi_set_data (ch, 36);
         break;
 
+    case 0x1Eu:                 /* PREVENT/ALLOW MEDIUM REMOVAL */
+        ide->sense_key = 0;
+        ide->sense_asc = 0;
+        ide->sec_cnt = 0x03u;
+        ide->status = IDE_SR_DRDY | IDE_SR_DSC;
+        ide_raise_irq (ch);
+        break;
+
     case 0x25u: {               /* READ CAPACITY(10) */
         uint32 blocks = (uint32)(u->capac / 2048u);
         uint32 last = blocks ? (blocks - 1u) : 0u;
@@ -1216,10 +1304,14 @@ static void atapi_exec_cdb (int ch, UNIT *u, const uint8 *cdb)
         break;
     }
 
-    case 0x28u: {               /* READ(10) */
+    case 0x28u:                 /* READ(10) */
+    case 0xA8u: {               /* READ(12) */
         uint32 lba = ((uint32)cdb[2] << 24) | ((uint32)cdb[3] << 16) |
                      ((uint32)cdb[4] << 8)  | (uint32)cdb[5];
-        uint32 cnt = ((uint32)cdb[7] << 8)  | (uint32)cdb[8];
+        uint32 cnt = (op == 0x28u)
+            ? (((uint32)cdb[7] << 8) | (uint32)cdb[8])
+            : (((uint32)cdb[6] << 24) | ((uint32)cdb[7] << 16) |
+               ((uint32)cdb[8] << 8)  | (uint32)cdb[9]);
         if (cnt == 0) {
             ide->sec_cnt = 0x03u;
             ide->status = IDE_SR_DRDY | IDE_SR_DSC;
@@ -1341,6 +1433,8 @@ static void ide_cmd (int ch, uint8 cmd)
     }
 
     ide->error = 0;
+    if (cmd != 0x90u && cmd != 0x08u)
+        ide->sig_valid = FALSE;
     switch (cmd) {
     case 0xECu: {               /* IDENTIFY DEVICE */
         if (ide_is_atapi (ch, dev)) {
@@ -1386,12 +1480,14 @@ static void ide_cmd (int ch, uint8 cmd)
     }
     case 0x20u:
     case 0x21u:                 /* READ SECTORS */
+    case 0xC4u:                 /* READ MULTIPLE (1 sector/IRQ matches id[47]=0x8001) */
         ide->cur_lba = ide_calc_lba (ch, u);
         ide->sec_rem = ide->sec_cnt ? ide->sec_cnt : 256u;
         ide_read_next_sector (ch, u);
         break;
     case 0x30u:
-    case 0x31u: {               /* WRITE SECTORS */
+    case 0x31u:                 /* WRITE SECTORS */
+    case 0xC5u: {               /* WRITE MULTIPLE (1 sector/IRQ matches id[47]=0x8001) */
         if (u->flags & UNIT_RO) {
             ide->error = 0x04u; /* ABRT */
             ide->sec_rem = 0;
@@ -1415,9 +1511,24 @@ static void ide_cmd (int ch, uint8 cmd)
         break;
     }
     case 0x08u:                 /* ATAPI DEVICE RESET */
+        ide->sec_rem = 0;
+        ide->buf_pos = 0;
+        ide->buf_len = 0;
+        ide->buf_write = FALSE;
+        ide->atapi_cdb_wait = FALSE;
+        ide->atapi_data_read = FALSE;
+        ide_irq_delay[ch] = 0;
         ide->error = 0x01u;
+        ide->sig_valid = TRUE;
         ide_load_sig (ch);
         ide->status = IDE_SR_DRDY | IDE_SR_DSC;
+        break;
+    case 0x90u:                 /* [ATA2]/[ATA4] §8.10 EXECUTE DEVICE DIAGNOSTIC */
+        ide->error = 0x01u;     /* device 0 passed (dev 1 passed/not present) */
+        ide->sig_valid = TRUE;
+        ide_load_sig (ch);
+        ide->status = IDE_SR_DRDY | IDE_SR_DSC;
+        ide_raise_irq (ch);
         break;
     case 0xA0u:                 /* ATAPI PACKET */
         if (!ide_is_atapi (ch, dev)) {
@@ -1458,8 +1569,24 @@ static void ide_cmd (int ch, uint8 cmd)
         ide_raise_irq (ch);
         break;
     }
+    case 0x10u:                 /* [ATA2] RECALIBRATE (0x10-0x1F) */
+    case 0x40u:                 /* READ VERIFY SECTORS */
+    case 0x70u:                 /* SEEK */
     case 0x91u:                 /* INITIALIZE DEVICE PARAMETERS */
+    case 0xC6u:                 /* SET MULTIPLE MODE */
+    case 0xE0u:                 /* STANDBY IMMEDIATE */
+    case 0xE1u:                 /* IDLE IMMEDIATE */
+    case 0xE2u:                 /* STANDBY */
+    case 0xE3u:                 /* IDLE */
+    case 0xE6u:                 /* SLEEP */
+    case 0xE7u:                 /* FLUSH CACHE */
+    case 0xEAu:                 /* FLUSH CACHE EXT */
     case 0xEFu:                 /* SET FEATURES */
+        ide->status = IDE_SR_DRDY | IDE_SR_DSC;
+        ide_raise_irq (ch);
+        break;
+    case 0xE5u:                 /* CHECK POWER MODE (active/idle = 0xFF) */
+        ide->sec_cnt = 0xFFu;
         ide->status = IDE_SR_DRDY | IDE_SR_DSC;
         ide_raise_irq (ch);
         break;
@@ -3287,6 +3414,11 @@ void x86_phys_wr32 (uint32 paddr, uint32 val)
     x86_cpu_phys_wr32 (&x86_cpus[0], paddr, val);
 }
 
+static uint32 pci_ide_bar4 = 0x0000C001u;              /* PIIX3 16-byte I/O BMIBA (PIO-only stub) */
+static t_bool pci_ide_bar4_probe = FALSE;
+static uint16 pci_ide_cmd  = 0x0005u;                  /* I/O Space + Bus Master Enable */
+static uint8  pci_ide_bm[16];                          /* PIIX3 BMIDE registers (0xC000..0xC00F) */
+
 static uint8 x86_io_rd8_impl (uint16 port);
 
 uint8 x86_io_rd8 (uint16 port)
@@ -3327,7 +3459,7 @@ static uint8 x86_io_rd8_impl (uint16 port)
         return 0;
     if (port == 0x61) {
         kbd_port61 ^= 0x10u;    /* toggle refresh detect bit for BIOS delay loops */
-        return kbd_port61;
+        return (uint8)((kbd_port61 & (uint8)~0x20u) | (pit_ch2_out () ? 0x20u : 0x00u));
     }
     if (port == 0x64)
         return 0x14u;           /* self-test passed, no output buffer full */
@@ -3404,6 +3536,11 @@ static uint8 x86_io_rd8_impl (uint16 port)
         if (uidx >= 0)
             return uart_rd (uidx, uoff);
     }
+    {
+        uint16 bm_base = (uint16)(pci_ide_bar4 & 0xFFF0u);
+        if (bm_base && port >= bm_base && port < (uint16)(bm_base + 16u))
+            return pci_ide_bm[port - bm_base];
+    }
     return 0xFFu;
 }
 
@@ -3474,8 +3611,11 @@ static uint32 pci_cfg_rd32 (uint32 addr)
     }
     if (dev == 1 && fn == 1) {          /* PIIX3 IDE Controller */
         if (reg == 0x00) return 0x70108086u;
-        if (reg == 0x08) return 0x01018000u;
+        if (reg == 0x04) return (uint32)pci_ide_cmd;
+        if (reg == 0x08) return 0x01018000u; /* Legacy IDE + BMIBA (drives advertise PIO-only) */
+        if (reg == 0x20) return pci_ide_bar4_probe ? 0xFFFFFFF1u : pci_ide_bar4;
         if (reg == 0x3C) return (uint32)pci_int_line[1];
+        if (reg == 0x40) return 0x80008000u; /* IDETIM: primary + secondary decode enabled */
         return 0x00000000u;
     }
     if (dev == 2 && fn == 0) {          /* S3 Trio64V+ VGA (64 MB BAR0: LFB + New MMIO @ +16 MB) */
@@ -3486,6 +3626,8 @@ static uint32 pci_cfg_rd32 (uint32 addr)
         if (reg == 0x3C) return (uint32)pci_int_line[2] | 0x00000100u; /* INTA# */
         return 0x00000000u;
     }
+    if (dev == 3 && fn == 0 && x86_rtl8139_is_attached ())
+        return x86_rtl8139_pci_rd (reg);
     return 0xFFFFFFFFu;
 }
 
@@ -3507,8 +3649,18 @@ static void pci_cfg_wr32 (uint32 addr, uint32 val)
         return;
     }
     if (dev == 1 && fn == 1) {
-        if (reg == 0x3C)
+        if (reg == 0x04) {
+            pci_ide_cmd = (uint16)(val & 0xFFFFu);
+        } else if (reg == 0x20) {
+            if (val == 0xFFFFFFFFu) {
+                pci_ide_bar4_probe = TRUE;
+            } else {
+                pci_ide_bar4_probe = FALSE;
+                pci_ide_bar4 = (val & 0x0000FFF0u) | 0x01u;
+            }
+        } else if (reg == 0x3C) {
             pci_int_line[1] = (uint8)(val & 0xFFu);
+        }
         return;
     }
     if (dev == 2 && fn == 0) {
@@ -3525,6 +3677,11 @@ static void pci_cfg_wr32 (uint32 addr, uint32 val)
         } else if (reg == 0x3C) {
             pci_int_line[2] = (uint8)(val & 0xFFu);
         }
+        return;
+    }
+    if (dev == 3 && fn == 0 && x86_rtl8139_is_attached ()) {
+        x86_rtl8139_pci_wr (reg, val);
+        return;
     }
 }
 
@@ -3626,6 +3783,8 @@ static void x86_io_wr8_impl (uint16 port, uint8 val)
         return;
     }
     if (port == 0x61) {
+        if (!(kbd_port61 & 0x01u) && (val & 0x01u))
+            pit.start_ns[2] = x86_monotonic_ns ();
         kbd_port61 = (uint8)((kbd_port61 & 0x10u) | (val & 0x0Fu));
         return;
     }
@@ -3686,9 +3845,15 @@ static void x86_io_wr8_impl (uint16 port, uint8 val)
         case 1: ide->features = val; break;
         case 2: ide->sec_cnt = val; break;
         case 3: ide->sec_num = val; break;
-        case 4: ide->cyl_lo = val; break;
-        case 5: ide->cyl_hi = val; break;
-        case 6: ide->drive_head = val; break;
+        case 4: ide->cyl_lo = val; ide->sig_valid = FALSE; break;
+        case 5: ide->cyl_hi = val; ide->sig_valid = FALSE; break;
+        case 6: {
+            int prev_dev = (ide->drive_head >> 4) & 1;
+            ide->drive_head = val;
+            if (ide->sig_valid && (((val >> 4) & 1) != prev_dev))
+                ide_load_sig (ch);
+            break;
+        }
         case 7: ide_cmd (ch, val); break;
         }
         return;
@@ -3727,6 +3892,13 @@ static void x86_io_wr8_impl (uint16 port, uint8 val)
     if (port == 0xBC) {
         sim_putchar (val);
         return;
+    }
+    {
+        uint16 bm_base = (uint16)(pci_ide_bar4 & 0xFFF0u);
+        if (bm_base && port >= bm_base && port < (uint16)(bm_base + 16u)) {
+            pci_ide_bm[port - bm_base] = val;
+            return;
+        }
     }
 }
 
@@ -3838,22 +4010,41 @@ t_stat x86_chipset_init (void)
 {
     if (x86_sys.mem == NULL) {
         x86_sys.ncpus = X86_MAX_CPUS;
-        x86_sys.mem_size = X86_MEM_DEFAULT;
+        if (x86_sys.mem_size == 0)
+            x86_sys.mem_size = X86_MEM_DEFAULT;
         x86_sys.mem = (uint8 *)calloc (1, x86_sys.mem_size);
         if (x86_sys.mem == NULL)
             return SCPE_MEM;
         x86_vga_kbd_register ();
         x86_ne2000_register ();
+        x86_rtl8139_register ();
         x86_sb16_register ();
         x86_hostfs_register ();
     }
     return SCPE_OK;
 }
 
+t_stat x86_chipset_set_mem_size (uint32 new_size)
+{
+    if (new_size < (16u * 1024u * 1024u) || new_size > X86_MEM_MAX ||
+        (new_size & 0xFFFFFu) != 0)
+        return SCPE_ARG;
+    if (x86_sys.mem != NULL && x86_sys.mem_size == new_size)
+        return SCPE_OK;
+    uint8 *fresh = (uint8 *)calloc (1, new_size);
+    if (fresh == NULL)
+        return SCPE_MEM;
+    free (x86_sys.mem);
+    x86_sys.mem = fresh;
+    x86_sys.mem_size = new_size;
+    cmos_reset ();
+    return SCPE_OK;
+}
+
 static t_uint64 x86_next_poll_ns = 0;
 static t_uint64 x86_next_pit_ns = 0;
 
-static inline t_uint64 x86_monotonic_ns (void)
+t_uint64 x86_monotonic_ns (void)
 {
     struct timespec ts;
     clock_gettime (CLOCK_MONOTONIC, &ts);
@@ -3870,6 +4061,10 @@ void x86_chipset_reset (void)
     x86_next_poll_ns = 0;
     x86_next_pit_ns = 0;
     pci_piix3_pirqrc = 0x80808080u;
+    pci_ide_bar4 = 0x0000C001u;
+    pci_ide_bar4_probe = FALSE;
+    pci_ide_cmd = 0x0005u;
+    memset (pci_ide_bm, 0, sizeof (pci_ide_bm));
     memset (pci_int_line, 0, sizeof (pci_int_line));
     pic_reset ();
     pit_reset ();
@@ -3947,6 +4142,7 @@ static void *x86_io_thread_fn (void *arg)
                 break;
             }
             x86_ne2000_poll ();
+            x86_rtl8139_poll ();
             x86_sb16_poll ();
             x86_io_lock_release ();
             /* [P2] Render VGA framebuffer & SDL2 draw completely outside x86_io_lock */
@@ -3965,7 +4161,7 @@ static void *x86_io_thread_fn (void *arg)
                     x86_next_rtc_ns = now_ns + rtc_p;
                 if (now_ns >= x86_next_rtc_ns) {
                     x86_next_rtc_ns += rtc_p;
-                    if (x86_next_rtc_ns + rtc_p * 4ull < now_ns)
+                    if (x86_next_rtc_ns <= now_ns)
                         x86_next_rtc_ns = now_ns + rtc_p;
                     cmos_ram[0x0Cu] |= 0xC0u; /* IRQF | PF */
                     fire_rtc = TRUE;
@@ -3981,8 +4177,9 @@ static void *x86_io_thread_fn (void *arg)
             period_ns = 1000000ull;
         if (now_ns >= x86_next_pit_ns) {
             x86_next_pit_ns += period_ns;
-            if (x86_next_pit_ns + period_ns * 4ull < now_ns)
+            if (x86_next_pit_ns <= now_ns)
                 x86_next_pit_ns = now_ns + period_ns;
+            atomic_store_explicit (&x86_pit_steps, 0u, memory_order_release);
             fire_pit = TRUE;
         }
         x86_io_lock_release ();
@@ -4061,23 +4258,32 @@ t_stat x86_chipset_tick (uint32 steps)
         return stop_st;
 
     /*
-     * Workaround (Windows 95 OSR 2.5 NDIS.VXD fast-CPU calibration & NT 4.0 HAL):
-     * Pure wall-clock 18.2 Hz PIT IRQ 0 lets >2M JIT instructions run between
-     * ticks, overflowing NDIS.VXD's calibration loop ("While initializing device
-     * NDIS: Windows protection error"). Cap max instructions between IRQ 0
-     * ticks at 200,000 while the dedicated monotonic I/O thread drives wall-clock
-     * PIT/RTC/VGA/SLiRP/SB16 deadlines and wakes halted vCPUs.
+     * Workaround (Windows 95 OSR 2.5 NDIS.VXD fast-CPU calibration):
+     * At default 18.2 Hz (reload == 0 or >= 32768), pure wall-clock 54.9 ms
+     * lets >2M JIT instructions run between ticks, overflowing NDIS.VXD's
+     * calibration loop ("While initializing device NDIS: Windows protection
+     * error"). Cap max instructions between IRQ 0 ticks at 200,000 ONLY for
+     * slow (>= 32768) PIT dividers and push x86_next_pit_ns forward so the
+     * monotonic I/O thread never double-fires IRQ 0 back-to-back (which
+     * otherwise expires OpenBSD's 10ms/2-tick wdc_atapi_the_machine timer
+     * before status is read).
      */
-    static uint32 pit_steps = 0;
     if (steps == 0)
         steps = 1u;
     if (ide_irq_delay[0] | ide_irq_delay[1])
         ide_irq_advance (steps);
-    pit_steps += steps;
-    if (pit_steps >= 200000u) {
-        pit_steps = 0;
-        x86_pic_set_irq (0, FALSE);
-        x86_pic_set_irq (0, TRUE);
+    uint32 reload = pit.reload[0] ? (uint32)pit.reload[0] : 65536u;
+    if (reload >= 32768u) {
+        uint32 cur = atomic_fetch_add_explicit (&x86_pit_steps, steps, memory_order_acq_rel) + steps;
+        if (cur >= 200000u) {
+            atomic_store_explicit (&x86_pit_steps, 0u, memory_order_release);
+            x86_io_lock_acquire ();
+            t_uint64 period_ns = ((t_uint64)reload * 1000000000ull) / 1193182ull;
+            x86_next_pit_ns = x86_monotonic_ns () + period_ns;
+            x86_io_lock_release ();
+            x86_pic_set_irq (0, FALSE);
+            x86_pic_set_irq (0, TRUE);
+        }
     }
     return SCPE_OK;
 }

@@ -119,7 +119,7 @@ static const uint32 pin_gpr[8] = {
 #define JIT_HOT_THRESH   12u
 #define JIT_MAX_INSNS    64u
 #define JIT_MAX_EMIT     2048u
-#define JIT_BITMAP_PAGES (64u * 1024u / 4u)   /* 64 MB / 4 KB = 16384 pages */
+#define JIT_BITMAP_PAGES (512u * 1024u / 4u)  /* 512 MB / 4 KB = 131072 pages */
 #define JIT_BITMAP_WORDS (JIT_BITMAP_PAGES / 64u)
 #define JIT_SMC_LIMIT       8u                /* cooldown threshold on 64-byte line SMC */
 #define JIT_SMC_COOLDOWN    128u              /* base interpreter hits before re-enabling JIT */

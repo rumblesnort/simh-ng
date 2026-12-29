@@ -147,8 +147,17 @@ static inline void x86_tlb_invlpg (X86_CPU_CTX *ctx, uint32 lin)
     x86_tlbs[ctx->apic_id].wr[idx].tag = 0u;
 }
 
+#define DBG_CPU_EXC  0x0001u    /* CPL3 protected-mode faults other than #PF */
+#define DBG_CPU_PF   0x0002u    /* CPL3 protected-mode page faults (#PF) */
+#define DBG_CPU_KEXC 0x0004u    /* CPL0 exceptions, #DF, and triple-fault resets */
+
 void x86_request_reset (void)
 {
+    if (cpu_dev.dctrl & DBG_CPU_KEXC)
+        sim_debug (DBG_CPU_KEXC, &cpu_dev,
+                   "CPU RESET requested cs:eip=%04X:%08X cr0=%08X cr2=%08X esp=%08X\n",
+                   x86_cpus[0].seg[SEG_CS], x86_cpus[0].eip, x86_cpus[0].cr0,
+                   x86_cpus[0].cr2, x86_cpus[0].er[REG_SP]);
     x86_reset_pending = TRUE;
 }
 
@@ -227,8 +236,12 @@ static inline uint32 seg_addr_chk (X86_CPU_CTX *ctx, int seg_idx, uint32 off, ui
 {
     if ((ctx->cr0 & CR0_PE) && !is_v86 (ctx) && ctx->in_step && !ctx->sup_access &&
         (ctx->segc[SEG_CS].access & 0x08u)) {
+        /* [SDM3] §3.4.3 / §9.9.1: Check hidden descriptor cache Present bit
+         * (zeroed by seg_load on PM NULL-selector load) rather than seg[i]==0,
+         * so real-mode descriptors inherited across CR0.PE=1 (e.g. FreeBSD BTX
+         * accessing DS=0000 after entering PM) stay valid until reloaded. */
         if (seg_idx != SEG_CS && seg_idx != SEG_SS &&
-            (ctx->seg[seg_idx] & 0xFFFCu) == 0) {
+            !(ctx->segc[seg_idx].access & 0x80u)) {
             x86_exception (ctx, 13, 0u, TRUE);
             return 0u;
         }
@@ -2553,15 +2566,12 @@ void x86_intr (X86_CPU_CTX *ctx, uint8 vec)
     ctx->intr_depth = 0u;
 }
 
-/* CPU DEV_DEBUG flags: user-mode (CPL 3, non-V86) exception tracing.  Used to
- * diagnose Win32 applications that terminate silently because their own
- * unhandled-exception filter swallows a fault (e.g. RetroZilla on Win95). */
-#define DBG_CPU_EXC  0x0001u    /* CPL3 protected-mode faults other than #PF */
-#define DBG_CPU_PF   0x0002u    /* CPL3 protected-mode page faults (#PF) */
+/* CPU DEV_DEBUG flags: user-mode (CPL 3, non-V86) and kernel exception tracing. */
 
 static DEBTAB cpu_deb[] = {
-    { "EXC", DBG_CPU_EXC, "CPL3 protected-mode exceptions (excluding #PF)" },
-    { "PF",  DBG_CPU_PF,  "CPL3 protected-mode page faults" },
+    { "EXC",  DBG_CPU_EXC,  "CPL3 protected-mode exceptions (excluding #PF)" },
+    { "PF",   DBG_CPU_PF,   "CPL3 protected-mode page faults" },
+    { "KEXC", DBG_CPU_KEXC, "CPL0 exceptions, #DF, and triple-fault resets" },
     { NULL, 0 }
 };
 
@@ -2571,6 +2581,11 @@ static void x86_exception (X86_CPU_CTX *ctx, uint8 vec, uint32 err_code, t_bool 
     /* [A4] Escalate faults occurring during exception/IRQ delivery to #DF,
      * and escalate a fault during #DF delivery to a triple-fault reset. */
     if (ctx->intr_depth >= 2u) {
+        if (cpu_dev.dctrl & DBG_CPU_KEXC)
+            sim_debug (DBG_CPU_KEXC, &cpu_dev,
+                       "TRIPLE-FAULT vec=%02X err=%08X cs:eip=%04X:%08X cr2=%08X ss:esp=%04X:%08X\n",
+                       vec, has_err ? err_code : 0u, ctx->seg[SEG_CS], ctx->eip, ctx->cr2,
+                       ctx->seg[SEG_SS], ctx->er[REG_SP]);
         ctx->intr_depth = 0u;
         ctx->in_step = FALSE;
         ctx->sup_access = FALSE;
@@ -2578,6 +2593,11 @@ static void x86_exception (X86_CPU_CTX *ctx, uint8 vec, uint32 err_code, t_bool 
         longjmp (ctx->fault_jb, 1);
     }
     if (ctx->intr_depth == 1u && vec != 8u) {
+        if (cpu_dev.dctrl & DBG_CPU_KEXC)
+            sim_debug (DBG_CPU_KEXC, &cpu_dev,
+                       "DOUBLE-FAULT from vec=%02X err=%08X cs:eip=%04X:%08X cr2=%08X ss:esp=%04X:%08X\n",
+                       vec, has_err ? err_code : 0u, ctx->seg[SEG_CS], ctx->eip, ctx->cr2,
+                       ctx->seg[SEG_SS], ctx->er[REG_SP]);
         ctx->intr_depth = 2u;
         ctx->sup_access = FALSE;
         x86_intr_ex (ctx, 8u, 0u, TRUE, FALSE);
@@ -2595,13 +2615,15 @@ static void x86_exception (X86_CPU_CTX *ctx, uint8 vec, uint32 err_code, t_bool 
             ctx->eflags = ctx->step_eflags;
     }
     ctx->step_eflags_valid = FALSE;
-    if (cpu_dev.dctrl && !is_v86 (ctx) && x86_cpl (ctx) == 3u) {
-        uint32 m = (vec == 14u) ? DBG_CPU_PF : DBG_CPU_EXC;
+    if (cpu_dev.dctrl && !is_v86 (ctx)) {
+        uint32 m = (x86_cpl (ctx) == 3u)
+            ? ((vec == 14u) ? DBG_CPU_PF : DBG_CPU_EXC)
+            : DBG_CPU_KEXC;
         if (cpu_dev.dctrl & m)
             sim_debug (m, &cpu_dev,
-                       "vec=%02X err=%08X cs:eip=%04X:%08X cr2=%08X eax=%08X ebx=%08X "
+                       "cpl=%u vec=%02X err=%08X cs:eip=%04X:%08X cr2=%08X eax=%08X ebx=%08X "
                        "ecx=%08X edx=%08X esi=%08X edi=%08X ebp=%08X esp=%08X\n",
-                       vec, has_err ? err_code : 0u, ctx->seg[SEG_CS], ctx->eip, ctx->cr2,
+                       x86_cpl (ctx), vec, has_err ? err_code : 0u, ctx->seg[SEG_CS], ctx->eip, ctx->cr2,
                        ctx->er[REG_AX], ctx->er[REG_BX], ctx->er[REG_CX], ctx->er[REG_DX],
                        ctx->er[REG_SI], ctx->er[REG_DI], ctx->er[REG_BP], ctx->er[REG_SP]);
     }
@@ -2964,23 +2986,25 @@ static t_stat x86_exec_0f (X86_CPU_CTX *ctx)
         uint32 msr = ctx->er[REG_CX];
         t_uint64 val = ((t_uint64)ctx->er[REG_DX] << 32) | ctx->er[REG_AX];
         switch (msr) {
-        case MSR_IA32_TSC:       ctx->tsc = val; break;
+        case MSR_IA32_TSC:       ctx->tsc = val - (x86_monotonic_ns () / 5ull); break;
         case MSR_IA32_APIC_BASE: ctx->msr_apic_base = val; break;
         case MSR_IA32_MTRR_DEF:  ctx->msr_mtrr_def = val; break;
         default: break;
         }
         return SCPE_OK;
     }
-    case 0x31: /* RDTSC */
-        ctx->er[REG_AX] = (uint32)(ctx->tsc & 0xFFFFFFFFu);
-        ctx->er[REG_DX] = (uint32)(ctx->tsc >> 32);
+    case 0x31: { /* RDTSC: 200 MHz monotonic Pentium Pro TSC (5 ns/tick) */
+        t_uint64 tsc_now = (x86_monotonic_ns () / 5ull) + ctx->tsc;
+        ctx->er[REG_AX] = (uint32)(tsc_now & 0xFFFFFFFFu);
+        ctx->er[REG_DX] = (uint32)(tsc_now >> 32);
         return SCPE_OK;
+    }
     case 0x32: { /* RDMSR */
         if ((ctx->cr0 & CR0_PE) && x86_cpl (ctx) > 0u) { x86_exception (ctx, 13, 0u, TRUE); return SCPE_OK; }
         uint32 msr = ctx->er[REG_CX];
         t_uint64 val = 0;
         switch (msr) {
-        case MSR_IA32_TSC:       val = ctx->tsc; break;
+        case MSR_IA32_TSC:       val = (x86_monotonic_ns () / 5ull) + ctx->tsc; break;
         case MSR_IA32_APIC_BASE: val = ctx->msr_apic_base; break;
         case MSR_IA32_MTRRCAP:   val = 0x00000508u; break; /* 8 var MTRRs + fixed + WC */
         case MSR_IA32_MTRR_DEF:  val = ctx->msr_mtrr_def; break;
@@ -5054,7 +5078,6 @@ static void *x86_ap_thread_fn (void *arg)
         ap->in_step = FALSE;
         ap->intr_depth = 0u;
         ap->insn_count++;
-        ap->tsc++;
     }
 
     while (!atomic_load_explicit (&x86_smp_stop, memory_order_acquire)) {
@@ -5111,7 +5134,6 @@ static void *x86_ap_thread_fn (void *arg)
             ap->in_step = FALSE;
             if (jn > 0) {
                 ap->insn_count += jn;
-                ap->tsc += jn;
                 continue;
             }
         }
@@ -5120,7 +5142,6 @@ static void *x86_ap_thread_fn (void *arg)
         t_stat st = x86_step (ap);
         ap->in_step = FALSE;
         ap->insn_count++;
-        ap->tsc++;
         if (st != SCPE_OK && st != STOP_HALT) {
             atomic_store_explicit (&x86_ap_stop_reason, (int32)st, memory_order_release);
             atomic_store_explicit (&x86_smp_stop, TRUE, memory_order_release);
@@ -5168,7 +5189,6 @@ t_stat sim_instr (void)
         ctx->in_step = FALSE;
         ctx->intr_depth = 0u;
         ctx->insn_count++;
-        ctx->tsc++;
         last_steps = 1u;
         reason = SCPE_OK;
     }
@@ -5273,7 +5293,6 @@ t_stat sim_instr (void)
             ctx->in_step = FALSE;
             if (jn > 0) {
                 ctx->insn_count += jn;
-                ctx->tsc += jn;
                 if (jn > last_steps)
                     last_steps = jn;
                 continue;
@@ -5284,7 +5303,6 @@ t_stat sim_instr (void)
         t_stat st = x86_step (ctx);
         ctx->in_step = FALSE;
         ctx->insn_count++;
-        ctx->tsc++;
         if (st == STOP_INVOP && (cpu_dev.dctrl & DBG_CPU_EXC)) {
             uint32 lin = seg_addr (ctx, SEG_CS, ctx->step_eip);
             uint8 b[8] = {0};
@@ -5427,9 +5445,30 @@ static t_stat cpu_dep (t_value val, t_addr addr, UNIT *uptr, int32 sw)
     return SCPE_OK;
 }
 
+static t_stat x86_cpu_set_size (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    uint32 new_size = (uint32)val * 1024u * 1024u;
+    t_stat r;
+    (void)uptr;
+    (void)cptr;
+    (void)desc;
+    r = x86_chipset_set_mem_size (new_size);
+    if (r != SCPE_OK)
+        return r;
+    cpu_unit.capac = new_size;
+    for (uint32 i = 0; i < X86_MAX_CPUS; i++)
+        x86_tlb_flush_all (&x86_cpus[i]);
+    x86_jit_flush ();
+    return SCPE_OK;
+}
+
 static MTAB cpu_mod[] = {
-    { MTAB_XTD | MTAB_VDV, 1, "JIT",   "JIT",   &x86_jit_set, &x86_jit_show, NULL, "Enable ARM64 basic-block JIT" },
-    { MTAB_XTD | MTAB_VDV, 0, NULL,    "NOJIT", &x86_jit_set, NULL,          NULL, "Disable ARM64 basic-block JIT" },
+    { MTAB_XTD | MTAB_VDV, 1,   "JIT",  "JIT",  &x86_jit_set,      &x86_jit_show, NULL, "Enable ARM64 basic-block JIT" },
+    { MTAB_XTD | MTAB_VDV, 0,   NULL,   "NOJIT",&x86_jit_set,      NULL,          NULL, "Disable ARM64 basic-block JIT" },
+    { MTAB_XTD | MTAB_VDV, 64,  NULL,   "64M",  &x86_cpu_set_size, NULL,          NULL, "Set physical RAM to 64 MB" },
+    { MTAB_XTD | MTAB_VDV, 128, NULL,   "128M", &x86_cpu_set_size, NULL,          NULL, "Set physical RAM to 128 MB" },
+    { MTAB_XTD | MTAB_VDV, 256, NULL,   "256M", &x86_cpu_set_size, NULL,          NULL, "Set physical RAM to 256 MB" },
+    { MTAB_XTD | MTAB_VDV, 512, NULL,   "512M", &x86_cpu_set_size, NULL,          NULL, "Set physical RAM to 512 MB" },
     { 0 }
 };
 

@@ -10,6 +10,8 @@ int15:
 	je int15_a20
 	cmp ax, 0x5305
 	je int15_apm_idle
+	cmp ah, 0x87
+	je int15_block_move
 	cmp ah, 0x88
 	je int15_memsize
 	cmp ah, 0xC0
@@ -471,4 +473,95 @@ int15_apm_idle:
 	hlt
 	clc
 	jmp iret_carry
+
+; [IBM-PCAT] Extended Memory Block Move (INT 15h AH=87h)
+; Required by LILO/SYSLINUX to copy kernel/initrd images above 1 MB.
+; In:  CX = 16-bit word count, ES:SI = 6-entry GDT (+0x10 src, +0x18 dst)
+; Out: AH = 00h, CF = 0 on success
+cpu 386
+int15_block_move:
+	test cx, cx
+	jz .bm_done
+	pushfd
+	cli
+	pushad
+	push ds
+	push es
+	movzx ecx, cx
+
+	; Extract 32-bit linear source base from ES:SI+0x10
+	movzx ebx, byte [es:si+0x17]
+	shl ebx, 8
+	mov bl, [es:si+0x14]
+	shl ebx, 16
+	mov bx, [es:si+0x12]
+
+	; Extract 32-bit linear destination base from ES:SI+0x18
+	movzx edx, byte [es:si+0x1F]
+	shl edx, 8
+	mov dl, [es:si+0x1C]
+	shl edx, 16
+	mov dx, [es:si+0x1A]
+
+	; Enable A20 temporarily via Fast A20 Port 92h (preserve state, mask reset bit)
+	in al, 0x92
+	push ax
+	and al, 0xFE
+	or al, 0x02
+	out 0x92, al
+
+	; Build 2-entry GDT (null + flat 4 GB RW data at 0x08) and save caller GDTR on stack
+	push bp
+	mov bp, sp
+	sub sp, 28
+	xor eax, eax
+	mov [bp-28], eax		; saved GDTR (6 bytes at bp-28..bp-23)
+	mov [bp-24], ax
+	sgdt [bp-28]
+	mov [bp-16], eax		; null descriptor (bp-16..bp-9)
+	mov [bp-12], eax
+	mov dword [bp-8], 0x0000FFFF	; flat 4 GB RW data descriptor (bp-8..bp-1)
+	mov dword [bp-4], 0x00CF9200
+
+	xor eax, eax
+	mov ax, ss
+	shl eax, 4
+	movzx edi, bp
+	sub edi, 16
+	add eax, edi			; linear base of temp GDT
+	mov word [bp-22], 15		; GDTR limit (2 * 8 - 1)
+	mov [bp-20], eax		; GDTR base
+
+	lgdt [bp-22]
+	mov eax, cr0
+	or al, 0x01			; briefly enter protected mode to load 4 GB limits
+	mov cr0, eax
+	mov ax, 0x08
+	mov ds, ax
+	mov es, ax
+	mov eax, cr0
+	and al, 0xFE			; return to unreal mode (4 GB limits retained)
+	mov cr0, eax
+
+	mov esi, ebx
+	mov edi, edx
+	cld
+	a32 rep movsw
+
+	lgdt [bp-28]			; restore caller GDTR
+	mov sp, bp
+	pop bp
+
+	pop ax
+	and al, 0xFE			; never trigger fast reset
+	out 0x92, al
+
+	pop es
+	pop ds
+	popad
+	popfd
+.bm_done:
+	xor ah, ah
+	jmp iret_carry_off
+cpu 8086
 

@@ -181,6 +181,46 @@ erase_ints2:
 	mov cx, 0x100 + bios_data_end - bios_data + 1
 	rep movsb
 
+	; Install clean-room 2 KB VGA Option ROM header at 0xC0000 (PCI Local Bus
+	; Spec §6.3.3.1 / VBE 2.0) so Xorg libint10 / vesa_drv.so detects V_BIOS
+	; and routes INT 10h through C000:0010 -> F000:int10.
+	mov ax, 0xC000
+	mov es, ax
+	xor di, di
+	xor ax, ax
+	mov cx, 1024
+	rep stosw
+	mov word [es:0x0000], 0xAA55	; Option ROM signature
+	mov byte [es:0x0002], 0x04	; Size = 4 x 512 = 2048 bytes
+	mov byte [es:0x0003], 0xCB	; RETF (clean POST entry point)
+	mov byte [es:0x0010], 0xEA	; JMP FAR 0xF000:int10
+	mov word [es:0x0011], int10
+	mov word [es:0x0013], 0xF000
+	mov word [es:0x0018], 0x0040	; Offset to PCI Data Structure ("PCIR")
+	mov word [es:0x0040], 'PC'
+	mov word [es:0x0042], 'IR'
+	mov word [es:0x0044], 0x5333	; Vendor ID: S3
+	mov word [es:0x0046], 0x8811	; Device ID: Trio64V+
+	mov word [es:0x004A], 0x0018	; Structure length (24 bytes)
+	mov byte [es:0x004F], 0x03	; Base class 0x03 (Display / VGA)
+	mov word [es:0x0050], 0x0004	; Image length (4 x 512 bytes)
+	mov word [es:0x0052], 0x0001	; Code revision
+	mov byte [es:0x0055], 0x80	; Last image indicator
+	xor si, si
+	xor bl, bl
+	mov cx, 2047
+.vbios_cksum:
+	add bl, [es:si]
+	inc si
+	loop .vbios_cksum
+	neg bl
+	mov [es:0x07FF], bl
+	; Point IVT INT 10h to C000:0010 trampoline (standard VGA ROM location)
+	xor ax, ax
+	mov es, ax
+	mov word [es:0x10 * 4], 0x0010
+	mov word [es:0x10 * 4 + 2], 0xC000
+
 	; Display 'R' on the left top corner of the screen
 	mov ax, 0xB800
 	mov ds, ax

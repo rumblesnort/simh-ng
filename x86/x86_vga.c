@@ -1878,7 +1878,19 @@ static t_bool vga_capture_snap (VGA_FRAME_SNAP *s)
     s->hwc_valid = FALSE;
 
     if (s->mode == VGA_MODE_TEXT) {
-        memcpy (s->text_ram, vga.text_ram, sizeof (s->text_ram));
+        /* [IBM-VGA] CRTC CR0C/CR0D start address (in 2-byte character cells)
+         * selects the visible 80x25 window inside 32 KB 0xB8000-0xBFFFF text
+         * RAM, used by Linux vgacon and BSD wsdisplay/vga hardware scrolling. */
+        uint32 mask = (uint32)(sizeof (vga.text_ram) - 1u);
+        uint32 base = (s->start_addr * 2u) & mask;
+        uint32 len  = (uint32)sizeof (s->text_ram);
+        uint32 first = (uint32)sizeof (vga.text_ram) - base;
+        if (first >= len) {
+            memcpy (s->text_ram, &vga.text_ram[base], len);
+        } else {
+            memcpy (s->text_ram, &vga.text_ram[base], first);
+            memcpy (s->text_ram + first, vga.text_ram, len - first);
+        }
         return TRUE;
     }
 
@@ -2545,12 +2557,15 @@ t_stat x86_vga_show_text (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
     (void)val;
     (void)desc;
     const uint8 *txt = vga.text_ram;
-    fprintf (st, "--- VGA 80x25 Text Screen (0xB8000) ---\n");
+    uint32 mask = (uint32)(sizeof (vga.text_ram) - 1u);
+    uint32 start_addr = ((uint32)vga.crtc[0x0C] << 8) | vga.crtc[0x0D];
+    uint32 base = (start_addr * 2u) & mask;
+    fprintf (st, "--- VGA 80x25 Text Screen (0xB8000 + 0x%04X) ---\n", base);
     for (int row = 0; row < 25; row++) {
         char line[81];
         int last = -1;
         for (int col = 0; col < 80; col++) {
-            uint8 ch = txt[(row * 80 + col) * 2];
+            uint8 ch = txt[(base + (uint32)(row * 80 + col) * 2u) & mask];
             char c = (ch >= 32 && ch < 127) ? (char)ch : ' ';
             line[col] = c;
             if (c != ' ')

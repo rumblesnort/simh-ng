@@ -32,6 +32,7 @@
 
 #define X86_MAX_CPUS        2u                     /* Dual Pentium Pro SMP */
 #define X86_MEM_DEFAULT     (64u * 1024u * 1024u)  /* 64 MB physical RAM */
+#define X86_MEM_MAX         (512u * 1024u * 1024u) /* 512 MB max RAM (Intel 440FX) */
 #define X86_ROM_MAX         (64u * 1024u)          /* up to 64 KB BIOS ROM */
 #define X86_ROM_TOP         0x100000u              /* 1 MB top of real-mode space */
 #define X86_A20_MASK_OFF    0x000FFFFFu
@@ -264,6 +265,7 @@ extern void   x86_register_periph (const X86_PERIPH_OPS *ops);
 
 /* Chipset / memory / I/O functions (x86_chipset.c) */
 extern t_stat x86_chipset_init (void);
+extern t_stat x86_chipset_set_mem_size (uint32 new_size);
 extern void   x86_chipset_reset (void);
 extern t_stat x86_chipset_tick (uint32 steps);
 
@@ -353,9 +355,16 @@ extern uint32 x86_jit_lock_rmw32 (X86_CPU_CTX *ctx, uint32 lin, uint32 lock_op, 
 
 extern void   x86_ne2000_register (void);
 extern void   x86_ne2000_poll (void);
+extern void   x86_rtl8139_register (void);
+extern void   x86_rtl8139_poll (void);
+extern t_bool x86_rtl8139_is_attached (void);
+extern uint32 x86_rtl8139_pci_rd (uint32 reg);
+extern void   x86_rtl8139_pci_wr (uint32 reg, uint32 val);
+extern void   x86_io_port_tabs_clear (void);
 extern void   x86_sb16_register (void);
 extern void   x86_sb16_poll (void);
 extern void   x86_hostfs_register (void);
+extern t_uint64 x86_monotonic_ns (void);
 extern t_bool x86_dma_ch_enabled (int ch);
 extern uint32 x86_dma_read_ch (int ch, uint8 *buf, uint32 max_bytes, t_bool *hit_tc);
 extern uint32 x86_dma_write_ch (int ch, const uint8 *buf, uint32 len);
@@ -382,6 +391,7 @@ extern DEVICE rom_dev;
 extern DEVICE ide_dev;
 extern DEVICE fd_dev;
 extern DEVICE ne_dev;
+extern DEVICE rl_dev;
 extern DEVICE tti_dev;
 extern DEVICE vga_dev;
 extern DEVICE sb16_dev;

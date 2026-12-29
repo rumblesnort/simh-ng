@@ -1,12 +1,12 @@
 # Dual Intel Pentium Pro 200 / 440FX (`x86`) Clean-Room Sources
 
-All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_jit.h`, `x86_jit.c`, `x86_cpu.c`, `x86_chipset.c`, `x86_vga.c`, `x86_ne2000.c`, `x86_sys.c`) are authored clean-room under the **BSD 3-Clause** license (`Copyright (c) 2026 Richard Fogle`) from published Intel, IBM, S3, VESA, National Semiconductor, and ATA/ATAPI hardware manuals and specifications. No proprietary BIOS binaries or GPL/LGPL source code (such as QEMU, Bochs, SeaBIOS, or Linux kernel sources) were copied or translated into this repository.
+All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_jit.h`, `x86_jit.c`, `x86_cpu.c`, `x86_chipset.c`, `x86_vga.c`, `x86_ne2000.c`, `x86_rtl8139.c`, `x86_sb16.c`, `x86_hostfs.c`, `x86_sys.c`) are authored clean-room under the **BSD 3-Clause** license (`Copyright (c) 2026 Richard Fogle`) from published Intel, IBM, S3, VESA, National Semiconductor, Realtek, Creative, and ATA/ATAPI hardware manuals and specifications. No proprietary BIOS binaries or GPL/LGPL source code (such as QEMU, Bochs, SeaBIOS, or Linux kernel sources) were copied or translated into this repository.
 
 ## 1. Primary Vendor Manuals & Standards Cited in Source Comments
 
 1. **`[INTEL-SDM]` — _Intel 64 and IA-32 Architectures Software Developer's Manual_ (Vols. 1, 2A–2C, 3A–3C)**
    - Intel Corporation (Order Nos. `253665`, `253666`, `253667`, `253668`)
-   - Used for: IA-32 instruction decoding, idempotent `0x66`/`0x67` prefixes, ALU/flag semantics, `BT`/`BTS`/`BTR`/`BTC` memory bit-index addressing, `CMPXCHG`/`CMPXCHG8B`/`XADD`/`MOVZX`/`MOVSX`/`SHLD`/`SHRD`/`BSF`/`BSR`, `MOV r32, Sreg`/`SLDT`/`STR`/`SMSW` P6 zero-extension, x87 FPU (`0xD8`–`0xDF`), 32-bit paging (`#PF` error codes, A/D bits, 4 MB PSE, `CR0.WP`), implicit supervisor privilege for IDT/GDT/LDT/TSS/Ring-0 stack delivery (Vol. 3 §4.6), protected-mode segmentation, expand-down descriptors, call/interrupt/trap gates, `#NP`/`#GP`/`#UD`/`#NM`/`#DE`/`#BR` exception delivery, `MOV SS`/`POP SS`/`STI` 1-instruction IRQ shadow (Vol. 3 §6.8.3), and Virtual-8086 mode with TSS I/O Permission Bitmap (Vol. 3 Ch. 20).
+   - Used for: IA-32 instruction decoding, idempotent `0x66`/`0x67` prefixes, ALU/flag semantics, `BT`/`BTS`/`BTR`/`BTC` memory bit-index addressing, `CMPXCHG`/`CMPXCHG8B`/`XADD`/`MOVZX`/`MOVSX`/`SHLD`/`SHRD`/`BSF`/`BSR`, `MOV r32, Sreg`/`SLDT`/`STR`/`SMSW` P6 zero-extension, x87 FPU (`0xD8`–`0xDF`), 32-bit paging (`#PF` error codes, A/D bits, 4 MB PSE, `CR0.WP`), implicit supervisor privilege for IDT/GDT/LDT/TSS/Ring-0 stack delivery (Vol. 3 §4.6), protected-mode segmentation (including hidden descriptor cache retention across `CR0.PE=1`, Vol. 3A §3.4.3 & §9.9.1), expand-down descriptors, call/interrupt/trap gates, `#NP`/`#GP`/`#UD`/`#NM`/`#DE`/`#BR` exception delivery, `MOV SS`/`POP SS`/`STI` 1-instruction IRQ shadow (Vol. 3 §6.8.3), and Virtual-8086 mode with TSS I/O Permission Bitmap (Vol. 3 Ch. 20).
 
 2. **`[PPRO-DM]` — _Pentium Pro Family Developer's Manual_ (Vols. 1–3)**
    - Intel Corporation (Order Nos. `242690`, `242691`, `242692`, 1996)
@@ -22,11 +22,11 @@ All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_ji
 
 5. **`[PIIX3]` — _Intel 82371SB PCI ISA IDE Xcelerator (PIIX3) Datasheet_**
    - Intel Corporation (Order No. `290550-002`, April 1997)
-   - Used for: PCI-to-ISA bridge (`8086:7000`), dual-channel PCI IDE (`8086:7010`), PIRQ route registers (`0x60`–`0x63`), ELCR (`0x4D0`/`0x4D1`), and ISA reset control (`0x0CF9`).
+   - Used for: PCI-to-ISA bridge (`8086:7000`), dual-channel PCI IDE (`8086:7010`, writable PCI Command register `0x04`, 16-byte I/O BAR4 BMIBA `0x20`, `IDETIM` `0x40` decode enable), PIRQ route registers (`0x60`–`0x63`), ELCR (`0x4D0`/`0x4D1`), and ISA reset control (`0x0CF9`).
 
 6. **`[IBM-PCAT]` — _IBM Personal Computer AT Technical Reference_**
    - IBM Corporation (Part No. `1502494` / `6280070`, 1984–1986)
-   - Used for: Cascaded Intel 8259A PIC (`0x20`/`0x21`, `0xA0`/`0xA1`, strict ISR priority and non-specific/specific EOI), Intel 8254 PIT (`0x40`–`0x43`, live counter latching), Motorola MC146818 RTC/CMOS (`0x70`/`0x71`, BCD/binary time, extended RAM bytes `0x15`–`0x18`, `0x30`–`0x35`), Port 92h Fast A20, and 16-bit AT BIOS `INT 13h`/`INT 15h`/`INT 16h`/`INT 1Ah` data conventions.
+   - Used for: Cascaded Intel 8259A PIC (`0x20`/`0x21`, `0xA0`/`0xA1`, strict ISR priority and non-specific/specific EOI), Intel 8254 PIT (`0x40`–`0x43`, unified monotonic 1.193182 MHz live counter latching phase-locked to 200 MHz `RDTSC` and Channel 2 `OUT2` gating via Port `0x61` bits 0/5), Motorola MC146818 RTC/CMOS (`0x70`/`0x71`, BCD/binary time, extended RAM bytes `0x15`–`0x18`, `0x30`–`0x35`), Port 92h Fast A20, and 16-bit AT BIOS `INT 13h`/`INT 15h` (including `AH=87h` Move Block)/`INT 16h`/`INT 1Ah` data conventions.
 
 7. **`[8237A]` — _Intel 8237A High Performance Programmable DMA Controller Datasheet_**
    - Intel Corporation (Order No. `231466`)
@@ -38,7 +38,7 @@ All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_ji
 
 9. **`[IBM-VGA]` & `[IBM-PS2]` — _IBM Personal System/2 and Personal Computer BIOS Interface Technical Reference_ & _VGA Technical Reference_**
    - IBM Corporation (Part Nos. `68X2341`, `S68X-2270`)
-   - Used for: VGA CRTC/Sequencer/Graphics Controller/Attribute Controller/DAC registers (`0x3C0`–`0x3DF`), 4-plane Read/Write modes 0–3, 80×25 text mode (`0xB8000`), Mode 12h/13h/6Ah, i8042 PS/2 keyboard/auxiliary controller (`0x60`/`0x64`, IRQ 1 / IRQ 12), and `INT 15h AH=C2h` PS/2 pointing-device BIOS interface (`x86/BIOS/isr/int15_at.asm`).
+   - Used for: VGA CRTC/Sequencer/Graphics Controller/Attribute Controller/DAC registers (`0x3C0`–`0x3DF`), CRTC hardware text-mode start address (`CR0C`/`CR0D`), 4-plane Read/Write modes 0–3, 80×25 text mode (`0xB8000`), Mode 12h/13h/6Ah, i8042 PS/2 keyboard/auxiliary controller (`0x60`/`0x64`, IRQ 1 / IRQ 12), and `INT 15h AH=C2h` PS/2 pointing-device BIOS interface (`x86/BIOS/isr/int15_at.asm`).
 
 10. **`[S3-TRIO64VP]` — _S3 Trio64V+ Integrated Graphics/Video Accelerator Databook_**
     - S3 Incorporated (Document `DB014-B`, 1995)
@@ -51,7 +51,7 @@ All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_ji
 
 12. **`[ATA2]` & `[SFF8020I]` — _ANSI X3.279-1996 (ATA-2)_ & _SFF-8020i ATAPI CD-ROM Specification (Rev. 2.6)_**
     - ANSI / Small Form Factor Committee
-    - Used for: Primary/Secondary IDE PIO taskfile (`0x1F0`–`0x1F7`, `0x3F6`, `0x170`–`0x177`, `0x376`), `IDENTIFY DEVICE` (`0xEC`), `IDENTIFY PACKET DEVICE` (`0xA1`), and `PACKET` (`0xA0`) SCSI/MMC CD-ROM commands.
+    - Used for: Primary/Secondary IDE PIO taskfile (`0x1F0`–`0x1F7`, `0x3F6`, `0x170`–`0x177`, `0x376`), `RECALIBRATE` (`0x10`), `READ VERIFY SECTORS` (`0x40`), `SEEK` (`0x70`), `EXECUTE DEVICE DIAGNOSTIC` (`0x90`), per-drive reset/diagnostic signature latching (`0x0000`/`0xEB14`), `READ/WRITE MULTIPLE` (`0xC4`/`0xC5`), `SET MULTIPLE MODE` (`0xC6`), power/cache commands (`0xE0`–`0xE7`, `0xEA`), `IDENTIFY DEVICE` (`0xEC`), `IDENTIFY PACKET DEVICE` (`0xA1`), `ATAPI DEVICE RESET` (`0x08`), and `PACKET` (`0xA0`) SCSI/MMC CD-ROM commands including `READ(12)` (`0xA8`) and `PREVENT/ALLOW MEDIUM REMOVAL` (`0x1E`).
 
 13. **`[EDD]` & `[ELTORITO]` — _Phoenix / T13 Enhanced Disk Drive (EDD) Specification (Rev. 1.1 / 3.0)_ & _Phoenix / IBM "El Torito" Bootable CD-ROM Format Specification (Version 1.0, Jan 1995)_**
     - Phoenix Technologies / IBM / T13 Technical Committee
@@ -67,7 +67,7 @@ All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_ji
 
 16. **`[NS16550]` — _National Semiconductor PC16550D Universal Asynchronous Receiver/Transmitter Datasheet_**
     - National Semiconductor Corporation
-    - Used for: 4× COM1–COM4 UARTs (`0x3F8`, `0x2F8`, `0x3E8`, `0x2E8`) and Hayes/USRobotics AT modem emulation (`x86/x86_chipset.c`).
+    - Used for: 4× COM1–COM4 UARTs (`0x3F8`, `0x2F8`, `0x3E8`, `0x2E8`), `THRE` TX interrupt reporting (`IIR = 0xC2`, §8.6.2), and Hayes/USRobotics AT modem emulation (`x86/x86_chipset.c`).
 
 17. **`[SB16-HW]` — _Sound Blaster Series Hardware Programming Guide_**
     - Creative Technology Ltd. (1996)
@@ -85,16 +85,20 @@ All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_ji
     - Public PE32 executable/relocation format and NT kernel-mode driver ABI documentation (`ntoskrnl.exe` base exports shared across NT 4.0, Windows 2000, Windows XP x86, and Windows Server 2003 x86)
     - Used for: Clean-room ELF32-to-PE32 `IMAGE_SUBSYSTEM_NATIVE` driver linker (`x86/hostfs/mk_sys.py`), `hostfs.sys` (`x86/hostfs/hostfs_sys.asm`), and flat `HOSTFS_CMD_NT` (`0x06`) doorbell protocol (`x86/x86_hostfs.c`).
 
+21. **`[RTL8139C]` — _Realtek RTL8139C(L) Single-Chip Fast Ethernet Controller Datasheet (Rev. 1.4)_ & _93C46 Microwire Serial EEPROM Specification_**
+    - Realtek Semiconductor Corp. (2002)
+    - Used for: Optional PCI Fast Ethernet adapter (`RL`, PCI `00:03.0`, Vendor/Device `10EC:8139`, Rev `0x10`, 256-byte I/O BAR0, IRQ 11), 4× TX DMA descriptors (`TSD0`–`TSD3`, `TSAD0`–`TSAD3`), linear RX DMA ring (`RBSTART`, `CAPR`, `CBR`, `RCR`, IEEE 802.3 FCS), `HWVERID` (`0x74000000`), MII link status registers, and 93C46 bit-bang serial EEPROM (`0x50`) (`x86/x86_rtl8139.c`).
+
 ## 2. Vendored Permissive BIOS (`x86/BIOS/`, MIT License)
 
 - **Origin**: Vendored from MIT-licensed `b-dmitry1/BIOS` (`Copyright (c) 2025 b-dmitry1`, license preserved verbatim in `x86/BIOS/LICENSE`). Unused upstream FPGA hardware drivers (`chipselect`, `spi`, `pll`, `cache`, `compact_fpga_*`, `usb`, `sdcard`, `hdd_hyper`) and `_make.bat` were pruned in favor of a clean-room BSD-3-Clause `x86/BIOS/Makefile` (`NASM -f bin -Werror`, exact 65,536-byte assertion).
 - **Local clean-room additions under `x86/BIOS/`** (marked `"Modified for simh-ng"`, BSD-3-Clause / MIT compatible):
-  - `bios.asm`: `empty_slave_hw_int` PIC EOI for IRQ 8–15, `int76_hdd` IDE completion flag, IDE/ATAPI/El Torito boot integration, and safe `"No bootable device found."` / `INT 18h` fallback.
+  - `bios.asm`: `empty_slave_hw_int` PIC EOI for IRQ 8–15, `int76_hdd` IDE completion flag, IDE/ATAPI/El Torito boot integration, clean-room 2 KB VGA Option ROM header at `0xC0000` (`55 AA 04`, `'PCIR'` `5333:8811` per PCI Local Bus Spec §6.3.3.1, `C000:0010 -> F000:int10` trampoline), and safe `"No bootable device found."` / `INT 18h` fallback.
   - `data/biosdata.asm`: 635 KB conventional RAM reservation for El Torito / FDC bounce / EBDA MP 1.4 (`0x9FC00`), standard PC/AT `0x1E..0x3E` keyboard ring buffer, PS/2 mouse callback fields, and `0x082F` equipment word with x87 FPU bit set (`[IBM-PCAT]`).
   - `isr/int08_timer.asm`, `isr/int09_keyboard.asm`, `isr/int19.asm`, `isr/traps.asm`: midnight rollover flag `1`, `0x50`-byte ASCII table bounds check + Ctrl translation, clean `INT 19h` reboot, and safe `INT 03h`/`04h`/`05h` `IRET` handlers (`[IBM-PCAT]`).
-  - `isr/int10_video_setmode.asm` & `isr/int10_video_svga.asm`: VGA Mode `6Ah` (`800×600×4bpp`), 64-entry EGA/VGA DAC palette initialization, and clean-room VBE 2.0 (`INT 10h AH=4Fh`) up to `1920×1080`.
+  - `isr/int10_video_setmode.asm` & `isr/int10_video_svga.asm`: VGA Mode `6Ah` (`800×600×4bpp`), 64-entry EGA/VGA DAC palette initialization, and clean-room VBE 2.0 (`INT 10h AH=4Fh`: `4F00h`–`4F09h`) up to `1920×1080`.
   - `isr/int13_disk.asm`: Extended LBA `INT 13h` (`AH=41h`–`48h`, `AH=4Bh`) (`[EDD]`) and ATAPI/El Torito CD-ROM boot support with read-only floppy-emulation write-protect (`[ELTORITO]`).
-  - `isr/int15_at.asm`: Extended memory queries (`AH=88h`, conformant `AX=E801h` + ACPI `AX=E820h` `'SMAP'` memory map backed by CMOS `0x34`/`0x35`), System Configuration table (`AH=C0h`, feature byte `0xE4` indicating PS/2 pointing device), APM CPU idle (`AX=5305h`), and IBM PS/2 mouse BIOS (`AH=C2h`, subfunctions `00h`–`07h`, `INT 74h`).
+  - `isr/int15_at.asm`: Extended memory queries (`AH=87h` Move Block, `AH=88h`, conformant `AX=E801h` + ACPI `AX=E820h` `'SMAP'` memory map backed by CMOS `0x34`/`0x35`), System Configuration table (`AH=C0h`, feature byte `0xE4` indicating PS/2 pointing device), APM CPU idle (`AX=5305h`), and IBM PS/2 mouse BIOS (`AH=C2h`, subfunctions `00h`–`07h`, `INT 74h`).
   - `isr/int1a_rtc.asm`: RTC date/time read/write (`AH=02h`–`05h`) and PCI BIOS (`AX=B101h`–`B10Dh`).
 
 ## 3. Permissive BSD/MIT Hardware Cross-References (Factual Verification Only — No Code Copied)
