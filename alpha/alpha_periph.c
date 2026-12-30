@@ -2469,6 +2469,12 @@ if (!ide_decode_port (p, &c, &reg, &is_bm))
                 if (ch->bm_cmd & 0x01u)
                     ide_finish_dma (c, ch, u);
                 }
+            else if (b == 0xE7u || b == 0xEAu) {        /* FLUSH CACHE / FLUSH CACHE EXT */
+                alpha_disk_flush (u);
+                ch->error = 0;
+                ch->status = 0x50u;
+                ide_raise_irq (c);
+                }
             else {
                 ch->error = 0;
                 ch->status = 0x50u;

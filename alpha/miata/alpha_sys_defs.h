@@ -262,6 +262,7 @@ t_stat alpha_disk_show_fmt (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 t_stat alpha_disk_attach (UNIT *uptr, CONST char *cptr, uint32 sector_size);
 t_stat alpha_disk_detach (UNIT *uptr);
 t_offset alpha_disk_size (UNIT *uptr);
+void alpha_disk_flush (UNIT *uptr);
 t_stat alpha_disk_read_bytes (UNIT *uptr, t_offset offset, uint8 *buf, uint32 len, uint32 *bytes_read);
 t_stat alpha_disk_write_bytes (UNIT *uptr, t_offset offset, const uint8 *buf, uint32 len, uint32 *bytes_written);
 

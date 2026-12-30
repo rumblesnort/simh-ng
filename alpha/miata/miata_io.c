@@ -1780,17 +1780,21 @@ return TRUE;
 
 /* CIA / Pyxis Reset */
 
+/* Place MSER at 0x8C00/0x8C20 IRQ 9 (EB164 PLD bit 8 / Pyxis bit 16 under
+   PAL_NT; Pyxis bit 17 under SRM) to avoid colliding with ARC Tulip (0x8800,
+   IRQ 8), ISP1020 (0x8400, IRQ 16), and VGA (IRQ 17). */
 static uint32 miata_mser_asserted = 64u;
 static void miata_mser_irq_cb (t_bool asserted)
 {
-pyxis_set_pci_irq (17u, 17u, &miata_mser_asserted, asserted);
+uint8 cfg3c = (uint8) (alpha_mser_cfg_rd (0x3Cu, L_BYTE) & 0xFFu);
+pyxis_set_pci_irq (cfg3c, 16u, &miata_mser_asserted, asserted);
 }
 
 t_stat cia_reset (DEVICE *dptr)
 {
 uint32 i;
 alpha_mser_set_irq_cb (miata_mser_irq_cb);
-alpha_mser_init_pci (0x8800u, 0x8820u, 17u);
+alpha_mser_init_pci (0x8C00u, 0x8C20u, 9u);
 miata_mser_asserted = 64u;
 
 cia_pci_lat = 0;

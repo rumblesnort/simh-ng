@@ -120,17 +120,22 @@ ev6_set_irq_pin (20u, (cchip_drir & cchip_dim[0]) != 0);
 alpha_irq_dirty = 1u;
 }
 
+/* OS QUIRK (Linux clipper_map_irq): PCI0 slots 1..6 map to IRQs 24..47
+   (DRIR bits 8..31); slot 10 fell outside 1..6 leaving dev->irq=0 (-ENOSPC
+   in 8250_pci). Place MSER in unused PCI0 slot 1 (default SRM/BSD DRIR bit 22;
+   Linux programs cfg[0x3C]=24 -> DRIR bit 8 via pyxis_resolve_pci_irq). */
 static uint32 clipper_mser_asserted = 64u;
 static void clipper_mser_irq_cb (t_bool asserted)
 {
-pyxis_set_pci_irq (16u, 16u, &clipper_mser_asserted, asserted);
+uint8 cfg3c = (uint8) (alpha_mser_cfg_rd (0x3Cu, L_BYTE) & 0xFFu);
+pyxis_set_pci_irq (cfg3c, 22u, &clipper_mser_asserted, asserted);
 }
 
 static t_stat tsunami_reset (DEVICE *dptr)
 {
 (void) dptr;
 alpha_mser_set_irq_cb (clipper_mser_irq_cb);
-alpha_mser_init_pci (0x8800u, 0x8820u, 16u);
+alpha_mser_init_pci (0x8800u, 0x8820u, 22u);
 clipper_mser_asserted = 64u;
 cchip_csc = alpha_cpu_tab[(cpu_model < ALPHA_MOD_MAX) ? cpu_model : 0u].dual_pchip ? 0x0000000000004000ULL : 0ULL;
 cchip_drir = 0;
@@ -577,7 +582,7 @@ if (bus == 0 && slot == 2 && func == 0) {
     if (lnt >= L_LONG) v |= (((uint32) isp_cfg[(r + 2u) & 0xFFu]) << 16) | (((uint32) isp_cfg[(r + 3u) & 0xFFu]) << 24);
     return v;
     }
-if (bus == 0 && slot == 10 && func == 0 && alpha_mser_is_enabled ())
+if (bus == 0 && slot == 1 && func == 0 && alpha_mser_is_enabled ())
     return alpha_mser_cfg_rd (reg, lnt);
 v = tu_pci_cfg_rd (bus, slot, func, reg, lnt, &hit); if (hit) return v;
 v = ide_pci_cfg_rd (bus, slot, func, reg, lnt, &hit); if (hit) return v;
@@ -611,7 +616,7 @@ if (bus == 0 && slot == 2 && func == 0) {
     if (r == 0x3Cu) isp_eval_irq ();
     return;
     }
-if (bus == 0 && slot == 10 && func == 0 && alpha_mser_is_enabled ()) {
+if (bus == 0 && slot == 1 && func == 0 && alpha_mser_is_enabled ()) {
     alpha_mser_cfg_wr (reg, val, lnt);
     return;
     }

@@ -23,6 +23,7 @@
 #include <string.h>
 
 extern t_uint64 alpha_disk_size (UNIT *uptr);
+extern void     alpha_disk_flush (UNIT *uptr);
 extern t_stat   alpha_disk_read_bytes (UNIT *uptr, t_offset offset, uint8 *buf, uint32 len, uint32 *bytes_read);
 extern t_stat   alpha_disk_write_bytes (UNIT *uptr, t_offset offset, const uint8 *buf, uint32 len, uint32 *bytes_written);
 
@@ -263,7 +264,12 @@ if (ctx->ops.exec_ext_scsi) {
     total_secs = (uint32) (alpha_disk_size (u) / sec_sz);
 
 switch (cdb[0]) {
-    case 0x00u: case 0x1Eu: case 0x1Bu: case 0x2Fu: case 0x35u:
+    case 0x00u: case 0x1Eu: case 0x1Bu: case 0x2Fu:
+        isp_push_rsp (ctx, handle, 0, 0, 0x0F00u, 0);
+        break;
+    case 0x35u:                                         /* SYNCHRONIZE CACHE(10) */
+    case 0x91u:                                         /* SYNCHRONIZE CACHE(16) */
+        alpha_disk_flush (u);
         isp_push_rsp (ctx, handle, 0, 0, 0x0F00u, 0);
         break;
     case 0x03u: {

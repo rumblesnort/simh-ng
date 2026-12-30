@@ -263,7 +263,13 @@ sim_debug (KZ_DBG_CMD, &kz_dev, "cmd op=0x%02X id=0x%02X ld=%u nsec=%u dma=0x%08
            op, cmd_id, kz_mbox[7] & 0x1Fu, kz_mbox[2], dma_pa);
 
 switch (op) {
-    case 0x01u:                                         /* FLUSH */
+    case 0x01u: {                                       /* FLUSH */
+        uint32 i;
+        for (i = 0; i < KZ_MAX_LDEVS; i++)
+            alpha_disk_flush (&kz_units[i]);
+        stat = 0x0000u;
+        break;
+        }
     case 0x31u:                                         /* START_CHANNEL / CONFIG NOP */
         stat = 0x0000u;
         break;
@@ -905,7 +911,11 @@ switch (cdb[0]) {
     case 0x1Eu:                                         /* PREVENT/ALLOW */
     case 0x2Bu:                                         /* SEEK(10) */
     case 0x2Fu:                                         /* VERIFY(10) */
-    case 0x35u:                                         /* SYNCHRONIZE CACHE */
+        status_cb (handle, 0, 0, 0x0E00u, 0);
+        break;
+    case 0x35u:                                         /* SYNCHRONIZE CACHE(10) */
+    case 0x91u:                                         /* SYNCHRONIZE CACHE(16) */
+        alpha_disk_flush (u);
         status_cb (handle, 0, 0, 0x0E00u, 0);
         break;
     case 0x15u:                                         /* MODE SELECT(6) */
@@ -2668,6 +2678,14 @@ sz = sim_disk_size (uptr);
 if (sz == (t_offset) -1)
     return 0;
 return sz;
+}
+
+void alpha_disk_flush (UNIT *uptr)
+{
+/* Dispatch guest cache-flush commands strictly through sim_disk's io_flush
+   hook; never call raw fflush(u->fileref) / fsync(fileno(u->fileref)). */
+if (uptr != NULL && (uptr->flags & UNIT_ATT) && uptr->io_flush != NULL)
+    uptr->io_flush (uptr);
 }
 
 t_stat alpha_disk_read_bytes (UNIT *uptr, t_offset offset, uint8 *buf, uint32 len, uint32 *bytes_read)

@@ -599,6 +599,8 @@ PC = PC | pc_align;                                     /* put PC together */
 abortval = setjmp (save_env);                           /* set abort hdlr */
 if (abortval != 0) {                                    /* exception? */
     if (abortval < 0) {                                 /* SCP stop? */
+        alpha_smp_stop_secondaries ();
+        alpha_aio_drain ();
         pcc_l = pcc_l & M32;
         pcq_r->qptr = pcq_p;                            /* update pc q ptr */
         pc_align = ((uint32) PC) & 3;                   /* separate PC<1:0> */
@@ -767,6 +769,8 @@ while (reason == 0) {
                 }
             else if (sim_idle_enab) {
                 idle_jit_cnt = 0u;
+                idle_loop_cnt = 0u;
+                idle_same_pc_cnt = 0u;
                 }
             continue;
             }
@@ -2055,6 +2059,7 @@ while (reason == 0) {
             intr_summ || alpha_irq_dirty || trap_summ) {
             idle_loop_cnt = 0;
             idle_same_pc_cnt = 0;
+            idle_jit_cnt = 0;
             idle_loop_wr = FALSE;
             }
         else if (PC < seq_pc) {
@@ -2095,6 +2100,7 @@ while (reason == 0) {
             else {
                 idle_loop_cnt = 0;
                 idle_same_pc_cnt = 0;
+                idle_jit_cnt = 0;
                 }
             idle_loop_wr = FALSE;
             }

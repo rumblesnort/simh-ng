@@ -73,6 +73,7 @@ t_stat alpha_disk_detach (UNIT *uptr);
 t_stat alpha_disk_set_fmt (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 t_stat alpha_disk_show_fmt (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 t_offset alpha_disk_size (UNIT *uptr);
+void alpha_disk_flush (UNIT *uptr);
 void alpha_pci_cfg_wr_bytes (uint8 *cfg, uint32 reg, uint32 val, uint32 lnt, uint32 ro_lo, uint32 ro_hi);
 t_bool alpha_vga_enabled (void);
 void isa_set_irq_ext (uint32 irq, t_bool active);

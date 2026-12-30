@@ -77,6 +77,7 @@ t_stat alpha_disk_detach (UNIT *uptr);
 t_stat alpha_disk_set_fmt (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 t_stat alpha_disk_show_fmt (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 t_offset alpha_disk_size (UNIT *uptr);
+void alpha_disk_flush (UNIT *uptr);
 
 /* PCI/ISA stubs for shared alpha_periph.c */
 extern t_uint64 pyxis_int_mask;

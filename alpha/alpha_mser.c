@@ -800,9 +800,12 @@ switch (reg) {
             }
         else {
             mser_update_msr (idx, mser_mdm_idle_msr (pt));
-            /* [PNP-SER10A] DTR=1 with RTS 0->1 pulse in command mode emits PnP ID */
+            /* [PNP-SER10A] §4.2: Require DTR already asserted (prev DTR=1, RTS=0)
+               before RTS 0->1 pulse so normal Unix open() raising DTR+RTS together
+               never injects spurious PnP bytes or triggers TTY echo loops. */
             if (pt->modem_mode && pt->mdm_state == MDM_IDLE &&
-                (pt->mcr & MCR_DTR) && !(prev & MCR_RTS) && (pt->mcr & MCR_RTS))
+                (prev & MCR_DTR) && !(prev & MCR_RTS) &&
+                (pt->mcr & MCR_DTR) && (pt->mcr & MCR_RTS))
                 mser_mdm_emit_pnp (idx);
             }
         break;

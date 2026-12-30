@@ -123,7 +123,10 @@ int main (void)
     drain_rx (0, buf, sizeof (buf));
     assert (strstr (buf, "0,1,2.0") != NULL);
 
-    /* 4. PnP 1.0a ID frame on DTR=1 + RTS 0->1 */
+    /* 4. PnP 1.0a ID frame: simultaneous DTR+RTS (0->0x03) stays silent; DTR=1 then RTS 0->1 emits PnP */
+    alpha_mser_port_wr (2, 4, 0x03u);
+    drain_rx (2, buf, sizeof (buf));
+    assert (buf[0] == '\0');
     alpha_mser_port_wr (2, 4, 0x01u);
     alpha_mser_port_wr (2, 4, 0x03u);
     drain_rx (2, buf, sizeof (buf));

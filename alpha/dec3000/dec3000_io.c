@@ -1771,7 +1771,10 @@ switch (op) {
     case 0x1Bu:                                         /* START STOP UNIT */
     case 0x1Eu:                                         /* PREVENT/ALLOW */
     case 0x2Fu:                                         /* VERIFY */
-    case 0x35u:                                         /* SYNCHRONIZE CACHE */
+        break;
+    case 0x35u:                                         /* SYNCHRONIZE CACHE(10) */
+    case 0x91u:                                         /* SYNCHRONIZE CACHE(16) */
+        alpha_disk_flush (uptr);
         break;
     case 0x43u: {                                       /* READ TOC */
         uint32 al = ((uint32) a->cmd[7] << 8) | a->cmd[8];

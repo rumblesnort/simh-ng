@@ -1200,7 +1200,8 @@ return TRUE;
 static uint32 alcor_mser_asserted = 64u;
 static void alcor_mser_irq_cb (t_bool asserted)
 {
-pyxis_set_pci_irq (17u, 17u, &alcor_mser_asserted, asserted);
+uint8 cfg3c = (uint8) (alpha_mser_cfg_rd (0x3Cu, L_BYTE) & 0xFFu);
+pyxis_set_pci_irq (cfg3c, 17u, &alcor_mser_asserted, asserted);
 }
 
 static t_stat cia_reset (DEVICE *dptr)
