@@ -776,7 +776,7 @@ s_pci:        .asciz "/pci@1f,0"
             assert "[OFW] unhandled" not in proc.stderr, f"Unexpected host fallback in {simh_exe}:\n{proc.stderr}"
             return {r: parse_reg(proc.stdout, r) for r in ("G1", "G2", "G3", "G4", "G5", "G6", "G7")}
         r_asm = run_ofw_asm(args.simh)
-        assert r_asm["G2"] == 22, f"Expected 22 nodes, got {r_asm['G2']}"
+        assert r_asm["G2"] == 23, f"Expected 23 nodes, got {r_asm['G2']}"
         assert r_asm["G3"] >= 180, f"Expected >= 180 props, got {r_asm['G3']}"
         assert r_asm["G4"] == 0x11223344 and r_asm["G5"] == 0x55667788
         assert r_asm["G6"] == 0x99AABBCC and r_asm["G7"] == 0xDDEEFF01

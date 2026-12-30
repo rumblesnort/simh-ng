@@ -2318,7 +2318,8 @@ KN210_OPT = ${DS5900_OPT} -I ${KN210D} -I ${PDP11D} -DVM_VAX
 SPARCD = ${SIMHD}/sparc
 SPARC_CORE = ${SPARCD}/sparc_cpu.c ${SPARCD}/sparc_fpu.c ${SPARCD}/sparc_mmu.c ${SPARCD}/sparc_sys.c ${SPARCD}/sparc_jit.c ${SPARCD}/sparc_hostfs.c
 ULTRA5D = ${SPARCD}/ultra5
-ULTRA5 = ${ULTRA5D}/ultra5_syslist.c ${ULTRA5D}/ultra5_io.c ${ULTRA5D}/ultra5_prom.c ${ULTRA5D}/ultra5_hme.c ${ULTRA5D}/ultra5_m64.c ${SPARC_CORE}
+ULTRA5 = ${ULTRA5D}/ultra5_syslist.c ${ULTRA5D}/ultra5_io.c ${ULTRA5D}/ultra5_prom.c ${ULTRA5D}/ultra5_hme.c ${ULTRA5D}/ultra5_m64.c ${ULTRA5D}/ultra5_mser.c ${SPARC_CORE}
+ULTRA5_INCS = ${ULTRA5D}/ultra5_sbus.inc ${ULTRA5D}/ultra5_cs4231.inc ${ULTRA5D}/ultra5_nfsd.inc
 ULTRA5_OPT = -I ${ULTRA5D} -I ${SPARCD} -DUSE_ADDR64 -DUSE_INT64 ${NETWORK_OPT} ${VIDEO_CCDEFS} ${VIDEO_LDFLAGS} ${AIO_CCDEFS} $(if $(SPARC_JIT_ENABLE),-DSPARC_JIT_ENABLE=$(SPARC_JIT_ENABLE),)
 ifeq (Darwin,$(OSTYPE))
 ULTRA5 += ${SPARCD}/sparc_macos_menu.m
@@ -3124,7 +3125,7 @@ ${BIN}ultra2${EXE} : ${ULTRA5} ${SIM}
 # Sun Ultra 5 (sun4u / UltraSPARC-IIi, Sabre + Simba + EBus2)
 ultra5 : ${BIN}ultra5${EXE}
 
-${BIN}ultra5${EXE} : ${ULTRA5} ${SIM}
+${BIN}ultra5${EXE} : ${ULTRA5} ${ULTRA5_INCS} ${SIM}
 	${MKDIRBIN}
 	${CC} ${ULTRA5} ${SIM} ${ULTRA5_OPT} -DSPARC_MACH_ULTRA5 ${CC_OUTSPEC} ${LDFLAGS}
 

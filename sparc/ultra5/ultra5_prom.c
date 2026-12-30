@@ -852,6 +852,32 @@ static void of_build_tree(void)
             of_set_u32_arr(m64_n, "assigned-addresses", m64_aa, 5);
         }
 
+        if (ultra5_mser_is_enabled()) {
+            uint32 mser_n = of_add_node(simba_b, "serial", "/pci@1f,0/pci@1,1/serial@4");
+            static const uint32 mser_reg[15] = {
+                0x00012000u, 0u, 0u, 0u, 0u,
+                0x01012010u, 0u, 0u, 0u, 0x20u,
+                0x01012014u, 0u, 0u, 0u, 0x20u
+            };
+            static const uint32 mser_aa[10] = {
+                0x81012010u, 0u, U5_MSER_BAR0_BASE, 0u, 0x20u,
+                0x81012014u, 0u, U5_MSER_BAR1_BASE, 0u, 0x20u
+            };
+            static const char mser_compat[] = "pci1415,9501\0pciclass,070002\0";
+            of_set_str(mser_n, "name", "serial");
+            of_set_str(mser_n, "device_type", "serial");
+            of_set_prop(mser_n, "compatible", mser_compat, (uint32)sizeof(mser_compat));
+            of_set_u32(mser_n, "vendor-id", U5_PCI_VID_OXFORD);
+            of_set_u32(mser_n, "device-id", U5_PCI_DID_OX954);
+            of_set_u32(mser_n, "subsystem-vendor-id", U5_PCI_VID_OXFORD);
+            of_set_u32(mser_n, "subsystem-id", 0x0000u);
+            of_set_u32(mser_n, "revision-id", 0x01u);
+            of_set_u32(mser_n, "class-code", 0x070002u);
+            of_set_u32(mser_n, "interrupts", 1u);
+            of_set_u32_arr(mser_n, "reg", mser_reg, 15);
+            of_set_u32_arr(mser_n, "assigned-addresses", mser_aa, 10);
+        }
+
         of_set_str(chosen_n, "bootpath", "/pci@1f,0/ide@d/cdrom@2,0:f");
         of_set_str(aliases_n, "disk", "/pci@1f,0/ide@d/disk@0,0");
         of_set_str(aliases_n, "cdrom", "/pci@1f,0/ide@d/cdrom@2,0:f");
@@ -957,18 +983,20 @@ static void of_build_tree(void)
                 0x02000000u, 0u, 0xE0000000u, 0x02000000u, 0u, 0xE0000000u, 0u, 0x20000000u
             };
             static const uint32 simba_imap_mask[4] = { 0x0000FF00u, 0u, 0u, 0x00000007u };
-            uint32 simba_imap[18];
+            uint32 simba_imap[24];
             simba_imap[0] = 0x00001800u; simba_imap[1] = 0u; simba_imap[2] = 0u;
             simba_imap[3] = 1u; simba_imap[4] = pci_ph; simba_imap[5] = U5_INO_IDE;
             simba_imap[6] = 0x00000900u; simba_imap[7] = 0u; simba_imap[8] = 0u;
             simba_imap[9] = 1u; simba_imap[10] = pci_ph; simba_imap[11] = U5_INO_HME;
             simba_imap[12] = 0x00001000u; simba_imap[13] = 0u; simba_imap[14] = 0u;
             simba_imap[15] = 1u; simba_imap[16] = pci_ph; simba_imap[17] = 0x22u;
+            simba_imap[18] = 0x00002000u; simba_imap[19] = 0u; simba_imap[20] = 0u;
+            simba_imap[21] = 1u; simba_imap[22] = pci_ph; simba_imap[23] = U5_INO_MSER;
             of_set_u32_arr(simba_b, "reg", simba_reg, 5);
             of_set_u32_arr(simba_b, "bus-range", simba_bus, 2);
             of_set_u32_arr(simba_b, "ranges", simba_ranges, 16);
             of_set_u32_arr(simba_b, "interrupt-map-mask", simba_imap_mask, 4);
-            of_set_u32_arr(simba_b, "interrupt-map", simba_imap, 18);
+            of_set_u32_arr(simba_b, "interrupt-map", simba_imap, 24);
         }
 
         ebus_n = of_add_node(simba_b, "ebus", "/pci@1f,0/pci@1,1/ebus@1");
@@ -1164,6 +1192,32 @@ static void of_build_tree(void)
             };
             of_set_u32_arr(m64_n, "reg", m64_reg, 10);
             of_set_u32_arr(m64_n, "assigned-addresses", m64_aa, 5);
+        }
+
+        if (ultra5_mser_is_enabled()) {
+            uint32 mser_n = of_add_node(simba_b, "serial", "/pci@1f,0/pci@1,1/serial@4");
+            static const uint32 mser_reg[15] = {
+                0x00012000u, 0u, 0u, 0u, 0u,
+                0x01012010u, 0u, 0u, 0u, 0x20u,
+                0x01012014u, 0u, 0u, 0u, 0x20u
+            };
+            static const uint32 mser_aa[10] = {
+                0x81012010u, 0u, U5_MSER_BAR0_BASE, 0u, 0x20u,
+                0x81012014u, 0u, U5_MSER_BAR1_BASE, 0u, 0x20u
+            };
+            static const char mser_compat[] = "pci1415,9501\0pciclass,070002\0";
+            of_set_str(mser_n, "name", "serial");
+            of_set_str(mser_n, "device_type", "serial");
+            of_set_prop(mser_n, "compatible", mser_compat, (uint32)sizeof(mser_compat));
+            of_set_u32(mser_n, "vendor-id", U5_PCI_VID_OXFORD);
+            of_set_u32(mser_n, "device-id", U5_PCI_DID_OX954);
+            of_set_u32(mser_n, "subsystem-vendor-id", U5_PCI_VID_OXFORD);
+            of_set_u32(mser_n, "subsystem-id", 0x0000u);
+            of_set_u32(mser_n, "revision-id", 0x01u);
+            of_set_u32(mser_n, "class-code", 0x070002u);
+            of_set_u32(mser_n, "interrupts", 1u);
+            of_set_u32_arr(mser_n, "reg", mser_reg, 15);
+            of_set_u32_arr(mser_n, "assigned-addresses", mser_aa, 10);
         }
 
         of_set_str(chosen_n, "bootpath", "/pci@1f,0/pci@1,1/ide@3/cdrom@2,0:f");

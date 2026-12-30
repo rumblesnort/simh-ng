@@ -99,6 +99,9 @@ All source files, definitions, Open Firmware PROM, assembler tooling, and tests 
 28. **`[MACH64]` — _ATI Mach64 Programmer's Guide_**
     - ATI Technologies — GUI engine, scissor registers (`SC_LEFT_RIGHT`/`SC_TOP_BOTTOM`), `SRC_OFF_PITCH`, `DST_OFF_PITCH`, `DP_SRC`, and `HOST_DATA` registers used alongside `[ATYM64]` in `sparc/ultra5/ultra5_m64.c`.
 
+29. **`[NS16550A]`, `[OX16PCI954]`, `[ITU-V250]`, `[PNP-SER10A]`, `[USR-AT]` — 4-Port PCI Serial Expansion & Virtual 56K Modem (`FB-003`)**
+    - National Semiconductor PC16550D/NS16550A UART datasheet, Oxford Semiconductor OX16PCI954 Quad PCI UART datasheet (`1415:9501`, BAR0 4×8B UARTs + BAR1 GIS), ITU-T Recommendation V.250 (AT command set), External Serial Plug-and-Play Device Spec 1.0a, and U.S. Robotics 56K FAX EXT / Courier V.Everything AT reference implemented clean-room in `sparc/ultra5/ultra5_mser.c`.
+
 29. **`[RFC768]` — _User Datagram Protocol (UDP)_**
     - J. Postel (August 1980) — IPv4 UDP datagram framing and checksum handling used by `sparc/ultra5/ultra5_nfsd.inc`.
 

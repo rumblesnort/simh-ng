@@ -74,9 +74,15 @@
 #define U5_HME_BAR0_BASE    0xF2000000u
 #define U5_M64_BAR0_BASE    0xE0000000u
 #define U5_M64_BAR0_SIZE    0x01000000u
+#define U5_MSER_BAR0_BASE   0xC400u
+#define U5_MSER_BAR1_BASE   0xC420u
+#define U5_MSER_CFG_SLOT    (32u + 4u)
+#define U5_PCI_VID_OXFORD   0x1415u
+#define U5_PCI_DID_OX954    0x9501u
 
 /* Sabre INO Interrupt Numbers */
 #define U5_INO_IDE          0x1C
+#define U5_INO_MSER         0x1D
 #define U5_INO_HME          0x21
 #define U5_INO_M64          0x22
 /* [PCIO] Sun Ultra 5 SUNW,CS4231 interrupt #0 (0x23) is record DMA; #1 (0x24) is play DMA. */
@@ -95,9 +101,14 @@ extern DEVICE se_dev;
 extern DEVICE ide_dev;
 extern DEVICE hme_dev;
 extern DEVICE m64_dev;
+extern DEVICE mser_dev;
 
 /* Board helpers */
 void ultra5_set_irq(uint32 ino, t_bool level);
+void ultra5_mser_set_bars(uint32 bar0, uint32 bar1);
+t_bool ultra5_mser_is_enabled(void);
+t_bool ultra5_mser_io_read(uint32 port, uint32 size, t_uint64 *val);
+t_bool ultra5_mser_io_write(uint32 port, uint32 size, t_uint64 val);
 t_bool ultra5_iommu_translate(t_uint64 dma_addr, t_uint64 *pa);
 t_bool ultra5_dma_copy_to_guest(uint32 dma_addr, const uint8 *src, uint32 len);
 t_bool ultra5_dma_copy_from_guest(uint32 dma_addr, uint8 *dst, uint32 len);

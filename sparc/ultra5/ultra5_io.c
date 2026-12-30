@@ -396,6 +396,18 @@ static void init_pci_cfg(void)
          */
         c[0x51] = 0x4C; /* CNTRL: primary + secondary channels enabled */
     }
+    /* 1:4.0 Oxford OX16PCI954 Quad 16550A (1415:9501) */
+    {
+        uint8 *c = sabre.pci_cfg[U5_MSER_CFG_SLOT][0];
+        c[0x00] = 0x15; c[0x01] = 0x14; c[0x02] = 0x01; c[0x03] = 0x95;
+        c[0x04] = 0x01; /* I/O space enable */
+        c[0x08] = 0x01; /* rev 1 */
+        c[0x09] = 0x02; c[0x0A] = 0x00; c[0x0B] = 0x07; /* Serial 16550A */
+        c[0x10] = (uint8)(U5_MSER_BAR0_BASE | 1u); c[0x11] = (uint8)(U5_MSER_BAR0_BASE >> 8);
+        c[0x14] = (uint8)(U5_MSER_BAR1_BASE | 1u); c[0x15] = (uint8)(U5_MSER_BAR1_BASE >> 8);
+        c[0x2C] = 0x15; c[0x2D] = 0x14; c[0x2E] = 0x00; c[0x2F] = 0x00; /* Subsys 1415:0000 */
+        c[0x3D] = 0x01; /* INTA# */
+    }
 #elif SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
     /* 0:0.0 Hummingbird (108e:a001) */
     {
@@ -445,6 +457,18 @@ static void init_pci_cfg(void)
         c[0x20] = 0x01; c[0x21] = 0xC0;
         c[0x3D] = 0x01;
         c[0x51] = 0x4C; /* CNTRL: primary + secondary channels enabled */
+    }
+    /* 1:4.0 Oxford OX16PCI954 Quad 16550A (1415:9501) */
+    {
+        uint8 *c = sabre.pci_cfg[U5_MSER_CFG_SLOT][0];
+        c[0x00] = 0x15; c[0x01] = 0x14; c[0x02] = 0x01; c[0x03] = 0x95;
+        c[0x04] = 0x01; /* I/O space enable */
+        c[0x08] = 0x01; /* rev 1 */
+        c[0x09] = 0x02; c[0x0A] = 0x00; c[0x0B] = 0x07; /* Serial 16550A */
+        c[0x10] = (uint8)(U5_MSER_BAR0_BASE | 1u); c[0x11] = (uint8)(U5_MSER_BAR0_BASE >> 8);
+        c[0x14] = (uint8)(U5_MSER_BAR1_BASE | 1u); c[0x15] = (uint8)(U5_MSER_BAR1_BASE >> 8);
+        c[0x2C] = 0x15; c[0x2D] = 0x14; c[0x2E] = 0x00; c[0x2F] = 0x00; /* Subsys 1415:0000 */
+        c[0x3D] = 0x01; /* INTA# */
     }
 #endif
 }
@@ -2787,6 +2811,10 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
         } else if (port == 0x398 || port == 0x399) {
             *val = sio_read(port - 0x398);
             return TRUE;
+#if SPARC_MACH_BUS == SPARC_BUS_SABRE
+        } else if (ultra5_mser_io_read(port, size, val)) {
+            return TRUE;
+#endif
         }
         *val = res;
         if (u5_io_trace() && u5_io_trace_cnt < 2000u && port != 0x1F0u && port != 0x170u &&
@@ -3138,6 +3166,11 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                         else if (reg == 0x14 || reg == 0x1C) mask = 0xFFFFFFFDu; /* 4B I/O */
                         else if (reg == 0x20) mask = 0xFFFFFFF1u; /* 16B I/O */
                     }
+#if SPARC_MACH_BUS == SPARC_BUS_SABRE
+                    else if (bus == 1u && dev == 4u && fn == 0u && (reg == 0x10 || reg == 0x14)) {
+                        mask = 0xFFFFFFE1u; /* OX16PCI954 32B I/O BAR0/BAR1 */
+                    }
+#endif
                     if (mask != 0u) {
                         c[reg+0] = (uint8)mask; c[reg+1] = (uint8)(mask >> 8);
                         c[reg+2] = (uint8)(mask >> 16); c[reg+3] = (uint8)(mask >> 24);
@@ -3170,6 +3203,15 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                     }
                     c[r] = b;
                 }
+#if SPARC_MACH_BUS == SPARC_BUS_SABRE
+                if (bus == 1u && dev == 4u && fn == 0u) {
+                    uint32 b0 = (uint32)c[0x10] | ((uint32)c[0x11] << 8) |
+                                ((uint32)c[0x12] << 16) | ((uint32)c[0x13] << 24);
+                    uint32 b1 = (uint32)c[0x14] | ((uint32)c[0x15] << 8) |
+                                ((uint32)c[0x16] << 16) | ((uint32)c[0x17] << 24);
+                    ultra5_mser_set_bars(b0, b1);
+                }
+#endif
             }
         }
         return TRUE;
@@ -3249,6 +3291,9 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
         if (port >= 0x378 && port <= 0x37F) { ecpp_write(port - 0x378, (uint8)val); return TRUE; }
         if (port >= 0x3F0 && port <= 0x3F7 && port != 0x3F6) { fd_write(port - 0x3F0, (uint8)val); return TRUE; }
         if (port == 0x398 || port == 0x399) { sio_write(port - 0x398, (uint8)val); return TRUE; }
+#if SPARC_MACH_BUS == SPARC_BUS_SABRE
+        if (ultra5_mser_io_write(port, size, val)) return TRUE;
+#endif
         return TRUE;
     }
 
