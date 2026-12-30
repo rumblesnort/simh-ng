@@ -78,7 +78,7 @@ def main():
     assert g4 == 0x0000C421, f"bad BAR1: 0x{g4:08x}"
     print("  [PASS] 1. OX16PCI954 PCI config & BAR0/BAR1 sizing")
 
-    # 2. 16550A FIFO + shared GIS across ports 0..3
+    # 2. 16550A FIFO + MCR.OUT2 tri-state gating + shared GIS across ports 0..3
     gis_src = """
     .org 0x1FFF0000020
     wrpr    %g0, 0x14, %pstate
@@ -88,26 +88,47 @@ def main():
     set     0xC400, %g6
     add     %g5, %g6, %g5               ! BAR0 base
     add     %g5, 0x20, %g7              ! BAR1 GIS base
-    ! Enable FCR (FIFO) + IER THRE on port 0 and port 2
+    ! Enable FCR (FIFO) + IER THRE on port 0 and port 2 with MCR.OUT2=0
     mov     0x07, %g6
     stba    %g6, [%g5 + 2] %asi
     stba    %g6, [%g5 + 18] %asi
     mov     0x02, %g6
     stba    %g6, [%g5 + 1] %asi
     stba    %g6, [%g5 + 17] %asi
-    lduba   [%g7] %asi, %g1             ! GIS should be 0x05 (bits 0 and 2)
-    lduba   [%g5 + 2] %asi, %g2         ! IIR port 0 (FIFO en 0xC0 | THRE 0x02 = 0xC2)
-    lduba   [%g7] %asi, %g3             ! GIS should now be 0x04
-    lduba   [%g5 + 18] %asi, %g4        ! read IIR port 2
-    lduba   [%g7] %asi, %g4             ! GIS should now be 0x00
+    lduba   [%g7] %asi, %g1             ! GIS must be 0x00 while MCR.OUT2=0
+    ! Assert MCR.OUT2 (0x08) on port 0 and port 2 -> GIS=0x05
+    mov     0x08, %g6
+    stba    %g6, [%g5 + 4] %asi
+    stba    %g6, [%g5 + 20] %asi
+    lduba   [%g7] %asi, %g2             ! GIS should be 0x05 (bits 0 and 2)
+    ! Clear MCR.OUT2 on port 0 -> GIS=0x04 while internal IIR remains pending
+    stba    %g0, [%g5 + 4] %asi
+    lduba   [%g7] %asi, %g3             ! GIS should be 0x04
+    ! Re-assert MCR.OUT2 on port 0, read IIR port 0 & port 2 -> GIS=0x00
+    stba    %g6, [%g5 + 4] %asi
+    lduba   [%g5 + 2] %asi, %g4         ! IIR port 0 (FIFO en 0xC0 | THRE 0x02 = 0xC2)
+    lduba   [%g7] %asi, %g5             ! GIS should now be 0x04
+    sllx    %g4, 8, %g4
+    or      %g4, %g5, %g4               ! pack IIR0<<8 | GIS_after_IIR0
+    sethi   %hi(0x1FE02000), %g5
+    sllx    %g5, 12, %g5
+    set     0xC400, %g6
+    add     %g5, %g6, %g5
+    lduba   [%g5 + 18] %asi, %g6        ! read IIR port 2
+    lduba   [%g7] %asi, %g6             ! GIS should now be 0x00
+    sllx    %g4, 8, %g4
+    or      %g4, %g6, %g4               ! pack IIR0<<16 | GIS_after_IIR0<<8 | GIS_final
     hcall   2
     """
     out, _ = run_asm(args.simh, gis_src)
-    assert parse_reg(out, "G1") == 0x05, f"GIS1=0x{parse_reg(out, 'G1'):x}"
-    assert parse_reg(out, "G2") == 0xC2, f"IIR0=0x{parse_reg(out, 'G2'):x}"
-    assert parse_reg(out, "G3") == 0x04, f"GIS2=0x{parse_reg(out, 'G3'):x}"
-    assert parse_reg(out, "G4") == 0x00, f"GIS3=0x{parse_reg(out, 'G4'):x}"
-    print("  [PASS] 2. 16550A FIFO + shared BAR1 GIS assert/deassert")
+    assert parse_reg(out, "G1") == 0x00, f"GIS_gated=0x{parse_reg(out, 'G1'):x}"
+    assert parse_reg(out, "G2") == 0x05, f"GIS1=0x{parse_reg(out, 'G2'):x}"
+    assert parse_reg(out, "G3") == 0x04, f"GIS_out2_off=0x{parse_reg(out, 'G3'):x}"
+    g4 = parse_reg(out, "G4")
+    assert ((g4 >> 16) & 0xFF) == 0xC2, f"IIR0=0x{(g4 >> 16) & 0xFF:x}"
+    assert ((g4 >> 8) & 0xFF) == 0x04, f"GIS2=0x{(g4 >> 8) & 0xFF:x}"
+    assert (g4 & 0xFF) == 0x00, f"GIS3=0x{g4 & 0xFF:x}"
+    print("  [PASS] 2. 16550A FIFO + MCR.OUT2 tri-state + shared BAR1 GIS assert/deassert")
 
     # 3. PnP ID frame + USR 56K AT / ATI3 / ATDT LOOP1 <-> ATA loopback + data + +++ + ATH
     # Echo drained P0 and P1 streams directly to SAB82532 console Ch A (0x1FFF1400000)

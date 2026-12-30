@@ -1765,7 +1765,10 @@ t_bool ultra5_ide_write_sectors(int unit, t_uint64 lba, uint32 count, const uint
         return FALSE;
     if (fwrite(buf, 512, count, uptr->fileref) != count)
         return FALSE;
-    fflush(uptr->fileref);
+    if (uptr->io_flush)
+        uptr->io_flush(uptr);
+    else if (uptr->fileref)
+        fflush(uptr->fileref);
     return TRUE;
 }
 

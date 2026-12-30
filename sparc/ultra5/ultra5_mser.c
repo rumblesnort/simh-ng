@@ -222,7 +222,9 @@ static uint32 mser_gis(void)
     if (!mser_enabled)
         return 0u;
     for (i = 0u; i < MSER_NUM_PORTS; i++) {
-        if ((mser_port_iir(&mser_ports[i]) & UART_IIR_NOINT) == 0u)
+        /* [NS16550A] MCR.OUT2 (0x08) gates the port's external IRQ output. */
+        if ((mser_ports[i].mcr & UART_MCR_OUT2) &&
+            (mser_port_iir(&mser_ports[i]) & UART_IIR_NOINT) == 0u)
             gis |= (1u << i);
     }
     return gis;
