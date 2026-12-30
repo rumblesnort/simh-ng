@@ -157,7 +157,10 @@
 #define MAGNUM_IRQ_MOUSE        (1u << 7)
 #define MAGNUM_IRQ_COM1         (1u << 8)
 #define MAGNUM_IRQ_COM2         (1u << 9)
-#define MAGNUM_IRQ_EISA_MSER    (1u << 10) /* Shared ISA IRQ for 4-port 16550A MSER */
+/* Shared ISA IRQ for 4-port 16550A MSER: mapped to unused Jazz local IRQ 9
+ * (NT HALFXS.DLL Vector 26 = 17+9; R4030/Jazz HAL local device table only
+ * enables bits 0..9 and COM2 is not published in magnum_arc.S). */
+#define MAGNUM_IRQ_EISA_MSER    MAGNUM_IRQ_COM2
 
 /* Board hooks shared between magnum_io.c and peripheral models */
 void magnum_irq_set(uint32 bit);

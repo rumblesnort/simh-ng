@@ -219,6 +219,9 @@ static void mser_irq_recompute(void)
     uint32 i;
     if (mser_enabled) {
         for (i = 0; i < MSER_NUM_PORTS; i++) {
+            /* [NS16550A] PC/ISA cards gate INTRPT onto the shared IRQ line with MCR.OUT2. */
+            if ((mser_ports[i].mcr & MSER_MCR_OUT2) == 0u)
+                continue;
             uint8 iir = mser_port_iir(&mser_ports[i]);
             if ((iir & MSER_IIR_NO_INT) == 0u)
                 mask |= (1u << i);
@@ -279,8 +282,10 @@ static void mser_update_carrier(mser_port_t *p)
 
 static void mser_modem_emit_pnp(uint32 port_idx)
 {
-    /* [PNP-SER10A] 7-bit PnP external modem ID frame with 2-hex-digit checksum. */
-    static const char body[] = "$USR3070\\00000001\\MODEM\\U.S. Robotics 56K FAX EXT";
+    /* [PNP-SER10A] 7-bit PnP external modem ID frame with 2-hex-digit checksum.
+     * USR0100 matches Windows NT 4.0 MIPS inbox MDMUSRCR.INF (SERENUM\USR0100,
+     * Courier V.Everything External, 115,200 bps DTE). */
+    static const char body[] = "$USR0100\\00000001\\MODEM\\U.S. Robotics 56K FAX EXT";
     uint32 sum = 0x28u; /* '(' start character */
     char frame[128];
     const char *s;

@@ -112,7 +112,7 @@ int main(void) {
     magnum_mser_write(0x2A0 + 4, 0x01); /* DTR=1, RTS=0 */
     magnum_mser_write(0x2A0 + 4, 0x03); /* DTR=1, RTS=1 */
     rd_all(0x2A0, buf, sizeof(buf));
-    assert(buf[0] == '(' && strstr(buf, "USR3070") != NULL);
+    assert(buf[0] == '(' && strstr(buf, "USR0100") != NULL);
     {
         size_t len = strlen(buf);
         assert(len > 5 && buf[len - 1] == ')');
@@ -122,11 +122,18 @@ int main(void) {
         assert((sum & 0xFFu) == got);
     }
 
-    /* 3. Shared GIS (0x2BF) IRQ assert/deassert across ports */
+    /* 3. Shared GIS (0x2BF) IRQ assert/deassert across ports (gated by MCR.OUT2) */
+    magnum_mser_write(0x2A0 + 4, 0x0B); /* Port 0 DTR|RTS|OUT2 */
+    magnum_mser_write(0x2A8 + 4, 0x08); /* Port 1 OUT2 */
     magnum_mser_write(0x2A0 + 1, 0x01); /* Port 0 ERBFI */
     magnum_mser_write(0x2A8 + 1, 0x01); /* Port 1 ERBFI */
     assert(!g_irq_asserted && (magnum_mser_read(0x2BF) & 0x0F) == 0);
     wr_str(0x2A0, "AT\r");
+    assert(g_irq_asserted && (magnum_mser_read(0x2BF) & 0x01) == 0x01);
+    /* Dropping OUT2 must tri-state the shared IRQ line even with RX data pending */
+    magnum_mser_write(0x2A0 + 4, 0x03);
+    assert(!g_irq_asserted && (magnum_mser_read(0x2BF) & 0x0F) == 0);
+    magnum_mser_write(0x2A0 + 4, 0x0B);
     assert(g_irq_asserted && (magnum_mser_read(0x2BF) & 0x01) == 0x01);
     rd_all(0x2A0, buf, sizeof(buf));
     assert(strstr(buf, "OK") != NULL);
