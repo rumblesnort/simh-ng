@@ -127,29 +127,55 @@ static t_bool  of_want_rd_node = FALSE;
 #define OF_SRAM_BOOT_UNIT   (U5_PROM_SCRATCH_OFF + 0x628u)
 #define OF_SRAM_BOOT_GO     (U5_PROM_SCRATCH_OFF + 0x62Cu)
 #define OF_SRAM_BOOT_PATH   (U5_PROM_SCRATCH_OFF + 0x630u)
+#define OF_SRAM_NVRAM_MAC   (U5_PROM_SCRATCH_OFF + 0x070u)
+#define OF_SRAM_HOSTID      (U5_PROM_SCRATCH_OFF + 0x078u)
+#define OF_SRAM_IDE_TYPES   (U5_PROM_SCRATCH_OFF + 0x07Cu)
+#define OF_SRAM_M64_W       (U5_PROM_SCRATCH_OFF + 0x610u)
+#define OF_SRAM_M64_H       (U5_PROM_SCRATCH_OFF + 0x614u)
+#define OF_SRAM_BOARD_FL2   (U5_PROM_SCRATCH_OFF + 0x618u)
 
 static void of_sram_refresh_board_header(void)
 {
     uint32 u;
+    uint32 ide_types = 0u;
+    uint32 mw = 1152u, mh = 900u;
+    uint32 bfl2 = 0u;
+    uint8 mac[6];
     uint32 bflags = ((uint32)SPARC_MACH_ID & 7u) |
                     ((SPARC_MACH_HAS_FAS ? 1u : 0u) << 8) |
                     ((SPARC_MACH_HAS_HME ? 1u : 0u) << 9) |
                     ((SPARC_MACH_HAS_ERI ? 1u : 0u) << 10);
+    ultra5_get_nvram_mac(mac);
+    ultra5_m64_get_res(&mw, &mh);
+    if (ultra5_m64_screen_console()) bfl2 |= 1u;
+    if (ultra5_mser_is_enabled())    bfl2 |= 2u;
     ultra5_prom_patch_u64(OF_SRAM_MEM_SIZE,    sparc_mem_size);
     ultra5_prom_patch_u32(OF_SRAM_CLOCK_KHZ,   (uint32)(SPARC_MACH_CLOCK_HZ / 1000u));
     ultra5_prom_patch_u32(OF_SRAM_TREE_OFF,    U5_PROM_TREE_OFF);
     ultra5_prom_patch_u32(OF_SRAM_BOARD_ID,    (uint32)SPARC_MACH_BUS);
     ultra5_prom_patch_u64(OF_SRAM_CLOCK_HZ,    (t_uint64)SPARC_MACH_CLOCK_HZ);
+    ultra5_prom_write_bytes(OF_SRAM_NVRAM_MAC, mac, 6u);
+    ultra5_prom_patch_u32(OF_SRAM_HOSTID,      ultra5_get_hostid());
     ultra5_prom_patch_u32(OF_SRAM_MEM_PH,      of_mem_ph);
     ultra5_prom_patch_u32(OF_SRAM_VMEM_PH,     of_vmem_ph);
     ultra5_prom_patch_u32(OF_SRAM_BOARD_FLAGS, bflags);
+    ultra5_prom_patch_u32(OF_SRAM_M64_W,       mw);
+    ultra5_prom_patch_u32(OF_SRAM_M64_H,       mh);
+    ultra5_prom_patch_u32(OF_SRAM_BOARD_FL2,   bfl2);
     ultra5_prom_patch_u32(OF_SRAM_DISK_PH,     of_disk_ph);
     ultra5_prom_patch_u32(OF_SRAM_CD_PH,       of_cd_ph);
     ultra5_prom_patch_u32(OF_SRAM_RD_PH,       of_rd_ph);
     ultra5_prom_patch_u32(OF_SRAM_CHOSEN_PH,   (of_chosen_id < of_nnodes) ? of_nodes[of_chosen_id].phandle : 0u);
-    for (u = 0; u < 4u; u++)
+    for (u = 0; u < 4u; u++) {
+        if (ultra5_ide_is_attached((int)u)) {
+            ide_types |= (1u << u);
+            if (ultra5_ide_is_cdrom((int)u))
+                ide_types |= (1u << (u + 4u));
+        }
         ultra5_prom_patch_u64(OF_SRAM_IDE_SECTS + u * 8u,
                               (t_uint64)ultra5_ide_sector_count((int)u));
+    }
+    ultra5_prom_patch_u32(OF_SRAM_IDE_TYPES,   ide_types);
 }
 
 static void of_sram_ih_write(uint32 idx, t_bool used, uint32 phandle, int ide_unit,
@@ -1308,6 +1334,7 @@ void ultra5_prom_refresh_sram(void)
 {
     if (of_initialized)
         of_sram_refresh_board_header();
+    ultra5_m64_refresh_splash();
 }
 
 static OF_NODE *of_find_by_path(const char *path)

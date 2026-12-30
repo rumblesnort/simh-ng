@@ -64,19 +64,289 @@
     .equ ELF_IS64,           0xF898
     .equ BOOT_PATH_BUF,      0xF900
     .equ BOOT_NAME_BUF,      0xFA00
+    .equ BAN_SAVE_O7_2,      0xFB00
+    .equ BAN_SAVE_O7_3,      0xFB08
+    .equ BAN_SAVE_O7_4,      0xFB20
+    .equ BAN_SAVE_TMP0,      0xFB10
+    .equ BAN_SAVE_TMP1,      0xFB18
+    .equ BAN_SAVE_BUS,       0xFB28
+    .equ BAN_SAVE_DEV,       0xFB30
+    .equ BAN_SAVE_FN,        0xFB38
 
-! ==================== Pure-ASM POR Startup Banner (Replaces hcall 0) ====================
+! ==================== Pure-ASM POR Startup Banner (FB-021 Dynamic Probe) ====================
+! ban_put_dec(%o1 = uint64): prints unsigned decimal to UART.
+! Preserves %o0, %o4, %g2..%g7. Clobbers %o1, %o2, %o3, %o5, %g1.
+ban_put_dec:
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_O7_2, %g1
+    stxa    %o7, [%o5 + %g1] 0x14
+    brnz    %o1, 1f
+    nop
+    call    ofw_uart_putc
+    mov     0x30, %o1                       ! '0'
+    ba,a    9f
+1:
+    ! Build digits backwards in SRAM BOOT_NAME_BUF (+0xFA00..+0xFA1F)
+    set     BOOT_NAME_BUF + 31, %g1
+    add     %o5, %g1, %o3                   ! %o3 = write ptr (PA)
+    mov     0, %o2                          ! %o2 = count
+2:
+    brz     %o1, 3f
+    nop
+    mov     10, %g1
+    udivx   %o1, %g1, %o5                   ! q = n / 10
+    mulx    %o5, %g1, %g1                   ! q * 10
+    sub     %o1, %g1, %g1                   ! rem = n % 10
+    add     %g1, 0x30, %g1                  ! '0'
+    stba    %g1, [%o3 + %g0] 0x14
+    sub     %o3, 1, %o3
+    add     %o2, 1, %o2
+    ba      2b
+    mov     %o5, %o1
+3:
+    add     %o3, 1, %o3
+4:
+    brz     %o2, 9f
+    nop
+    lduba   [%o3 + %g0] 0x14, %o1
+    call    ofw_uart_putc
+    add     %o3, 1, %o3
+    ba      4b
+    sub     %o2, 1, %o2
+9:
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_O7_2, %g1
+    ldxa    [%o5 + %g1] 0x14, %o7
+    retl
+    nop
+
+! ban_put_hex_byte(%o1 = byte, %o2 = pad2): prints lowercase hex byte.
+! Preserves %o0, %o4, %g2..%g7. Clobbers %o1, %o2, %o3, %o5, %g1.
+ban_put_hex_byte:
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_O7_2, %g1
+    stxa    %o7, [%o5 + %g1] 0x14
+    and     %o1, 0xFF, %o3
+    srlx    %o3, 4, %o1
+    brnz    %o2, 1f
+    nop
+    brz     %o1, 2f
+    nop
+1:
+    cmp     %o1, 10
+    blu     %xcc, 11f
+    nop
+    add     %o1, 0x57, %o1                  ! 'a' - 10
+    ba,a    12f
+11:
+    add     %o1, 0x30, %o1                  ! '0'
+12:
+    call    ofw_uart_putc
+    nop
+2:
+    and     %o3, 0x0F, %o1
+    cmp     %o1, 10
+    blu     %xcc, 21f
+    nop
+    add     %o1, 0x57, %o1                  ! 'a' - 10
+    ba,a    22f
+21:
+    add     %o1, 0x30, %o1                  ! '0'
+22:
+    call    ofw_uart_putc
+    nop
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_O7_2, %g1
+    ldxa    [%o5 + %g1] 0x14, %o7
+    retl
+    nop
+
+! ban_put_hex32(%o1 = uint32): prints 8 lowercase hex digits.
+! Preserves %o0, %o4, %g2..%g7.
+ban_put_hex32:
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_O7_3, %g1
+    stxa    %o7, [%o5 + %g1] 0x14
+    set     BAN_SAVE_TMP0, %g1
+    stxa    %o1, [%o5 + %g1] 0x14
+    mov     24, %g1
+1:
+    setx    BOOT_SRAM_PA, %o2, %o5
+    set     BAN_SAVE_TMP1, %o2
+    stxa    %g1, [%o5 + %o2] 0x14
+    set     BAN_SAVE_TMP0, %o2
+    ldxa    [%o5 + %o2] 0x14, %o1
+    srlx    %o1, %g1, %o1
+    call    ban_put_hex_byte
+    mov     1, %o2
+    setx    BOOT_SRAM_PA, %o2, %o5
+    set     BAN_SAVE_TMP1, %o2
+    ldxa    [%o5 + %o2] 0x14, %g1
+    brz     %g1, 2f
+    nop
+    ba      1b
+    sub     %g1, 8, %g1
+2:
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_O7_3, %g1
+    ldxa    [%o5 + %g1] 0x14, %o7
+    retl
+    nop
+
+! ban_put_cap(%o1 = sector_count): prints "X.Y GB" (>=1024 MB) or "N MB".
+ban_put_cap:
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_O7_3, %g1
+    stxa    %o7, [%o5 + %g1] 0x14
+    set     2097152, %g1                    ! 1024 MB in 512B sectors
+    cmp     %o1, %g1
+    blu     %xcc, 1f
+    nop
+    ! tenths = (sectors * 10) >> 21
+    mov     10, %g1
+    mulx    %o1, %g1, %o1
+    srlx    %o1, 21, %o1
+    mov     10, %g1
+    udivx   %o1, %g1, %o2                   ! whole GB
+    mulx    %o2, %g1, %g1
+    sub     %o1, %g1, %o3                   ! frac tenth
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_TMP0, %g1
+    stxa    %o3, [%o5 + %g1] 0x14
+    call    ban_put_dec
+    mov     %o2, %o1
+    call    ofw_uart_putc
+    mov     0x2E, %o1                       ! '.'
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_TMP0, %g1
+    ldxa    [%o5 + %g1] 0x14, %o1
+    call    ban_put_dec
+    nop
+    set     s_ban_gb - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    ba,a    9f
+1:
+    srlx    %o1, 11, %o1                    ! MB = sectors >> 11
+    brnz    %o1, 2f
+    nop
+    mov     1, %o1                          ! non-empty small image -> 1 MB
+2:
+    call    ban_put_dec
+    nop
+    set     s_ban_mb - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+9:
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_O7_3, %g1
+    ldxa    [%o5 + %g1] 0x14, %o7
+    retl
+    nop
+
+! ban_put_ide_list: prints attached IDE disks/CD-ROMs from SRAM (+0x07C / +0x040).
+ban_put_ide_list:
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_O7_4, %g1
+    stxa    %o7, [%o5 + %g1] 0x14
+    mov     0, %g2                          ! unit = 0..3
+1:
+    cmp     %g2, 4
+    bgeu    %xcc, 9f
+    nop
+    setx    BOOT_SRAM_PA, %g1, %o5
+    mov     0x7C, %g1
+    lduwa   [%o5 + %g1] 0x14, %g3           ! ide_types
+    mov     1, %g1
+    sllx    %g1, %g2, %g1
+    andcc   %g3, %g1, %g0
+    be      %xcc, 8f                        ! not attached -> omit
+    nop
+    add     %g2, 4, %g1
+    mov     1, %o1
+    sllx    %o1, %g1, %o1
+    andcc   %g3, %o1, %g0
+    bne     %xcc, 2f                        ! cdrom
+    nop
+    ! Disk line
+    set     s_ban_ide_d0 - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    call    ofw_uart_putc
+    add     %g2, 0x30, %o1                  ! '0'
+    set     s_ban_ide_d1 - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    setx    BOOT_SRAM_PA, %g1, %o5
+    add     %o5, 0x40, %o5
+    sllx    %g2, 3, %g1
+    ldxa    [%o5 + %g1] 0x14, %o1           ! sector count
+    call    ban_put_cap
+    nop
+    call    ofw_uart_putc
+    mov     0x0A, %o1                       ! '\n'
+    ba,a    8f
+2:
+    ! CD-ROM line
+    set     s_ban_ide_c0 - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    call    ofw_uart_putc
+    add     %g2, 0x30, %o1                  ! '0'
+    set     s_ban_ide_c1 - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+8:
+    ba      1b
+    add     %g2, 1, %g2
+9:
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_O7_4, %g1
+    ldxa    [%o5 + %g1] 0x14, %o7
+    retl
+    nop
+
+! ban_put_m64_res: prints "<W>x<H>" from OF_SRAM_M64_W/H (+0x610/+0x614).
+ban_put_m64_res:
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_O7_3, %g1
+    stxa    %o7, [%o5 + %g1] 0x14
+    set     0x610, %g1
+    lduwa   [%o5 + %g1] 0x14, %o1
+    brnz    %o1, 1f
+    nop
+    mov     1152, %o1
+1:
+    call    ban_put_dec
+    nop
+    call    ofw_uart_putc
+    mov     0x78, %o1                       ! 'x'
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     0x614, %g1
+    lduwa   [%o5 + %g1] 0x14, %o1
+    brnz    %o1, 2f
+    nop
+    mov     900, %o1
+2:
+    call    ban_put_dec
+    nop
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_O7_3, %g1
+    ldxa    [%o5 + %g1] 0x14, %o7
+    retl
+    nop
+
 prom_por_banner:
 boot_pc_ref:
     rd      %pc, %o4
     setx    BOOT_SRAM_PA, %g1, %o5
     set     BOOT_SAVE_O7, %g1
     stxa    %o7, [%o5 + %g1] 0x14
-    ! Print "\nsimh-ng "
+
+    ! Line 1: "\nsimh-ng <board_banner> Clean-Room Open Firmware\n"
     set     s_por_prefix - boot_pc_ref, %o1
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
-    ! Look up board banner string by OF_SRAM_BOARD_FLAGS[2:0] (mach_id 0..5)
     setx    BOOT_SRAM_PA, %g1, %o5
     mov     0x600, %g1
     lduwa   [%o5 + %g1] 0x14, %o2
@@ -92,10 +362,309 @@ boot_pc_ref:
     lduw    [%o3 + %o2], %o1
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
-    ! Print " Clean-Room Open Firmware\nok "
-    set     s_por_suffix - boot_pc_ref, %o1
+    set     s_por_line1_end - boot_pc_ref, %o1
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
+
+    ! Line 2: "Clean-Room Open Firmware 3.x (OBP-compatible)  --  <MHz> MHz, <MEM> MB memory installed.\n"
+    set     s_por_line2_a - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    setx    BOOT_SRAM_PA, %g1, %o5
+    mov     0x34, %g1
+    lduwa   [%o5 + %g1] 0x14, %o1           ! clock_khz
+    mov     1000, %g1
+    udivx   %o1, %g1, %o1                   ! MHz
+    call    ban_put_dec
+    nop
+    set     s_por_line2_b - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    setx    BOOT_SRAM_PA, %g1, %o5
+    ldxa    [%o5 + %g0] 0x14, %o1           ! mem_size bytes
+    srlx    %o1, 20, %o1                    ! mem_size MB
+    mov     %o1, %g6                        ! save total MB in %g6
+    call    ban_put_dec
+    nop
+    set     s_por_line2_c - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+
+    ! Line 3: "Ethernet address <mac>, Host ID: <hostid>.\n\n"
+    set     s_por_mac_pre - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    mov     0, %g2
+2:
+    cmp     %g2, 6
+    bgeu    %xcc, 3f
+    nop
+    brz     %g2, 21f
+    nop
+    call    ofw_uart_putc
+    mov     0x3A, %o1                       ! ':'
+21:
+    setx    BOOT_SRAM_PA, %g1, %o5
+    add     %o5, 0x70, %o5
+    lduba   [%o5 + %g2] 0x14, %o1
+    call    ban_put_hex_byte
+    mov     0, %o2
+    ba      2b
+    add     %g2, 1, %g2
+3:
+    set     s_por_hostid - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    setx    BOOT_SRAM_PA, %g1, %o5
+    mov     0x78, %g1
+    lduwa   [%o5 + %g1] 0x14, %o1
+    call    ban_put_hex32
+    nop
+    set     s_por_dot_nl2 - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+
+    ! BSD-3-Clause Clean-Room Box
+    set     s_por_box - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+
+    ! Probing memory (split live MEMSIZE MB into DIMM Bank 0 / Bank 1)
+    set     s_por_mem_hdr - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    add     %g6, 1, %g7
+    srlx    %g7, 1, %g7                     ! bank0 = (mb + 1) / 2
+    sub     %g6, %g7, %g6                   ! bank1 = mb - bank0
+    set     s_por_bank0 - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    call    ban_put_dec
+    mov     %g7, %o1
+    set     s_por_bank_ok0 - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    brz     %g6, 4f
+    nop
+    set     s_por_bank1 - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    call    ban_put_dec
+    mov     %g6, %o1
+    set     s_por_bank_ok1 - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+4:
+    ! Live Bus Probe by board_id (1=SBUS, 2=SABRE, 3=HUMMINGBIRD)
+    setx    BOOT_SRAM_PA, %g1, %o5
+    mov     0x64, %g1
+    lduwa   [%o5 + %g1] 0x14, %g5           ! %g5 = board_id
+    cmp     %g5, 1
+    be      %xcc, ban_probe_sbus
+    nop
+    cmp     %g5, 3
+    be      %xcc, 41f
+    nop
+    set     s_por_sabre_hdr - boot_pc_ref, %o1
+    ba,a    42f
+41:
+    set     s_por_hb_hdr - boot_pc_ref, %o1
+42:
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    ! Walk live PCI config space (0x1FE01000000ULL): bus 0..1, dev 0..31, fn 0..7
+    mov     0, %g2                          ! bus
+5:
+    cmp     %g2, 2
+    bgeu    %xcc, ban_after_probe
+    nop
+    mov     0, %g3                          ! dev
+51:
+    cmp     %g3, 32
+    bgeu    %xcc, 59f
+    nop
+    mov     0, %g4                          ! fn
+52:
+    cmp     %g4, 8
+    bgeu    %xcc, 58f
+    nop
+    setx    0x1FE01000000, %g1, %o5
+    sllx    %g2, 16, %g1
+    or      %o5, %g1, %o5
+    sllx    %g3, 11, %g1
+    or      %o5, %g1, %o5
+    sllx    %g4, 8, %g1
+    or      %o5, %g1, %o5
+    lduwa   [%o5 + %g0] 0x14, %o3           ! raw PCI VID/DID bytes (BE-packed)
+    set     0xFFFFFFFF, %g1
+    cmp     %o3, %g1
+    be      %xcc, 57f
+    nop
+    ! Check EBus2 (108e:1000 -> 0x8E100010)
+    set     0x8E100010, %g1
+    cmp     %o3, %g1
+    bne     %xcc, 53f
+    nop
+    set     s_ban_ebus - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    ba,a    57f
+53:
+    ! Check HME (108e:1001 -> 0x8E100110)
+    set     0x8E100110, %g1
+    cmp     %o3, %g1
+    bne     %xcc, 54f
+    nop
+    set     s_ban_hme - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    ba,a    57f
+54:
+    ! Check CMD646 IDE (1095:0646 -> 0x95104606)
+    set     0x95104606, %g1
+    cmp     %o3, %g1
+    bne     %xcc, 55f
+    nop
+    set     s_ban_ide - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_BUS, %g1
+    stxa    %g2, [%o5 + %g1] 0x14
+    set     BAN_SAVE_DEV, %g1
+    stxa    %g3, [%o5 + %g1] 0x14
+    set     BAN_SAVE_FN, %g1
+    stxa    %g4, [%o5 + %g1] 0x14
+    call    ban_put_ide_list
+    nop
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_BUS, %g1
+    ldxa    [%o5 + %g1] 0x14, %g2
+    set     BAN_SAVE_DEV, %g1
+    ldxa    [%o5 + %g1] 0x14, %g3
+    set     BAN_SAVE_FN, %g1
+    ldxa    [%o5 + %g1] 0x14, %g4
+    ba,a    57f
+55:
+    ! Check Mach64 m64B (1002:4754 -> 0x02105447)
+    set     0x02105447, %g1
+    cmp     %o3, %g1
+    bne     %xcc, 56f
+    nop
+    set     s_ban_m64_a - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    call    ban_put_m64_res
+    nop
+    set     s_ban_m64_b - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    ba,a    57f
+56:
+    ! Check Oxford OX16PCI954 MSER (1415:9501 -> 0x15140195)
+    set     0x15140195, %g1
+    cmp     %o3, %g1
+    bne     %xcc, 57f
+    nop
+    set     s_ban_mser - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+57:
+    ba      52b
+    add     %g4, 1, %g4
+58:
+    ba      51b
+    add     %g3, 1, %g3
+59:
+    ba      5b
+    add     %g2, 1, %g2
+
+ban_probe_sbus:
+    set     s_por_sbus_hdr - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    setx    BOOT_SRAM_PA, %g1, %o5
+    mov     0x600, %g1
+    lduwa   [%o5 + %g1] 0x14, %g2           ! board_flags
+    andcc   %g2, 0x100, %g0                 ! HAS_FAS
+    be      %xcc, 61f
+    nop
+    set     s_ban_fas - boot_pc_ref, %o1
+    ba,a    62f
+61:
+    set     s_ban_esp - boot_pc_ref, %o1
+62:
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    andcc   %g2, 0x200, %g0                 ! HAS_HME
+    be      %xcc, 63f
+    nop
+    set     s_ban_sbus_hme - boot_pc_ref, %o1
+    ba,a    64f
+63:
+    set     s_ban_sbus_le - boot_pc_ref, %o1
+64:
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+
+ban_after_probe:
+    ! Console line
+    set     s_ban_cons_pre - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     0x618, %g1
+    lduwa   [%o5 + %g1] 0x14, %g2           ! bfl2 (bit 0 = screen)
+    andcc   %g2, 1, %g0
+    be      %xcc, 71f
+    nop
+    set     s_ban_cons_scr - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    call    ban_put_m64_res
+    nop
+    set     s_ban_cons_scr_end - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    ba,a    72f
+71:
+    set     s_ban_cons_ser - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+72:
+    ! Boot device line
+    cmp     %g5, 1
+    be      %xcc, 73f
+    nop
+    cmp     %g5, 3
+    be      %xcc, 74f
+    nop
+    set     s_ban_boot_sabre - boot_pc_ref, %o1
+    ba,a    75f
+73:
+    set     s_ban_boot_sbus - boot_pc_ref, %o1
+    ba,a    75f
+74:
+    set     s_ban_boot_hb - boot_pc_ref, %o1
+75:
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+
+    ! Open Firmware Environment summary + "ok "
+    set     s_ban_env_hdr - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    andcc   %g2, 1, %g0
+    be      %xcc, 76f
+    nop
+    set     s_ban_out_scr - boot_pc_ref, %o1
+    ba,a    77f
+76:
+    set     s_ban_out_ttya - boot_pc_ref, %o1
+77:
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+
     setx    BOOT_SRAM_PA, %g1, %o5
     set     BOOT_SAVE_O7, %g1
     ldxa    [%o5 + %g1] 0x14, %o7
@@ -1025,7 +1594,65 @@ boot_banner_tbl:
     .word   s_ban_b150 - boot_pc_ref
 
 s_por_prefix:   .asciz "\nsimh-ng "
-s_por_suffix:   .asciz " Clean-Room Open Firmware\nok "
+s_por_line1_end:.asciz " Clean-Room Open Firmware\n"
+s_por_line2_a:  .asciz "Clean-Room Open Firmware 3.x (OBP-compatible)  --  "
+s_por_line2_b:  .asciz " MHz, "
+s_por_line2_c:  .asciz " MB memory installed.\n"
+s_por_mac_pre:  .asciz "Ethernet address "
+s_por_hostid:   .asciz ", Host ID: "
+s_por_dot_nl2:  .asciz ".\n\n"
+s_por_box:
+    .ascii "*******************************************************************************\n"
+    .ascii "*  simh-ng Clean-Room Open Firmware V1.0 (Sun Ultra 5 / sun4u)                *\n"
+    .ascii "*  (C) 2026 Richard Fogle                                                     *\n"
+    .ascii "*  Licensed under the BSD 3-Clause License (SPDX-License-Identifier:          *\n"
+    .ascii "*  BSD-3-Clause). Upstream SIMH components MIT licensed.                      *\n"
+    .asciz "*******************************************************************************\n\n"
+s_por_mem_hdr:  .asciz "Probing memory...\n"
+s_por_bank0:    .asciz "  Bank 0: "
+s_por_bank_ok0: .asciz " MB (DIMM 0/1)  OK\n"
+s_por_bank1:    .asciz "  Bank 1: "
+s_por_bank_ok1: .asciz " MB (DIMM 2/3)  OK\n"
+s_por_sabre_hdr:.asciz "\nProbing /pci@1f,0 (Sabre PCI Host Bridge)...\n"
+s_por_hb_hdr:   .asciz "\nProbing /pci@1f,0 (Hummingbird PCI Host Bridge)...\n"
+s_por_sbus_hdr: .asciz "\nProbing /sbus@1f,0 (SysIO SBus Host Bridge)...\n"
+s_ban_ebus:
+    .ascii "  /pci@1f,0/pci@1,1/ebus@1           (Cheerio EBus / SuperIO)\n"
+    .ascii "  /pci@1f,0/pci@1,1/ebus@1/se@14,400000      (Serial A/B)\n"
+    .ascii "  /pci@1f,0/pci@1,1/ebus@1/su@14,3083f8      (Keyboard/Mouse)\n"
+    .ascii "  /pci@1f,0/pci@1,1/ebus@1/fdthree@14,3023f0 (Floppy Controller)\n"
+    .asciz "  /pci@1f,0/pci@1,1/ebus@1/SUNW,CS4231@14,200000 (Audio)\n"
+s_ban_hme:      .asciz "  /pci@1f,0/pci@1,1/network@1,1      (hme0 - Happy Meal 10/100 Ethernet)\n"
+s_ban_ide:      .asciz "  /pci@1f,0/pci@1,1/ide@3            (CMD646 PCI-EIDE Controller)\n"
+s_ban_ide_d0:   .asciz "    /disk@"
+s_ban_ide_d1:   .asciz ",0                        SIMH-NG VIRTUAL DISK   "
+s_ban_ide_c0:   .asciz "    /cdrom@"
+s_ban_ide_c1:   .asciz ",0                       SIMH-NG VIRTUAL CDROM  CD-ROM\n"
+s_ban_m64_a:    .asciz "  /pci@1f,0/pci@1,1/SUNW,m64B@2      (ATI Rage II+ / Mach64, "
+s_ban_m64_b:    .asciz ")\n"
+s_ban_mser:     .asciz "  /pci@1f,0/pci@1,1/serial@4         (pci1415,9501 - OX16PCI954 Quad 16550A)\n"
+s_ban_fas:      .asciz "  /sbus@1f,0/SUNW,fas                (Fast-Wide SCSI)\n"
+s_ban_esp:      .asciz "  /sbus@1f,0/esp                     (SCSI-2)\n"
+s_ban_sbus_hme: .asciz "  /sbus@1f,0/SUNW,hme                (Happy Meal 10/100 Ethernet)\n"
+s_ban_sbus_le:  .asciz "  /sbus@1f,0/le                      (Am7990 LANCE Ethernet)\n"
+s_ban_gb:       .asciz " GB"
+s_ban_mb:       .asciz " MB"
+s_ban_cons_pre: .asciz "\nConsole: "
+s_ban_cons_scr: .asciz "/pci@1f,0/pci@1,1/SUNW,m64B@2 ("
+s_ban_cons_scr_end: .asciz ")\n"
+s_ban_cons_ser: .asciz "ttya (9600,8,n,1)\n"
+s_ban_boot_sabre: .asciz "Boot device: /pci@1f,0/pci@1,1/ide@3/disk@0,0:a  File and args:\n"
+s_ban_boot_hb:    .asciz "Boot device: /pci@1f,0/ide@d/disk@0,0:a  File and args:\n"
+s_ban_boot_sbus:  .asciz "Boot device: /sbus@1f,0/SUNW,fas/sd@0,0:a  File and args:\n"
+s_ban_env_hdr:
+    .ascii "\nOpen Firmware Environment:\n"
+    .ascii "  auto-boot?       false\n"
+    .ascii "  boot-device      disk net\n"
+    .ascii "  diag-switch?     false\n"
+    .ascii "  input-device     ttya\n"
+    .asciz "  output-device    "
+s_ban_out_scr:  .asciz "screen\nok "
+s_ban_out_ttya: .asciz "ttya\nok "
 s_ban_u1:       .asciz "Sun Ultra 1 (sun4u)"
 s_ban_u1e:      .asciz "Sun Ultra 1E (sun4u)"
 s_ban_u2:       .asciz "Sun Ultra 2 (sun4u)"

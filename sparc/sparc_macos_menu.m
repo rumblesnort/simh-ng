@@ -15,6 +15,7 @@
 #import <AppKit/AppKit.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -30,6 +31,7 @@ static SparcMenuEvent g_menu_q[SPARC_MENU_QSIZE];
 static unsigned g_menu_head = 0;
 static unsigned g_menu_tail = 0;
 static BOOL g_menu_installed = NO;
+static atomic_int g_menu_ready = 0;
 static char g_default_png[128] = "simh-sparc-screenshot.png";
 static char g_cd_label[64] = "IDE2";
 static int  (*g_is_fullscreen)(void) = NULL;
@@ -479,6 +481,7 @@ static void install_on_main_thread (SparcMenuConfig cfg)
         [machTop release];
 
         g_menu_installed = YES;
+        atomic_store_explicit (&g_menu_ready, 1, memory_order_release);
     }
 }
 
@@ -556,6 +559,8 @@ static char *clip_get_on_main (void)
 
 char *sparc_macos_clip_get (void)
 {
+    if (!atomic_load_explicit (&g_menu_ready, memory_order_acquire))
+        return NULL;
     if ([NSThread isMainThread])
         return clip_get_on_main ();
     __block char *out = NULL;
@@ -567,6 +572,8 @@ char *sparc_macos_clip_get (void)
 
 void sparc_macos_clip_set (const char *utf8)
 {
+    if (!atomic_load_explicit (&g_menu_ready, memory_order_acquire))
+        return;
     if (!utf8)
         utf8 = "";
     if ([NSThread isMainThread]) {

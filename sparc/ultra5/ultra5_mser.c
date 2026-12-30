@@ -878,6 +878,7 @@ static t_stat mser_set_en(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
     mser_enabled = (val != 0);
     if (!mser_enabled)
         mser_update_irq();
+    ultra5_prom_refresh_sram();
     return SCPE_OK;
 }
 

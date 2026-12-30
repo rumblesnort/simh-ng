@@ -32,6 +32,8 @@
 */
 
 #include "ultra5_defs.h"
+#include "ultra5_logo.h"
+#include "ultra5_font5x7.h"
 #include "sparc_machines.h"
 #include "sparc_hostfs.h"
 #include "sparc_clip.h"
@@ -114,6 +116,7 @@ static struct {
     uint32  fs_retry_stage; /* 0=idle, 1=wait +500ms, 2=wait +1000ms */
     t_bool  vid_open;
     t_bool  screen_cons;
+    t_bool  splash_active;
     t_bool  kbd_shift;
     t_bool  kbd_shift_l;
     t_bool  kbd_shift_r;
@@ -176,6 +179,186 @@ t_bool ultra5_m64_screen_console(void)
 t_bool ultra5_m64_window_open(void)
 {
     return m64.vid_open;
+}
+
+void ultra5_m64_get_res(uint32 *w_out, uint32 *h_out)
+{
+    if (w_out)
+        *w_out = (m64.width >= 64u) ? m64.width : M64_DEFAULT_W;
+    if (h_out)
+        *h_out = (m64.height >= 64u) ? m64.height : M64_DEFAULT_H;
+}
+
+static void m64_splash_put_px(uint32 x, uint32 y, uint8 idx)
+{
+    if (m64.vram == NULL || x >= m64.width || y >= m64.height)
+        return;
+    uint32 off = m64.base_off + y * m64.pitch + x;
+    if (off < M64_VRAM_SIZE)
+        m64.vram[off] = idx;
+}
+
+static void m64_splash_draw_str(uint32 x0, uint32 y0, const char *s, uint8 fg, uint32 scale)
+{
+    uint32 cx = x0;
+    const char *p;
+    if (!s || !scale)
+        return;
+    for (p = s; *p != '\0'; p++) {
+        uint8 ch = (uint8)*p;
+        if (ch < 0x20u || ch > 0x7Eu) {
+            cx += 6u * scale;
+            continue;
+        }
+        const uint8_t *g = u5_font5x7[ch - 0x20u];
+        uint32 col, row, sx, sy;
+        for (col = 0; col < 5u; col++) {
+            uint8 bits = g[col];
+            for (row = 0; row < 7u; row++) {
+                if (bits & (1u << row)) {
+                    for (sy = 0; sy < scale; sy++) {
+                        for (sx = 0; sx < scale; sx++)
+                            m64_splash_put_px(cx + col * scale + sx,
+                                              y0 + row * scale + sy, fg);
+                    }
+                }
+            }
+        }
+        cx += 6u * scale;
+    }
+}
+
+static void m64_ensure_vram(void);
+
+static void m64_draw_boot_splash(void)
+{
+    uint32 i, x, y, lx = 28u, ly = 24u, line_y = 132u;
+    uint32 mem_mb = (uint32)(sparc_mem_size >> 20);
+    uint32 bank0 = (mem_mb + 1u) >> 1;
+    uint32 bank1 = mem_mb - bank0;
+    uint32 mhz = (uint32)(SPARC_MACH_CLOCK_HZ / 1000000u);
+    uint32 hostid = ultra5_get_hostid();
+    uint8 mac[6];
+    char buf[160];
+
+    m64_ensure_vram();
+    if (m64.vram == NULL)
+        return;
+    memset(m64.vram, 0, M64_VRAM_SIZE);
+
+    /* [STYLE_GUIDE] Dark console palette + official Sun Violet / Cyan accents */
+    memset(m64.palette, 0, sizeof(m64.palette));
+    m64.palette[0][0] = 0x0Bu; m64.palette[0][1] = 0x0Fu; m64.palette[0][2] = 0x19u; /* #0B0F19 bg */
+    m64.palette[1][0] = 0xE5u; m64.palette[1][1] = 0xE7u; m64.palette[1][2] = 0xEBu; /* #E5E7EB fg */
+    m64.palette[2][0] = 0x94u; m64.palette[2][1] = 0xA3u; m64.palette[2][2] = 0xB8u; /* #94A3B8 muted */
+    m64.palette[3][0] = 0x53u; m64.palette[3][1] = 0x42u; m64.palette[3][2] = 0x92u; /* #534292 Sun Violet */
+    m64.palette[4][0] = 0x08u; m64.palette[4][1] = 0x91u; m64.palette[4][2] = 0xB2u; /* #0891B2 Cyan */
+    for (i = 0; i < U5_LOGO_PAL_COUNT; i++) {
+        uint32 slot = U5_LOGO_PAL_BASE + i;
+        if (slot < 256u) {
+            m64.palette[slot][0] = u5_logo_pal[i][0];
+            m64.palette[slot][1] = u5_logo_pal[i][1];
+            m64.palette[slot][2] = u5_logo_pal[i][2];
+        }
+    }
+
+    /* Draw official downscaled simh-ng 8-bit emblem top-left */
+    for (y = 0; y < U5_LOGO_H; y++) {
+        for (x = 0; x < U5_LOGO_W; x++) {
+            uint8 px = u5_logo_px[y * U5_LOGO_W + x];
+            if (px != 0u)
+                m64_splash_put_px(lx + x, ly + y, px);
+        }
+    }
+
+    ultra5_get_nvram_mac(mac);
+
+    snprintf(buf, sizeof(buf), "simh-ng %s Clean-Room Open Firmware", SPARC_MACH_BANNER);
+    m64_splash_draw_str(124u, 32u, buf, 1u, 2u);
+    snprintf(buf, sizeof(buf), "Clean-Room Open Firmware 3.x (OBP-compatible) -- %u MHz, %u MB RAM",
+             mhz, mem_mb);
+    m64_splash_draw_str(124u, 54u, buf, 4u, 2u);
+    snprintf(buf, sizeof(buf), "Ethernet %x:%x:%x:%x:%x:%x  |  Host ID: %08x  |  BSD-3-Clause",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], hostid);
+    m64_splash_draw_str(124u, 76u, buf, 2u, 2u);
+
+    /* Accent divider rule */
+    for (x = 28u; x + 28u < m64.width; x++) {
+        m64_splash_put_px(x, 114u, 3u);
+        m64_splash_put_px(x, 115u, 3u);
+    }
+
+    /* Mirrored dynamic hardware probe readout */
+    m64_splash_draw_str(28u, line_y, "simh-ng Clean-Room Open Firmware V1.0 (Sun Ultra 5 / sun4u)", 1u, 2u);
+    line_y += 20u;
+    m64_splash_draw_str(28u, line_y, "(C) 2026 Richard Fogle | SPDX-License-Identifier: BSD-3-Clause", 2u, 2u);
+    line_y += 28u;
+
+    m64_splash_draw_str(28u, line_y, "Probing memory...", 4u, 2u);
+    line_y += 20u;
+    snprintf(buf, sizeof(buf), "  Bank 0: %u MB (DIMM 0/1)  OK", bank0);
+    m64_splash_draw_str(28u, line_y, buf, 1u, 2u);
+    line_y += 20u;
+    if (bank1 > 0u) {
+        snprintf(buf, sizeof(buf), "  Bank 1: %u MB (DIMM 2/3)  OK", bank1);
+        m64_splash_draw_str(28u, line_y, buf, 1u, 2u);
+        line_y += 20u;
+    }
+    line_y += 10u;
+
+    m64_splash_draw_str(28u, line_y, "Probing /pci@1f,0 (Sabre / Simba PCI Host Bridge)...", 4u, 2u);
+    line_y += 20u;
+    m64_splash_draw_str(28u, line_y, "  ebus@1      Cheerio EBus / se / su / fdthree / SUNW,CS4231", 1u, 2u);
+    line_y += 20u;
+    m64_splash_draw_str(28u, line_y, "  network@1,1 hme0 (Happy Meal 10/100 Ethernet)", 1u, 2u);
+    line_y += 20u;
+    m64_splash_draw_str(28u, line_y, "  ide@3       CMD646 PCI-EIDE Controller", 1u, 2u);
+    line_y += 20u;
+    for (i = 0; i < 4u; i++) {
+        if (!ultra5_ide_is_attached((int)i))
+            continue;
+        if (ultra5_ide_is_cdrom((int)i)) {
+            snprintf(buf, sizeof(buf), "    /cdrom@%u,0  SIMH-NG VIRTUAL CDROM  CD-ROM", i);
+        } else {
+            uint32 sects = ultra5_ide_sector_count((int)i);
+            if (sects >= 2097152u) {
+                uint32 tenths = (uint32)(((uint64_t)sects * 10u) >> 21);
+                snprintf(buf, sizeof(buf), "    /disk@%u,0   SIMH-NG VIRTUAL DISK   %u.%u GB",
+                         i, tenths / 10u, tenths % 10u);
+            } else {
+                uint32 mb = sects >> 11;
+                snprintf(buf, sizeof(buf), "    /disk@%u,0   SIMH-NG VIRTUAL DISK   %u MB",
+                         i, mb ? mb : 1u);
+            }
+        }
+        m64_splash_draw_str(28u, line_y, buf, 1u, 2u);
+        line_y += 20u;
+    }
+    snprintf(buf, sizeof(buf), "  SUNW,m64B@2 ATI Rage II+ / Mach64 (%ux%u)", m64.width, m64.height);
+    m64_splash_draw_str(28u, line_y, buf, 1u, 2u);
+    line_y += 20u;
+    if (ultra5_mser_is_enabled()) {
+        m64_splash_draw_str(28u, line_y, "  serial@4    pci1415,9501 (OX16PCI954 Quad 16550A)", 1u, 2u);
+        line_y += 20u;
+    }
+    line_y += 10u;
+
+    snprintf(buf, sizeof(buf), "Console: %s",
+             ultra5_m64_screen_console() ? "/pci@1f,0/pci@1,1/SUNW,m64B@2" : "ttya (9600,8,n,1)");
+    m64_splash_draw_str(28u, line_y, buf, 2u, 2u);
+    line_y += 22u;
+    snprintf(buf, sizeof(buf), "Open Firmware Environment: auto-boot?=false  output-device=%s",
+             ultra5_m64_screen_console() ? "screen" : "ttya");
+    m64_splash_draw_str(28u, line_y, buf, 2u, 2u);
+    line_y += 26u;
+    m64_splash_draw_str(28u, line_y, "ok ", 4u, 2u);
+    m64.dirty = TRUE;
+}
+
+void ultra5_m64_refresh_splash(void)
+{
+    if (m64.splash_active)
+        m64_draw_boot_splash();
 }
 
 UNIT m64_unit = { UDATA(&m64_svc, 0, 0), M64_REFRESH_TICKS };
@@ -493,6 +676,7 @@ static void m64_reg_write(uint32 reg, uint32 val)
     }
     m64.regs[reg >> 2] = val;
     if (reg == 0x000u || reg == 0x008u || reg == 0x014u) {
+        m64.splash_active = FALSE;
         m64_update_crtc_geom();
     } else if (reg == 0x060u || reg == 0x064u || reg == 0x068u ||
                reg == 0x06Cu || reg == 0x070u || reg == 0x0D0u) {
@@ -503,8 +687,10 @@ static void m64_reg_write(uint32 reg, uint32 val)
             m64.pll[pll_addr] = (uint8)((val >> 16) & 0xFFu);
         }
     } else if (reg == 0x0118u || reg == 0x0114u) {
+        m64.splash_active = FALSE;
         m64_gui_exec();
     } else if (reg >= 0x0200u && reg <= 0x023Cu) {
+        m64.splash_active = FALSE;
         m64_host_data_write(val);
     }
 }
@@ -536,6 +722,7 @@ static void m64_dac_write_byte(uint32 b_off, uint8 v)
     switch (b_off & 3u) {
     case 0u: m64.dac_w_idx = v; m64.dac_comp = 0u; break;
     case 1u:
+        m64.splash_active = FALSE;
         m64.palette[m64.dac_w_idx][m64.dac_comp++] = v;
         if (m64.dac_comp >= 3u) {
             m64.dac_comp = 0u;
@@ -592,6 +779,7 @@ void ultra5_m64_write(uint32 off, uint32 size, t_uint64 val)
             return;
         for (i = 0; i < size && voff + i < M64_VRAM_SIZE; i++)
             m64.vram[voff + i] = (uint8)(val >> ((size - 1u - i) * 8u));
+        m64.splash_active = FALSE;
         m64.dirty = TRUE;
         return;
     }
@@ -1374,6 +1562,8 @@ static t_stat m64_reset(DEVICE *dptr)
     m64.regs[0x00C4u >> 2] = 0x00000100u; /* DAC_CNTL: 8-bit */
     m64.regs[0x02A8u >> 2] = ((M64_DEFAULT_W - 1u) << 16); /* SC_LEFT_RIGHT */
     m64.regs[0x02B4u >> 2] = ((M64_DEFAULT_H - 1u) << 16); /* SC_TOP_BOTTOM */
+    m64.splash_active = TRUE;
+    m64_draw_boot_splash();
     m64.dirty = TRUE;
     m64.geom_debounce_active = FALSE;
     m64.fs_retry_stage = 0u;

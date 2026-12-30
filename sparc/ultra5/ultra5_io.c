@@ -397,7 +397,7 @@ static void init_pci_cfg(void)
         c[0x51] = 0x4C; /* CNTRL: primary + secondary channels enabled */
     }
     /* 1:4.0 Oxford OX16PCI954 Quad 16550A (1415:9501) */
-    {
+    if (ultra5_mser_is_enabled()) {
         uint8 *c = sabre.pci_cfg[U5_MSER_CFG_SLOT][0];
         c[0x00] = 0x15; c[0x01] = 0x14; c[0x02] = 0x01; c[0x03] = 0x95;
         c[0x04] = 0x01; /* I/O space enable */
@@ -459,7 +459,7 @@ static void init_pci_cfg(void)
         c[0x51] = 0x4C; /* CNTRL: primary + secondary channels enabled */
     }
     /* 1:4.0 Oxford OX16PCI954 Quad 16550A (1415:9501) */
-    {
+    if (ultra5_mser_is_enabled()) {
         uint8 *c = sabre.pci_cfg[U5_MSER_CFG_SLOT][0];
         c[0x00] = 0x15; c[0x01] = 0x14; c[0x02] = 0x01; c[0x03] = 0x95;
         c[0x04] = 0x01; /* I/O space enable */
@@ -662,6 +662,27 @@ t_bool ultra5_iommu_translate(t_uint64 dma_addr, t_uint64 *pa)
 
 /* ==================== M48T59 NVRAM / RTC ==================== */
 static uint8 nvram[8192];
+
+void ultra5_get_nvram_mac(uint8 mac_out[6])
+{
+    uint32 i;
+    if (nvram[0x1FD8] != 0x01) {
+        mac_out[0] = 0x08; mac_out[1] = 0x00; mac_out[2] = 0x20;
+        mac_out[3] = 0xAA; mac_out[4] = 0x55; mac_out[5] = SPARC_MACH_IDPROM_MAC5;
+        return;
+    }
+    for (i = 0; i < 6u; i++)
+        mac_out[i] = nvram[0x1FDAu + i];
+}
+
+uint32 ultra5_get_hostid(void)
+{
+    uint8 mac[6];
+    uint8 mtype = (nvram[0x1FD8] == 0x01) ? nvram[0x1FD9] : 0x80u;
+    ultra5_get_nvram_mac(mac);
+    return ((uint32)mtype << 24) | ((uint32)mac[3] << 16) |
+           ((uint32)mac[4] << 8) | (uint32)mac[5];
+}
 static time_t rtc_boot_epoch = 0;
 static time_t rtc_latched_time = 0;
 static time_t rtc_cached_now = (time_t)-1;
@@ -2751,7 +2772,9 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
         t_uint64 res = ~0ULL;
         if (bus < 8 && reg + size <= 256) {
             const uint8 *c = sabre.pci_cfg[bus * 32 + dev][fn];
-            if (c[0] != 0 || c[1] != 0) {
+            if ((bus * 32 + dev == U5_MSER_CFG_SLOT) && fn == 0 && !ultra5_mser_is_enabled()) {
+                res = ~0ULL;
+            } else if (c[0] != 0 || c[1] != 0) {
                 t_uint64 v = 0;
                 uint32 i;
                 t_bool lock_ide = (bus * 32 + dev == U5_IDE_CFG_SLOT && fn == 0);
