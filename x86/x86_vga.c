@@ -32,7 +32,7 @@
 #endif
 
 #define X86_VGA_MAX_W       1920u
-#define X86_VGA_MAX_H       1080u
+#define X86_VGA_MAX_H       1200u
 
 /* Bochs VBE Dispi register indices (ports 0x01CE index / 0x01CF data) */
 #define VBE_DISPI_INDEX_ID          0x00u
@@ -1768,14 +1768,21 @@ static VGA_MODE_KIND vga_detect_geometry (uint32 *out_w, uint32 *out_h, uint32 *
                      ((vga.crtc[0x50] & 0x30u) == 0x10u) ? 16u : 8u;
         /* [S3-TRIO64VP] §16.2: Windows 2000 s3.sys programs CR01 in doubled
          * pixel-clock units with CR67=0x50 (cm=0x05) for 16-bpp modes
-         * (e.g. CR01=0x9F -> 1280x480 instead of 640x480). Halve the width
-         * when it matches 2x standard 4:3 resolutions so Win95C's 1x CR01
-         * (e.g. 800x600, 1024x768) remains untouched. */
+         * (e.g. CR01=0x9F -> 1280x480 instead of 640x480, 2304x864 for
+         * 1152x864, 2560x1024 for 1280x1024, 3200x1200 for 1600x1200).
+         * Halve the width when it matches 2x standard modes so Win95C's 1x
+         * CR01 (e.g. 800x600, 1024x768) remains untouched. */
         if (cm == 0x02u || cm == 0x04u ||
             ((cm == 0x03u || cm == 0x05u) &&
              ((w == 1280u && h == 480u) ||
               (w == 1600u && h == 600u) ||
-              (w == 2048u && h == 768u))))
+              (w == 2048u && h == 768u) ||
+              (w == 2304u && h == 864u) ||
+              (w == 2560u && h == 720u) ||
+              (w == 2560u && h == 1024u) ||
+              (w == 3200u && h == 900u) ||
+              (w == 3200u && h == 1200u) ||
+              (w == 3840u && h == 1080u))))
             w >>= 1;
         uint32 stride = s3_pitch_bytes ();
         if (w >= 320u && w <= X86_VGA_MAX_W && h >= 200u && h <= X86_VGA_MAX_H) {
@@ -2322,6 +2329,8 @@ t_stat x86_vga_open_window (DEVICE *dptr)
     if (vga_vid_open && vga_win_w == w && vga_win_h == h)
         return SCPE_OK;
     if (vga_vid_open) {
+        if (vid_is_fullscreen ())
+            atomic_store_explicit (&vga_fullscreen_wanted, 1, memory_order_release);
         vid_close ();
         vga_vid_open = FALSE;
     }

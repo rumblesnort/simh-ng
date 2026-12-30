@@ -2,7 +2,7 @@
 ; SPDX-License-Identifier: BSD-3-Clause
 ;
 ; Clean-room VESA VBE 2.0 BIOS Extension (INT 10h AH=4Fh)
-; Supports 640x480, 800x600, 1024x768, and 1920x1080 (4/8/16/32 bpp)
+; Supports 640x480, 800x600, 1024x768, 1280x720, 1600x900, and 1920x1080 (4/8/16/32 bpp)
 ; backed by Bochs VBE Dispi (0x01CE/0x01CF) and 16 MB PCI LFB at 0xE0000000.
 ; Reference: VESA BIOS Extension (VBE) Core Functions Standard v2.0.
 
@@ -20,6 +20,10 @@ svga_modes:
 	dw 0x0140		; 1920x1080 x 8bpp
 	dw 0x0141		; 1920x1080 x 16bpp (RGB565)
 	dw 0x0142		; 1920x1080 x 32bpp (XRGB8888)
+	dw 0x0143		; 1280x720  x 16bpp (RGB565)
+	dw 0x0144		; 1280x720  x 32bpp (XRGB8888)
+	dw 0x0145		; 1600x900  x 16bpp (RGB565)
+	dw 0x0146		; 1600x900  x 32bpp (XRGB8888)
 	dw 0xFFFF
 
 ; Mode descriptor table: 10 bytes per entry
@@ -51,6 +55,14 @@ svga_mode_table:
 	dw 0x0141, 1920, 1080, 3840
 	db 16, 6
 	dw 0x0142, 1920, 1080, 7680
+	db 32, 6
+	dw 0x0143, 1280,  720, 2560
+	db 16, 6
+	dw 0x0144, 1280,  720, 5120
+	db 32, 6
+	dw 0x0145, 1600,  900, 3200
+	db 16, 6
+	dw 0x0146, 1600,  900, 6400
 	db 32, 6
 	dw 0xFFFF		; terminator
 
