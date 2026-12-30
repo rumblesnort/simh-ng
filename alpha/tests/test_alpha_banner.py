@@ -51,6 +51,11 @@ class TestAlphaBanner(unittest.TestCase):
             ])
             self.assertIn("simh-ng OpenSRM Console V1.0", out1)
             self.assertIn("(C) 2026 Richard Fogle", out1)
+            self.assertIn("SPDX-License-Identifier: BSD-3-Clause", out1)
+            self.assertIn("/###/\\###\\", out1)
+            self.assertIn("\\###\\/###/", out1)
+            self.assertIn("Console: OpenSRM (VT100)", out1)
+            self.assertNotIn("\x1b[38;2;", out1)
             self.assertIn("Total system memory: 256 MB", out1)
             self.assertIn("CPU 0 booting", out1)
             self.assertNotIn("CPU 1 starting secondary console", out1)
@@ -140,6 +145,9 @@ class TestAlphaBanner(unittest.TestCase):
                 "BOOT CPU",
             ])
             self.assertIn("simh-ng AlphaBIOS V1.0", out_arc)
+            self.assertIn("/###/\\###\\", out_arc)
+            self.assertIn("Console: AlphaBIOS / ARC", out_arc)
+            self.assertNotIn("\x1b[38;2;", out_arc)
             self.assertIn("128 MB ECC DIMM", out_arc)
 
 

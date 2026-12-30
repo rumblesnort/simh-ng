@@ -16,7 +16,11 @@
 #include "alpha_banner.h"
 #include "alpha_smp.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 extern t_uint64 pal_type;
 extern uint32 cpu_model;
@@ -33,47 +37,45 @@ if (dptr == NULL)
 return ((dptr->flags & DEV_DIS) == 0);
 }
 
-static void banner_line (const char *text, char border)
+static t_bool banner_use_ansi_color (void)
 {
-char buf[84];
-size_t len = strlen (text);
-const size_t inner = 75u;
-
-if (len > inner)
-    len = inner;
-buf[0] = border;
-buf[1] = ' ';
-buf[2] = ' ';
-if (len > 0)
-    memcpy (buf + 3, text, len);
-if (len < inner)
-    memset (buf + 3 + len, ' ', inner - len);
-buf[78] = border;
-buf[79] = '\0';
-sim_printf ("%s\r\n", buf);
+#if !defined(_WIN32)
+const char *no_color = getenv ("NO_COLOR");
+if (no_color != NULL && no_color[0] != '\0')
+    return FALSE;
+if (isatty (STDOUT_FILENO))
+    return TRUE;
+#endif
+return FALSE;
 }
 
 static void print_bsd_box (const char *title, t_bool arc_style)
 {
-char inner_title[76];
-if (arc_style) {
-    sim_printf ("+-----------------------------------------------------------------------------+\r\n");
-    snprintf (inner_title, sizeof (inner_title), "%s", title);
-    banner_line (inner_title, '|');
-    banner_line ("(C) 2026 Richard Fogle", '|');
-    banner_line ("Licensed under the BSD 3-Clause License (SPDX-License-Identifier:", '|');
-    banner_line ("BSD-3-Clause). Upstream SIMH components MIT licensed.", '|');
-    sim_printf ("+-----------------------------------------------------------------------------+\r\n\r\n");
-    }
-else {
-    sim_printf ("\r\n*******************************************************************************\r\n");
-    snprintf (inner_title, sizeof (inner_title), "%s", title);
-    banner_line (inner_title, '*');
-    banner_line ("(C) 2026 Richard Fogle", '*');
-    banner_line ("Licensed under the BSD 3-Clause License (SPDX-License-Identifier:", '*');
-    banner_line ("BSD-3-Clause). Upstream SIMH components MIT licensed.", '*');
-    sim_printf ("*******************************************************************************\r\n\r\n");
-    }
+/* STYLE_GUIDE.md §1.3: canonical 6-line compact side-by-side Interlocking S-Diamond.
+ * Pure 7-bit monochrome ASCII on redirected/PTY/os_regress streams; ANSI TrueColor
+ * strictly on interactive host TTYs when NO_COLOR is unset.
+ */
+t_bool color = banner_use_ansi_color ();
+const char *c_dec = color ? "\x1b[38;2;138;21;56m"  : "";   /* #8A1538 */
+const char *c_sun = color ? "\x1b[38;2;83;66;146m"  : "";   /* #534292 */
+const char *c_sgi = color ? "\x1b[38;2;8;145;178m"  : "";   /* #0891B2 */
+const char *c_x86 = color ? "\x1b[38;2;245;158;11m" : "";   /* #F59E0B */
+const char *c_rst = color ? "\x1b[0m"               : "";
+const char *console_line = arc_style ? "Console: AlphaBIOS / ARC" : "Console: OpenSRM (VT100)";
+
+sim_printf ("\r\n");
+sim_printf ("     %s___%s%s___%s     %s\r\n",
+            c_dec, c_rst, c_sun, c_rst, title);
+sim_printf ("   %s/###/%s%s\\###\\%s   (C) 2026 Richard Fogle\r\n",
+            c_dec, c_rst, c_sun, c_rst);
+sim_printf ("  %s|###|%s%s\\_ \\##|%s  Licensed under the BSD 3-Clause License\r\n",
+            c_dec, c_rst, c_sun, c_rst);
+sim_printf ("  %s|###\\%s %s_\\/##|%s  SPDX-License-Identifier: BSD-3-Clause\r\n",
+            c_sgi, c_rst, c_x86, c_rst);
+sim_printf ("   %s\\###\\%s%s/###/%s   Upstream SIMH components MIT licensed.\r\n",
+            c_sgi, c_rst, c_x86, c_rst);
+sim_printf ("     %s---%s%s---%s     %s\r\n\r\n",
+            c_sgi, c_rst, c_x86, c_rst, console_line);
 }
 
 static void format_capacity (t_addr capac, t_bool is_cdrom, t_bool is_tape,

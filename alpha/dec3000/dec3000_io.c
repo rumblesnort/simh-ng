@@ -15,6 +15,7 @@
 #include "sim_video.h"
 #ifdef USE_SIM_VIDEO
 #include "alpha_macos_menu.h"
+#include "alpha_logo_8bit.h"
 #include "alpha_smp.h"
 #if defined(HAVE_LIBSDL)
 #include <SDL.h>
@@ -929,6 +930,8 @@ return atomic_load_explicit (&cfb_stretch_wanted, memory_order_acquire);
 }
 static t_bool cfb_vid_open = FALSE;
 static t_bool cfb_dirty = FALSE;
+static t_bool cfb_vram_written = FALSE;
+static t_bool cfb_splash_active = FALSE;
 
 /* [PMAGB-BA] DEC Smart Frame Buffer (SFB/HX) 8-bpp raster-op pixel write */
 static void cfb_sfb_write_px (uint32 foff, uint8 src, uint8 pm, uint8 rop)
@@ -956,6 +959,7 @@ switch (rop & 0x0Fu) {
     default:   out = 0xFFu; break;
     }
 cfb_vram[foff] = (uint8) ((dst & ~pm) | (out & pm));
+cfb_vram_written = TRUE;
 }
 
 static void cfb_sfb_draw_line (uint32 mask16)
@@ -1602,6 +1606,40 @@ while (alpha_macos_menu_pop (&act, path, sizeof (path))) {
 #endif
 
 #ifdef USE_SIM_VIDEO
+/* Paint Dark Console (#0B0F19) boot splash with 8-bit Interlocking S-Diamond
+ * (STYLE_GUIDE.md §2.0). Yields cleanly the moment the guest writes VRAM.
+ */
+static void cfb_draw_boot_splash (void)
+{
+uint32 i, x, y;
+const uint32 bg = 0xFF0B0F19u;                          /* Dark Console #0B0F19 */
+const uint32 accent = 0xFF8A1538u;                      /* DEC Burgundy #8A1538 */
+const uint32 lx = 48u, ly = 48u;
+const uint32 npx = CFB_WIDTH * CFB_HEIGHT;
+for (i = 0; i < npx; i++)
+    cfb_argb[i] = bg;
+for (y = 0; y < ALPHA_LOGO_8BIT_H; y++) {
+    uint32 *dst = &cfb_argb[(ly + y) * CFB_WIDTH + lx];
+    for (x = 0; x < ALPHA_LOGO_8BIT_W; x++) {
+        uint8 idx = alpha_logo_8bit_px[y * ALPHA_LOGO_8BIT_W + x];
+        if (idx != 0u && idx < ALPHA_LOGO_8BIT_PAL_SIZE) {
+            dst[x] = 0xFF000000u |
+                     ((uint32) alpha_logo_8bit_pal[idx][0] << 16) |
+                     ((uint32) alpha_logo_8bit_pal[idx][1] << 8)  |
+                     ((uint32) alpha_logo_8bit_pal[idx][2]);
+            }
+        }
+    }
+for (x = 48u; x < CFB_WIDTH - 48u; x++) {
+    uint32 ry = ly + ALPHA_LOGO_8BIT_H + 16u;
+    cfb_argb[ry * CFB_WIDTH + x] = accent;
+    cfb_argb[(ry + 1u) * CFB_WIDTH + x] = accent;
+    }
+vid_draw (0, 0, (int32) CFB_WIDTH, (int32) CFB_HEIGHT, cfb_argb);
+vid_refresh ();
+cfb_splash_active = TRUE;
+}
+
 static void cfb_open_window (void)
 {
 int flags = SIM_VID_RESIZABLE;
@@ -1611,7 +1649,7 @@ if (getenv ("SDL_RENDER_SCALE_QUALITY") == NULL)
 #endif
 if (atomic_load_explicit (&cfb_stretch_wanted, memory_order_acquire))
     flags |= SIM_VID_IGNORE_VBAR;
-if (vid_open (&cfb_dev, "simh-ng Alpha 3000 PMAGB-BA (1280x1024x8)", CFB_WIDTH, CFB_HEIGHT, flags) == SCPE_OK) {
+if (vid_open (&cfb_dev, "simh-ng: DEC 3000 (OpenSRM / PMAGB-BA)", CFB_WIDTH, CFB_HEIGHT, flags) == SCPE_OK) {
     cfb_vid_open = TRUE;
     cfb_dirty = TRUE;
     vid_register_quit_callback (cfb_quit_callback);
@@ -1625,6 +1663,8 @@ if (vid_open (&cfb_dev, "simh-ng Alpha 3000 PMAGB-BA (1280x1024x8)", CFB_WIDTH, 
         cfb_fs_retry_stage = 0u;
         }
     alpha_macos_menu_set_fullscreen (cfb_fullscreen_wanted ? 1 : 0);
+    if (!cfb_vram_written)
+        cfb_draw_boot_splash ();
     }
 }
 #endif
@@ -1692,7 +1732,11 @@ if (cfb_vid_open) {
     cfb_paste_tick ();
     }
 #endif
-if (cfb_vid_open && cfb_dirty) {
+if (cfb_splash_active && cfb_vram_written) {
+    cfb_splash_active = FALSE;
+    cfb_dirty = TRUE;
+    }
+if (cfb_vid_open && !cfb_splash_active && cfb_dirty) {
     for (i = 0; i < (CFB_WIDTH * CFB_HEIGHT); i++) {
         uint8 idx = cfb_vram[i];
         uint32 r = bt459_cmap[idx][0];
@@ -1741,6 +1785,8 @@ for (i = 0; i < 256u; i++) {
     bt459_cmap[i][2] = (uint8) i;
     }
 bt459_addr_lo = bt459_addr_hi = bt459_rgb_idx = 0;
+cfb_vram_written = FALSE;
+cfb_splash_active = FALSE;
 cfb_dirty = TRUE;
 cfb_irq = FALSE;
 sim_activate (&dptr->units[0], CFB_REFRESH_TICKS);

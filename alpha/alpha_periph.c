@@ -38,6 +38,10 @@
 #include "alpha_sys_defs.h"
 #include "alpha_fb_hotkey.h"
 #include "alpha_clip.h"
+#include "alpha_logo_8bit.h"
+#if !defined(ALPHA_CLIPPER) && !defined(ALPHA_ALCOR) && !defined(ALPHA_DEC3000)
+#include "alpha_banner.h"
+#endif
 #include <stdatomic.h>
 #include "sim_tape.h"
 
@@ -4304,13 +4308,14 @@ static t_bool vga_window_en = FALSE;
 static t_bool vga_capture_en = FALSE;
 static t_bool vga_console_graphics = FALSE;             /* SRM CTB Type 4: FALSE=serial (2), TRUE=graphics (3) */
 #ifdef ALPHA_CLIPPER
-static const char * const vga_win_title = "simh-ng Alpha Clipper Graphics";
+static const char * const vga_win_title = "simh-ng: AlphaServer ES40 (OpenSRM / TGA)";
 #elif defined(ALPHA_ALCOR)
-static const char * const vga_win_title = "simh-ng Alpha Alcor Graphics";
+static const char * const vga_win_title = "simh-ng: AlphaStation 500/600 (OpenSRM / TGA)";
 #else
-static const char * const vga_win_title = "simh-ng Alpha Miata Graphics";
+static const char * const vga_win_title = "simh-ng: Personal Workstation (OpenSRM / AlphaBIOS)";
 #endif
 static t_bool vga_vid_open = FALSE;
+static t_bool vga_splash_active = FALSE;
 static uint32 vga_vid_w = 640u;
 static uint32 vga_vid_h = 480u;
 static uint32 vga_vram_writes = 0u;
@@ -5212,6 +5217,81 @@ switch (reg & 0x0Fu) {
 }
 
 #ifdef USE_SIM_VIDEO
+/* Paint Dark Console (#0B0F19) boot splash with 8-bit Interlocking S-Diamond
+ * (STYLE_GUIDE.md §2.0). Yields cleanly the moment the guest writes VRAM.
+ */
+static void vga_splash_draw_str (uint32 w, uint32 h, uint32 x0, uint32 y0,
+                                 const char *str, uint32 color)
+{
+uint32 x = x0;
+for (; *str != '\0'; str++, x += 8u) {
+    uint8 ch = (uint8) *str;
+    uint32 gly;
+    if (x + 8u > w || y0 + 16u > h)
+        break;
+    if (ch < 0x20u || ch > 0x7Fu)
+        continue;
+    for (gly = 0; gly < 16u; gly++) {
+        uint8 bits = vga_font_8x16[ch - 0x20u][gly];
+        uint32 c;
+        uint32 *row = &vga_scan_buf[(y0 + gly) * w + x];
+        for (c = 0; c < 8u; c++) {
+            if (bits & (0x80u >> c))
+                row[c] = color;
+            }
+        }
+    }
+}
+
+static void vga_draw_boot_splash (uint32 w, uint32 h)
+{
+uint32 bg = vid_map_rgb (0x0Bu, 0x0Fu, 0x19u);          /* Dark Console #0B0F19 */
+uint32 fg = vid_map_rgb (0xF1u, 0xF5u, 0xF9u);          /* Crisp white text */
+uint32 muted = vid_map_rgb (0x94u, 0xA3u, 0xB8u);       /* Secondary attribution */
+uint32 accent = vid_map_rgb (0x8Au, 0x15u, 0x38u);      /* DEC Burgundy #8A1538 */
+uint32 i, lx, ly, tx, ty;
+uint32 npx = w * h;
+const char *hdr = "simh-ng OpenSRM Console V1.0";
+#if !defined(ALPHA_CLIPPER) && !defined(ALPHA_ALCOR) && !defined(ALPHA_DEC3000)
+if (alpha_miata_is_arc ())
+    hdr = "simh-ng AlphaBIOS V1.0";
+#endif
+for (i = 0; i < npx; i++)
+    vga_scan_buf[i] = bg;
+lx = 32u;
+ly = 32u;
+if (lx + ALPHA_LOGO_8BIT_W <= w && ly + ALPHA_LOGO_8BIT_H <= h) {
+    uint32 y, x;
+    for (y = 0; y < ALPHA_LOGO_8BIT_H; y++) {
+        uint32 *dst = &vga_scan_buf[(ly + y) * w + lx];
+        for (x = 0; x < ALPHA_LOGO_8BIT_W; x++) {
+            uint8 idx = alpha_logo_8bit_px[y * ALPHA_LOGO_8BIT_W + x];
+            if (idx != 0u && idx < ALPHA_LOGO_8BIT_PAL_SIZE) {
+                dst[x] = vid_map_rgb (alpha_logo_8bit_pal[idx][0],
+                                      alpha_logo_8bit_pal[idx][1],
+                                      alpha_logo_8bit_pal[idx][2]);
+                }
+            }
+        }
+    }
+tx = lx + ALPHA_LOGO_8BIT_W + 24u;
+ty = ly + 4u;
+vga_splash_draw_str (w, h, tx, ty, hdr, fg);
+vga_splash_draw_str (w, h, tx, ty + 20u, "(C) 2026 Richard Fogle", fg);
+vga_splash_draw_str (w, h, tx, ty + 38u, "SPDX-License-Identifier: BSD-3-Clause", muted);
+vga_splash_draw_str (w, h, tx, ty + 56u, "Upstream SIMH components MIT licensed.", muted);
+if (ly + ALPHA_LOGO_8BIT_H + 14u < h && w > 64u) {
+    uint32 x, ry = ly + ALPHA_LOGO_8BIT_H + 12u;
+    for (x = 32u; x < w - 32u; x++) {
+        vga_scan_buf[ry * w + x] = accent;
+        vga_scan_buf[(ry + 1u) * w + x] = accent;
+        }
+    }
+vid_draw (0, 0, (int32) w, (int32) h, vga_scan_buf);
+vid_refresh ();
+vga_splash_active = TRUE;
+}
+
 static void vga_open_window (uint32 w, uint32 h)
 {
 int flags = SIM_VID_RESIZABLE | (vga_capture_en? SIM_VID_INPUTCAPTURED: 0);
@@ -5244,6 +5324,8 @@ if (vid_open (&vga_dev, vga_win_title, w, h, flags) == SCPE_OK) {
         static uint8 blank[8] = { 0 };
         vid_set_cursor (TRUE, 8, 8, blank, blank, 0, 0);
         }
+    if (vga_vram_writes == 0u && !vga_lfb_written)
+        vga_draw_boot_splash (w, h);
     }
 }
 #endif
@@ -5290,6 +5372,7 @@ vga_dac_wr_idx = 0;
 vga_dac_rd_idx = 0;
 vga_status_flip = 0;
 vga_lfb_written = FALSE;
+vga_splash_active = FALSE;
 tga_active = FALSE;
 vga_vram_writes = 0u;
 vga_mark_dirty_all ();
@@ -5839,7 +5922,11 @@ if (alpha_vga_enabled ()) {
         }
     if (vga_window_en && !vga_vid_open)
         vga_open_window (w, h);
-    if (vga_vid_open) {
+    if (vga_splash_active && (vga_vram_writes > 0u || vga_lfb_written)) {
+        vga_splash_active = FALSE;
+        vga_mark_dirty_all ();
+        }
+    if (vga_vid_open && !vga_splash_active) {
         uint32 y, span = 0;
         t_bool any = FALSE;
         t_bool text_mode = !vga_is_pbxga_active () &&

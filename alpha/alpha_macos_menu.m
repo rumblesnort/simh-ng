@@ -14,8 +14,10 @@
 #import <AppKit/AppKit.h>
 #include "sim_defs.h"
 #include "sim_video.h"
+#include "alpha_icon_32bit.h"
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -151,6 +153,7 @@ static AlphaMenuEvent g_menu_q[ALPHA_MENU_QSIZE];
 static unsigned g_menu_head = 0;
 static unsigned g_menu_tail = 0;
 static BOOL g_menu_installed = NO;
+static atomic_int g_menu_ready = 0;
 static NSMenuItem *g_fs_item = nil;
 static char g_default_png[128] = "simh-alpha-screenshot.png";
 static char g_cd_label[64] = "DKA4";
@@ -522,6 +525,22 @@ static void install_on_main_thread (AlphaMenuConfig cfg)
     [mainMenu addItem:machTop];
 
     g_menu_installed = YES;
+    /* Set 32-bit Interlocking S-Diamond Dock / Cmd+Tab icon (STYLE_GUIDE.md §4). */
+    @autoreleasepool {
+        NSData *iconData = [NSData dataWithBytesNoCopy:(void *) alpha_icon_32bit_png
+                                                length:(NSUInteger) ALPHA_ICON_32BIT_PNG_LEN
+                                          freeWhenDone:NO];
+        if (iconData) {
+            NSImage *iconImg = [[NSImage alloc] initWithData:iconData];
+            if (iconImg) {
+                [app setApplicationIconImage:iconImg];
+#if !__has_feature(objc_arc)
+                [iconImg release];
+#endif
+            }
+        }
+    }
+    atomic_store_explicit (&g_menu_ready, 1, memory_order_release);
 }
 
 void alpha_macos_menu_install (const AlphaMenuConfig *cfg)
@@ -616,6 +635,8 @@ static char *clip_get_on_main (void)
 
 char *alpha_macos_clip_get (void)
 {
+    if (!atomic_load_explicit (&g_menu_ready, memory_order_acquire))
+        return NULL;
     if ([NSThread isMainThread])
         return clip_get_on_main ();
     __block char *out = NULL;
@@ -627,6 +648,8 @@ char *alpha_macos_clip_get (void)
 
 void alpha_macos_clip_set (const char *utf8)
 {
+    if (!atomic_load_explicit (&g_menu_ready, memory_order_acquire))
+        return;
     if (!utf8)
         utf8 = "";
     if ([NSThread isMainThread]) {
