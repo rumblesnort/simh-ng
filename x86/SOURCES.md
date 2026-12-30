@@ -1,6 +1,6 @@
 # Dual Intel Pentium Pro 200 / 440FX (`x86`) Clean-Room Sources
 
-All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_jit.h`, `x86_jit.c`, `x86_cpu.c`, `x86_chipset.c`, `x86_vga.c`, `x86_ne2000.c`, `x86_rtl8139.c`, `x86_sb16.c`, `x86_hostfs.c`, `x86_sys.c`) are authored clean-room under the **BSD 3-Clause** license (`Copyright (c) 2026 Richard Fogle`) from published Intel, IBM, S3, VESA, National Semiconductor, Realtek, Creative, and ATA/ATAPI hardware manuals and specifications. No proprietary BIOS binaries or GPL/LGPL source code (such as QEMU, Bochs, SeaBIOS, or Linux kernel sources) were copied or translated into this repository.
+All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_jit.h`, `x86_jit.c`, `x86_cpu.c`, `x86_chipset.c`, `x86_vga.c`, `x86_ne2000.c`, `x86_rtl8139.c`, `x86_mser.c`, `x86_sb16.c`, `x86_hostfs.c`, `x86_sys.c`) are authored clean-room under the **BSD 3-Clause** license (`Copyright (c) 2026 Richard Fogle`) from published Intel, IBM, S3, VESA, National Semiconductor, Realtek, Creative, and ATA/ATAPI hardware manuals and specifications. No proprietary BIOS binaries or GPL/LGPL source code (such as QEMU, Bochs, SeaBIOS, or Linux kernel sources) were copied or translated into this repository.
 
 ## 1. Primary Vendor Manuals & Standards Cited in Source Comments
 
@@ -88,6 +88,9 @@ All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_ji
 21. **`[RTL8139C]` — _Realtek RTL8139C(L) Single-Chip Fast Ethernet Controller Datasheet (Rev. 1.4)_ & _93C46 Microwire Serial EEPROM Specification_**
     - Realtek Semiconductor Corp. (2002)
     - Used for: Optional PCI Fast Ethernet adapter (`RL`, PCI `00:03.0`, Vendor/Device `10EC:8139`, Rev `0x10`, 256-byte I/O BAR0, IRQ 11), 4× TX DMA descriptors (`TSD0`–`TSD3`, `TSAD0`–`TSAD3`), linear RX DMA ring (`RBSTART`, `CAPR`, `CBR`, `RCR`, IEEE 802.3 FCS), `HWVERID` (`0x74000000`), MII link status registers, and 93C46 bit-bang serial EEPROM (`0x50`) (`x86/x86_rtl8139.c`).
+
+22. **`[OX16PCI954]`, `[NS16550A]`, `[ITU-V250]`, `[PNP-SER10A]`, & `[USR-AT]` — _Oxford Semiconductor OX16PCI954 Quad UART Datasheet_, _National Semiconductor NS16550A Datasheet_, _ITU-T V.250_, _Microsoft/Hayes External COM Device PnP Spec 1.0a_, & _U.S. Robotics 56K External Modem AT Command Reference_**
+    - Used for: Clean-room 4-port PCI 16550A multiport serial expansion card (`MSER`, PCI `00:04.0`, Vendor/Device `1415:9501`, Class `07:00:02`, Rev `0x01`, 32-byte I/O `BAR0` for 4× 8-byte UART banks at 1.8432 MHz / 115,200 bps max DTE, 32-byte I/O `BAR1` Global Interrupt Status `GIS` at `+0x00`, shared level-triggered `INTA#`), plus 4× default-attached clean-room U.S. Robotics 56K FAX EXT virtual modems with Serial PnP 1.0a `RTS 0->1` identification and `ATDT LOOP0..3` sibling loopback (`x86/x86_mser.c`, `x86/drivers/ox16pci954.inf`).
 
 ## 2. Vendored Permissive BIOS (`x86/BIOS/`, MIT License)
 

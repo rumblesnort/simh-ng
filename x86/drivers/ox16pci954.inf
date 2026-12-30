@@ -1,0 +1,49 @@
+; Copyright (c) 2026 Richard Fogle
+; SPDX-License-Identifier: BSD-3-Clause
+;
+; Clean-room multifunction PCI serial INF binding Oxford OX16PCI954
+; (PCI\VEN_1415&DEV_9501) to Microsoft inbox mf.sys + serial.sys (Windows 2000).
+
+[Version]
+Signature="$Windows NT$"
+Class=MultiFunction
+ClassGUID={4d36e971-e325-11ce-bfc1-08002be10318}
+Provider=%Mfg%
+DriverVer=12/29/2026,1.0.0.0
+
+[Manufacturer]
+%Mfg%=Models
+
+[Models]
+%OX954.DeviceDesc%=OX954_Install, PCI\VEN_1415&DEV_9501
+
+[OX954_Install]
+Include=mf.inf
+Needs=MFINSTALL.mf
+AddReg=OX954.AddReg
+
+[OX954.AddReg]
+HKR,,Child0000,0,"MF\OX954_PORT0"
+HKR,,Child0001,0,"MF\OX954_PORT1"
+HKR,,Child0002,0,"MF\OX954_PORT2"
+HKR,,Child0003,0,"MF\OX954_PORT3"
+HKR,Child0000,HardwareID,0x00010000,"*PNP0501"
+HKR,Child0000,ResourceMap,0x00000001,00,02
+HKR,Child0000,VaryingResourceMap,0x00000001,00,00,00,00,00,08,00,00,00
+HKR,Child0001,HardwareID,0x00010000,"*PNP0501"
+HKR,Child0001,ResourceMap,0x00000001,00,02
+HKR,Child0001,VaryingResourceMap,0x00000001,00,08,00,00,00,08,00,00,00
+HKR,Child0002,HardwareID,0x00010000,"*PNP0501"
+HKR,Child0002,ResourceMap,0x00000001,00,02
+HKR,Child0002,VaryingResourceMap,0x00000001,00,10,00,00,00,08,00,00,00
+HKR,Child0003,HardwareID,0x00010000,"*PNP0501"
+HKR,Child0003,ResourceMap,0x00000001,00,02
+HKR,Child0003,VaryingResourceMap,0x00000001,00,18,00,00,00,08,00,00,00
+
+[OX954_Install.Services]
+Include=mf.inf
+Needs=MFINSTALL.mf.Services
+
+[Strings]
+Mfg="Generic Multiport Serial"
+OX954.DeviceDesc="Oxford OX16PCI954 4-Port PCI 16550A Serial Adapter"

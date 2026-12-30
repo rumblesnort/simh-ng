@@ -22,6 +22,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 /* Strict lock ordering: x86_io_lock -> x86_apic_lock (never reverse).
  * x86_io_lock is recursive so internal device->PIC/DMA callbacks never deadlock.
@@ -1594,9 +1597,18 @@ static void ide_cmd (int ch, uint8 cmd)
     case 0xE2u:                 /* STANDBY */
     case 0xE3u:                 /* IDLE */
     case 0xE6u:                 /* SLEEP */
-    case 0xE7u:                 /* FLUSH CACHE */
-    case 0xEAu:                 /* FLUSH CACHE EXT */
     case 0xEFu:                 /* SET FEATURES */
+        ide->status = IDE_SR_DRDY | IDE_SR_DSC;
+        ide_raise_irq (ch);
+        break;
+    case 0xE7u:                 /* [ATA2] FLUSH CACHE */
+    case 0xEAu:                 /* [ATA6] FLUSH CACHE EXT */
+        if ((u->flags & UNIT_ATT) && !(u->flags & UNIT_RO) && u->fileref) {
+            fflush (u->fileref);
+#if !defined(_WIN32)
+            (void)fsync (fileno (u->fileref));
+#endif
+        }
         ide->status = IDE_SR_DRDY | IDE_SR_DSC;
         ide_raise_irq (ch);
         break;
@@ -3643,6 +3655,8 @@ static uint32 pci_cfg_rd32 (uint32 addr)
     }
     if (dev == 3 && fn == 0 && x86_rtl8139_is_attached ())
         return x86_rtl8139_pci_rd (reg);
+    if (dev == 4 && fn == 0 && x86_mser_is_enabled ())
+        return x86_mser_pci_rd (reg);
     return 0xFFFFFFFFu;
 }
 
@@ -3696,6 +3710,10 @@ static void pci_cfg_wr32 (uint32 addr, uint32 val)
     }
     if (dev == 3 && fn == 0 && x86_rtl8139_is_attached ()) {
         x86_rtl8139_pci_wr (reg, val);
+        return;
+    }
+    if (dev == 4 && fn == 0 && x86_mser_is_enabled ()) {
+        x86_mser_pci_wr (reg, val);
         return;
     }
 }
@@ -4033,6 +4051,7 @@ t_stat x86_chipset_init (void)
         x86_vga_kbd_register ();
         x86_ne2000_register ();
         x86_rtl8139_register ();
+        x86_mser_register ();
         x86_sb16_register ();
         x86_hostfs_register ();
     }
@@ -4158,6 +4177,7 @@ static void *x86_io_thread_fn (void *arg)
             }
             x86_ne2000_poll ();
             x86_rtl8139_poll ();
+            x86_mser_poll ();
             x86_sb16_poll ();
             x86_io_lock_release ();
             /* [P2] Render VGA framebuffer & SDL2 draw completely outside x86_io_lock */

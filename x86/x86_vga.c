@@ -602,6 +602,11 @@ static t_bool vga_kbd_io_wr8 (uint16 port, uint8 b)
         } else if (kbd.pending_cmd == 0xD4u) {
             kbd.pending_cmd = 0;
             mouse_handle_cmd (b);
+        } else if (b == 0xEEu) {
+            kbd_q_push (0xEEu, FALSE); /* [IBM-PS2] Echo */
+        } else if (b == 0xF2u) {
+            static const uint8 rsp[3] = { 0xFAu, 0xABu, 0x83u }; /* [IBM-PS2] MF2 AT Keyboard ID */
+            kbd_q_push_atomic (rsp, 3u, FALSE);
         } else if (b == 0xFFu) {
             static const uint8 rsp[2] = { 0xFAu, 0xAAu }; /* ACK + BAT OK */
             kbd_q_push_atomic (rsp, 2u, FALSE);
