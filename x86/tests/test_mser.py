@@ -102,6 +102,7 @@ def main():
     src_checks = [
         ("MCR.OUT2 GIS gate", r"if\s*\(\s*!\(\s*mser\.port\[i\]\.mcr\s*&\s*MCR_OUT2\s*\)\s*\)\s*continue;"),
         ("ATDT whitespace skip", r"if\s*\(\s*\*s\s*==\s*'T'\s*\|\|\s*\*s\s*==\s*'P'\s*\)\s*s\+\+;\s*while\s*\(\s*\*s\s*==\s*' '\s*\|\|\s*\*s\s*==\s*'\\t'\s*\)\s*s\+\+;"),
+        ("Win2K inbox USR3040 PnP ID", r"\$USR3040\\\\00000001\\\\MODEM\\\\"),
     ]
     for name, pat in src_checks:
         if not re.search(pat, src):

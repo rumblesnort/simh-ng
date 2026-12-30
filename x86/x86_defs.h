@@ -387,6 +387,9 @@ extern t_stat x86_vga_set_mouse (UNIT *uptr, int32 val, CONST char *cptr, void *
 extern t_stat x86_vga_set_window (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 extern t_stat x86_vga_set_fullscreen (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 extern t_stat x86_vga_show_fullscreen (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+extern int    x86_vga_get_stretch (void);
+extern t_stat x86_vga_set_stretch (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+extern t_stat x86_vga_show_stretch (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 extern t_stat x86_vga_set_screenshot (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 extern uint32 x86_vga_get_lfb_base (void);
 extern void   x86_vga_set_lfb_base (uint32 base);

@@ -81,6 +81,7 @@ int x86_macos_menu_pop (X86MenuAction *act, char *path_out, size_t path_sz)
 - (void)onSendCAD:(id)sender;
 - (void)onSendCtrlEsc:(id)sender;
 - (void)onToggleFullscreen:(id)sender;
+- (void)onToggleStretch:(id)sender;
 - (void)onMountCD:(id)sender;
 - (void)onEjectCD:(id)sender;
 - (void)onMountFD0:(id)sender;
@@ -99,6 +100,9 @@ int x86_macos_menu_pop (X86MenuAction *act, char *path_out, size_t path_sz)
         t_bool fs = vid_is_fullscreen ();
         menuItem.title = fs ? @"Exit Full Screen" : @"Enter Full Screen";
         menuItem.state = fs ? NSControlStateValueOn : NSControlStateValueOff;
+    } else if (menuItem.action == @selector(onToggleStretch:)) {
+        extern int x86_vga_get_stretch (void);
+        menuItem.state = x86_vga_get_stretch () ? NSControlStateValueOn : NSControlStateValueOff;
     }
     return YES;
 }
@@ -107,6 +111,12 @@ int x86_macos_menu_pop (X86MenuAction *act, char *path_out, size_t path_sz)
 {
     (void)sender;
     menu_enqueue (X86_MENU_TOGGLE_FULLSCREEN, NULL);
+}
+
+- (void)onToggleStretch:(id)sender
+{
+    (void)sender;
+    menu_enqueue (X86_MENU_TOGGLE_STRETCH, NULL);
 }
 
 - (void)onSendCAD:(id)sender
@@ -263,6 +273,9 @@ static void install_on_main_thread (void)
                                         NSEventModifierFlagControl | NSEventModifierFlagCommand);
         [viewMenu addItem:fsItem];
         [fsItem release];
+        NSMenuItem *stItem = make_item (@"Stretch to Fill Screen", @selector(onToggleStretch:), @"", 0);
+        [viewMenu addItem:stItem];
+        [stItem release];
         viewTop.submenu = viewMenu;
         [mainMenu addItem:viewTop];
         [viewMenu release];

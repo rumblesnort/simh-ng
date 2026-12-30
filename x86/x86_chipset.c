@@ -2511,6 +2511,9 @@ static MTAB vga_mod[] = {
     { MTAB_XTD | MTAB_VDV, 1, NULL, "FULLSCREEN", &x86_vga_set_fullscreen, NULL, NULL, "Enable native fullscreen mode" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOFULLSCREEN", &x86_vga_set_fullscreen, NULL, NULL, "Disable fullscreen mode (windowed)" },
     { MTAB_XTD | MTAB_VDV, 0, "FULLSCREEN", NULL, NULL, &x86_vga_show_fullscreen, NULL, "Display fullscreen state" },
+    { MTAB_XTD | MTAB_VDV, 1, NULL, "STRETCH", &x86_vga_set_stretch, NULL, NULL, "Stretch video to fill window/screen (ignore aspect ratio)" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NOSTRETCH", &x86_vga_set_stretch, NULL, NULL, "Preserve guest aspect ratio" },
+    { MTAB_XTD | MTAB_VDV, 0, "STRETCH", NULL, NULL, &x86_vga_show_stretch, NULL, "Display aspect-stretch state" },
     { 0 }
 };
 

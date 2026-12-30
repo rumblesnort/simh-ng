@@ -27,6 +27,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
+#include <SDL.h>
+#endif
 
 #define X86_VGA_MAX_W       1920u
 #define X86_VGA_MAX_H       1080u
@@ -112,7 +115,7 @@ static struct {
 
     uint8 *vram;                    /* 16 MB VRAM (allocated once) */
     uint8  text_ram[32768];         /* 0xB8000-0xBFFFF text buffer */
-    t_bool dirty;
+    _Atomic int dirty;
     uint32 last_refresh_ms;
     uint32 a000_wr_cnt;
 } vga;
@@ -723,6 +726,19 @@ static inline int32 s3_sext12 (uint32 v)
     return (v & 0x0800u) ? (int32)(v | 0xFFFFF000u) : (int32)v;
 }
 
+/* [S3-TRIO64VP] §19.1: Windows 2000 s3.sys places 8x8 brush/pattern tiles in
+ * offscreen VRAM at Y=4080 (0x0FF0) and sets SCISSORS_B=4093 (>2047). Treat
+ * Y coordinates as unsigned 12-bit [0..4095] when SCISSORS_B > 2047 so those
+ * pattern uploads and Pattern Fill (type 7) reads are not sign-extended to
+ * negative rows (which caused black sidebars/taskbar buttons). */
+static inline int32 s3_coord_y (uint32 v)
+{
+    v &= 0x0FFFu;
+    if (vga.s3_clip_b > 2047u)
+        return (int32)v;
+    return (v & 0x0800u) ? (int32)(v | 0xFFFFF000u) : (int32)v;
+}
+
 static inline int32 s3_sext13 (uint32 v)
 {
     v &= 0x1FFFu;
@@ -1127,9 +1143,9 @@ static t_bool s3_ge_io_wr (uint16 port, uint32 val, uint32 size)
         }
         return TRUE;
     case 0x4AE8u: vga.s3_advfunc = (uint16)(val & 0xFFFFu); vga.dirty = TRUE; return TRUE;
-    case 0x82E8u: vga.s3_cur_y = s3_sext12 (val); return TRUE;
+    case 0x82E8u: vga.s3_cur_y = s3_coord_y (val); return TRUE;
     case 0x86E8u: vga.s3_cur_x = s3_sext12 (val); return TRUE;
-    case 0x8AE8u: vga.s3_dest_y = s3_sext12 (val); return TRUE;
+    case 0x8AE8u: vga.s3_dest_y = s3_coord_y (val); return TRUE;
     case 0x8EE8u: vga.s3_dest_x = s3_sext12 (val); return TRUE;
     case 0x92E8u: vga.s3_err_term = s3_sext13 (val); return TRUE;
     case 0x96E8u: vga.s3_maj_axis = (uint16)(val & 0x0FFFu); return TRUE;
@@ -1202,12 +1218,12 @@ static t_bool s3_mmio_wr (uint32 off, uint32 val, uint32 size)
     /* Trio64V+ Packed Enhanced Registers (0x8100..0x814A) [S3-TRIO64VP] §20.2 */
     switch (off) {
     case 0x8100u:
-        vga.s3_cur_y = s3_sext12 (val);
+        vga.s3_cur_y = s3_coord_y (val);
         if (size == 4u) vga.s3_cur_x = s3_sext12 (val >> 16);
         return TRUE;
     case 0x8102u: vga.s3_cur_x = s3_sext12 (val); return TRUE;
     case 0x8108u:
-        vga.s3_dest_y = s3_sext12 (val);
+        vga.s3_dest_y = s3_coord_y (val);
         if (size == 4u) vga.s3_dest_x = s3_sext12 (val >> 16);
         return TRUE;
     case 0x810Au: vga.s3_dest_x = s3_sext12 (val); return TRUE;
@@ -2185,8 +2201,9 @@ uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
     return vga_render_from_snap (&vga_snap, out_w, out_h);
 }
 
-/* Persistent user preference for native fullscreen mode (survives vid_close/vid_open). */
+/* Persistent user preference for native fullscreen & aspect-stretch modes. */
 static _Atomic int vga_fullscreen_wanted = 0;
+static _Atomic int vga_stretch_wanted = 0;
 
 #if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
 /* Dynamic SDL2 framebuffer window (auto-resizes 640x400 -> 640x480 -> 800x600 -> 1920x1080) */
@@ -2310,9 +2327,13 @@ t_stat x86_vga_open_window (DEVICE *dptr)
     }
     /* SIM_VID_INPUTCAPTURED is required by sim_video.c so vid_cursor_visible is set
      * and left-click captures relative mouse motion for PS/2 mouse reporting. */
+    if (getenv ("SDL_RENDER_SCALE_QUALITY") == NULL)
+        (void)SDL_SetHint (SDL_HINT_RENDER_SCALE_QUALITY, "linear");
+    uint32 open_flags = SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED;
+    if (atomic_load_explicit (&vga_stretch_wanted, memory_order_acquire))
+        open_flags |= SIM_VID_IGNORE_VBAR;
     vid_register_quit_callback (vga_quit_callback);
-    t_stat r = vid_open (dptr, "simh-ng Dual Pentium Pro 200 SVGA", w, h,
-                         SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED);
+    t_stat r = vid_open (dptr, "simh-ng Dual Pentium Pro 200 SVGA", w, h, open_flags);
     if (r == SCPE_OK) {
         vga_vid_open = TRUE;
         vga_win_w = w;
@@ -2415,6 +2436,16 @@ static void vga_process_menu_actions (void)
             (void)vid_set_fullscreen (next);
             break;
         }
+        case X86_MENU_TOGGLE_STRETCH: {
+            int next = atomic_load_explicit (&vga_stretch_wanted, memory_order_acquire) ? 0 : 1;
+            atomic_store_explicit (&vga_stretch_wanted, next, memory_order_release);
+            if (vga_vid_open) {
+                vid_close ();
+                vga_vid_open = FALSE;
+                (void)x86_vga_open_window (&vga_dev);
+            }
+            break;
+        }
         case X86_MENU_BREAK:
             stop_cpu = 1;
             x86_cpu_wake (0u);
@@ -2515,9 +2546,11 @@ void x86_vga_refresh (void)
     x86_io_lock_acquire ();
     if (vga_vid_open) {
         uint32 now = sim_os_msec ();
-        if (vga.dirty && (now - vga.last_refresh_ms) >= 33u) {
+        uint32 dt = now - vga.last_refresh_ms;
+        if (atomic_load_explicit (&vga.dirty, memory_order_acquire) && dt >= 33u &&
+            (!vga.s3_xfer_active || dt >= 100u)) {
             vga.last_refresh_ms = now;
-            vga.dirty = FALSE;
+            atomic_store_explicit (&vga.dirty, 0, memory_order_release);
             do_render = vga_capture_snap (&vga_snap);
         }
     }
@@ -2594,6 +2627,42 @@ t_stat x86_vga_show_fullscreen (FILE *st, UNIT *uptr, int32 val, CONST void *des
     (void)desc;
     t_bool on = atomic_load_explicit (&vga_fullscreen_wanted, memory_order_acquire) ? TRUE : FALSE;
     fprintf (st, "fullscreen=%s\n", on ? "ON" : "OFF");
+    return SCPE_OK;
+}
+
+int x86_vga_get_stretch (void)
+{
+    return atomic_load_explicit (&vga_stretch_wanted, memory_order_acquire);
+}
+
+/* SET VGA STRETCH / NOSTRETCH: persist aspect-stretch preference and reopen if open. */
+t_stat x86_vga_set_stretch (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr;
+    (void)cptr;
+    (void)desc;
+    int want = val ? 1 : 0;
+    int prev = atomic_exchange_explicit (&vga_stretch_wanted, want, memory_order_acq_rel);
+#if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
+    if (vga_vid_open && prev != want) {
+        vid_close ();
+        vga_vid_open = FALSE;
+        (void)x86_vga_open_window (&vga_dev);
+    }
+#else
+    (void)prev;
+#endif
+    return SCPE_OK;
+}
+
+/* SHOW VGA / SHOW VGA STRETCH: print deterministic aspect-stretch state. */
+t_stat x86_vga_show_stretch (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr;
+    (void)val;
+    (void)desc;
+    t_bool on = atomic_load_explicit (&vga_stretch_wanted, memory_order_acquire) ? TRUE : FALSE;
+    fprintf (st, "stretch=%s\n", on ? "ON" : "OFF");
     return SCPE_OK;
 }
 

@@ -270,8 +270,10 @@ static void mser_emit_result (MSER_PORT *p, int code, const char *text)
 /* [PNP-SER10A] Emit 7-bit External Serial PnP 1.0a ID packet */
 static void mser_emit_pnp_id (MSER_PORT *p)
 {
-    /* Body between '(' and checksum: '$' Rev 1.0 + EISA ID + '\' + serial + '\MODEM\' + desc */
-    static const char body[] = "$USR3070\\00000001\\MODEM\\U.S. Robotics 56K FAX EXT";
+    /* Body between '(' and checksum: '$' Rev 1.0 + EISA ID + '\' + serial + '\MODEM\' + desc
+     * USR3040 matches inbox Windows 2000 mdmusrk1.inf ("Sportster 56k Data Fax PnP", WHQL,
+     * non-interactive) instead of USR3070 which has no inbox Win2K INF entry. */
+    static const char body[] = "$USR3040\\00000001\\MODEM\\U.S. Robotics 56K FAX EXT";
     uint8 csum = 0;
     mser_rx_push (p, '(');
     for (size_t i = 0; body[i] != '\0'; i++) {
