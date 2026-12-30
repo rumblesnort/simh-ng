@@ -31,6 +31,7 @@
 #include "alpha_defs.h"
 #include "alpha_sys_defs.h"
 #include "alpha_nfsd.h"
+#include "alpha_clip.h"
 #include "sim_ether.h"
 #include "sim_timer.h"
 
@@ -554,7 +555,8 @@ while (guard++ < 64) {
                 }
             }
         else if (nic->attached && flen > 0) {
-            if (!alpha_nfsd_handle_tx (frame, flen, tu_nfsd_deliver_rx, nic)) {
+            if (!alpha_nfsd_handle_tx (frame, flen, tu_nfsd_deliver_rx, nic) &&
+                !alpha_clip_handle_tx (frame, flen, tu_nfsd_deliver_rx, nic)) {
                 ETH_PACK pkt;
                 memset (&pkt, 0, sizeof (pkt));
                 memcpy (pkt.msg, frame, flen);

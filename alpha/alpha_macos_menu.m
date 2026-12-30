@@ -207,6 +207,7 @@ int alpha_macos_menu_pop (AlphaMenuAction *act, char *path_out, size_t path_sz)
 - (void)onScreenshot:(id)sender;
 - (void)onToggleFullscreen:(id)sender;
 - (void)onToggleStretch:(id)sender;
+- (void)onPaste:(id)sender;
 - (void)onBreak:(id)sender;
 @end
 
@@ -373,6 +374,12 @@ int alpha_macos_menu_pop (AlphaMenuAction *act, char *path_out, size_t path_sz)
     menu_enqueue (ALPHA_MENU_TOGGLE_STRETCH, NULL);
 }
 
+- (void)onPaste:(id)sender
+{
+    (void) sender;
+    menu_enqueue (ALPHA_MENU_PASTE, NULL);
+}
+
 - (void)onBreak:(id)sender
 {
     (void) sender;
@@ -416,6 +423,24 @@ static void install_on_main_thread (AlphaMenuConfig cfg)
     if (cfg.cd_label && *cfg.cd_label) {
         strncpy (g_cd_label, cfg.cd_label, sizeof (g_cd_label) - 1);
         g_cd_label[sizeof (g_cd_label) - 1] = '\0';
+    }
+
+    @autoreleasepool {
+        NSMenuItem *editTop = [[NSMenuItem alloc] initWithTitle:@"Edit" action:nil keyEquivalent:@""];
+        NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+        NSMenuItem *pasteItem = make_item (@"Paste", @selector(onPaste:), @"v",
+                                           NSEventModifierFlagCommand);
+        [editMenu addItem:pasteItem];
+        editTop.submenu = editMenu;
+        if (mainMenu.numberOfItems > 1)
+            [mainMenu insertItem:editTop atIndex:1];
+        else
+            [mainMenu addItem:editTop];
+#if !__has_feature(objc_arc)
+        [pasteItem release];
+        [editMenu release];
+        [editTop release];
+#endif
     }
 
     if (cfg.has_cad || cfg.has_ctrl_esc || cfg.has_break) {
@@ -572,6 +597,63 @@ int alpha_macos_save_png (const char *path, const uint32_t *argb, uint32_t w, ui
     }
     free (rgb);
     return rc;
+}
+
+static char *clip_get_on_main (void)
+{
+    char *result = NULL;
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSString *s = pb ? [pb stringForType:NSPasteboardTypeString] : nil;
+        if (s) {
+            const char *utf8 = [s UTF8String];
+            if (utf8)
+                result = strdup (utf8);
+        }
+    }
+    return result;
+}
+
+char *alpha_macos_clip_get (void)
+{
+    if ([NSThread isMainThread])
+        return clip_get_on_main ();
+    __block char *out = NULL;
+    dispatch_sync (dispatch_get_main_queue (), ^{
+        out = clip_get_on_main ();
+    });
+    return out;
+}
+
+void alpha_macos_clip_set (const char *utf8)
+{
+    if (!utf8)
+        utf8 = "";
+    if ([NSThread isMainThread]) {
+        @autoreleasepool {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            NSString *s = [NSString stringWithUTF8String:utf8];
+            if (pb && s) {
+                [pb clearContents];
+                [pb setString:s forType:NSPasteboardTypeString];
+            }
+        }
+        return;
+    }
+    char *copy = strdup (utf8);
+    if (!copy)
+        return;
+    dispatch_async (dispatch_get_main_queue (), ^{
+        @autoreleasepool {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            NSString *s = [NSString stringWithUTF8String:copy];
+            if (pb && s) {
+                [pb clearContents];
+                [pb setString:s forType:NSPasteboardTypeString];
+            }
+        }
+        free (copy);
+    });
 }
 
 #endif /* __APPLE__ && USE_SIM_VIDEO && HAVE_LIBSDL */

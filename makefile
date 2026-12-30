@@ -2241,7 +2241,7 @@ ALPHA_EV5 = ${ALPHAD}/alpha_ev5_cons.c ${ALPHAD}/alpha_ev5_pal.c \
     ${ALPHAD}/alpha_ev5_tlb.c
 ALPHA_DEV = ${ALPHAD}/alpha_tulip.c ${ALPHAD}/alpha_periph.c \
     ${ALPHAD}/alpha_storage.c ${ALPHAD}/alpha_isp1020.c ${ALPHAD}/alpha_isa.c \
-    ${ALPHAD}/alpha_cia.c ${ALPHAD}/alpha_hostfs.c ${ALPHAD}/alpha_nfsd.c ${ALPHAD}/alpha_digi.c ${ALPHAD}/alpha_mser.c \
+    ${ALPHAD}/alpha_cia.c ${ALPHAD}/alpha_hostfs.c ${ALPHAD}/alpha_nfsd.c ${ALPHAD}/alpha_clip.c ${ALPHAD}/alpha_digi.c ${ALPHAD}/alpha_mser.c \
     ${ALPHA_MACOS_MENU}
 
 MIATAD = ${ALPHAD}/miata

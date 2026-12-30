@@ -34,6 +34,7 @@ typedef enum {
     ALPHA_MENU_SCREENSHOT,
     ALPHA_MENU_TOGGLE_FULLSCREEN,
     ALPHA_MENU_TOGGLE_STRETCH,
+    ALPHA_MENU_PASTE,
     ALPHA_MENU_BREAK
 } AlphaMenuAction;
 
@@ -55,6 +56,8 @@ void alpha_macos_menu_install (const AlphaMenuConfig *cfg);
 void alpha_macos_menu_set_fullscreen (int on);
 int  alpha_macos_menu_pop (AlphaMenuAction *act, char *path_out, size_t path_sz);
 int  alpha_macos_save_png (const char *path, const uint32_t *argb, uint32_t w, uint32_t h);
+char *alpha_macos_clip_get (void);
+void alpha_macos_clip_set (const char *utf8);
 
 #else
 
@@ -78,6 +81,16 @@ static inline int alpha_macos_save_png (const char *path, const uint32_t *argb, 
 {
     (void) path; (void) argb; (void) w; (void) h;
     return -1;
+}
+
+static inline char *alpha_macos_clip_get (void)
+{
+    return NULL;
+}
+
+static inline void alpha_macos_clip_set (const char *utf8)
+{
+    (void) utf8;
 }
 
 #endif

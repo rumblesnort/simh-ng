@@ -37,6 +37,7 @@
 #include "alpha_defs.h"
 #include "alpha_sys_defs.h"
 #include "alpha_fb_hotkey.h"
+#include "alpha_clip.h"
 #include <stdatomic.h>
 #include "sim_tape.h"
 
@@ -4061,6 +4062,142 @@ return atomic_load_explicit (&vga_stretch_wanted, memory_order_acquire);
 #endif
 }
 
+#define VGA_PASTE_MAX           4096u
+static char   vga_paste_buf[VGA_PASTE_MAX];
+static uint32 vga_paste_head = 0u;
+static uint32 vga_paste_len = 0u;
+static t_bool vga_paste_skip_lf = FALSE;
+
+static void vga_paste_clear (void)
+{
+vga_paste_head = 0u;
+vga_paste_len = 0u;
+vga_paste_skip_lf = FALSE;
+}
+
+#ifdef USE_SIM_VIDEO
+static void vga_paste_enqueue (const char *text)
+{
+size_t n;
+if (!text || !text[0])
+    return;
+n = strlen (text);
+if (n > VGA_PASTE_MAX)
+    n = VGA_PASTE_MAX;
+memcpy (vga_paste_buf, text, n);
+vga_paste_head = 0u;
+vga_paste_len = (uint32) n;
+vga_paste_skip_lf = FALSE;
+}
+
+static void vga_paste_from_host (void)
+{
+char *text = alpha_clip_get_host_utf8 ();
+if (text) {
+    vga_paste_enqueue (text);
+    free (text);
+    }
+}
+
+static t_bool ascii_to_sim_key (unsigned char ch, uint32 *key_out, t_bool *shift_out)
+{
+*shift_out = FALSE;
+if (ch >= 'a' && ch <= 'z') {
+    static const uint32 alpha_keys[26] = {
+        SIM_KEY_A, SIM_KEY_B, SIM_KEY_C, SIM_KEY_D, SIM_KEY_E, SIM_KEY_F,
+        SIM_KEY_G, SIM_KEY_H, SIM_KEY_I, SIM_KEY_J, SIM_KEY_K, SIM_KEY_L,
+        SIM_KEY_M, SIM_KEY_N, SIM_KEY_O, SIM_KEY_P, SIM_KEY_Q, SIM_KEY_R,
+        SIM_KEY_S, SIM_KEY_T, SIM_KEY_U, SIM_KEY_V, SIM_KEY_W, SIM_KEY_X,
+        SIM_KEY_Y, SIM_KEY_Z
+        };
+    *key_out = alpha_keys[ch - 'a'];
+    return TRUE;
+    }
+if (ch >= 'A' && ch <= 'Z') {
+    (void) ascii_to_sim_key ((unsigned char) (ch - 'A' + 'a'), key_out, shift_out);
+    *shift_out = TRUE;
+    return TRUE;
+    }
+switch (ch) {
+    case '0': *key_out = SIM_KEY_0; return TRUE;
+    case '1': *key_out = SIM_KEY_1; return TRUE;
+    case '2': *key_out = SIM_KEY_2; return TRUE;
+    case '3': *key_out = SIM_KEY_3; return TRUE;
+    case '4': *key_out = SIM_KEY_4; return TRUE;
+    case '5': *key_out = SIM_KEY_5; return TRUE;
+    case '6': *key_out = SIM_KEY_6; return TRUE;
+    case '7': *key_out = SIM_KEY_7; return TRUE;
+    case '8': *key_out = SIM_KEY_8; return TRUE;
+    case '9': *key_out = SIM_KEY_9; return TRUE;
+    case ')': *key_out = SIM_KEY_0; *shift_out = TRUE; return TRUE;
+    case '!': *key_out = SIM_KEY_1; *shift_out = TRUE; return TRUE;
+    case '@': *key_out = SIM_KEY_2; *shift_out = TRUE; return TRUE;
+    case '#': *key_out = SIM_KEY_3; *shift_out = TRUE; return TRUE;
+    case '$': *key_out = SIM_KEY_4; *shift_out = TRUE; return TRUE;
+    case '%': *key_out = SIM_KEY_5; *shift_out = TRUE; return TRUE;
+    case '^': *key_out = SIM_KEY_6; *shift_out = TRUE; return TRUE;
+    case '&': *key_out = SIM_KEY_7; *shift_out = TRUE; return TRUE;
+    case '*': *key_out = SIM_KEY_8; *shift_out = TRUE; return TRUE;
+    case '(': *key_out = SIM_KEY_9; *shift_out = TRUE; return TRUE;
+    case ' ': *key_out = SIM_KEY_SPACE; return TRUE;
+    case '\t': *key_out = SIM_KEY_TAB; return TRUE;
+    case '\r':
+    case '\n': *key_out = SIM_KEY_ENTER; return TRUE;
+    case '-': *key_out = SIM_KEY_MINUS; return TRUE;
+    case '_': *key_out = SIM_KEY_MINUS; *shift_out = TRUE; return TRUE;
+    case '=': *key_out = SIM_KEY_EQUALS; return TRUE;
+    case '+': *key_out = SIM_KEY_EQUALS; *shift_out = TRUE; return TRUE;
+    case '[': *key_out = SIM_KEY_LEFT_BRACKET; return TRUE;
+    case '{': *key_out = SIM_KEY_LEFT_BRACKET; *shift_out = TRUE; return TRUE;
+    case ']': *key_out = SIM_KEY_RIGHT_BRACKET; return TRUE;
+    case '}': *key_out = SIM_KEY_RIGHT_BRACKET; *shift_out = TRUE; return TRUE;
+    case '\\': *key_out = SIM_KEY_BACKSLASH; return TRUE;
+    case '|': *key_out = SIM_KEY_BACKSLASH; *shift_out = TRUE; return TRUE;
+    case ';': *key_out = SIM_KEY_SEMICOLON; return TRUE;
+    case ':': *key_out = SIM_KEY_SEMICOLON; *shift_out = TRUE; return TRUE;
+    case '\'': *key_out = SIM_KEY_SINGLE_QUOTE; return TRUE;
+    case '"': *key_out = SIM_KEY_SINGLE_QUOTE; *shift_out = TRUE; return TRUE;
+    case '`': *key_out = SIM_KEY_BACKQUOTE; return TRUE;
+    case '~': *key_out = SIM_KEY_BACKQUOTE; *shift_out = TRUE; return TRUE;
+    case ',': *key_out = SIM_KEY_COMMA; return TRUE;
+    case '<': *key_out = SIM_KEY_COMMA; *shift_out = TRUE; return TRUE;
+    case '.': *key_out = SIM_KEY_PERIOD; return TRUE;
+    case '>': *key_out = SIM_KEY_PERIOD; *shift_out = TRUE; return TRUE;
+    case '/': *key_out = SIM_KEY_SLASH; return TRUE;
+    case '?': *key_out = SIM_KEY_SLASH; *shift_out = TRUE; return TRUE;
+    default: return FALSE;
+    }
+}
+
+static void vga_paste_tick (void)
+{
+while (vga_paste_head < vga_paste_len) {
+    unsigned char ch;
+    uint32 key = 0u;
+    t_bool need_shift = FALSE;
+    if (kbd_q_free () < 8u)
+        return;
+    ch = (unsigned char) vga_paste_buf[vga_paste_head++];
+    if (vga_paste_skip_lf) {
+        vga_paste_skip_lf = FALSE;
+        if (ch == '\n')
+            continue;
+        }
+    if (ch == '\r')
+        vga_paste_skip_lf = TRUE;
+    if (!ascii_to_sim_key (ch, &key, &need_shift))
+        continue;
+    if (need_shift)
+        kbd_send_sim_key (SIM_KEY_SHIFT_L, SIM_KEYPRESS_DOWN);
+    kbd_send_sim_key (key, SIM_KEYPRESS_DOWN);
+    kbd_send_sim_key (key, SIM_KEYPRESS_UP);
+    if (need_shift)
+        kbd_send_sim_key (SIM_KEY_SHIFT_L, SIM_KEYPRESS_UP);
+    return;
+    }
+}
+#endif
+
 static void kbd_poll_video (void)
 {
 #ifdef USE_SIM_VIDEO
@@ -4069,13 +4206,17 @@ SIM_MOUSE_EVENT mev;
 
 while (vid_poll_kb (&kev) == SCPE_OK) {
     t_bool toggle_fs = FALSE;
-    if (alpha_fb_hotkey_filter (&vga_fb_hotkey, kev.key, kev.state, &toggle_fs)) {
+    t_bool do_paste = FALSE;
+    if (alpha_fb_hotkey_filter_ex (&vga_fb_hotkey, kev.key, kev.state, &toggle_fs, &do_paste)) {
         if (toggle_fs) {
             t_bool next = !vid_is_fullscreen ();
             vga_fullscreen_wanted = next;
             vga_fs_retry_stage = 0u;
             vid_set_fullscreen (next);
             alpha_macos_menu_set_fullscreen (next ? 1 : 0);
+            }
+        else if (do_paste) {
+            vga_paste_from_host ();
             }
         continue;
         }
@@ -4283,6 +4424,7 @@ if (atomic_exchange_explicit (&vga_close_req, 0, memory_order_acq_rel)) {
         vga_fs_retry_stage = 0u;
         vga_fullscreen_wanted = FALSE;
         alpha_fb_hotkey_reset (&vga_fb_hotkey);
+        vga_paste_clear ();
         }
     vga_window_en = FALSE;
     sim_printf ("\r\n[VGA] Window closed; broke to sim>\r\n");
@@ -4444,6 +4586,9 @@ while (alpha_macos_menu_pop (&act, path, sizeof (path))) {
                 }
             break;
             }
+        case ALPHA_MENU_PASTE:
+            vga_paste_from_host ();
+            break;
         case ALPHA_MENU_BREAK:
             sim_printf ("\r\n[VGA] Break to sim>\r\n");
             stop_cpu = 1;
@@ -5110,6 +5255,7 @@ uint32 i, w, h;
 vga_resize_pending = FALSE;
 vga_fs_retry_stage = 0u;
 alpha_fb_hotkey_reset (&vga_fb_hotkey);
+vga_paste_clear ();
 vga_init_pci_cfg ();
 memset (vga_regs, 0, sizeof (vga_regs));
 memset (vga_crtc, 0, sizeof (vga_crtc));
@@ -5647,6 +5793,7 @@ if (alpha_vga_enabled ()) {
         kbd_poll_video ();
 #ifdef USE_SIM_VIDEO
         vga_poll_macos_menu ();
+        vga_paste_tick ();
 #endif
         }
     vga_get_dims (&w, &h);

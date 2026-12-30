@@ -7,6 +7,7 @@
 #include "alpha_defs.h"
 #include "alpha_hostfs.h"
 #include "alpha_nfsd.h"
+#include "alpha_clip.h"
 #include "alpha_sys_defs.h"
 #include "sim_disk.h"
 #include "sim_ether.h"
@@ -730,7 +731,8 @@ for (guard = 0; guard < lance_tlen; guard++) {
                    "LANCE TX idx=%u baddr=0x%06X tmd1=0x%04X len=%u et=0x%02X%02X dst=%02X:%02X:%02X:%02X:%02X:%02X\n",
                    lance_tx_idx, baddr, tmd1, tx_pkt.len, tx_pkt.msg[12], tx_pkt.msg[13],
                    tx_pkt.msg[0], tx_pkt.msg[1], tx_pkt.msg[2], tx_pkt.msg[3], tx_pkt.msg[4], tx_pkt.msg[5]);
-        if (!alpha_nfsd_handle_tx (tx_pkt.msg, tx_pkt.len, lance_nfsd_deliver_rx, NULL))
+        if (!alpha_nfsd_handle_tx (tx_pkt.msg, tx_pkt.len, lance_nfsd_deliver_rx, NULL) &&
+            !alpha_clip_handle_tx (tx_pkt.msg, tx_pkt.len, lance_nfsd_deliver_rx, NULL))
             eth_write (&ln_eth, &tx_pkt, NULL);
         tx_flen = 0u;
         }
@@ -1353,6 +1355,152 @@ stop_cpu = 1;
 alpha_smp_wake_all_idle ();
 }
 
+#define CFB_PASTE_MAX           4096u
+#define LK401_KEY_UP            0xB3u
+#define LK401_KEY_SHIFT         0xAEu
+#define LK401_KEY_RET           0xBDu
+#define LK401_KEY_TAB           0xBEu
+static char   cfb_paste_buf[CFB_PASTE_MAX];
+static uint32 cfb_paste_head = 0u;
+static uint32 cfb_paste_len = 0u;
+static t_bool cfb_paste_skip_lf = FALSE;
+
+static void cfb_paste_clear (void)
+{
+cfb_paste_head = 0u;
+cfb_paste_len = 0u;
+cfb_paste_skip_lf = FALSE;
+}
+
+static void cfb_paste_enqueue (const char *text)
+{
+size_t n;
+if (!text || !text[0])
+    return;
+n = strlen (text);
+if (n > CFB_PASTE_MAX)
+    n = CFB_PASTE_MAX;
+memcpy (cfb_paste_buf, text, n);
+cfb_paste_head = 0u;
+cfb_paste_len = (uint32) n;
+cfb_paste_skip_lf = FALSE;
+}
+
+static void cfb_paste_from_host (void)
+{
+char *text = alpha_clip_get_host_utf8 ();
+if (text) {
+    cfb_paste_enqueue (text);
+    free (text);
+    }
+}
+
+/* [LK201] DEC LK201/LK401 keycodes matching MIPS/mips_lk201.c. */
+static t_bool ascii_to_lk401 (unsigned char ch, uint8 *code, t_bool *need_shift)
+{
+*need_shift = FALSE;
+if (ch >= 'a' && ch <= 'z') {
+    static const uint8 alpha_codes[26] = {
+        0xC2u, 0xD9u, 0xCEu, 0xCDu, 0xCCu, 0xD2u, 0xD8u, 0xDDu, 0xE6u,
+        0xE2u, 0xE7u, 0xECu, 0xE3u, 0xDEu, 0xEBu, 0xF0u, 0xC1u, 0xD1u,
+        0xC7u, 0xD7u, 0xE1u, 0xD3u, 0xC6u, 0xC8u, 0xDCu, 0xC3u
+        };
+    *code = alpha_codes[ch - 'a'];
+    return TRUE;
+    }
+if (ch >= 'A' && ch <= 'Z') {
+    (void) ascii_to_lk401 ((unsigned char) (ch - 'A' + 'a'), code, need_shift);
+    *need_shift = TRUE;
+    return TRUE;
+    }
+switch (ch) {
+    case '1': *code = 0xC0u; return TRUE;
+    case '2': *code = 0xC5u; return TRUE;
+    case '3': *code = 0xCBu; return TRUE;
+    case '4': *code = 0xD0u; return TRUE;
+    case '5': *code = 0xD6u; return TRUE;
+    case '6': *code = 0xDBu; return TRUE;
+    case '7': *code = 0xE0u; return TRUE;
+    case '8': *code = 0xE5u; return TRUE;
+    case '9': *code = 0xEAu; return TRUE;
+    case '0': *code = 0xEFu; return TRUE;
+    case '!': *code = 0xC0u; *need_shift = TRUE; return TRUE;
+    case '@': *code = 0xC5u; *need_shift = TRUE; return TRUE;
+    case '#': *code = 0xCBu; *need_shift = TRUE; return TRUE;
+    case '$': *code = 0xD0u; *need_shift = TRUE; return TRUE;
+    case '%': *code = 0xD6u; *need_shift = TRUE; return TRUE;
+    case '^': *code = 0xDBu; *need_shift = TRUE; return TRUE;
+    case '&': *code = 0xE0u; *need_shift = TRUE; return TRUE;
+    case '*': *code = 0xE5u; *need_shift = TRUE; return TRUE;
+    case '(': *code = 0xEAu; *need_shift = TRUE; return TRUE;
+    case ')': *code = 0xEFu; *need_shift = TRUE; return TRUE;
+    case '-': *code = 0xF9u; return TRUE;
+    case '_': *code = 0xF9u; *need_shift = TRUE; return TRUE;
+    case '=': *code = 0xF5u; return TRUE;
+    case '+': *code = 0xF5u; *need_shift = TRUE; return TRUE;
+    case '[': *code = 0xFAu; return TRUE;
+    case '{': *code = 0xFAu; *need_shift = TRUE; return TRUE;
+    case ']': *code = 0xF6u; return TRUE;
+    case '}': *code = 0xF6u; *need_shift = TRUE; return TRUE;
+    case ';': *code = 0xF2u; return TRUE;
+    case ':': *code = 0xF2u; *need_shift = TRUE; return TRUE;
+    case '\'': *code = 0xFBu; return TRUE;
+    case '"': *code = 0xFBu; *need_shift = TRUE; return TRUE;
+    case ',': *code = 0xE8u; return TRUE;
+    case '<': *code = 0xE8u; *need_shift = TRUE; return TRUE;
+    case '.': *code = 0xEDu; return TRUE;
+    case '>': *code = 0xEDu; *need_shift = TRUE; return TRUE;
+    case '/': *code = 0xF3u; return TRUE;
+    case '?': *code = 0xF3u; *need_shift = TRUE; return TRUE;
+    case '\\': *code = 0xF7u; return TRUE;
+    case '|': *code = 0xF7u; *need_shift = TRUE; return TRUE;
+    case '`': *code = 0xBFu; return TRUE;
+    case '~': *code = 0xBFu; *need_shift = TRUE; return TRUE;
+    case ' ': *code = 0xD4u; return TRUE;
+    case '\t': *code = LK401_KEY_TAB; return TRUE;
+    case '\r':
+    case '\n': *code = LK401_KEY_RET; return TRUE;
+    default: return FALSE;
+    }
+}
+
+static void scc0_kbd_push (uint8 b)
+{
+if (scc_ch[0].rbr_cnt < 16u) {
+    scc_ch[0].rbr[scc_ch[0].rbr_tail] = b;
+    scc_ch[0].rbr_tail = (scc_ch[0].rbr_tail + 1u) & 15u;
+    scc_ch[0].rbr_cnt++;
+    ioasic_sir |= scc_ch[0].sir_bit;
+    kn15aa_eval_irq ();
+    }
+}
+
+static void cfb_paste_tick (void)
+{
+while (cfb_paste_head < cfb_paste_len) {
+    unsigned char ch;
+    uint8 code = 0u;
+    t_bool need_shift = FALSE;
+    if (scc_ch[0].rbr_cnt > 12u)
+        return;
+    ch = (unsigned char) cfb_paste_buf[cfb_paste_head++];
+    if (cfb_paste_skip_lf) {
+        cfb_paste_skip_lf = FALSE;
+        if (ch == '\n')
+            continue;
+        }
+    if (ch == '\r')
+        cfb_paste_skip_lf = TRUE;
+    if (!ascii_to_lk401 (ch, &code, &need_shift))
+        continue;
+    if (need_shift)
+        scc0_kbd_push (LK401_KEY_SHIFT);
+    scc0_kbd_push (code);
+    scc0_kbd_push (LK401_KEY_UP);
+    return;
+    }
+}
+
 void cfb_service_close (void)
 {
 if (atomic_exchange_explicit (&cfb_close_req, 0, memory_order_acq_rel)) {
@@ -1362,6 +1510,7 @@ if (atomic_exchange_explicit (&cfb_close_req, 0, memory_order_acq_rel)) {
         cfb_fs_retry_stage = 0u;
         cfb_fullscreen_wanted = FALSE;
         alpha_fb_hotkey_reset (&cfb_fb_hotkey);
+        cfb_paste_clear ();
         }
     cfb_window_en = FALSE;
     sim_printf ("\r\n[CFB] Window closed; broke to sim>\r\n");
@@ -1437,6 +1586,9 @@ while (alpha_macos_menu_pop (&act, path, sizeof (path))) {
                 }
             break;
             }
+        case ALPHA_MENU_PASTE:
+            cfb_paste_from_host ();
+            break;
         case ALPHA_MENU_BREAK:
             sim_printf ("\r\n[CFB] Break to sim>\r\n");
             stop_cpu = 1;
@@ -1522,15 +1674,22 @@ if (cfb_vid_open) {
     SIM_KEY_EVENT kev;
     while (vid_poll_kb (&kev) == SCPE_OK) {
         t_bool toggle_fs = FALSE;
-        if (alpha_fb_hotkey_filter (&cfb_fb_hotkey, kev.key, kev.state, &toggle_fs) && toggle_fs) {
-            t_bool next = !vid_is_fullscreen ();
-            cfb_fullscreen_wanted = next;
-            cfb_fs_retry_stage = 0u;
-            vid_set_fullscreen (next);
-            alpha_macos_menu_set_fullscreen (next ? 1 : 0);
+        t_bool do_paste = FALSE;
+        if (alpha_fb_hotkey_filter_ex (&cfb_fb_hotkey, kev.key, kev.state, &toggle_fs, &do_paste)) {
+            if (toggle_fs) {
+                t_bool next = !vid_is_fullscreen ();
+                cfb_fullscreen_wanted = next;
+                cfb_fs_retry_stage = 0u;
+                vid_set_fullscreen (next);
+                alpha_macos_menu_set_fullscreen (next ? 1 : 0);
+                }
+            else if (do_paste) {
+                cfb_paste_from_host ();
+                }
             }
         }
     cfb_poll_macos_menu ();
+    cfb_paste_tick ();
     }
 #endif
 if (cfb_vid_open && cfb_dirty) {
@@ -1553,6 +1712,7 @@ static t_stat cfb_reset (DEVICE *dptr)
 uint32 i;
 cfb_fs_retry_stage = 0u;
 alpha_fb_hotkey_reset (&cfb_fb_hotkey);
+cfb_paste_clear ();
 memset (cfb_vram, 0, sizeof (cfb_vram));
 memset (sfb_regs, 0, sizeof (sfb_regs));
 /*
