@@ -316,10 +316,10 @@ def run_sim(bin_path, code_pa, data_pa, insns, jit_cmd):
         raise RuntimeError(f"{bin_path} ({jit_cmd}) failed:\n{out}")
 
     state = {}
-    for m in re.finditer(r"^(R\d+|HI|LO):\s*([0-9A-Fa-f]+)", out, re.MULTILINE):
+    for m in re.finditer(r"^(?:sim>\s*)*(R\d+|HI|LO):\s*([0-9A-Fa-f]+)", out, re.MULTILINE):
         state[m.group(1)] = m.group(2).upper()
     mem = []
-    for m in re.finditer(r"^([0-9A-Fa-f]+):\s*([0-9A-Fa-f]+)\s*$", out, re.MULTILINE):
+    for m in re.finditer(r"^(?:sim>\s*)*([0-9A-Fa-f]+):\s*([0-9A-Fa-f]+)\s*$", out, re.MULTILINE):
         addr = int(m.group(1), 16)
         if data_pa <= addr <= data_pa + 60:
             mem.append((addr, m.group(2).upper()))
