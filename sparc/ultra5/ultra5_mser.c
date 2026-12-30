@@ -785,8 +785,8 @@ t_bool ultra5_mser_io_write(uint32 port, uint32 size, t_uint64 val)
         uint8 prev = p->mcr;
         p->mcr = b & 0x1Fu;
         if (p->modem_mode && p->state == MODEM_CMD) {
-            /* [PNP-SER10A] DTR=1 and RTS 0->1 emits PnP identification frame */
-            if ((p->mcr & UART_MCR_DTR) &&
+            /* [PNP-SER10A] §4.2: DTR held high (1->1) and RTS 0->1 emits PnP ID frame */
+            if ((prev & UART_MCR_DTR) && (p->mcr & UART_MCR_DTR) &&
                 !(prev & UART_MCR_RTS) && (p->mcr & UART_MCR_RTS) &&
                 !p->pnp_sent) {
                 p->pnp_sent = TRUE;

@@ -42,6 +42,8 @@ typedef struct {
     int has_hostfs;
     int  (*is_fullscreen)(void);
     void (*on_toggle_fullscreen)(void);
+    int  (*is_stretch)(void);
+    void (*on_toggle_stretch)(void);
 } SparcMenuConfig;
 
 #if defined(__APPLE__) && defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)

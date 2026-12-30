@@ -37,6 +37,9 @@
 #include "sparc_macos_menu.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
+#ifdef HAVE_LIBSDL
+#include <SDL.h>
+#endif
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,6 +59,10 @@
 #define M64_CRTC_VLINE_INT      0x00000008u
 #define M64_CRTC_VLINE_INT_EN   0x00000010u
 #define M64_CRTC_INT_W1C        (M64_CRTC_VBLANK_INT | M64_CRTC_VLINE_INT)
+
+#define M64_RESIZE_DEBOUNCE_MS  350u
+#define M64_FS_RETRY1_MS        500u
+#define M64_FS_RETRY2_MS        1000u
 
 static struct {
     uint8  *vram;
@@ -93,8 +100,16 @@ static struct {
     uint32  vblank_phase;
     t_bool  dirty;
     t_bool  geom_dirty;
+    t_bool  geom_debounce_active;
+    uint32  geom_debounce_since_ms;
+    uint32  geom_debounce_w;
+    uint32  geom_debounce_h;
     t_bool  window_en;
     t_bool  fullscreen_wanted;
+    t_bool  stretch_wanted;
+    t_bool  stretch_reopen_req;
+    uint32  fs_retry_base_ms;
+    uint32  fs_retry_stage; /* 0=idle, 1=wait +500ms, 2=wait +1000ms */
     t_bool  vid_open;
     t_bool  screen_cons;
     t_bool  kbd_shift;
@@ -116,6 +131,8 @@ static t_stat m64_set_display(UNIT *uptr, int32 val, CONST char *cptr, void *des
 static t_stat m64_show_display(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat m64_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat m64_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+static t_stat m64_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat m64_show_stretch(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat m64_set_console(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat m64_show_console(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat m64_set_snapshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
@@ -131,6 +148,8 @@ static MTAB m64_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, NULL,      "HEADLESS", &m64_set_display, NULL, NULL, "Disable display window (headless)" },
     { MTAB_XTD | MTAB_VDV, 1, "FULLSCREEN", "FULLSCREEN", &m64_set_fullscreen, &m64_show_fullscreen, NULL, "Enable fullscreen display (native macOS Spaces)" },
     { MTAB_XTD | MTAB_VDV, 0, NULL,         "NOFULLSCREEN", &m64_set_fullscreen, NULL, NULL, "Disable fullscreen display (windowed)" },
+    { MTAB_XTD | MTAB_VDV, 1, "STRETCH", "STRETCH", &m64_set_stretch, &m64_show_stretch, NULL, "Stretch video output to fill screen (ignore aspect ratio)" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL,      "NOSTRETCH", &m64_set_stretch, NULL, NULL, "Preserve aspect ratio (disable stretch)" },
     { MTAB_XTD | MTAB_VDV, 1, "CONSOLE", "SCREENCONS", &m64_set_console, &m64_show_console, NULL, "Set OpenBoot output-device=screen" },
     { MTAB_XTD | MTAB_VDV, 0, NULL,      "SERIALCONS", &m64_set_console, NULL, NULL, "Set OpenBoot output-device=ttya" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, NULL, "SNAPSHOT", &m64_set_snapshot, NULL, NULL, "Write PPM framebuffer snapshot" },
@@ -795,6 +814,10 @@ void ultra5_m64_handle_close(void)
             vid_close();
             m64.vid_open = FALSE;
         }
+        __atomic_store_n(&m64.fullscreen_wanted, FALSE, __ATOMIC_RELEASE);
+        m64.fs_retry_stage = 0u;
+        m64.geom_debounce_active = FALSE;
+        __atomic_store_n(&m64.stretch_reopen_req, FALSE, __ATOMIC_RELEASE);
         m64.mse_have_pos = FALSE;
         m64_clear_kb_mods();
         sim_printf("\nM64: Window closed; broke to sim>\n");
@@ -828,7 +851,22 @@ static void m64_menu_toggle_fullscreen(void)
         return;
     t_bool next = !vid_is_fullscreen();
     __atomic_store_n(&m64.fullscreen_wanted, next, __ATOMIC_RELEASE);
+    m64.fs_retry_stage = 0u;
     vid_set_fullscreen(next);
+}
+
+static int m64_menu_is_stretch(void)
+{
+    return __atomic_load_n(&m64.stretch_wanted, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+static void m64_menu_toggle_stretch(void)
+{
+    t_bool cur = __atomic_load_n(&m64.stretch_wanted, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&m64.stretch_wanted, !cur, __ATOMIC_RELEASE);
+    /* Defer vid_close()/vid_open() to the simulator thread in m64_svc() to
+     * avoid deadlocking the macOS AppKit main thread inside vid_thread. */
+    __atomic_store_n(&m64.stretch_reopen_req, TRUE, __ATOMIC_RELEASE);
 }
 
 static const SparcMenuConfig m64_menu_cfg = {
@@ -840,7 +878,9 @@ static const SparcMenuConfig m64_menu_cfg = {
     1, /* has_cd */
     1, /* has_hostfs */
     m64_menu_is_fullscreen,
-    m64_menu_toggle_fullscreen
+    m64_menu_toggle_fullscreen,
+    m64_menu_is_stretch,
+    m64_menu_toggle_stretch
 };
 
 static void m64_quit_callback(void)
@@ -854,17 +894,40 @@ static void m64_quit_callback(void)
 
 static t_bool m64_open_window(void)
 {
-    if (vid_open(&m64_dev, M64_WIN_TITLE, m64.width, m64.height,
-                 SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED) == SCPE_OK) {
+    int32 open_flags = SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED;
+#ifdef HAVE_LIBSDL
+    if (getenv("SDL_RENDER_SCALE_QUALITY") == NULL)
+        (void)SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
+#endif
+    if (__atomic_load_n(&m64.stretch_wanted, __ATOMIC_ACQUIRE))
+        open_flags |= SIM_VID_IGNORE_VBAR;
+    if (vid_open(&m64_dev, M64_WIN_TITLE, m64.width, m64.height, open_flags) == SCPE_OK) {
         m64.vid_open = TRUE;
         m64.mse_have_pos = FALSE;
         vid_register_quit_callback(&m64_quit_callback);
         sparc_macos_menu_install(&m64_menu_cfg);
-        if (__atomic_load_n(&m64.fullscreen_wanted, __ATOMIC_ACQUIRE))
+        if (__atomic_load_n(&m64.fullscreen_wanted, __ATOMIC_ACQUIRE)) {
             vid_set_fullscreen(TRUE);
+            m64.fs_retry_base_ms = sim_os_msec();
+            m64.fs_retry_stage = 1u;
+        } else {
+            m64.fs_retry_stage = 0u;
+        }
         return TRUE;
     }
     return FALSE;
+}
+
+static void m64_reopen_window(void)
+{
+    /* Preserve macOS green-button fullscreen across reopen when not already
+     * inside a post-reopen Spaces retry window. */
+    if (m64.fs_retry_stage == 0u)
+        __atomic_store_n(&m64.fullscreen_wanted, vid_is_fullscreen() ? TRUE : FALSE, __ATOMIC_RELEASE);
+    vid_close();
+    m64.vid_open = FALSE;
+    m64_open_window();
+    m64.dirty = TRUE;
 }
 
 static void m64_poll_menu(void)
@@ -990,6 +1053,7 @@ static void m64_poll_input(void)
                 (m64.kbd_alt_l || m64.kbd_alt_r)) {
                 t_bool next = !vid_is_fullscreen();
                 __atomic_store_n(&m64.fullscreen_wanted, next, __ATOMIC_RELEASE);
+                m64.fs_retry_stage = 0u;
                 vid_set_fullscreen(next);
                 m64.fs_hotkey_swallow_f_up = TRUE;
                 continue;
@@ -1059,13 +1123,49 @@ static t_stat m64_svc(UNIT *uptr)
         m64_update_irq();
     }
 #ifdef USE_SIM_VIDEO
-    ultra5_m64_handle_close();
-    if (m64.window_en && m64.geom_dirty && m64.vid_open) {
-        vid_close();
-        m64.vid_open = FALSE;
-        m64_open_window();
-        m64.geom_dirty = FALSE;
-        m64.dirty = TRUE;
+    {
+        uint32 now = sim_os_msec();
+        ultra5_m64_handle_close();
+        /* Post-animation macOS Spaces fullscreen retry (+500 ms and +1000 ms). */
+        if (m64.fs_retry_stage != 0u) {
+            if (!__atomic_load_n(&m64.fullscreen_wanted, __ATOMIC_ACQUIRE) || !m64.vid_open) {
+                m64.fs_retry_stage = 0u;
+            } else {
+                uint32 elapsed = (uint32)(now - m64.fs_retry_base_ms);
+                if (m64.fs_retry_stage == 1u && elapsed >= M64_FS_RETRY1_MS) {
+                    if (!vid_is_fullscreen())
+                        vid_set_fullscreen(TRUE);
+                    m64.fs_retry_stage = 2u;
+                } else if (m64.fs_retry_stage == 2u && elapsed >= M64_FS_RETRY2_MS) {
+                    if (!vid_is_fullscreen())
+                        vid_set_fullscreen(TRUE);
+                    m64.fs_retry_stage = 0u;
+                }
+            }
+        }
+        /* Deferred Stretch-to-Fill reopen requested from macOS View menu. */
+        if (__atomic_exchange_n(&m64.stretch_reopen_req, FALSE, __ATOMIC_ACQ_REL) &&
+            m64.window_en && m64.vid_open) {
+            m64_reopen_window();
+        }
+        /* Debounce dynamic guest resolution switches by 350 ms so transient
+         * intermediate modes do not thrash macOS Spaces. */
+        if (m64.window_en && m64.geom_dirty && m64.vid_open) {
+            if (!m64.geom_debounce_active ||
+                m64.geom_debounce_w != m64.width ||
+                m64.geom_debounce_h != m64.height) {
+                m64.geom_debounce_active = TRUE;
+                m64.geom_debounce_since_ms = now;
+                m64.geom_debounce_w = m64.width;
+                m64.geom_debounce_h = m64.height;
+            } else if ((uint32)(now - m64.geom_debounce_since_ms) >= M64_RESIZE_DEBOUNCE_MS) {
+                m64.geom_debounce_active = FALSE;
+                m64.geom_dirty = FALSE;
+                m64_reopen_window();
+            }
+        } else if (!m64.geom_dirty) {
+            m64.geom_debounce_active = FALSE;
+        }
     }
     if (m64.vid_open)
         m64_poll_input();
@@ -1124,6 +1224,9 @@ static t_stat m64_reset(DEVICE *dptr)
     m64.regs[0x02A8u >> 2] = ((M64_DEFAULT_W - 1u) << 16); /* SC_LEFT_RIGHT */
     m64.regs[0x02B4u >> 2] = ((M64_DEFAULT_H - 1u) << 16); /* SC_TOP_BOTTOM */
     m64.dirty = TRUE;
+    m64.geom_debounce_active = FALSE;
+    m64.fs_retry_stage = 0u;
+    __atomic_store_n(&m64.stretch_reopen_req, FALSE, __ATOMIC_RELEASE);
     m64_clear_kb_mods();
     ultra5_set_irq(U5_INO_M64, FALSE);
 #ifdef USE_SIM_VIDEO
@@ -1159,6 +1262,7 @@ static t_stat m64_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *
     t_bool want = (val != 0);
     (void)uptr; (void)cptr; (void)desc;
     __atomic_store_n(&m64.fullscreen_wanted, want, __ATOMIC_RELEASE);
+    m64.fs_retry_stage = 0u;
 #ifdef USE_SIM_VIDEO
     if (m64.vid_open)
         vid_set_fullscreen(want);
@@ -1171,6 +1275,29 @@ static t_stat m64_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *d
     t_bool want = __atomic_load_n(&m64.fullscreen_wanted, __ATOMIC_ACQUIRE);
     (void)uptr; (void)val; (void)desc;
     fprintf(st, "fullscreen=%s", want ? "ON" : "OFF");
+    return SCPE_OK;
+}
+
+static t_stat m64_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    t_bool want = (val != 0);
+    t_bool prev;
+    (void)uptr; (void)cptr; (void)desc;
+    prev = __atomic_exchange_n(&m64.stretch_wanted, want, __ATOMIC_ACQ_REL);
+#ifdef USE_SIM_VIDEO
+    if (prev != want && m64.vid_open)
+        m64_reopen_window();
+#else
+    (void)prev;
+#endif
+    return SCPE_OK;
+}
+
+static t_stat m64_show_stretch(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    t_bool want = __atomic_load_n(&m64.stretch_wanted, __ATOMIC_ACQUIRE);
+    (void)uptr; (void)val; (void)desc;
+    fprintf(st, "stretch=%s", want ? "ON" : "OFF");
     return SCPE_OK;
 }
 

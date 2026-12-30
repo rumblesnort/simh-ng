@@ -34,6 +34,8 @@ static char g_default_png[128] = "simh-sparc-screenshot.png";
 static char g_cd_label[64] = "IDE2";
 static int  (*g_is_fullscreen)(void) = NULL;
 static void (*g_on_toggle_fullscreen)(void) = NULL;
+static int  (*g_is_stretch)(void) = NULL;
+static void (*g_on_toggle_stretch)(void) = NULL;
 
 static void menu_enqueue (SparcMenuAction act, const char *path)
 {
@@ -83,6 +85,7 @@ int sparc_macos_menu_pop (SparcMenuAction *act, char *path_out, size_t path_sz)
 - (void)onScreenshot:(id)sender;
 - (void)onBreak:(id)sender;
 - (void)onToggleFullscreen:(id)sender;
+- (void)onToggleStretch:(id)sender;
 - (void)onHostFSOSChanged:(id)sender;
 @end
 
@@ -226,6 +229,13 @@ static NSInteger hostfs_index_for_os_token (const char *tok)
         g_on_toggle_fullscreen ();
 }
 
+- (void)onToggleStretch:(id)sender
+{
+    (void)sender;
+    if (g_on_toggle_stretch)
+        g_on_toggle_stretch ();
+}
+
 - (BOOL)validateMenuItem:(NSMenuItem *)menuItem
 {
     if (menuItem.action == @selector(onToggleFullscreen:)) {
@@ -233,6 +243,11 @@ static NSInteger hostfs_index_for_os_token (const char *tok)
         menuItem.title = fs ? @"Exit Full Screen" : @"Enter Full Screen";
         menuItem.state = fs ? NSControlStateValueOn : NSControlStateValueOff;
         return g_on_toggle_fullscreen ? YES : NO;
+    }
+    if (menuItem.action == @selector(onToggleStretch:)) {
+        BOOL st = (g_is_stretch && g_is_stretch ()) ? YES : NO;
+        menuItem.state = st ? NSControlStateValueOn : NSControlStateValueOff;
+        return g_on_toggle_stretch ? YES : NO;
     }
     return YES;
 }
@@ -358,6 +373,8 @@ static void install_on_main_thread (SparcMenuConfig cfg)
         }
         g_is_fullscreen = cfg.is_fullscreen;
         g_on_toggle_fullscreen = cfg.on_toggle_fullscreen;
+        g_is_stretch = cfg.is_stretch;
+        g_on_toggle_stretch = cfg.on_toggle_stretch;
 
         if (cfg.has_stop_a || cfg.has_ctrl_c || cfg.has_console_toggle) {
             NSMenuItem *keysTop = [[NSMenuItem alloc] initWithTitle:@"Keys" action:nil keyEquivalent:@""];
@@ -404,13 +421,21 @@ static void install_on_main_thread (SparcMenuConfig cfg)
             [mediaTop release];
         }
 
-        if (g_on_toggle_fullscreen) {
+        if (g_on_toggle_fullscreen || g_on_toggle_stretch) {
             NSMenuItem *viewTop = [[NSMenuItem alloc] initWithTitle:@"View" action:nil keyEquivalent:@""];
             NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
-            [viewMenu addItem:make_item (@"Toggle Full Screen",
-                                         @selector(onToggleFullscreen:),
-                                         @"f",
-                                         NSEventModifierFlagControl | NSEventModifierFlagCommand)];
+            if (g_on_toggle_fullscreen) {
+                [viewMenu addItem:make_item (@"Toggle Full Screen",
+                                             @selector(onToggleFullscreen:),
+                                             @"f",
+                                             NSEventModifierFlagControl | NSEventModifierFlagCommand)];
+            }
+            if (g_on_toggle_stretch) {
+                [viewMenu addItem:make_item (@"Stretch to Fill Screen",
+                                             @selector(onToggleStretch:),
+                                             @"",
+                                             0)];
+            }
             viewTop.submenu = viewMenu;
             [viewMenu release];
             [mainMenu addItem:viewTop];

@@ -151,7 +151,13 @@ def main():
     stba    %g6, [%l2] %asi
     mov     0x3A, %g6
     stba    %g6, [%l2] %asi
-    ! Trigger PnP ID on port 0: DTR=1, then RTS 0->1
+    ! [PNP-SER10A] §4.2: simultaneous DTR+RTS (0->3) must NOT emit PnP ID
+    mov     0x03, %g6
+    stba    %g6, [%g5 + 4] %asi
+    lduba   [%g5 + 5] %asi, %g3
+    and     %g3, 1, %g3                 ! must be 0 (no RX data)
+    ! Drop DTR (3->0), then assert DTR=1 and RTS 0->1 -> MUST emit PnP ID
+    stba    %g0, [%g5 + 4] %asi
     mov     0x01, %g6
     stba    %g6, [%g5 + 4] %asi
     mov     0x03, %g6
@@ -269,6 +275,7 @@ def main():
     hcall   2
     """
     out, _ = run_asm(args.simh, at_src)
+    assert parse_reg(out, "G3") == 0, f"simultaneous DTR+RTS spuriously set LSR.DR: G3=0x{parse_reg(out, 'G3'):x}"
     assert "USR3070" in out and "U.S. Robotics 56K FAX EXT" in out, f"missing PnP ID: {out!r}"
     assert "V5.2.1" in out, f"missing ATI3: {out!r}"
     assert "CONNECT 57600" in out and "HI!" in out and "OK!" in out, f"missing CONNECT/data: {out!r}"
