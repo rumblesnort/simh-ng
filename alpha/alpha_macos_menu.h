@@ -32,6 +32,7 @@ typedef enum {
     ALPHA_MENU_SET_HOSTFS,
     ALPHA_MENU_DETACH_HOSTFS,
     ALPHA_MENU_SCREENSHOT,
+    ALPHA_MENU_TOGGLE_FULLSCREEN,
     ALPHA_MENU_BREAK
 } AlphaMenuAction;
 
@@ -50,6 +51,7 @@ typedef struct {
 #if defined(__APPLE__) && defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
 
 void alpha_macos_menu_install (const AlphaMenuConfig *cfg);
+void alpha_macos_menu_set_fullscreen (int on);
 int  alpha_macos_menu_pop (AlphaMenuAction *act, char *path_out, size_t path_sz);
 int  alpha_macos_save_png (const char *path, const uint32_t *argb, uint32_t w, uint32_t h);
 
@@ -58,6 +60,11 @@ int  alpha_macos_save_png (const char *path, const uint32_t *argb, uint32_t w, u
 static inline void alpha_macos_menu_install (const AlphaMenuConfig *cfg)
 {
     (void) cfg;
+}
+
+static inline void alpha_macos_menu_set_fullscreen (int on)
+{
+    (void) on;
 }
 
 static inline int alpha_macos_menu_pop (AlphaMenuAction *act, char *path_out, size_t path_sz)

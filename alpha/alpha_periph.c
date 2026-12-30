@@ -4116,6 +4116,7 @@ static const VGA_MODEL_INFO vga_models[] = {
 
 static uint32 vga_model_idx = VGA_MODEL_S3TRIO64;
 static t_bool vga_window_en = FALSE;
+static t_bool vga_fullscreen_wanted = FALSE;
 static t_bool vga_capture_en = FALSE;
 static t_bool vga_console_graphics = FALSE;             /* SRM CTB Type 4: FALSE=serial (2), TRUE=graphics (3) */
 #ifdef ALPHA_CLIPPER
@@ -4376,6 +4377,13 @@ while (alpha_macos_menu_pop (&act, path, sizeof (path))) {
         case ALPHA_MENU_SCREENSHOT:
             vga_save_screenshot (path);
             break;
+        case ALPHA_MENU_TOGGLE_FULLSCREEN: {
+            t_bool next = !vid_is_fullscreen ();
+            vga_fullscreen_wanted = next;
+            vid_set_fullscreen (next);
+            alpha_macos_menu_set_fullscreen (next ? 1 : 0);
+            break;
+            }
         case ALPHA_MENU_BREAK:
             sim_printf ("\r\n[VGA] Break to sim>\r\n");
             stop_cpu = 1;
@@ -5104,6 +5112,9 @@ if (alpha_vga_enabled () && vga_window_en && !vga_vid_open) {
         vga_vid_h = h;
         vid_register_quit_callback (vga_quit_callback);
         vga_install_macos_menu ();
+        if (vga_fullscreen_wanted)
+            vid_set_fullscreen (TRUE);
+        alpha_macos_menu_set_fullscreen (vga_fullscreen_wanted ? 1 : 0);
         if (!vga_capture_en) {
             static uint8 blank[8] = { 0 };
             vid_set_cursor (TRUE, 8, 8, blank, blank, 0, 0);
@@ -5154,6 +5165,25 @@ vga_window_en = (val != 0);
 return vga_reset (&vga_dev);
 }
 
+static t_stat vga_set_fullscreen (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+(void) uptr; (void) cptr; (void) desc;
+vga_fullscreen_wanted = (val != 0);
+#ifdef USE_SIM_VIDEO
+if (vga_vid_open)
+    vid_set_fullscreen (vga_fullscreen_wanted);
+alpha_macos_menu_set_fullscreen (vga_fullscreen_wanted ? 1 : 0);
+#endif
+return SCPE_OK;
+}
+
+static t_stat vga_show_fullscreen (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+(void) uptr; (void) val; (void) desc;
+fprintf (st, "fullscreen=%s", vga_fullscreen_wanted ? "ON" : "OFF");
+return SCPE_OK;
+}
+
 static t_stat vga_set_console (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 {
 (void) uptr; (void) cptr; (void) desc;
@@ -5200,14 +5230,17 @@ uint32 w, h;
 (void) uptr; (void) val; (void) desc;
 vga_get_dims (&w, &h);
 #ifdef USE_SIM_VIDEO
-fprintf (st, "%s %ux%u %s (%s, SDL2 available, %u VRAM writes)",
+fprintf (st, "%s %ux%u %s (%s, fullscreen=%s, SDL2 available, %u VRAM writes)",
          vga_window_en? "WINDOW": "HEADLESS", w, h,
          vga_models[vga_model_idx].cli_name,
          vga_capture_en? "CAPTURE": "NOCAPTURE",
+         vga_fullscreen_wanted? "ON": "OFF",
          vga_vram_writes);
 #else
-fprintf (st, "HEADLESS %ux%u %s (compiled without USE_SIM_VIDEO, %u VRAM writes)",
-         w, h, vga_models[vga_model_idx].cli_name, vga_vram_writes);
+fprintf (st, "HEADLESS %ux%u %s (fullscreen=%s, compiled without USE_SIM_VIDEO, %u VRAM writes)",
+         w, h, vga_models[vga_model_idx].cli_name,
+         vga_fullscreen_wanted? "ON": "OFF",
+         vga_vram_writes);
 #endif
 return SCPE_OK;
 }
@@ -5399,6 +5432,12 @@ static MTAB vga_mod[] = {
       &vga_set_display, NULL, NULL, "Enable SDL2 display window via sim_video" },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "HEADLESS",
       &vga_set_display, NULL, NULL, "Use headless framebuffer (no GUI window)" },
+    { MTAB_XTD|MTAB_VDV, 1, NULL, "FULLSCREEN",
+      &vga_set_fullscreen, NULL, NULL, "Enable native fullscreen mode" },
+    { MTAB_XTD|MTAB_VDV, 0, NULL, "NOFULLSCREEN",
+      &vga_set_fullscreen, NULL, NULL, "Disable native fullscreen mode" },
+    { MTAB_XTD|MTAB_VDV, 0, "FULLSCREEN", NULL,
+      NULL, &vga_show_fullscreen, NULL, "Show fullscreen state" },
     { MTAB_XTD|MTAB_VDV, 1, NULL, "CAPTURE",
       &vga_set_capture, NULL, NULL, "Capture mouse/keyboard in SDL2 window" },
     { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, NULL, "DUMP",
@@ -5423,6 +5462,7 @@ static DEBTAB vga_debug[] = {
 static REG vga_reg[] = {
     { DRDATA (MODEL, vga_model_idx, 4) },
     { FLDATA (WINDOW, vga_window_en, 0) },
+    { FLDATA (FULLSCREEN, vga_fullscreen_wanted, 0) },
     { FLDATA (CAPTURE, vga_capture_en, 0) },
     { FLDATA (GRAPHICS, vga_console_graphics, 0) },
     { DRDATA (VRAM_WRITES, vga_vram_writes, 32) },
@@ -5497,6 +5537,9 @@ if (alpha_vga_enabled ()) {
             vga_mark_dirty_all ();
             vid_register_quit_callback (vga_quit_callback);
             vga_install_macos_menu ();
+            if (vga_fullscreen_wanted)
+                vid_set_fullscreen (TRUE);
+            alpha_macos_menu_set_fullscreen (vga_fullscreen_wanted ? 1 : 0);
             if (!vga_capture_en) {
                 static uint8 blank[8] = { 0 };
                 vid_set_cursor (TRUE, 8, 8, blank, blank, 0, 0);

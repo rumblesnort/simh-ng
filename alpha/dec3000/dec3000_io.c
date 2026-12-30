@@ -908,6 +908,7 @@ static uint8  bt459_cmap[256][3];
 static uint8  bt459_regs[2048];
 static t_bool cfb_enabled = TRUE;
 static t_bool cfb_window_en = FALSE;
+static t_bool cfb_fullscreen_wanted = FALSE;
 static t_bool cfb_vid_open = FALSE;
 static t_bool cfb_dirty = FALSE;
 
@@ -1171,6 +1172,8 @@ static t_stat cfb_set_en (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat cfb_show_en (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat cfb_set_win (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat cfb_show_win (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+static t_stat cfb_set_fullscreen (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat cfb_show_fullscreen (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat cfb_set_dump (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
 static UNIT cfb_unit = { UDATA (&cfb_svc, UNIT_IDLE, 0) };
@@ -1181,6 +1184,9 @@ static MTAB cfb_mod[] = {
     { MTAB_XTD | MTAB_VDV, 1, NULL, "WINDOW",   &cfb_set_win,  NULL,         NULL, "Open SDL framebuffer window" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOWINDOW", &cfb_set_win,  NULL,         NULL, "Close SDL framebuffer window" },
     { MTAB_XTD | MTAB_VDV, 0, "WINDOW", NULL,   NULL,          &cfb_show_win, NULL, "Display SDL window status" },
+    { MTAB_XTD | MTAB_VDV, 1, NULL, "FULLSCREEN",   &cfb_set_fullscreen, NULL, NULL, "Enable native fullscreen mode" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NOFULLSCREEN", &cfb_set_fullscreen, NULL, NULL, "Disable native fullscreen mode" },
+    { MTAB_XTD | MTAB_VDV, 0, "FULLSCREEN", NULL,   NULL, &cfb_show_fullscreen, NULL, "Display fullscreen state" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, NULL, "DUMP", &cfb_set_dump, NULL, NULL, "Dump PMAGB-BA framebuffer to PPM" },
     { 0 }
     };
@@ -1218,6 +1224,25 @@ static t_stat cfb_show_win (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
 (void) uptr; (void) val; (void) desc;
 fprintf (st, "%s", cfb_window_en ? "enabled" : "disabled");
+return SCPE_OK;
+}
+
+static t_stat cfb_set_fullscreen (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+(void) uptr; (void) cptr; (void) desc;
+cfb_fullscreen_wanted = (val != 0);
+#ifdef USE_SIM_VIDEO
+if (cfb_vid_open)
+    vid_set_fullscreen (cfb_fullscreen_wanted);
+alpha_macos_menu_set_fullscreen (cfb_fullscreen_wanted ? 1 : 0);
+#endif
+return SCPE_OK;
+}
+
+static t_stat cfb_show_fullscreen (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+(void) uptr; (void) val; (void) desc;
+fprintf (st, "fullscreen=%s", cfb_fullscreen_wanted ? "ON" : "OFF");
 return SCPE_OK;
 }
 
@@ -1333,6 +1358,13 @@ while (alpha_macos_menu_pop (&act, path, sizeof (path))) {
             else
                 sim_printf ("\r\n[CFB] Failed to save PNG screenshot: %s\r\n", path);
             break;
+        case ALPHA_MENU_TOGGLE_FULLSCREEN: {
+            t_bool next = !vid_is_fullscreen ();
+            cfb_fullscreen_wanted = next;
+            vid_set_fullscreen (next);
+            alpha_macos_menu_set_fullscreen (next ? 1 : 0);
+            break;
+            }
         case ALPHA_MENU_BREAK:
             sim_printf ("\r\n[CFB] Break to sim>\r\n");
             stop_cpu = 1;
@@ -1372,6 +1404,9 @@ if (cfb_window_en && !cfb_vid_open) {
         cfb_dirty = TRUE;
         vid_register_quit_callback (cfb_quit_callback);
         cfb_install_macos_menu ();
+        if (cfb_fullscreen_wanted)
+            vid_set_fullscreen (TRUE);
+        alpha_macos_menu_set_fullscreen (cfb_fullscreen_wanted ? 1 : 0);
         }
     }
 if (cfb_vid_open)

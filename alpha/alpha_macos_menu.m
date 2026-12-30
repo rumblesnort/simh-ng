@@ -149,6 +149,7 @@ static AlphaMenuEvent g_menu_q[ALPHA_MENU_QSIZE];
 static unsigned g_menu_head = 0;
 static unsigned g_menu_tail = 0;
 static BOOL g_menu_installed = NO;
+static NSMenuItem *g_fs_item = nil;
 static char g_default_png[128] = "simh-alpha-screenshot.png";
 static char g_cd_label[64] = "DKA4";
 
@@ -202,6 +203,7 @@ int alpha_macos_menu_pop (AlphaMenuAction *act, char *path_out, size_t path_sz)
 - (void)onShowHostFSCmd:(id)sender;
 - (void)onDetachHostFS:(id)sender;
 - (void)onScreenshot:(id)sender;
+- (void)onToggleFullscreen:(id)sender;
 - (void)onBreak:(id)sender;
 @end
 
@@ -343,6 +345,12 @@ int alpha_macos_menu_pop (AlphaMenuAction *act, char *path_out, size_t path_sz)
     }
 }
 
+- (void)onToggleFullscreen:(id)sender
+{
+    (void) sender;
+    menu_enqueue (ALPHA_MENU_TOGGLE_FULLSCREEN, NULL);
+}
+
 - (void)onBreak:(id)sender
 {
     (void) sender;
@@ -439,6 +447,15 @@ static void install_on_main_thread (AlphaMenuConfig cfg)
         [mainMenu addItem:mediaTop];
     }
 
+    NSMenuItem *viewTop = [[NSMenuItem alloc] initWithTitle:@"View" action:nil keyEquivalent:@""];
+    NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
+    g_fs_item = make_item (@"Enter Full Screen", @selector(onToggleFullscreen:), @"f",
+                           NSEventModifierFlagControl | NSEventModifierFlagCommand);
+    g_fs_item.state = NSControlStateValueOff;
+    [viewMenu addItem:g_fs_item];
+    viewTop.submenu = viewMenu;
+    [mainMenu addItem:viewTop];
+
     NSMenuItem *machTop = [[NSMenuItem alloc] initWithTitle:@"Machine" action:nil keyEquivalent:@""];
     NSMenu *machMenu = [[NSMenu alloc] initWithTitle:@"Machine"];
     [machMenu addItem:make_item (@"Save Screenshot...", @selector(onScreenshot:), @"", 0)];
@@ -464,6 +481,22 @@ void alpha_macos_menu_install (const AlphaMenuConfig *cfg)
         dispatch_async (dispatch_get_main_queue (), ^{
             install_on_main_thread (copy);
         });
+    }
+}
+
+void alpha_macos_menu_set_fullscreen (int on)
+{
+    BOOL fs = (on != 0);
+    void (^apply)(void) = ^{
+        if (g_fs_item) {
+            g_fs_item.title = fs ? @"Exit Full Screen" : @"Enter Full Screen";
+            g_fs_item.state = fs ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+    };
+    if ([NSThread isMainThread]) {
+        apply ();
+    } else {
+        dispatch_async (dispatch_get_main_queue (), apply);
     }
 }
 
