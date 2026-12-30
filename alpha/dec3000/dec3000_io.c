@@ -1712,7 +1712,9 @@ static t_stat cfb_reset (DEVICE *dptr)
 uint32 i;
 cfb_fs_retry_stage = 0u;
 alpha_fb_hotkey_reset (&cfb_fb_hotkey);
+#ifdef USE_SIM_VIDEO
 cfb_paste_clear ();
+#endif
 memset (cfb_vram, 0, sizeof (cfb_vram));
 memset (sfb_regs, 0, sizeof (sfb_regs));
 /*
