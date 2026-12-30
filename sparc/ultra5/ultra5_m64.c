@@ -99,6 +99,11 @@ static struct {
     t_bool  screen_cons;
     t_bool  kbd_shift;
     t_bool  kbd_ctrl;
+    t_bool  kbd_ctrl_l;
+    t_bool  kbd_ctrl_r;
+    t_bool  kbd_alt_l;
+    t_bool  kbd_alt_r;
+    t_bool  fs_hotkey_swallow_f_up;
     int32   mse_last_x;
     int32   mse_last_y;
     t_bool  mse_have_pos;
@@ -771,6 +776,17 @@ static void m64_render_fb(uint32 *nz_out)
         *nz_out = nz;
 }
 
+static void m64_clear_kb_mods(void)
+{
+    m64.kbd_shift = FALSE;
+    m64.kbd_ctrl = FALSE;
+    m64.kbd_ctrl_l = FALSE;
+    m64.kbd_ctrl_r = FALSE;
+    m64.kbd_alt_l = FALSE;
+    m64.kbd_alt_r = FALSE;
+    m64.fs_hotkey_swallow_f_up = FALSE;
+}
+
 void ultra5_m64_handle_close(void)
 {
 #ifdef USE_SIM_VIDEO
@@ -780,6 +796,7 @@ void ultra5_m64_handle_close(void)
             m64.vid_open = FALSE;
         }
         m64.mse_have_pos = FALSE;
+        m64_clear_kb_mods();
         sim_printf("\nM64: Window closed; broke to sim>\n");
         stop_cpu = 1;
     }
@@ -956,7 +973,36 @@ static void m64_poll_input(void)
         return;
     while (vid_poll_kb(&kev) == SCPE_OK) {
         t_bool down = (kev.state == SIM_KEYPRESS_DOWN || kev.state == SIM_KEYPRESS_REPEAT);
-        uint8 sun_code = m64_key_to_sun(kev.key);
+        uint8 sun_code;
+        /* Track left/right Ctrl and Alt for Ctrl+Alt+F fullscreen toggle. */
+        if (kev.key == SIM_KEY_CTRL_L)
+            m64.kbd_ctrl_l = (kev.state != SIM_KEYPRESS_UP);
+        else if (kev.key == SIM_KEY_CTRL_R)
+            m64.kbd_ctrl_r = (kev.state != SIM_KEYPRESS_UP);
+        else if (kev.key == SIM_KEY_ALT_L)
+            m64.kbd_alt_l = (kev.state != SIM_KEYPRESS_UP);
+        else if (kev.key == SIM_KEY_ALT_R)
+            m64.kbd_alt_r = (kev.state != SIM_KEYPRESS_UP);
+
+        if (kev.key == SIM_KEY_F) {
+            if (kev.state == SIM_KEYPRESS_DOWN &&
+                (m64.kbd_ctrl_l || m64.kbd_ctrl_r) &&
+                (m64.kbd_alt_l || m64.kbd_alt_r)) {
+                t_bool next = !vid_is_fullscreen();
+                __atomic_store_n(&m64.fullscreen_wanted, next, __ATOMIC_RELEASE);
+                vid_set_fullscreen(next);
+                m64.fs_hotkey_swallow_f_up = TRUE;
+                continue;
+            }
+            if (kev.state == SIM_KEYPRESS_REPEAT && m64.fs_hotkey_swallow_f_up)
+                continue;
+            if (kev.state == SIM_KEYPRESS_UP && m64.fs_hotkey_swallow_f_up) {
+                m64.fs_hotkey_swallow_f_up = FALSE;
+                continue;
+            }
+        }
+
+        sun_code = m64_key_to_sun(kev.key);
         if (sun_code != 0u)
             ultra5_kbd_event(sun_code, down);
         if (kev.key == SIM_KEY_SHIFT_L || kev.key == SIM_KEY_SHIFT_R) {
@@ -964,7 +1010,7 @@ static void m64_poll_input(void)
             continue;
         }
         if (kev.key == SIM_KEY_CTRL_L || kev.key == SIM_KEY_CTRL_R) {
-            m64.kbd_ctrl = down;
+            m64.kbd_ctrl = (m64.kbd_ctrl_l || m64.kbd_ctrl_r);
             continue;
         }
         if (down && !ultra5_m64_screen_console()) {
@@ -1078,6 +1124,7 @@ static t_stat m64_reset(DEVICE *dptr)
     m64.regs[0x02A8u >> 2] = ((M64_DEFAULT_W - 1u) << 16); /* SC_LEFT_RIGHT */
     m64.regs[0x02B4u >> 2] = ((M64_DEFAULT_H - 1u) << 16); /* SC_TOP_BOTTOM */
     m64.dirty = TRUE;
+    m64_clear_kb_mods();
     ultra5_set_irq(U5_INO_M64, FALSE);
 #ifdef USE_SIM_VIDEO
     if (m64.window_en && !m64.vid_open) {
