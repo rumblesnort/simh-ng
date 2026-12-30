@@ -8,6 +8,7 @@
 #include "alpha_hostfs.h"
 #include "alpha_sys_defs.h"
 #include "alpha_isp1020.h"
+#include "alpha_mser.h"
 #include "alpha_isa.h"
 #include "alpha_cia.h"
 #include "sim_disk.h"
@@ -402,6 +403,9 @@ else if (bus == 0u && slot == 9u && func == 0u) {       /* ISP1020 */
     v = (uint32) isp_cfg[r] | ((uint32) isp_cfg[r + 1u] << 8) |
         ((uint32) isp_cfg[r + 2u] << 16) | ((uint32) isp_cfg[r + 3u] << 24);
     }
+else if (bus == 0u && slot == 11u && func == 0u && alpha_mser_is_enabled ()) {
+    return alpha_mser_cfg_rd (reg, lnt);
+    }
 else {
     v = tu_pci_cfg_rd (bus, slot, func, reg, lnt, &hit);
     if (hit) return v;
@@ -435,6 +439,10 @@ if (bus == 0u && slot == 9u && func == 0u) {
     alpha_pci_cfg_wr_bytes (isp_cfg, reg, val, lnt, 0x30u, 0x33u);
     return;
     }
+if (bus == 0u && slot == 11u && func == 0u && alpha_mser_is_enabled ()) {
+    alpha_mser_cfg_wr (reg, val, lnt);
+    return;
+    }
 tu_pci_cfg_wr (bus, slot, func, reg, val, lnt, &hit);
 if (!hit) vga_pci_cfg_wr (bus, slot, func, reg, val, lnt, &hit);
 }
@@ -453,6 +461,8 @@ if (ib0 != 0u && port >= ib0 && port < (ib0 + 0x100u)) {
 val = tu_pci_io_rd (port, lnt, &hit);
 if (hit) return val;
 val = vga_pci_io_rd (port, lnt, &hit);
+if (hit) return val;
+val = alpha_mser_io_rd (port, lnt, &hit);
 if (hit) return val;
 val = kbd_io_rd (port, lnt, &hit);
 if (hit) return val;
@@ -520,6 +530,8 @@ if (ib0 != 0u && port >= ib0 && port < (ib0 + 0x100u)) {
 tu_pci_io_wr (port, val, lnt, &hit);
 if (hit) return;
 vga_pci_io_wr (port, val, lnt, &hit);
+if (hit) return;
+alpha_mser_io_wr (port, val, lnt, &hit);
 if (hit) return;
 kbd_io_wr (port, val, lnt, &hit);
 if (hit) return;
@@ -1185,9 +1197,18 @@ else {
 return TRUE;
 }
 
+static uint32 alcor_mser_asserted = 64u;
+static void alcor_mser_irq_cb (t_bool asserted)
+{
+pyxis_set_pci_irq (17u, 17u, &alcor_mser_asserted, asserted);
+}
+
 static t_stat cia_reset (DEVICE *dptr)
 {
 (void) dptr;
+alpha_mser_set_irq_cb (alcor_mser_irq_cb);
+alpha_mser_init_pci (0x8800u, 0x8820u, 17u);
+alcor_mser_asserted = 64u;
 cia_ctrl = 0x00000020u;
 cia_cnfg = 0u;
 cia_hae_mem = 0x00002028u; cia_hae_io = 0x02000000u; cia_cfg_reg = 0;

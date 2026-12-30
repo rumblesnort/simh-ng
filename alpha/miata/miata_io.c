@@ -30,6 +30,7 @@
 #include "alpha_hostfs.h"
 #include "alpha_sys_defs.h"
 #include "alpha_isp1020.h"
+#include "alpha_mser.h"
 #include "alpha_isa.h"
 #include "alpha_cia.h"
 #include "alpha_ev5_defs.h"
@@ -927,6 +928,8 @@ if (is_sio) {
     return v;
     }
 
+if (bus == 0 && slot == 11 && func == 0 && alpha_mser_is_enabled ())
+    return alpha_mser_cfg_rd (reg, lnt);
 {
     t_bool tu_hit = FALSE;
     uint32 tv = tu_pci_cfg_rd (bus, slot, func, reg, lnt, &tu_hit);
@@ -1026,6 +1029,10 @@ if (is_sio) {
     return;
     }
 
+if (bus == 0 && slot == 11 && func == 0 && alpha_mser_is_enabled ()) {
+    alpha_mser_cfg_wr (reg, val, lnt);
+    return;
+    }
 {
     t_bool tu_hit = FALSE;
     tu_pci_cfg_wr (bus, slot, func, reg, val, lnt, &tu_hit);
@@ -1126,6 +1133,7 @@ else {
     if (!hit && digi_io_is_port (p)) { tv = digi_io_rd (p); hit = TRUE; }
     if (!hit) tv = kbd_io_rd (p, lnt, &hit);
     if (!hit) tv = vga_pci_io_rd (p, lnt, &hit);
+    if (!hit) tv = alpha_mser_io_rd (p, lnt, &hit);
     if (hit) v = tv;
     }
 
@@ -1207,6 +1215,7 @@ else {
     if (!hit && digi_io_is_port (p)) { digi_io_wr (p, val); hit = TRUE; }
     if (!hit) kbd_io_wr (p, val, lnt, &hit);
     if (!hit) vga_pci_io_wr (p, val, lnt, &hit);
+    if (!hit) alpha_mser_io_wr (p, val, lnt, &hit);
     }
 if (!((p >= 0x20u && p <= 0x21u) || (p >= 0x70u && p <= 0x73u) ||
       (p >= 0xA0u && p <= 0xA1u) || (p >= 0x3F8u && p <= 0x3FFu) ||
@@ -1771,9 +1780,18 @@ return TRUE;
 
 /* CIA / Pyxis Reset */
 
+static uint32 miata_mser_asserted = 64u;
+static void miata_mser_irq_cb (t_bool asserted)
+{
+pyxis_set_pci_irq (17u, 17u, &miata_mser_asserted, asserted);
+}
+
 t_stat cia_reset (DEVICE *dptr)
 {
 uint32 i;
+alpha_mser_set_irq_cb (miata_mser_irq_cb);
+alpha_mser_init_pci (0x8800u, 0x8820u, 17u);
+miata_mser_asserted = 64u;
 
 cia_pci_lat = 0;
 cia_ctrl = 0;

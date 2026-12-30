@@ -48,6 +48,7 @@ extern DEVICE vga_dev;
 extern DEVICE kz_dev;
 extern DEVICE hsz_dev;
 extern DEVICE hostfs_dev;
+extern DEVICE mser_dev;
 
 /* SCP data structures and interface routines
 
@@ -80,6 +81,7 @@ DEVICE *sim_devices[] = {
     &kz_dev,
     &hsz_dev,
     &hostfs_dev,
+    &mser_dev,
     NULL
     };
 

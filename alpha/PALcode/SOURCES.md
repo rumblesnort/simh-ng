@@ -98,6 +98,14 @@ All assembly source files, definitions, simulator hardware models, and tooling u
     - **`[RFC1833]`** — R. Srinivasan, *Binding Protocols for ONC RPC Version 2 (Portmap v2)* (IETF RFC 1833, 1995)
     - Used for: Clean-room in-simulator SLiRP UDP NFSv2/MOUNTv1-v2/PORTMAPv2 responder on `10.0.2.2` (`/hostfs`, `/host`, `/`) backed by `HOSTFS`, with IPv4 fragmentation/reassembly for 8 KB `READ`/`WRITE`.
 
+19. **Clean-Room Quad PCI 16550A Serial & U.S. Robotics 56K External Modem (`alpha/alpha_mser.{h,c}`)**
+    - **`[NS16550A]`** — National Semiconductor, *PC16550D / NS16550A Universal Asynchronous Receiver/Transmitter with FIFOs Datasheet*
+    - **`[OX16PCI954]`** — Oxford Semiconductor, *OX16PCI954 Quad UART Data Sheet* (`0x1415:0x9501`, class `07:00:02`, 32B I/O `BAR0` & `BAR1` GIS)
+    - **`[ITU-V250]`** — ITU-T Recommendation V.250, *Serial Asynchronous Automatic Dialling and Control*
+    - **`[PNP-SER10A]`** — Microsoft / Hayes, *External Plug and Play Serial Device Specification 1.0a*
+    - **`[USR-AT]`** — U.S. Robotics, *56K External / Courier V.Everything AT Command Reference*
+    - Used for: Clean-room 4-port PCI 16550A expansion card (`MSER`) with 16-byte RX/TX FIFOs, shared `INTA#`/GIS interrupt status, and default clean-room USR56K virtual modems (`ATDT LOOP0..3` internal loopback, PnP 1.0a `USR3070` ID pulse).
+
 ## 2. Permissive BSD / MIT Hardware Cross-References
 
 Factual register-layout and quirk cross-verification only (no code copied or adapted):

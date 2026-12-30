@@ -13,6 +13,7 @@
 #include "alpha_hostfs.h"
 #include "alpha_sys_defs.h"
 #include "alpha_isp1020.h"
+#include "alpha_mser.h"
 #include "alpha_isa.h"
 #include "alpha_cia.h"
 #include "sim_disk.h"
@@ -119,9 +120,18 @@ ev6_set_irq_pin (20u, (cchip_drir & cchip_dim[0]) != 0);
 alpha_irq_dirty = 1u;
 }
 
+static uint32 clipper_mser_asserted = 64u;
+static void clipper_mser_irq_cb (t_bool asserted)
+{
+pyxis_set_pci_irq (16u, 16u, &clipper_mser_asserted, asserted);
+}
+
 static t_stat tsunami_reset (DEVICE *dptr)
 {
 (void) dptr;
+alpha_mser_set_irq_cb (clipper_mser_irq_cb);
+alpha_mser_init_pci (0x8800u, 0x8820u, 16u);
+clipper_mser_asserted = 64u;
 cchip_csc = alpha_cpu_tab[(cpu_model < ALPHA_MOD_MAX) ? cpu_model : 0u].dual_pchip ? 0x0000000000004000ULL : 0ULL;
 cchip_drir = 0;
 cchip_dim[0] = cchip_dim[1] = cchip_dim[2] = cchip_dim[3] = 0;
@@ -567,6 +577,8 @@ if (bus == 0 && slot == 2 && func == 0) {
     if (lnt >= L_LONG) v |= (((uint32) isp_cfg[(r + 2u) & 0xFFu]) << 16) | (((uint32) isp_cfg[(r + 3u) & 0xFFu]) << 24);
     return v;
     }
+if (bus == 0 && slot == 10 && func == 0 && alpha_mser_is_enabled ())
+    return alpha_mser_cfg_rd (reg, lnt);
 v = tu_pci_cfg_rd (bus, slot, func, reg, lnt, &hit); if (hit) return v;
 v = ide_pci_cfg_rd (bus, slot, func, reg, lnt, &hit); if (hit) return v;
 v = vga_pci_cfg_rd (bus, slot, func, reg, lnt, &hit); if (hit) return v;
@@ -597,6 +609,10 @@ if (bus == 0 && slot == 2 && func == 0) {
         }
     alpha_pci_cfg_wr_bytes (isp_cfg, r, val, lnt, 0x30u, 0x33u);
     if (r == 0x3Cu) isp_eval_irq ();
+    return;
+    }
+if (bus == 0 && slot == 10 && func == 0 && alpha_mser_is_enabled ()) {
+    alpha_mser_cfg_wr (reg, val, lnt);
     return;
     }
 tu_pci_cfg_wr (bus, slot, func, reg, val, lnt, &hit); if (hit) return;
@@ -646,6 +662,7 @@ tv = ide_pci_io_rd (p, lnt, &hit); if (hit) return tv;
 tv = sb_io_rd (p, lnt, &hit); if (hit) return tv;
 tv = kbd_io_rd (p, lnt, &hit); if (hit) return tv;
 tv = vga_pci_io_rd (p, lnt, &hit); if (hit) return tv;
+tv = alpha_mser_io_rd (p, lnt, &hit); if (hit) return tv;
 sim_debug (TSUNAMI_DBG_PCI, &tsunami_dev, "unclaimed pci0_io_rd port=0x%04X lnt=%u pc=0x%llX\n",
            p, lnt, (unsigned long long) PC);
 return 0xFFFFFFFFu;
@@ -682,7 +699,8 @@ dma8237_io_wr (p, val, lnt, &hit); if (hit) return;
 ide_pci_io_wr (p, val, lnt, &hit); if (hit) return;
 sb_io_wr (p, val, lnt, &hit); if (hit) return;
 kbd_io_wr (p, val, lnt, &hit); if (hit) return;
-vga_pci_io_wr (p, val, lnt, &hit);
+vga_pci_io_wr (p, val, lnt, &hit); if (hit) return;
+alpha_mser_io_wr (p, val, lnt, &hit);
 if (!hit)
     sim_debug (TSUNAMI_DBG_PCI, &tsunami_dev, "unclaimed pci0_io_wr port=0x%04X val=0x%08X lnt=%u pc=0x%llX\n",
                p, val, lnt, (unsigned long long) PC);
