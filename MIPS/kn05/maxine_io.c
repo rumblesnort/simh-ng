@@ -67,6 +67,7 @@ static uint32 ims_cmap[256];
 static uint32 ims_csr = 0;
 static t_bool xcfb_window_en = FALSE;
 static t_bool xcfb_capture_en = FALSE;
+static t_bool xcfb_fullscreen_wanted = FALSE;
 static t_bool xcfb_vid_open = FALSE;
 static uint32 xcfb_vram_writes = 0;
 static t_bool xcfb_dirty[XCFB_H];
@@ -82,6 +83,8 @@ static t_stat xcfb_svc(UNIT *uptr);
 static t_stat xcfb_set_display(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat xcfb_show_display(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat xcfb_set_capture(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat xcfb_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat xcfb_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 
 static UNIT xcfb_unit = { UDATA(&xcfb_svc, 0, 0), 16667 };
 
@@ -105,6 +108,8 @@ static MTAB xcfb_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, NULL, "HEADLESS", &xcfb_set_display, NULL, NULL, "Use headless framebuffer" },
     { MTAB_XTD | MTAB_VDV, 1, NULL, "CAPTURE",  &xcfb_set_capture, NULL, NULL, "Capture mouse/keyboard in SDL2 window" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOCAPTURE",&xcfb_set_capture, NULL, NULL, "Do not capture mouse/keyboard" },
+    { MTAB_XTD | MTAB_VDV, 1, "FULLSCREEN", "FULLSCREEN", &xcfb_set_fullscreen, &xcfb_show_fullscreen, NULL, "Enable fullscreen SDL2 display" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NOFULLSCREEN", &xcfb_set_fullscreen, NULL, NULL, "Use windowed SDL2 display" },
     { 0 }
 };
 
@@ -396,6 +401,9 @@ static void xcfb_process_menu_actions(void)
             }
             break;
         }
+        case MIPS_MENU_TOGGLE_FULLSCREEN:
+            xcfb_fullscreen_wanted = (path[0] == '1');
+            break;
         case MIPS_MENU_BREAK:
             stop_cpu = 1;
             break;
@@ -474,6 +482,8 @@ static t_stat xcfb_reset(DEVICE *dptr)
                 "simh-maxine-screenshot.png", "RZ4", 0, 0, 0, 0, 0
             };
             xcfb_vid_open = TRUE;
+            if (xcfb_fullscreen_wanted)
+                (void)vid_set_fullscreen(TRUE);
             mips_macos_menu_install(&mcfg);
         }
     }
@@ -501,6 +511,29 @@ static t_stat xcfb_set_capture(UNIT *uptr, int32 val, CONST char *cptr, void *de
     (void)uptr; (void)cptr; (void)desc;
     xcfb_capture_en = (val != 0);
     return xcfb_reset(&xcfb_dev);
+}
+
+static t_stat xcfb_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr; (void)cptr; (void)desc;
+    xcfb_fullscreen_wanted = (val != 0);
+#ifdef USE_SIM_VIDEO
+    if (xcfb_vid_open)
+        (void)vid_set_fullscreen(xcfb_fullscreen_wanted);
+#endif
+    return SCPE_OK;
+}
+
+static t_stat xcfb_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    t_bool active = xcfb_fullscreen_wanted;
+    (void)uptr; (void)val; (void)desc;
+#ifdef USE_SIM_VIDEO
+    if (xcfb_vid_open)
+        active = vid_is_fullscreen();
+#endif
+    fprintf(st, "fullscreen=%s", active ? "ON" : "OFF");
+    return SCPE_OK;
 }
 
 static t_stat xcfb_show_display(FILE *st, UNIT *uptr, int32 val, CONST void *desc)

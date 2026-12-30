@@ -201,6 +201,7 @@ typedef struct {
     t_bool window_en;
     t_bool capture_en;
     t_bool capture_inited;
+    t_bool fullscreen_wanted;
     t_bool vid_open;
     t_bool mouse_b1;
     t_bool mouse_b2;
@@ -226,6 +227,8 @@ static t_stat ng1_show_display(FILE *st, UNIT *uptr, int32 val, CONST void *desc
 static t_stat ng1_set_depth(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat ng1_show_depth(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat ng1_set_capture(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat ng1_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat ng1_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat ng1_set_snapshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
 static UNIT ng1_unit = { UDATA(&ng1_svc, 0, 0), 16667 };
@@ -256,6 +259,8 @@ static MTAB ng1_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, NULL, "HEADLESS", &ng1_set_display, NULL, NULL, "Use headless framebuffer" },
     { MTAB_XTD | MTAB_VDV, 1, NULL, "CAPTURE",  &ng1_set_capture, NULL, NULL, "Capture mouse/keyboard in SDL2 window" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOCAPTURE",&ng1_set_capture, NULL, NULL, "Do not capture mouse in SDL2 window" },
+    { MTAB_XTD | MTAB_VDV, 1, "FULLSCREEN", "FULLSCREEN", &ng1_set_fullscreen, &ng1_show_fullscreen, NULL, "Enable fullscreen SDL2 display" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NOFULLSCREEN", &ng1_set_fullscreen, NULL, NULL, "Use windowed SDL2 display" },
     { MTAB_XTD | MTAB_VDV, 1, NULL, "8BIT",     &ng1_set_depth,   NULL, NULL, "Configure as Indy 8-bit" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "24BIT",    &ng1_set_depth,   NULL, NULL, "Configure as Indy 24-bit" },
     { MTAB_XTD | MTAB_VDV, 0, "DEPTH", NULL, NULL, &ng1_show_depth, NULL, "Show color depth" },
@@ -1542,6 +1547,9 @@ static void ng1_process_menu_actions(void)
             }
             break;
         }
+        case MIPS_MENU_TOGGLE_FULLSCREEN:
+            ng1.fullscreen_wanted = (path[0] == '1');
+            break;
         case MIPS_MENU_BREAK:
             stop_cpu = 1;
             break;
@@ -1573,6 +1581,8 @@ static t_stat ng1_svc(UNIT *uptr)
             };
             ng1.vid_open = TRUE;
             memset(ng1.dirty, 1, sizeof(ng1.dirty));
+            if (ng1.fullscreen_wanted)
+                (void)vid_set_fullscreen(TRUE);
             mips_macos_menu_install(&mcfg);
         }
     }
@@ -1738,6 +1748,29 @@ static t_stat ng1_set_capture(UNIT *uptr, int32 val, CONST char *cptr, void *des
     ng1.capture_en = (val != 0);
     ng1.capture_inited = TRUE;
     return ng1_reset(&ng1_dev);
+}
+
+static t_stat ng1_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr; (void)cptr; (void)desc;
+    ng1.fullscreen_wanted = (val != 0);
+#ifdef USE_SIM_VIDEO
+    if (ng1.vid_open)
+        (void)vid_set_fullscreen(ng1.fullscreen_wanted);
+#endif
+    return SCPE_OK;
+}
+
+static t_stat ng1_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    t_bool active = ng1.fullscreen_wanted;
+    (void)uptr; (void)val; (void)desc;
+#ifdef USE_SIM_VIDEO
+    if (ng1.vid_open)
+        active = vid_is_fullscreen();
+#endif
+    fprintf(st, "fullscreen=%s", active ? "ON" : "OFF");
+    return SCPE_OK;
 }
 
 static t_stat ng1_show_display(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
@@ -1951,6 +1984,8 @@ static t_stat ng1_reset(DEVICE *dptr)
             };
             ng1.vid_open = TRUE;
             memset(ng1.dirty, 1, sizeof(ng1.dirty));
+            if (ng1.fullscreen_wanted)
+                (void)vid_set_fullscreen(TRUE);
             mips_macos_menu_install(&mcfg);
         } else {
             sim_printf("NG1: vid_open() failed (status=%d)\n", st);

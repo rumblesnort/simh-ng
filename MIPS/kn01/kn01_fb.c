@@ -68,6 +68,7 @@ static uint8  pm_planemask = 0xFFu;
 static uint16 pm_pcc_regs[16];
 static t_bool pm_window_en = FALSE;
 static t_bool pm_capture_en = FALSE;
+static t_bool pm_fullscreen_wanted = FALSE;
 static t_bool pm_vid_open = FALSE;
 static uint32 pm_vram_writes = 0;
 static t_bool pm_dirty[KN01_FB_H];
@@ -86,6 +87,8 @@ static t_stat pm_show_mode(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat pm_set_display(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat pm_show_display(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat pm_set_capture(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat pm_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat pm_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat pm_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat pm_set_type(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
@@ -115,6 +118,8 @@ static MTAB pm_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, NULL, "HEADLESS", &pm_set_display, NULL, NULL, "Use headless framebuffer" },
     { MTAB_XTD | MTAB_VDV, 1, NULL, "CAPTURE",  &pm_set_capture, NULL, NULL, "Capture mouse/keyboard in SDL2 window" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOCAPTURE",&pm_set_capture, NULL, NULL, "Do not capture mouse/keyboard" },
+    { MTAB_XTD | MTAB_VDV, 1, "FULLSCREEN", "FULLSCREEN", &pm_set_fullscreen, &pm_show_fullscreen, NULL, "Enable fullscreen SDL2 display" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NOFULLSCREEN", &pm_set_fullscreen, NULL, NULL, "Use windowed SDL2 display" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, NULL, "SCREENSHOT", &pm_set_screenshot, NULL, NULL, "Save framebuffer to PPM file" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, NULL, "TYPE", &pm_set_type, NULL, NULL, "Inject LK201 keystrokes (<cr> for Enter)" },
     { 0 }
@@ -269,6 +274,9 @@ static void pm_process_menu_actions(void)
             }
             break;
         }
+        case MIPS_MENU_TOGGLE_FULLSCREEN:
+            pm_fullscreen_wanted = (path[0] == '1');
+            break;
         case MIPS_MENU_BREAK:
             stop_cpu = 1;
             break;
@@ -365,6 +373,8 @@ static t_stat pm_reset(DEVICE *dptr)
                 "simh-pmax-screenshot.png", "RZ4", 0, 0, 0, 0, 0
             };
             pm_vid_open = TRUE;
+            if (pm_fullscreen_wanted)
+                (void)vid_set_fullscreen(TRUE);
             mips_macos_menu_install(&mcfg);
         }
     }
@@ -406,6 +416,29 @@ static t_stat pm_set_capture(UNIT *uptr, int32 val, CONST char *cptr, void *desc
     (void)uptr; (void)cptr; (void)desc;
     pm_capture_en = (val != 0);
     return pm_reset(&fb_dev);
+}
+
+static t_stat pm_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr; (void)cptr; (void)desc;
+    pm_fullscreen_wanted = (val != 0);
+#ifdef USE_SIM_VIDEO
+    if (pm_vid_open)
+        (void)vid_set_fullscreen(pm_fullscreen_wanted);
+#endif
+    return SCPE_OK;
+}
+
+static t_stat pm_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    t_bool active = pm_fullscreen_wanted;
+    (void)uptr; (void)val; (void)desc;
+#ifdef USE_SIM_VIDEO
+    if (pm_vid_open)
+        active = vid_is_fullscreen();
+#endif
+    fprintf(st, "fullscreen=%s", active ? "ON" : "OFF");
+    return SCPE_OK;
 }
 
 static t_stat pm_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc)

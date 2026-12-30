@@ -72,6 +72,7 @@ static t_bool  xa_dirty = FALSE;
 static t_bool  xa_pal_dirty = TRUE;
 static t_bool  xa_row_dirty[XA_HEIGHT];
 static t_bool  xa_window_en = FALSE;
+static t_bool  xa_fullscreen_wanted = FALSE;
 static t_bool  xa_console_en = FALSE; /* DIPSW bit 0: 0 = serial console (safe for NetBSD 11.1 GENERIC), 1 = FB console */
 
 /* APbus Keyboard (kb_ap) state [NETBSD-NEWS] */
@@ -93,6 +94,8 @@ static t_stat xa_svc(UNIT *uptr);
 static t_stat xa_reset(DEVICE *dptr);
 static t_stat xa_set_window(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat xa_show_window(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+static t_stat xa_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat xa_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat xa_set_console(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat xa_show_console(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat xa_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
@@ -102,6 +105,8 @@ static UNIT xa_unit = { UDATA(&xa_svc, 0, 0), XA_VBLANK_US };
 static MTAB xa_mod[] = {
     { MTAB_XTD|MTAB_VDV, 1, "WINDOW", "WINDOW", &xa_set_window, &xa_show_window, NULL, "Open SDL2 framebuffer window" },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "NOWINDOW", &xa_set_window, NULL, NULL, "Disable SDL2 framebuffer window" },
+    { MTAB_XTD|MTAB_VDV, 1, "FULLSCREEN", "FULLSCREEN", &xa_set_fullscreen, &xa_show_fullscreen, NULL, "Enable fullscreen SDL2 display" },
+    { MTAB_XTD|MTAB_VDV, 0, NULL, "NOFULLSCREEN", &xa_set_fullscreen, NULL, NULL, "Use windowed SDL2 display" },
     { MTAB_XTD|MTAB_VDV, 1, "CONSOLE", "CONSOLE", &xa_set_console, &xa_show_console, NULL, "Set DIPSW bit 0 for framebuffer boot console" },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "NOCONSOLE", &xa_set_console, NULL, NULL, "Clear DIPSW bit 0 for serial boot console (default)" },
     { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, NULL, "SCREENSHOT", &xa_set_screenshot, NULL, NULL, "Save framebuffer to PPM file" },
@@ -553,6 +558,9 @@ static void xa_process_menu_actions(void)
             }
             break;
         }
+        case MIPS_MENU_TOGGLE_FULLSCREEN:
+            xa_fullscreen_wanted = (path[0] == '1');
+            break;
         case MIPS_MENU_BREAK:
             stop_cpu = 1;
             break;
@@ -580,6 +588,8 @@ static t_stat xa_svc(UNIT *uptr)
                 xa_pal_dirty = TRUE;
                 memset(xa_row_dirty, 1, sizeof(xa_row_dirty));
                 xa_dirty = TRUE;
+                if (xa_fullscreen_wanted)
+                    (void)vid_set_fullscreen(TRUE);
                 mips_macos_menu_install(&mcfg);
             }
         }
@@ -704,6 +714,29 @@ static t_stat xa_show_window(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
     (void)uptr; (void)val; (void)desc;
     fprintf(st, "%s", xa_window_en ? "WINDOW" : "NOWINDOW");
+    return SCPE_OK;
+}
+
+static t_stat xa_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr; (void)cptr; (void)desc;
+    xa_fullscreen_wanted = (val != 0);
+#ifdef USE_SIM_VIDEO
+    if (xa_vid_open)
+        (void)vid_set_fullscreen(xa_fullscreen_wanted);
+#endif
+    return SCPE_OK;
+}
+
+static t_stat xa_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    t_bool active = xa_fullscreen_wanted;
+    (void)uptr; (void)val; (void)desc;
+#ifdef USE_SIM_VIDEO
+    if (xa_vid_open)
+        active = vid_is_fullscreen();
+#endif
+    fprintf(st, "fullscreen=%s", active ? "ON" : "OFF");
     return SCPE_OK;
 }
 

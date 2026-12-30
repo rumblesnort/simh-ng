@@ -76,6 +76,7 @@ static t_bool  g364_pal_dirty = TRUE;
 static t_bool  g364_cur_dirty = TRUE;
 static t_bool  g364_row_dirty[G364_MAX_H];
 static t_bool  g364_window_en = FALSE;
+static t_bool  g364_fullscreen_wanted = FALSE;
 static uint32  g364_fb_mode = 0u;    /* 0 = Jazz G364, 1 = Jazz VXL484 */
 
 static void g364_mark_all_dirty(void)
@@ -88,6 +89,8 @@ static t_stat fb_svc(UNIT *uptr);
 static t_stat fb_reset(DEVICE *dptr);
 static t_stat fb_set_window(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat fb_show_window(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+static t_stat fb_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat fb_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat fb_set_mode(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat fb_show_mode(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat fb_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
@@ -98,6 +101,8 @@ static UNIT fb_unit = { UDATA(&fb_svc, 0, 0), G364_VBLANK_US };
 static MTAB fb_mod[] = {
     { MTAB_XTD|MTAB_VDV, 1, "WINDOW", "WINDOW", &fb_set_window, &fb_show_window, NULL, "Open SDL2 framebuffer window" },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "NOWINDOW", &fb_set_window, NULL, NULL, "Disable SDL2 framebuffer window" },
+    { MTAB_XTD|MTAB_VDV, 1, "FULLSCREEN", "FULLSCREEN", &fb_set_fullscreen, &fb_show_fullscreen, NULL, "Enable fullscreen SDL2 display" },
+    { MTAB_XTD|MTAB_VDV, 0, NULL, "NOFULLSCREEN", &fb_set_fullscreen, NULL, NULL, "Use windowed SDL2 display" },
     { MTAB_XTD|MTAB_VDV, 0, "MODE", "G364", &fb_set_mode, &fb_show_mode, NULL, "Select Jazz G364 video adapter (default)" },
     { MTAB_XTD|MTAB_VDV, 1, NULL, "VXL484", &fb_set_mode, NULL, NULL, "Select Jazz VXL484 (Bt484/Jaguar) video adapter" },
     { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, NULL, "SCREENSHOT", &fb_set_screenshot, NULL, NULL, "Save framebuffer to PPM file" },
@@ -400,6 +405,9 @@ static void g364_process_menu_actions(void)
             }
             break;
         }
+        case MIPS_MENU_TOGGLE_FULLSCREEN:
+            g364_fullscreen_wanted = (path[0] == '1');
+            break;
         case MIPS_MENU_BREAK:
             stop_cpu = 1;
             break;
@@ -448,6 +456,8 @@ static t_stat fb_svc(UNIT *uptr)
                 g364_pal_dirty = TRUE;
                 g364_cur_dirty = TRUE;
                 g364_mark_all_dirty();
+                if (g364_fullscreen_wanted)
+                    (void)vid_set_fullscreen(TRUE);
                 mips_macos_menu_install(&mcfg);
             }
         }
@@ -628,6 +638,29 @@ static t_stat fb_show_window(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
     (void)uptr; (void)val; (void)desc;
     fprintf(st, "%s (%ux%u)", g364_window_en ? "WINDOW" : "NOWINDOW", g364_w, g364_h);
+    return SCPE_OK;
+}
+
+static t_stat fb_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr; (void)cptr; (void)desc;
+    g364_fullscreen_wanted = (val != 0);
+#ifdef USE_SIM_VIDEO
+    if (g364_vid_open)
+        (void)vid_set_fullscreen(g364_fullscreen_wanted);
+#endif
+    return SCPE_OK;
+}
+
+static t_stat fb_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    t_bool active = g364_fullscreen_wanted;
+    (void)uptr; (void)val; (void)desc;
+#ifdef USE_SIM_VIDEO
+    if (g364_vid_open)
+        active = vid_is_fullscreen();
+#endif
+    fprintf(st, "fullscreen=%s", active ? "ON" : "OFF");
     return SCPE_OK;
 }
 

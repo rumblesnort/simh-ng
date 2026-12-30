@@ -13,6 +13,7 @@
 
 #import <AppKit/AppKit.h>
 #include "mips_hostfs.h"
+#include "sim_video.h"
 #include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -179,7 +180,7 @@ static void show_hostfs_mount_popup (NSString *attachedPath)
     }
 }
 
-@interface MipsMenuTarget : NSObject
+@interface MipsMenuTarget : NSObject <NSMenuItemValidation>
 - (void)onSendCAD:(id)sender;
 - (void)onSendCtrlEsc:(id)sender;
 - (void)onSendBreak:(id)sender;
@@ -188,6 +189,7 @@ static void show_hostfs_mount_popup (NSString *attachedPath)
 - (void)onSetHostFS:(id)sender;
 - (void)onShowHostFSMount:(id)sender;
 - (void)onDetachHostFS:(id)sender;
+- (void)onToggleFullscreen:(id)sender;
 - (void)onScreenshot:(id)sender;
 - (void)onBreak:(id)sender;
 @end
@@ -267,6 +269,24 @@ static void show_hostfs_mount_popup (NSString *attachedPath)
     menu_enqueue (MIPS_MENU_DETACH_HOSTFS, NULL);
 }
 
+- (BOOL)validateMenuItem:(NSMenuItem *)menuItem
+{
+    if (menuItem && menuItem.action == @selector(onToggleFullscreen:)) {
+        t_bool fs = vid_is_fullscreen ();
+        menuItem.title = fs ? @"Exit Full Screen" : @"Enter Full Screen";
+        menuItem.state = fs ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    return YES;
+}
+
+- (void)onToggleFullscreen:(id)sender
+{
+    (void)sender;
+    t_bool next = !vid_is_fullscreen ();
+    menu_enqueue (MIPS_MENU_TOGGLE_FULLSCREEN, next ? "1" : "0");
+    (void)vid_set_fullscreen (next);
+}
+
 - (void)onScreenshot:(id)sender
 {
     (void)sender;
@@ -293,9 +313,9 @@ static MipsMenuTarget *g_menu_target = nil;
 
 static NSMenuItem *make_item (NSString *title, SEL action, NSString *keyEq, NSEventModifierFlags mods)
 {
-    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title
-                                                  action:action
-                                           keyEquivalent:keyEq ? keyEq : @""];
+    NSMenuItem *item = [[[NSMenuItem alloc] initWithTitle:title
+                                                   action:action
+                                            keyEquivalent:keyEq ? keyEq : @""] autorelease];
     if (mods)
         item.keyEquivalentModifierMask = mods;
     item.target = g_menu_target;
@@ -306,74 +326,83 @@ static void install_on_main_thread (MipsMenuConfig cfg)
 {
     if (g_menu_installed)
         return;
-    NSApplication *app = [NSApplication sharedApplication];
-    if (!app)
-        return;
-    NSMenu *mainMenu = app.mainMenu;
-    if (!mainMenu) {
-        mainMenu = [[NSMenu alloc] init];
-        app.mainMenu = mainMenu;
-    }
-    if (!g_menu_target)
-        g_menu_target = [[MipsMenuTarget alloc] init];
-
-    if (cfg.default_png_name && *cfg.default_png_name) {
-        strncpy (g_default_png, cfg.default_png_name, sizeof (g_default_png) - 1);
-        g_default_png[sizeof (g_default_png) - 1] = '\0';
-    }
-    if (cfg.cd_label && *cfg.cd_label) {
-        strncpy (g_cd_label, cfg.cd_label, sizeof (g_cd_label) - 1);
-        g_cd_label[sizeof (g_cd_label) - 1] = '\0';
-    }
-
-    if (cfg.has_cad || cfg.has_ctrl_esc || cfg.has_break) {
-        NSMenuItem *keysTop = [[NSMenuItem alloc] initWithTitle:@"Keys" action:nil keyEquivalent:@""];
-        NSMenu *keysMenu = [[NSMenu alloc] initWithTitle:@"Keys"];
-        if (cfg.has_cad) {
-            [keysMenu addItem:make_item (@"Send Ctrl+Alt+Del", @selector(onSendCAD:), @"\x7f",
-                                         NSEventModifierFlagCommand | NSEventModifierFlagControl)];
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        if (!app)
+            return;
+        NSMenu *mainMenu = app.mainMenu;
+        if (!mainMenu) {
+            mainMenu = [[[NSMenu alloc] init] autorelease];
+            app.mainMenu = mainMenu;
         }
-        if (cfg.has_ctrl_esc) {
-            [keysMenu addItem:make_item (@"Send Ctrl+Esc (Start Menu)", @selector(onSendCtrlEsc:), @"", 0)];
+        if (!g_menu_target)
+            g_menu_target = [[MipsMenuTarget alloc] init];
+
+        if (cfg.default_png_name && *cfg.default_png_name) {
+            strncpy (g_default_png, cfg.default_png_name, sizeof (g_default_png) - 1);
+            g_default_png[sizeof (g_default_png) - 1] = '\0';
         }
-        if (cfg.has_break) {
-            [keysMenu addItem:make_item (@"Send Break (Console Interrupt)", @selector(onSendBreak:), @"", 0)];
+        if (cfg.cd_label && *cfg.cd_label) {
+            strncpy (g_cd_label, cfg.cd_label, sizeof (g_cd_label) - 1);
+            g_cd_label[sizeof (g_cd_label) - 1] = '\0';
         }
-        keysTop.submenu = keysMenu;
-        [mainMenu addItem:keysTop];
+
+        if (cfg.has_cad || cfg.has_ctrl_esc || cfg.has_break) {
+            NSMenuItem *keysTop = [[[NSMenuItem alloc] initWithTitle:@"Keys" action:nil keyEquivalent:@""] autorelease];
+            NSMenu *keysMenu = [[[NSMenu alloc] initWithTitle:@"Keys"] autorelease];
+            if (cfg.has_cad) {
+                [keysMenu addItem:make_item (@"Send Ctrl+Alt+Del", @selector(onSendCAD:), @"\x7f",
+                                             NSEventModifierFlagCommand | NSEventModifierFlagControl)];
+            }
+            if (cfg.has_ctrl_esc) {
+                [keysMenu addItem:make_item (@"Send Ctrl+Esc (Start Menu)", @selector(onSendCtrlEsc:), @"", 0)];
+            }
+            if (cfg.has_break) {
+                [keysMenu addItem:make_item (@"Send Break (Console Interrupt)", @selector(onSendBreak:), @"", 0)];
+            }
+            keysTop.submenu = keysMenu;
+            [mainMenu addItem:keysTop];
+        }
+
+        if (cfg.has_cd || cfg.has_hostfs) {
+            NSMenuItem *mediaTop = [[[NSMenuItem alloc] initWithTitle:@"Media" action:nil keyEquivalent:@""] autorelease];
+            NSMenu *mediaMenu = [[[NSMenu alloc] initWithTitle:@"Media"] autorelease];
+            if (cfg.has_cd) {
+                [mediaMenu addItem:make_item (
+                    [NSString stringWithFormat:@"Mount CD-ROM (%s)...", g_cd_label],
+                    @selector(onMountCD:), @"", 0)];
+                [mediaMenu addItem:make_item (
+                    [NSString stringWithFormat:@"Eject CD-ROM (%s)", g_cd_label],
+                    @selector(onEjectCD:), @"", 0)];
+            }
+            if (cfg.has_cd && cfg.has_hostfs)
+                [mediaMenu addItem:[NSMenuItem separatorItem]];
+            if (cfg.has_hostfs) {
+                [mediaMenu addItem:make_item (@"Choose HostFS Folder (host:)...", @selector(onSetHostFS:), @"", 0)];
+                [mediaMenu addItem:make_item (@"Show HostFS Mount Command...", @selector(onShowHostFSMount:), @"", 0)];
+                [mediaMenu addItem:make_item (@"Detach HostFS (host:)", @selector(onDetachHostFS:), @"", 0)];
+            }
+            mediaTop.submenu = mediaMenu;
+            [mainMenu addItem:mediaTop];
+        }
+
+        NSMenuItem *viewTop = [[[NSMenuItem alloc] initWithTitle:@"View" action:nil keyEquivalent:@""] autorelease];
+        NSMenu *viewMenu = [[[NSMenu alloc] initWithTitle:@"View"] autorelease];
+        [viewMenu addItem:make_item (@"Toggle Full Screen", @selector(onToggleFullscreen:), @"f",
+                                     NSEventModifierFlagControl | NSEventModifierFlagCommand)];
+        viewTop.submenu = viewMenu;
+        [mainMenu addItem:viewTop];
+
+        NSMenuItem *machTop = [[[NSMenuItem alloc] initWithTitle:@"Machine" action:nil keyEquivalent:@""] autorelease];
+        NSMenu *machMenu = [[[NSMenu alloc] initWithTitle:@"Machine"] autorelease];
+        [machMenu addItem:make_item (@"Save Screenshot...", @selector(onScreenshot:), @"", 0)];
+        [machMenu addItem:[NSMenuItem separatorItem]];
+        [machMenu addItem:make_item (@"Break to sim>", @selector(onBreak:), @"", 0)];
+        machTop.submenu = machMenu;
+        [mainMenu addItem:machTop];
+
+        g_menu_installed = YES;
     }
-
-    if (cfg.has_cd || cfg.has_hostfs) {
-        NSMenuItem *mediaTop = [[NSMenuItem alloc] initWithTitle:@"Media" action:nil keyEquivalent:@""];
-        NSMenu *mediaMenu = [[NSMenu alloc] initWithTitle:@"Media"];
-        if (cfg.has_cd) {
-            [mediaMenu addItem:make_item (
-                [NSString stringWithFormat:@"Mount CD-ROM (%s)...", g_cd_label],
-                @selector(onMountCD:), @"", 0)];
-            [mediaMenu addItem:make_item (
-                [NSString stringWithFormat:@"Eject CD-ROM (%s)", g_cd_label],
-                @selector(onEjectCD:), @"", 0)];
-        }
-        if (cfg.has_cd && cfg.has_hostfs)
-            [mediaMenu addItem:[NSMenuItem separatorItem]];
-        if (cfg.has_hostfs) {
-            [mediaMenu addItem:make_item (@"Choose HostFS Folder (host:)...", @selector(onSetHostFS:), @"", 0)];
-            [mediaMenu addItem:make_item (@"Show HostFS Mount Command...", @selector(onShowHostFSMount:), @"", 0)];
-            [mediaMenu addItem:make_item (@"Detach HostFS (host:)", @selector(onDetachHostFS:), @"", 0)];
-        }
-        mediaTop.submenu = mediaMenu;
-        [mainMenu addItem:mediaTop];
-    }
-
-    NSMenuItem *machTop = [[NSMenuItem alloc] initWithTitle:@"Machine" action:nil keyEquivalent:@""];
-    NSMenu *machMenu = [[NSMenu alloc] initWithTitle:@"Machine"];
-    [machMenu addItem:make_item (@"Save Screenshot...", @selector(onScreenshot:), @"", 0)];
-    [machMenu addItem:[NSMenuItem separatorItem]];
-    [machMenu addItem:make_item (@"Break to sim>", @selector(onBreak:), @"", 0)];
-    machTop.submenu = machMenu;
-    [mainMenu addItem:machTop];
-
-    g_menu_installed = YES;
 }
 
 void mips_macos_menu_install (const MipsMenuConfig *cfg)
