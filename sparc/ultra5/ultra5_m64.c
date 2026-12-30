@@ -164,7 +164,7 @@ static MTAB m64_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, NULL,      "NOSTRETCH", &m64_set_stretch, NULL, NULL, "Preserve aspect ratio (disable stretch)" },
     { MTAB_XTD | MTAB_VDV, 1, "CONSOLE", "SCREENCONS", &m64_set_console, &m64_show_console, NULL, "Set OpenBoot output-device=screen" },
     { MTAB_XTD | MTAB_VDV, 0, NULL,      "SERIALCONS", &m64_set_console, NULL, NULL, "Set OpenBoot output-device=ttya" },
-    { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, NULL, "SNAPSHOT", &m64_set_snapshot, NULL, NULL, "Write PPM framebuffer snapshot" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, NULL, "SNAPSHOT", &m64_set_snapshot, NULL, NULL, "Write PPM framebuffer snapshot" },
     { 0 }
 };
 
