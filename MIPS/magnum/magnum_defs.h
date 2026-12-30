@@ -157,6 +157,7 @@
 #define MAGNUM_IRQ_MOUSE        (1u << 7)
 #define MAGNUM_IRQ_COM1         (1u << 8)
 #define MAGNUM_IRQ_COM2         (1u << 9)
+#define MAGNUM_IRQ_EISA_MSER    (1u << 10) /* Shared ISA IRQ for 4-port 16550A MSER */
 
 /* Board hooks shared between magnum_io.c and peripheral models */
 void magnum_irq_set(uint32 bit);
@@ -199,6 +200,11 @@ void magnum_vxl_fill_write(uint32 off, uint32 val, uint8 *vram, uint32 vram_size
 /* Jazz Audio controller hooks (magnum_sound.c) */
 uint32 magnum_sound_read(uint32 off);
 void magnum_sound_write(uint32 off, uint32 val);
+
+/* 4-port ISA 16550A expansion + 4x USR56K modems (magnum_mser.c) */
+t_bool magnum_mser_handles(uint32 port);
+uint32 magnum_mser_read(uint32 port);
+void magnum_mser_write(uint32 port, uint32 val);
 
 /* i8042 PS/2 keyboard / mouse hooks (magnum_io.c) */
 void magnum_kbc_key_event(uint32 sim_key, uint32 state);

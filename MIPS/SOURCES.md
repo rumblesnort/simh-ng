@@ -98,6 +98,10 @@ All source files, definitions, REX PROM firmware, assembler tooling, and tests u
 - **[DC503]** / **[BT478]**: Digital Equipment Corporation *DC503 Programmable Cursor Chip* and Brooktree *Bt478 RAMDAC* Data Sheets (`KN01` `pm0`).
 - **[IMSG332]** / **[I82077AA]**: INMOS *IMS G332 Colour Video Controller* and Intel *82077AA Floppy Controller* Data Sheets (`MAXINE`).
 - **[TMSCP]** / **[DELQA]** / **[DHQ11]**: Digital Equipment Corporation *UQSSP/TMSCP Tape (`TQ`)*, *DELQA (`XQ`)*, and *DHQ11 (`VH`)* Q-bus Technical Manuals (`KN210`).
+- **[NS16550A]**: National Semiconductor *PC16550D Universal Asynchronous Receiver/Transmitter with FIFOs* Datasheet (`magnum` `MSER` 4-port ISA card, `0x2A0..0x2BF`, `1.8432 MHz`).
+- **[ITU-V250]**: ITU-T Recommendation *V.250 — Serial Asynchronous Automatic Dialling and Control* (`USR56K` virtual modem AT parser).
+- **[PNP-SER10A]**: Microsoft/Hayes *Plug and Play External COM Device Specification*, Version 1.0a (`DTR=1` + `RTS 0->1` PnP ID frame).
+- **[USR-AT]**: U.S. Robotics *56K FAX EXT / Courier V.Everything AT Command Reference* (`ATI0..ATI7`, `AT+FCLASS`, `AT+MS`, `AT&F1`).
 - **[KN210SYS]**: Digital Equipment Corporation, *DECsystem 5400 (KN210 / MIPSfair) Q-bus System Manual*.
 - **[KN220SYS]**: Digital Equipment Corporation, *DECsystem 5500 (KN220 / MIPSfair-2) Q-bus System Manual*.
 - **[KN230SYS]**: Digital Equipment Corporation, *DECsystem 5100 (KN230 / MIPSmate) System Manual*.

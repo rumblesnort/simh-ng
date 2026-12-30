@@ -199,6 +199,7 @@ extern DEVICE rz_dev;
 extern DEVICE sn_dev;
 extern DEVICE fb_dev;
 extern DEVICE sound_dev;
+extern DEVICE mser_dev;
 extern DEVICE hostfs_dev;
 
 DEVICE *sim_devices[] = {
@@ -207,6 +208,7 @@ DEVICE *sim_devices[] = {
     &rom_dev,
     &magnum_dev,
     &com_dev,
+    &mser_dev,
     &rz_dev,
     &sn_dev,
     &fb_dev,

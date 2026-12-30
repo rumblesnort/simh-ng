@@ -1369,6 +1369,8 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
             *val = (port == 0x0070u) ? rtc_index : rtc_data_read();
             sim_debug(MAGNUM_DBG_RTC, &magnum_dev, "EISA RTC RD port=0x%04X idx=0x%02X -> 0x%02X\n",
                       port, rtc_index, (uint32)*val);
+        } else if (magnum_mser_handles(port)) {
+            *val = magnum_mser_read(port);
         } else
             *val = (width == 1u) ? 0xFFu : ((width == 2u) ? 0xFFFFu : 0xFFFFFFFFu);
         return TRUE;
@@ -1501,6 +1503,10 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
                 rtc_index = (uint8)(val & 0x7Fu);
             else if ((rtc_index & 0x3Fu) >= 0x0Eu)
                 rtc_ram[rtc_index & 0x3Fu] = (uint8)(val & 0xFFu);
+            return TRUE;
+        }
+        if (magnum_mser_handles(port)) {
+            magnum_mser_write(port, (uint32)val);
             return TRUE;
         }
         sim_debug(MAGNUM_DBG_IO, &magnum_dev, "EISA IO WR port=0x%04X w=%u val=0x%08X\n",
