@@ -136,9 +136,9 @@ for (i = 0; i < dptr->numunits; i++) {
     t_bool is_cdrom = (!is_tape && uptr->u3 != 0);
     const char *kind = is_tape ? "SIMH-NG VIRTUAL TAPE " :
                        (is_cdrom ? "SIMH-NG VIRTUAL CDROM" : "SIMH-NG VIRTUAL DISK ");
-    char cap[24];
-    char dev_id[32];
-    char short_id[16];
+    char cap[32];
+    char dev_id[64];
+    char short_id[32];
 
     if ((uptr->flags & UNIT_ATT) == 0)
         continue;
@@ -174,7 +174,7 @@ return any;
 static const char *first_attached_bootdev (const char *dev_name, const char *srm_prefix,
                                            const char *bus_suffix)
 {
-static char bootdev[32];
+static char bootdev[64];
 DEVICE *dptr = find_dev (dev_name);
 uint32 i;
 
