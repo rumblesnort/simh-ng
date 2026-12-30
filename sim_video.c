@@ -2303,10 +2303,7 @@ if (1) {
         snprintf(&SDLVersion[strlen (SDLVersion)], sizeof (SDLVersion) - (strlen (SDLVersion) + 1),
                             ", PNG Version %s", PNG_LIBPNG_VER_STRING);
     png_destroy_read_struct(&png, NULL, NULL);
-#if defined (HAVE_ZLIB_NG)
-    snprintf(&SDLVersion[strlen (SDLVersion)], sizeof (SDLVersion) - (strlen (SDLVersion) + 1),
-                        ", zlib-ng");
-#elif defined (ZLIB_VERSION)
+#if defined (ZLIB_VERSION)
     if (strcmp (ZLIB_VERSION, zlibVersion ()))
         snprintf(&SDLVersion[strlen (SDLVersion)], sizeof (SDLVersion) - (strlen (SDLVersion) + 1),
                             ", zlib: (Compiled: %s, Runtime: %s)", ZLIB_VERSION, zlibVersion ());

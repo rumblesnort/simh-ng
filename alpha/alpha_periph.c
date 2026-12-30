@@ -36,6 +36,7 @@
 
 #include "alpha_defs.h"
 #include "alpha_sys_defs.h"
+#include "alpha_fb_hotkey.h"
 #include "sim_tape.h"
 
 /* ======================================================================
@@ -4035,14 +4036,28 @@ else {
 }
 #endif
 
+static t_bool vga_fullscreen_wanted = FALSE;
+static ALPHA_FB_HOTKEY vga_fb_hotkey;
+
 static void kbd_poll_video (void)
 {
 #ifdef USE_SIM_VIDEO
 SIM_KEY_EVENT kev;
 SIM_MOUSE_EVENT mev;
 
-while (vid_poll_kb (&kev) == SCPE_OK)
+while (vid_poll_kb (&kev) == SCPE_OK) {
+    t_bool toggle_fs = FALSE;
+    if (alpha_fb_hotkey_filter (&vga_fb_hotkey, kev.key, kev.state, &toggle_fs)) {
+        if (toggle_fs) {
+            t_bool next = !vid_is_fullscreen ();
+            vga_fullscreen_wanted = next;
+            vid_set_fullscreen (next);
+            alpha_macos_menu_set_fullscreen (next ? 1 : 0);
+            }
+        continue;
+        }
     kbd_send_sim_key (kev.key, kev.state);
+    }
 
 while (vid_poll_mouse (&mev) == SCPE_OK) {
     if (kbd8042.aux_reporting) {
@@ -4122,7 +4137,6 @@ static const VGA_MODEL_INFO vga_models[] = {
 
 static uint32 vga_model_idx = VGA_MODEL_S3TRIO64;
 static t_bool vga_window_en = FALSE;
-static t_bool vga_fullscreen_wanted = FALSE;
 static t_bool vga_capture_en = FALSE;
 static t_bool vga_console_graphics = FALSE;             /* SRM CTB Type 4: FALSE=serial (2), TRUE=graphics (3) */
 #ifdef ALPHA_CLIPPER
@@ -4242,6 +4256,7 @@ if (atomic_exchange_explicit (&vga_close_req, 0, memory_order_acq_rel)) {
     if (vga_vid_open) {
         vid_close ();
         vga_vid_open = FALSE;
+        alpha_fb_hotkey_reset (&vga_fb_hotkey);
         }
     vga_window_en = FALSE;
     sim_printf ("\r\n[VGA] Window closed; broke to sim>\r\n");
@@ -5016,6 +5031,7 @@ static t_stat vga_reset (DEVICE *dptr)
 {
 uint32 i, w, h;
 (void) dptr;
+alpha_fb_hotkey_reset (&vga_fb_hotkey);
 vga_init_pci_cfg ();
 memset (vga_regs, 0, sizeof (vga_regs));
 memset (vga_crtc, 0, sizeof (vga_crtc));
@@ -5109,6 +5125,7 @@ vga_get_dims (&w, &h);
 if (vga_vid_open && (!alpha_vga_enabled () || !vga_window_en)) {
     vid_close ();
     vga_vid_open = FALSE;
+    alpha_fb_hotkey_reset (&vga_fb_hotkey);
     }
 if (alpha_vga_enabled () && vga_window_en && !vga_vid_open) {
     int flags = SIM_VID_RESIZABLE | (vga_capture_en? SIM_VID_INPUTCAPTURED: 0);

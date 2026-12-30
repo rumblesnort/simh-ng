@@ -19,6 +19,7 @@
 #endif
 #include <ctype.h>
 #include <time.h>
+#include "alpha_fb_hotkey.h"
 
 extern t_uint64 R[32];
 extern t_uint64 PC;
@@ -909,6 +910,7 @@ static uint8  bt459_regs[2048];
 static t_bool cfb_enabled = TRUE;
 static t_bool cfb_window_en = FALSE;
 static t_bool cfb_fullscreen_wanted = FALSE;
+static ALPHA_FB_HOTKEY cfb_fb_hotkey;
 static t_bool cfb_vid_open = FALSE;
 static t_bool cfb_dirty = FALSE;
 
@@ -1216,6 +1218,7 @@ cfb_window_en = (val != 0);
 if (!cfb_window_en && cfb_vid_open) {
     vid_close ();
     cfb_vid_open = FALSE;
+    alpha_fb_hotkey_reset (&cfb_fb_hotkey);
     }
 return SCPE_OK;
 }
@@ -1302,6 +1305,7 @@ if (atomic_exchange_explicit (&cfb_close_req, 0, memory_order_acq_rel)) {
     if (cfb_vid_open) {
         vid_close ();
         cfb_vid_open = FALSE;
+        alpha_fb_hotkey_reset (&cfb_fb_hotkey);
         }
     cfb_window_en = FALSE;
     sim_printf ("\r\n[CFB] Window closed; broke to sim>\r\n");
@@ -1409,8 +1413,19 @@ if (cfb_window_en && !cfb_vid_open) {
         alpha_macos_menu_set_fullscreen (cfb_fullscreen_wanted ? 1 : 0);
         }
     }
-if (cfb_vid_open)
+if (cfb_vid_open) {
+    SIM_KEY_EVENT kev;
+    while (vid_poll_kb (&kev) == SCPE_OK) {
+        t_bool toggle_fs = FALSE;
+        if (alpha_fb_hotkey_filter (&cfb_fb_hotkey, kev.key, kev.state, &toggle_fs) && toggle_fs) {
+            t_bool next = !vid_is_fullscreen ();
+            cfb_fullscreen_wanted = next;
+            vid_set_fullscreen (next);
+            alpha_macos_menu_set_fullscreen (next ? 1 : 0);
+            }
+        }
     cfb_poll_macos_menu ();
+    }
 #endif
 if (cfb_vid_open && cfb_dirty) {
     for (i = 0; i < (CFB_WIDTH * CFB_HEIGHT); i++) {
@@ -1430,6 +1445,7 @@ return SCPE_OK;
 static t_stat cfb_reset (DEVICE *dptr)
 {
 uint32 i;
+alpha_fb_hotkey_reset (&cfb_fb_hotkey);
 memset (cfb_vram, 0, sizeof (cfb_vram));
 memset (sfb_regs, 0, sizeof (sfb_regs));
 /*

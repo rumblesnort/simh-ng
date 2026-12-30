@@ -32,9 +32,7 @@
 #include "alpha_defs.h"
 #include "alpha_sys_defs.h"
 #include "sim_disk.h"
-#if defined (HAVE_ZLIB_NG)
-#include <zlib-ng.h>
-#elif defined (HAVE_ZLIB)
+#if defined (HAVE_ZLIB)
 #include <zlib.h>
 #endif
 #if ALPHA_HAS_PTHREAD
@@ -1084,7 +1082,7 @@ switch (cdb[0]) {
    ====================================================================== */
 
 /* PERF [Portable C: macOS ARM64, Linux ARM64, Linux x86_64]: Shared zero-copy
-   512B-aligned disk I/O and multi-threaded zlib-ng/zlib .gz backing for both
+   512B-aligned disk I/O and multi-threaded zlib .gz backing for both
    Miata and Clipper, avoiding per-I/O malloc/memcpy on aligned transfers. */
 
 typedef struct {
@@ -1182,26 +1180,6 @@ if (fp == NULL) {
 return SCPE_OK;
 }
 
-#if defined (HAVE_ZLIB_NG)
-typedef zng_stream alpha_z_stream;
-#define az_deflateInit2(s,l,m,w,ml,st) zng_deflateInit2 ((s), (l), (m), (w), (ml), (st))
-#define az_deflate(s,f)                zng_deflate ((s), (f))
-#define az_deflateEnd(s)               zng_deflateEnd ((s))
-#define az_deflateReset(s)             zng_deflateReset ((s))
-#define az_deflateBound(s,len)         zng_deflateBound ((s), (len))
-#define az_inflateInit2(s,w)           zng_inflateInit2 ((s), (w))
-#define az_inflate(s,f)                zng_inflate ((s), (f))
-#define az_inflateEnd(s)               zng_inflateEnd ((s))
-#define az_inflateReset(s)             zng_inflateReset ((s))
-#define az_crc32(c,b,l)                zng_crc32 ((c), (b), (l))
-#define az_gzopen                      zng_gzopen
-#define az_gzbuffer(f,sz)              zng_gzbuffer ((f), (sz))
-#define az_gzread                      zng_gzread
-#define az_gzwrite                     zng_gzwrite
-#define az_gzerror                     zng_gzerror
-#define az_gzclose                     zng_gzclose
-#define ALPHA_ZLIB_NAME                "zlib-ng"
-#else
 typedef z_stream alpha_z_stream;
 #define az_deflateInit2(s,l,m,w,ml,st) deflateInit2 ((s), (l), (m), (w), (ml), (st))
 #define az_deflate(s,f)                deflate ((s), (f))
@@ -1224,7 +1202,6 @@ typedef z_stream alpha_z_stream;
 #define az_gzerror                     gzerror
 #define az_gzclose                     gzclose
 #define ALPHA_ZLIB_NAME                "zlib"
-#endif
 
 #if !defined (_WIN32)
 #define ALPHA_GZ_CHUNK_SZ              (4u * 1024u * 1024u)
@@ -1534,7 +1511,7 @@ if (ctx.failed)
 return 1;
 }
 
-/* 3-stage pipelined decompression (Reader -> SIMD zlib-ng -> Sparse Writer) */
+/* 3-stage pipelined decompression (Reader -> zlib -> Sparse Writer) */
 typedef struct {
     FILE *inf;
     uint8 *buf[ALPHA_GZ_RD_SLOTS];
