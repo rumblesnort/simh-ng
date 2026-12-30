@@ -44,6 +44,8 @@
 #include "mips_async_io.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
+#include "mips_fb_hotkey.h"
+static MipsFbHotkeyState dtop_fs_hotkey;
 static _Atomic int xcfb_close_req = 0;
 
 static void xcfb_quit_callback(void)
@@ -173,6 +175,9 @@ static t_stat dtop_reset(DEVICE *dptr)
 {
     (void)dptr;
     dtop_rx_head = dtop_rx_tail = 0;
+#ifdef USE_SIM_VIDEO
+    mips_fb_hotkey_reset(&dtop_fs_hotkey);
+#endif
     return SCPE_OK;
 }
 
@@ -204,7 +209,10 @@ static void maxine_dtop_poll_video(void)
     SIM_KEY_EVENT kev;
     SIM_MOUSE_EVENT mev;
     while (vid_poll_kb(&kev) == SCPE_OK) {
-        uint32 next = (dtop_rx_head + 1u) & 63u;
+        uint32 next;
+        if (mips_fb_hotkey_check(&dtop_fs_hotkey, &kev, &xcfb_fullscreen_wanted))
+            continue;
+        next = (dtop_rx_head + 1u) & 63u;
         if (next != dtop_rx_tail) {
             dtop_rx_buf[dtop_rx_head] = (uint8)(kev.key & 0xFFu);
             dtop_rx_head = next;
@@ -370,6 +378,7 @@ static void xcfb_handle_close_req(void)
         if (xcfb_vid_open) {
             vid_close();
             xcfb_vid_open = FALSE;
+            mips_fb_hotkey_reset(&dtop_fs_hotkey);
         }
         sim_printf("%%XCFB0: Window closed; broke to sim>\n");
         stop_cpu = 1;
@@ -463,6 +472,9 @@ static t_stat xcfb_reset(DEVICE *dptr)
 {
     uint32 i;
     (void)dptr;
+#ifdef USE_SIM_VIDEO
+    mips_fb_hotkey_reset(&dtop_fs_hotkey);
+#endif
     if (xcfb_vram == NULL)
         xcfb_vram = (uint8 *)calloc(1, XCFB_VRAM_SIZE);
     for (i = 0; i < 256u; i++)
@@ -490,6 +502,7 @@ static t_stat xcfb_reset(DEVICE *dptr)
     if (((xcfb_dev.flags & DEV_DIS) || !xcfb_window_en) && xcfb_vid_open) {
         vid_close();
         xcfb_vid_open = FALSE;
+        mips_fb_hotkey_reset(&dtop_fs_hotkey);
     }
 #endif
     if (xcfb_dev.flags & DEV_DIS)

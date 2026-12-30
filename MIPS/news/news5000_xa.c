@@ -40,6 +40,8 @@
 #include "mips_async_io.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
+#include "mips_fb_hotkey.h"
+static MipsFbHotkeyState xa_fs_hotkey;
 #endif
 #include <stdlib.h>
 #include <string.h>
@@ -456,6 +458,7 @@ static void xa_handle_close_req(void)
         if (xa_vid_open) {
             vid_close();
             xa_vid_open = FALSE;
+            mips_fb_hotkey_reset(&xa_fs_hotkey);
         }
         sim_printf("%%NEWS5000-XA: Window closed; broke to sim>\n");
         stop_cpu = 1;
@@ -598,7 +601,10 @@ static t_stat xa_svc(UNIT *uptr)
             SIM_MOUSE_EVENT mev;
             xa_process_menu_actions();
             while (vid_poll_kb(&kev) == SCPE_OK) {
-                uint8 sc = sim_key_to_news(kev.key);
+                uint8 sc;
+                if (mips_fb_hotkey_check(&xa_fs_hotkey, &kev, &xa_fullscreen_wanted))
+                    continue;
+                sc = sim_key_to_news(kev.key);
                 if (sc != 0u) {
                     if (kev.state == SIM_KEYPRESS_DOWN)
                         kb_fifo_push(sc);
@@ -666,6 +672,7 @@ static t_stat xa_svc(UNIT *uptr)
     } else if (xa_vid_open) {
         vid_close();
         xa_vid_open = FALSE;
+        mips_fb_hotkey_reset(&xa_fs_hotkey);
     }
 #endif
     if (!(xa_dev.flags & DEV_DIS) && xa_window_en)
@@ -677,6 +684,9 @@ static t_stat xa_reset(DEVICE *dptr)
 {
     uint32 i;
     (void)dptr;
+#ifdef USE_SIM_VIDEO
+    mips_fb_hotkey_reset(&xa_fs_hotkey);
+#endif
     xa_ensure_vram();
 #ifdef USE_SIM_VIDEO
     if (!xa_scan)

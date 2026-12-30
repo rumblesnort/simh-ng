@@ -40,6 +40,8 @@
 #include "mips_async_io.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
+#include "mips_fb_hotkey.h"
+static MipsFbHotkeyState g364_fs_hotkey;
 #endif
 #include <stdlib.h>
 #include <string.h>
@@ -324,6 +326,7 @@ static void g364_handle_close_req(void)
         if (g364_vid_open) {
             vid_close();
             g364_vid_open = FALSE;
+            mips_fb_hotkey_reset(&g364_fs_hotkey);
         }
         sim_printf("%%MAGNUM-FB: Window closed; broke to sim>\n");
         stop_cpu = 1;
@@ -465,8 +468,11 @@ static t_stat fb_svc(UNIT *uptr)
             SIM_KEY_EVENT kev;
             SIM_MOUSE_EVENT mev;
             g364_process_menu_actions();
-            while (vid_poll_kb(&kev) == SCPE_OK)
+            while (vid_poll_kb(&kev) == SCPE_OK) {
+                if (mips_fb_hotkey_check(&g364_fs_hotkey, &kev, &g364_fullscreen_wanted))
+                    continue;
                 magnum_kbc_key_event(kev.key, kev.state);
+            }
             while (vid_poll_mouse(&mev) == SCPE_OK)
                 magnum_kbc_mouse_event(mev.x_rel, mev.y_rel, mev.b1_state, mev.b2_state, mev.b3_state);
             if ((g364_dirty || (g364_fb_mode == 1u && magnum_vxl_dirty())) && g364_vram && g364_scan) {
@@ -570,6 +576,7 @@ static t_stat fb_svc(UNIT *uptr)
     } else if (g364_vid_open) {
         vid_close();
         g364_vid_open = FALSE;
+        mips_fb_hotkey_reset(&g364_fs_hotkey);
     }
 #endif
     sim_activate_after(uptr, G364_VBLANK_US);
@@ -579,6 +586,9 @@ static t_stat fb_svc(UNIT *uptr)
 static t_stat fb_reset(DEVICE *dptr)
 {
     (void)dptr;
+#ifdef USE_SIM_VIDEO
+    mips_fb_hotkey_reset(&g364_fs_hotkey);
+#endif
     if (!g364_vram)
         g364_vram = (uint8 *)calloc(1, MAGNUM_FB_RAM_SIZE);
     else

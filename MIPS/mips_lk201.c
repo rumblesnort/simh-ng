@@ -39,6 +39,8 @@
 
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
+#include "mips_fb_hotkey.h"
+static MipsFbHotkeyState lk_fs_hotkey;
 #if defined(HAVE_LIBSDL)
 #include <SDL.h>
 #endif
@@ -185,6 +187,13 @@ static void lk_reassert_updown_keys(void)
 }
 #endif
 
+void mips_lk201_hotkey_reset(void)
+{
+#ifdef USE_SIM_VIDEO
+    mips_fb_hotkey_reset(&lk_fs_hotkey);
+#endif
+}
+
 void mips_lk201_reset(void)
 {
     lk_head = lk_tail = lk_cnt = 0u;
@@ -192,6 +201,7 @@ void mips_lk201_reset(void)
     vs_stream = TRUE;
     paste_head = paste_len = 0u;
     paste_skip_lf = FALSE;
+    mips_lk201_hotkey_reset();
     lk_init_defaults();
     lk_clear_keys();
 }
@@ -652,14 +662,17 @@ void mips_lk201_key_event(uint32 key, uint32 state)
 }
 #endif
 
-void mips_lk201_poll_video(void)
+void mips_lk201_poll_video(t_bool *fullscreen_wanted)
 {
 #ifdef USE_SIM_VIDEO
     SIM_KEY_EVENT kev;
     SIM_MOUSE_EVENT mev;
 
-    while (vid_poll_kb(&kev) == SCPE_OK)
+    while (vid_poll_kb(&kev) == SCPE_OK) {
+        if (mips_fb_hotkey_check(&lk_fs_hotkey, &kev, fullscreen_wanted))
+            continue;
         mips_lk201_key_event(kev.key, kev.state);
+    }
 
     mips_lk201_paste_tick();
 

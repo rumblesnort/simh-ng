@@ -43,6 +43,8 @@
 #include "mips_async_io.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
+#include "mips_fb_hotkey.h"
+static MipsFbHotkeyState ng1_fs_hotkey;
 static _Atomic int ng1_close_req = 0;
 
 static void ng1_quit_callback(void)
@@ -1469,6 +1471,7 @@ static void ng1_handle_close_req(void)
         if (ng1.vid_open) {
             vid_close();
             ng1.vid_open = FALSE;
+            mips_fb_hotkey_reset(&ng1_fs_hotkey);
         }
         sim_printf("%%NG1: Window closed; broke to sim>\n");
         stop_cpu = 1;
@@ -1589,6 +1592,7 @@ static t_stat ng1_svc(UNIT *uptr)
     if (((ng1_dev.flags & DEV_DIS) || !ng1.window_en) && ng1.vid_open) {
         vid_close();
         ng1.vid_open = FALSE;
+        mips_fb_hotkey_reset(&ng1_fs_hotkey);
     }
     if (ng1.vid_open && ng1.vram != NULL) {
         uint32 y, span = 0;
@@ -1598,6 +1602,8 @@ static t_stat ng1_svc(UNIT *uptr)
 
         ng1_process_menu_actions();
         while (vid_poll_kb(&kev) == SCPE_OK) {
+            if (mips_fb_hotkey_check(&ng1_fs_hotkey, &kev, &ng1.fullscreen_wanted))
+                continue;
             if (kev.state == SIM_KEYPRESS_DOWN || kev.state == SIM_KEYPRESS_UP) {
                 t_bool dn = (kev.state == SIM_KEYPRESS_DOWN);
                 if (kev.key == SIM_KEY_WIN_L)      ng1.mod_cmd_l = dn;
@@ -1968,6 +1974,9 @@ static t_stat ng1_reset(DEVICE *dptr)
     ng1.mod_cmd_r = FALSE;
     ng1.mod_alt_l = FALSE;
     ng1.mod_alt_r = FALSE;
+#ifdef USE_SIM_VIDEO
+    mips_fb_hotkey_reset(&ng1_fs_hotkey);
+#endif
     if (!ng1.capture_inited) {
         ng1.capture_en = TRUE;
         ng1.capture_inited = TRUE;
@@ -1994,6 +2003,7 @@ static t_stat ng1_reset(DEVICE *dptr)
     if (((ng1_dev.flags & DEV_DIS) || !ng1.window_en) && ng1.vid_open) {
         vid_close();
         ng1.vid_open = FALSE;
+        mips_fb_hotkey_reset(&ng1_fs_hotkey);
     }
 #endif
     if (!(ng1_dev.flags & DEV_DIS))

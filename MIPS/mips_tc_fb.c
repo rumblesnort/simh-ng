@@ -53,7 +53,8 @@ static void tc_fb_quit_callback(void)
 }
 #endif
 
-extern void mips_lk201_poll_video(void);
+extern void mips_lk201_poll_video(t_bool *fullscreen_wanted);
+extern void mips_lk201_hotkey_reset(void);
 extern void mips_tc_irq_set(uint32 slot);
 extern void mips_tc_irq_clr(uint32 slot);
 
@@ -427,6 +428,7 @@ static void tc_fb_handle_close_req(void)
         if (fb_vid_open) {
             vid_close();
             fb_vid_open = FALSE;
+            mips_lk201_hotkey_reset();
         }
         sim_printf("%%FB: Window closed; broke to sim>\n");
         stop_cpu = 1;
@@ -534,7 +536,7 @@ static t_stat fb_svc(UNIT *uptr)
             fb_cur_x = (int32)(((uint32)fb_bt459_ctl[0x0302] << 8) | fb_bt459_ctl[0x0301]) - 219;
             fb_cur_y = (int32)(((uint32)fb_bt459_ctl[0x0304] << 8) | fb_bt459_ctl[0x0303]) - 34;
         }
-        mips_lk201_poll_video();
+        mips_lk201_poll_video(&fb_fullscreen_wanted);
 #ifdef USE_SIM_VIDEO
         tc_fb_handle_close_req();
         if (fb_vid_open && fb_vram != NULL) {
@@ -684,6 +686,7 @@ static t_stat fb_reset(DEVICE *dptr)
     if (((fb_dev.flags & DEV_DIS) || !fb_window_en) && fb_vid_open) {
         vid_close();
         fb_vid_open = FALSE;
+        mips_lk201_hotkey_reset();
     }
 #endif
     if (fb_dev.flags & DEV_DIS)
