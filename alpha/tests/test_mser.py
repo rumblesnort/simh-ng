@@ -70,11 +70,31 @@ int main (void)
     assert (alpha_mser_cfg_rd (0x14, L_LONG) == 0xFFFFFFE1u);
     alpha_mser_cfg_wr (0x14, 0x8820u, L_LONG);
 
-    /* 2. Enable FIFO + RDA IRQ on ports 0 and 1, test shared INTA# + GIS */
+    /* 2. Enable FIFO + RDA IRQ on ports 0 and 1, test MCR.OUT2 gating + shared INTA#/GIS */
     alpha_mser_port_wr (0, 2, 0x07u);
     alpha_mser_port_wr (1, 2, 0x07u);
     alpha_mser_port_wr (0, 1, 0x01u);
     alpha_mser_port_wr (1, 1, 0x01u);
+    assert (g_irq_state == FALSE);
+    assert (alpha_mser_gis () == 0x00u);
+
+    /* With MCR.OUT2=0 (port closed), pending RDA must NOT assert GIS or INTA# */
+    send_str (0, "AT\r");
+    assert (alpha_mser_gis () == 0x00u);
+    assert (g_irq_state == FALSE);
+    /* Setting MCR.OUT2=1 gates the pending interrupt through immediately */
+    alpha_mser_port_wr (0, 4, 0x08u);
+    assert ((alpha_mser_gis () & 0x01u) != 0u);
+    assert (g_irq_state == TRUE);
+    /* Clearing MCR.OUT2=0 tri-states INTA# without clearing IER */
+    alpha_mser_port_wr (0, 4, 0x00u);
+    assert (alpha_mser_gis () == 0x00u);
+    assert (g_irq_state == FALSE);
+    drain_rx (0, buf, sizeof (buf));
+    assert (strstr (buf, "OK") != NULL);
+    /* Keep MCR.OUT2=1 enabled on ports 0 and 1 for subsequent shared-IRQ checks */
+    alpha_mser_port_wr (0, 4, 0x08u);
+    alpha_mser_port_wr (1, 4, 0x08u);
     assert (g_irq_state == FALSE);
     assert (alpha_mser_gis () == 0x00u);
 

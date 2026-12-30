@@ -248,7 +248,9 @@ uint8 alpha_mser_gis (void)
 uint8 gis = 0u;
 uint32 i;
 for (i = 0; i < MSER_NUM_PORTS; i++) {
-    if ((mser_compute_iir (&mser_ports[i]) & IIR_NO_INT) == 0u)
+    /* [NS16550A] MCR.OUT2 (bit 3) gates the UART interrupt output onto GIS/INTA# */
+    if ((mser_ports[i].mcr & MCR_OUT2) &&
+        (mser_compute_iir (&mser_ports[i]) & IIR_NO_INT) == 0u)
         gis |= (uint8) (1u << i);
     }
 return gis;
@@ -509,6 +511,7 @@ while (up[i] != '\0') {
     else if (c == 'D') {
         const char *dial = &up[i];
         int target = -1;
+        while (*dial == ' ') dial++;
         if (*dial == 'T' || *dial == 'P') dial++;
         while (*dial == ' ' || *dial == '-') dial++;
         if (strncmp (dial, "LOOP", 4) == 0 && dial[4] >= '0' && dial[4] <= '3')
