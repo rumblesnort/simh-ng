@@ -34,6 +34,7 @@
 #include "ultra5_defs.h"
 #include "sparc_machines.h"
 #include "sparc_hostfs.h"
+#include "sparc_clip.h"
 #include "sparc_macos_menu.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
@@ -63,6 +64,7 @@
 #define M64_RESIZE_DEBOUNCE_MS  350u
 #define M64_FS_RETRY1_MS        500u
 #define M64_FS_RETRY2_MS        1000u
+#define M64_PASTE_BUF_SIZE      4096u
 
 static struct {
     uint8  *vram;
@@ -113,12 +115,19 @@ static struct {
     t_bool  vid_open;
     t_bool  screen_cons;
     t_bool  kbd_shift;
+    t_bool  kbd_shift_l;
+    t_bool  kbd_shift_r;
     t_bool  kbd_ctrl;
     t_bool  kbd_ctrl_l;
     t_bool  kbd_ctrl_r;
     t_bool  kbd_alt_l;
     t_bool  kbd_alt_r;
     t_bool  fs_hotkey_swallow_f_up;
+    t_bool  paste_hotkey_swallow_v_up;
+    t_bool  paste_req;
+    uint8   paste_buf[M64_PASTE_BUF_SIZE];
+    uint32  paste_head;
+    uint32  paste_tail;
     int32   mse_last_x;
     int32   mse_last_y;
     t_bool  mse_have_pos;
@@ -798,12 +807,119 @@ static void m64_render_fb(uint32 *nz_out)
 static void m64_clear_kb_mods(void)
 {
     m64.kbd_shift = FALSE;
+    m64.kbd_shift_l = FALSE;
+    m64.kbd_shift_r = FALSE;
     m64.kbd_ctrl = FALSE;
     m64.kbd_ctrl_l = FALSE;
     m64.kbd_ctrl_r = FALSE;
     m64.kbd_alt_l = FALSE;
     m64.kbd_alt_r = FALSE;
     m64.fs_hotkey_swallow_f_up = FALSE;
+    m64.paste_hotkey_swallow_v_up = FALSE;
+    m64.paste_head = 0u;
+    m64.paste_tail = 0u;
+    __atomic_store_n(&m64.paste_req, FALSE, __ATOMIC_RELEASE);
+}
+
+static t_bool m64_ascii_to_sun(uint8 ch, uint8 *code_out, t_bool *shift_out)
+{
+    uint8 code = 0u;
+    t_bool sh = FALSE;
+    if (ch >= 'a' && ch <= 'z') {
+        static const uint8 lut[26] = {
+            0x4Du, 0x68u, 0x66u, 0x4Fu, 0x38u, 0x50u, 0x51u, 0x52u, 0x3Du,
+            0x53u, 0x54u, 0x55u, 0x6Au, 0x69u, 0x3Eu, 0x3Fu, 0x36u, 0x39u,
+            0x4Eu, 0x3Au, 0x3Cu, 0x67u, 0x37u, 0x65u, 0x3Bu, 0x64u
+        };
+        code = lut[ch - 'a'];
+    } else if (ch >= 'A' && ch <= 'Z') {
+        (void)m64_ascii_to_sun((uint8)(ch + 32u), &code, &sh);
+        sh = TRUE;
+    } else {
+        switch (ch) {
+        case '1': code = 0x1Eu; break; case '!': code = 0x1Eu; sh = TRUE; break;
+        case '2': code = 0x1Fu; break; case '@': code = 0x1Fu; sh = TRUE; break;
+        case '3': code = 0x20u; break; case '#': code = 0x20u; sh = TRUE; break;
+        case '4': code = 0x21u; break; case '$': code = 0x21u; sh = TRUE; break;
+        case '5': code = 0x22u; break; case '%': code = 0x22u; sh = TRUE; break;
+        case '6': code = 0x23u; break; case '^': code = 0x23u; sh = TRUE; break;
+        case '7': code = 0x24u; break; case '&': code = 0x24u; sh = TRUE; break;
+        case '8': code = 0x25u; break; case '*': code = 0x25u; sh = TRUE; break;
+        case '9': code = 0x26u; break; case '(': code = 0x26u; sh = TRUE; break;
+        case '0': code = 0x27u; break; case ')': code = 0x27u; sh = TRUE; break;
+        case '-': code = 0x28u; break; case '_': code = 0x28u; sh = TRUE; break;
+        case '=': code = 0x29u; break; case '+': code = 0x29u; sh = TRUE; break;
+        case '`': code = 0x2Au; break; case '~': code = 0x2Au; sh = TRUE; break;
+        case '[': code = 0x40u; break; case '{': code = 0x40u; sh = TRUE; break;
+        case ']': code = 0x41u; break; case '}': code = 0x41u; sh = TRUE; break;
+        case '\\':code = 0x58u; break; case '|': code = 0x58u; sh = TRUE; break;
+        case ';': code = 0x56u; break; case ':': code = 0x56u; sh = TRUE; break;
+        case '\'':code = 0x57u; break; case '"': code = 0x57u; sh = TRUE; break;
+        case ',': code = 0x6Bu; break; case '<': code = 0x6Bu; sh = TRUE; break;
+        case '.': code = 0x6Cu; break; case '>': code = 0x6Cu; sh = TRUE; break;
+        case '/': code = 0x6Du; break; case '?': code = 0x6Du; sh = TRUE; break;
+        case ' ': code = 0x79u; break;
+        case '\t':code = 0x35u; break;
+        case '\r':
+        case '\n':code = 0x59u; break;
+        default:  return FALSE;
+        }
+    }
+    *code_out = code;
+    *shift_out = sh;
+    return TRUE;
+}
+
+static void m64_paste_text(const char *s)
+{
+    uint32 i;
+    if (!s)
+        return;
+    for (i = 0; s[i] != '\0'; i++) {
+        uint8 c = (uint8)s[i];
+        uint32 next;
+        if (c == '\r') {
+            if (s[i + 1] == '\n')
+                i++;
+            c = '\r';
+        } else if (c == '\n') {
+            c = '\r';
+        } else if (c != '\t' && (c < 0x20u || c > 0x7Eu)) {
+            continue;
+        }
+        next = (m64.paste_head + 1u) % M64_PASTE_BUF_SIZE;
+        if (next == m64.paste_tail)
+            break;
+        m64.paste_buf[m64.paste_head] = c;
+        m64.paste_head = next;
+    }
+}
+
+static void m64_paste_from_host(void)
+{
+    char *txt = sparc_clip_get_host_utf8();
+    if (txt) {
+        m64_paste_text(txt);
+        free(txt);
+    }
+}
+
+static void m64_paste_tick(void)
+{
+    uint8 ch, code = 0u;
+    t_bool sh = FALSE;
+    if (m64.paste_tail == m64.paste_head)
+        return;
+    ch = m64.paste_buf[m64.paste_tail];
+    m64.paste_tail = (m64.paste_tail + 1u) % M64_PASTE_BUF_SIZE;
+    if (!m64_ascii_to_sun(ch, &code, &sh))
+        return;
+    if (sh)
+        ultra5_kbd_event(0x63u, TRUE);
+    ultra5_kbd_event(code, TRUE);
+    ultra5_kbd_event(code, FALSE);
+    if (sh)
+        ultra5_kbd_event(0x63u, FALSE);
 }
 
 void ultra5_m64_handle_close(void)
@@ -869,6 +985,11 @@ static void m64_menu_toggle_stretch(void)
     __atomic_store_n(&m64.stretch_reopen_req, TRUE, __ATOMIC_RELEASE);
 }
 
+static void m64_menu_on_paste(void)
+{
+    __atomic_store_n(&m64.paste_req, TRUE, __ATOMIC_RELEASE);
+}
+
 static const SparcMenuConfig m64_menu_cfg = {
     M64_PNG_DEFAULT,
     "IDE2",
@@ -880,7 +1001,8 @@ static const SparcMenuConfig m64_menu_cfg = {
     m64_menu_is_fullscreen,
     m64_menu_toggle_fullscreen,
     m64_menu_is_stretch,
-    m64_menu_toggle_stretch
+    m64_menu_toggle_stretch,
+    m64_menu_on_paste
 };
 
 static void m64_quit_callback(void)
@@ -1037,8 +1159,12 @@ static void m64_poll_input(void)
     while (vid_poll_kb(&kev) == SCPE_OK) {
         t_bool down = (kev.state == SIM_KEYPRESS_DOWN || kev.state == SIM_KEYPRESS_REPEAT);
         uint8 sun_code;
-        /* Track left/right Ctrl and Alt for Ctrl+Alt+F fullscreen toggle. */
-        if (kev.key == SIM_KEY_CTRL_L)
+        /* Track left/right Shift, Ctrl and Alt for hotkeys. */
+        if (kev.key == SIM_KEY_SHIFT_L)
+            m64.kbd_shift_l = (kev.state != SIM_KEYPRESS_UP);
+        else if (kev.key == SIM_KEY_SHIFT_R)
+            m64.kbd_shift_r = (kev.state != SIM_KEYPRESS_UP);
+        else if (kev.key == SIM_KEY_CTRL_L)
             m64.kbd_ctrl_l = (kev.state != SIM_KEYPRESS_UP);
         else if (kev.key == SIM_KEY_CTRL_R)
             m64.kbd_ctrl_r = (kev.state != SIM_KEYPRESS_UP);
@@ -1046,6 +1172,22 @@ static void m64_poll_input(void)
             m64.kbd_alt_l = (kev.state != SIM_KEYPRESS_UP);
         else if (kev.key == SIM_KEY_ALT_R)
             m64.kbd_alt_r = (kev.state != SIM_KEYPRESS_UP);
+
+        if (kev.key == SIM_KEY_V) {
+            if (kev.state == SIM_KEYPRESS_DOWN &&
+                (m64.kbd_ctrl_l || m64.kbd_ctrl_r) &&
+                (m64.kbd_shift_l || m64.kbd_shift_r)) {
+                m64_paste_from_host();
+                m64.paste_hotkey_swallow_v_up = TRUE;
+                continue;
+            }
+            if (kev.state == SIM_KEYPRESS_REPEAT && m64.paste_hotkey_swallow_v_up)
+                continue;
+            if (kev.state == SIM_KEYPRESS_UP && m64.paste_hotkey_swallow_v_up) {
+                m64.paste_hotkey_swallow_v_up = FALSE;
+                continue;
+            }
+        }
 
         if (kev.key == SIM_KEY_F) {
             if (kev.state == SIM_KEYPRESS_DOWN &&
@@ -1070,7 +1212,7 @@ static void m64_poll_input(void)
         if (sun_code != 0u)
             ultra5_kbd_event(sun_code, down);
         if (kev.key == SIM_KEY_SHIFT_L || kev.key == SIM_KEY_SHIFT_R) {
-            m64.kbd_shift = down;
+            m64.kbd_shift = (m64.kbd_shift_l || m64.kbd_shift_r);
             continue;
         }
         if (kev.key == SIM_KEY_CTRL_L || kev.key == SIM_KEY_CTRL_R) {
@@ -1176,6 +1318,9 @@ static t_stat m64_svc(UNIT *uptr)
         m64.dirty = FALSE;
     }
 #endif
+    if (__atomic_exchange_n(&m64.paste_req, FALSE, __ATOMIC_ACQ_REL))
+        m64_paste_from_host();
+    m64_paste_tick();
     ultra5_cs4231_tick();
     sim_activate_after(uptr, M64_REFRESH_TICKS);
     return SCPE_OK;

@@ -36,6 +36,7 @@ static int  (*g_is_fullscreen)(void) = NULL;
 static void (*g_on_toggle_fullscreen)(void) = NULL;
 static int  (*g_is_stretch)(void) = NULL;
 static void (*g_on_toggle_stretch)(void) = NULL;
+static void (*g_on_paste)(void) = NULL;
 
 static void menu_enqueue (SparcMenuAction act, const char *path)
 {
@@ -86,6 +87,7 @@ int sparc_macos_menu_pop (SparcMenuAction *act, char *path_out, size_t path_sz)
 - (void)onBreak:(id)sender;
 - (void)onToggleFullscreen:(id)sender;
 - (void)onToggleStretch:(id)sender;
+- (void)onPaste:(id)sender;
 - (void)onHostFSOSChanged:(id)sender;
 @end
 
@@ -236,6 +238,13 @@ static NSInteger hostfs_index_for_os_token (const char *tok)
         g_on_toggle_stretch ();
 }
 
+- (void)onPaste:(id)sender
+{
+    (void)sender;
+    if (g_on_paste)
+        g_on_paste ();
+}
+
 - (BOOL)validateMenuItem:(NSMenuItem *)menuItem
 {
     if (menuItem.action == @selector(onToggleFullscreen:)) {
@@ -375,6 +384,23 @@ static void install_on_main_thread (SparcMenuConfig cfg)
         g_on_toggle_fullscreen = cfg.on_toggle_fullscreen;
         g_is_stretch = cfg.is_stretch;
         g_on_toggle_stretch = cfg.on_toggle_stretch;
+        g_on_paste = cfg.on_paste;
+
+        if (g_on_paste) {
+            NSMenuItem *editTop = [[NSMenuItem alloc] initWithTitle:@"Edit" action:nil keyEquivalent:@""];
+            NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+            [editMenu addItem:make_item (@"Paste",
+                                         @selector(onPaste:),
+                                         @"v",
+                                         NSEventModifierFlagCommand)];
+            editTop.submenu = editMenu;
+            [editMenu release];
+            if (mainMenu.numberOfItems > 1)
+                [mainMenu insertItem:editTop atIndex:1];
+            else
+                [mainMenu addItem:editTop];
+            [editTop release];
+        }
 
         if (cfg.has_stop_a || cfg.has_ctrl_c || cfg.has_console_toggle) {
             NSMenuItem *keysTop = [[NSMenuItem alloc] initWithTitle:@"Keys" action:nil keyEquivalent:@""];
@@ -511,6 +537,63 @@ int sparc_macos_save_png (const char *path, const uint32_t *argb, uint32_t w, ui
     }
     free (rgb);
     return rc;
+}
+
+static char *clip_get_on_main (void)
+{
+    char *result = NULL;
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSString *s = pb ? [pb stringForType:NSPasteboardTypeString] : nil;
+        if (s) {
+            const char *utf8 = [s UTF8String];
+            if (utf8)
+                result = strdup (utf8);
+        }
+    }
+    return result;
+}
+
+char *sparc_macos_clip_get (void)
+{
+    if ([NSThread isMainThread])
+        return clip_get_on_main ();
+    __block char *out = NULL;
+    dispatch_sync (dispatch_get_main_queue (), ^{
+        out = clip_get_on_main ();
+    });
+    return out;
+}
+
+void sparc_macos_clip_set (const char *utf8)
+{
+    if (!utf8)
+        utf8 = "";
+    if ([NSThread isMainThread]) {
+        @autoreleasepool {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            NSString *s = [NSString stringWithUTF8String:utf8];
+            if (pb && s) {
+                [pb clearContents];
+                [pb setString:s forType:NSPasteboardTypeString];
+            }
+        }
+        return;
+    }
+    char *copy = strdup (utf8);
+    if (!copy)
+        return;
+    dispatch_async (dispatch_get_main_queue (), ^{
+        @autoreleasepool {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            NSString *s = [NSString stringWithUTF8String:copy];
+            if (pb && s) {
+                [pb clearContents];
+                [pb setString:s forType:NSPasteboardTypeString];
+            }
+        }
+        free (copy);
+    });
 }
 
 #endif /* __APPLE__ && USE_SIM_VIDEO && HAVE_LIBSDL */

@@ -44,6 +44,7 @@ typedef struct {
     void (*on_toggle_fullscreen)(void);
     int  (*is_stretch)(void);
     void (*on_toggle_stretch)(void);
+    void (*on_paste)(void);
 } SparcMenuConfig;
 
 #if defined(__APPLE__) && defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
@@ -52,6 +53,8 @@ void sparc_macos_menu_install (const SparcMenuConfig *cfg);
 int  sparc_macos_menu_pop (SparcMenuAction *act, char *path_out, size_t path_sz);
 void sparc_macos_show_hostfs_mount_popup (const char *attached_path, const char *os_token);
 int  sparc_macos_save_png (const char *path, const uint32_t *argb, uint32_t w, uint32_t h);
+char *sparc_macos_clip_get (void);
+void sparc_macos_clip_set (const char *utf8);
 
 #else
 
@@ -75,6 +78,16 @@ static inline int sparc_macos_save_png (const char *path, const uint32_t *argb, 
 {
     (void)path; (void)argb; (void)w; (void)h;
     return -1;
+}
+
+static inline char *sparc_macos_clip_get (void)
+{
+    return NULL;
+}
+
+static inline void sparc_macos_clip_set (const char *utf8)
+{
+    (void)utf8;
 }
 
 #endif

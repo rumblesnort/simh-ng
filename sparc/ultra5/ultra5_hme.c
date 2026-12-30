@@ -45,6 +45,7 @@
 
 static void hme_deliver_rx(const uint8 *frame, uint32 flen);
 #include "ultra5_nfsd.inc"
+#include "sparc_clip.h"
 
 #define HME_POLL_INTERVAL   5000
 
@@ -368,6 +369,8 @@ static void hme_process_tx(void)
                 hme_deliver_rx(pkt_buf, pkt_len);
             } else if (ultra5_nfsd_handle_tx(pkt_buf, pkt_len, hme_deliver_rx)) {
                 /* Handled locally by clean-room HOSTFS NFSv2 responder on 10.0.2.2 */
+            } else if (sparc_clip_handle_tx(pkt_buf, pkt_len, hme_deliver_rx)) {
+                /* Handled locally by clean-room SIMHCLIP v1 responder on 10.0.2.2:19520 */
             } else if (hme.attached) {
                 ETH_PACK pkt;
                 if (pkt_len <= sizeof(pkt.msg)) {
@@ -780,6 +783,8 @@ static t_stat hme_svc(UNIT *uptr)
 void ultra5_net_tx_frame(const uint8 *pkt_buf, uint32 pkt_len)
 {
     if (ultra5_nfsd_handle_tx(pkt_buf, pkt_len, sbus_le_deliver_rx))
+        return;
+    if (sparc_clip_handle_tx(pkt_buf, pkt_len, sbus_le_deliver_rx))
         return;
     if (hme.attached) {
         ETH_PACK pkt;

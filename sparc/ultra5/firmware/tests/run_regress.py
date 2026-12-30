@@ -68,6 +68,7 @@ def main() -> int:
         ("test_sparc_jit_tlb", "test_sparc_jit_tlb.py", ["--simh", args.simh], 60.0),
         ("test_ultra5_hw", "test_ultra5_hw.py", ["--simh", args.simh], 60.0),
         ("test_ultra5_mser", "test_ultra5_mser.py", ["--simh", args.simh], 60.0),
+        ("test_ultra5_clip", "test_ultra5_clip.py", ["--simh", args.simh], 60.0),
     ]
 
     suite_start = time.monotonic()
