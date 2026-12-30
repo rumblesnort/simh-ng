@@ -15,8 +15,11 @@
 #ifdef USE_SIM_VIDEO
 #include "alpha_macos_menu.h"
 #include "alpha_smp.h"
-#include <stdatomic.h>
+#if defined(HAVE_LIBSDL)
+#include <SDL.h>
 #endif
+#endif
+#include <stdatomic.h>
 #include <ctype.h>
 #include <time.h>
 #include "alpha_fb_hotkey.h"
@@ -909,8 +912,19 @@ static uint8  bt459_cmap[256][3];
 static uint8  bt459_regs[2048];
 static t_bool cfb_enabled = TRUE;
 static t_bool cfb_window_en = FALSE;
+#define CFB_FS_RETRY1_MS        500u
+#define CFB_FS_RETRY2_MS        1000u
+
 static t_bool cfb_fullscreen_wanted = FALSE;
+static _Atomic int cfb_stretch_wanted = 0;
+static uint32 cfb_fs_retry_base_ms = 0u;
+static uint32 cfb_fs_retry_stage = 0u;   /* 0=idle, 1=wait +500ms, 2=wait +1000ms */
 static ALPHA_FB_HOTKEY cfb_fb_hotkey;
+
+int cfb_get_stretch (void)
+{
+return atomic_load_explicit (&cfb_stretch_wanted, memory_order_acquire);
+}
 static t_bool cfb_vid_open = FALSE;
 static t_bool cfb_dirty = FALSE;
 
@@ -1176,6 +1190,8 @@ static t_stat cfb_set_win (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat cfb_show_win (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat cfb_set_fullscreen (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat cfb_show_fullscreen (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+static t_stat cfb_set_stretch (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat cfb_show_stretch (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat cfb_set_dump (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
 static UNIT cfb_unit = { UDATA (&cfb_svc, UNIT_IDLE, 0) };
@@ -1189,6 +1205,9 @@ static MTAB cfb_mod[] = {
     { MTAB_XTD | MTAB_VDV, 1, NULL, "FULLSCREEN",   &cfb_set_fullscreen, NULL, NULL, "Enable native fullscreen mode" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOFULLSCREEN", &cfb_set_fullscreen, NULL, NULL, "Disable native fullscreen mode" },
     { MTAB_XTD | MTAB_VDV, 0, "FULLSCREEN", NULL,   NULL, &cfb_show_fullscreen, NULL, "Display fullscreen state" },
+    { MTAB_XTD | MTAB_VDV, 1, NULL, "STRETCH",      &cfb_set_stretch, NULL, NULL, "Stretch image to fill window/screen" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NOSTRETCH",    &cfb_set_stretch, NULL, NULL, "Preserve aspect ratio (default)" },
+    { MTAB_XTD | MTAB_VDV, 0, "STRETCH", NULL,      NULL, &cfb_show_stretch, NULL, "Display stretch-to-fill state" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, NULL, "DUMP", &cfb_set_dump, NULL, NULL, "Dump PMAGB-BA framebuffer to PPM" },
     { 0 }
     };
@@ -1218,6 +1237,7 @@ cfb_window_en = (val != 0);
 if (!cfb_window_en && cfb_vid_open) {
     vid_close ();
     cfb_vid_open = FALSE;
+    cfb_fs_retry_stage = 0u;
     alpha_fb_hotkey_reset (&cfb_fb_hotkey);
     }
 return SCPE_OK;
@@ -1234,6 +1254,7 @@ static t_stat cfb_set_fullscreen (UNIT *uptr, int32 val, CONST char *cptr, void 
 {
 (void) uptr; (void) cptr; (void) desc;
 cfb_fullscreen_wanted = (val != 0);
+cfb_fs_retry_stage = 0u;
 #ifdef USE_SIM_VIDEO
 if (cfb_vid_open)
     vid_set_fullscreen (cfb_fullscreen_wanted);
@@ -1246,6 +1267,39 @@ static t_stat cfb_show_fullscreen (FILE *st, UNIT *uptr, int32 val, CONST void *
 {
 (void) uptr; (void) val; (void) desc;
 fprintf (st, "fullscreen=%s", cfb_fullscreen_wanted ? "ON" : "OFF");
+return SCPE_OK;
+}
+
+#ifdef USE_SIM_VIDEO
+static void cfb_open_window (void);
+#endif
+
+static t_stat cfb_set_stretch (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+int want = (val != 0) ? 1 : 0;
+int prev;
+(void) uptr; (void) cptr; (void) desc;
+prev = atomic_exchange_explicit (&cfb_stretch_wanted, want, memory_order_acq_rel);
+#ifdef USE_SIM_VIDEO
+if (cfb_vid_open && prev != want) {
+    if (cfb_fs_retry_stage == 0u)
+        cfb_fullscreen_wanted = vid_is_fullscreen () ? TRUE : FALSE;
+    vid_close ();
+    cfb_vid_open = FALSE;
+    if (cfb_window_en)
+        cfb_open_window ();
+    }
+#else
+(void) prev;
+#endif
+return SCPE_OK;
+}
+
+static t_stat cfb_show_stretch (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+t_bool on = atomic_load_explicit (&cfb_stretch_wanted, memory_order_acquire) ? TRUE : FALSE;
+(void) uptr; (void) val; (void) desc;
+fprintf (st, "stretch=%s", on ? "ON" : "OFF");
 return SCPE_OK;
 }
 
@@ -1305,6 +1359,8 @@ if (atomic_exchange_explicit (&cfb_close_req, 0, memory_order_acq_rel)) {
     if (cfb_vid_open) {
         vid_close ();
         cfb_vid_open = FALSE;
+        cfb_fs_retry_stage = 0u;
+        cfb_fullscreen_wanted = FALSE;
         alpha_fb_hotkey_reset (&cfb_fb_hotkey);
         }
     cfb_window_en = FALSE;
@@ -1365,8 +1421,20 @@ while (alpha_macos_menu_pop (&act, path, sizeof (path))) {
         case ALPHA_MENU_TOGGLE_FULLSCREEN: {
             t_bool next = !vid_is_fullscreen ();
             cfb_fullscreen_wanted = next;
+            cfb_fs_retry_stage = 0u;
             vid_set_fullscreen (next);
             alpha_macos_menu_set_fullscreen (next ? 1 : 0);
+            break;
+            }
+        case ALPHA_MENU_TOGGLE_STRETCH: {
+            int next = atomic_load_explicit (&cfb_stretch_wanted, memory_order_acquire) ? 0 : 1;
+            atomic_store_explicit (&cfb_stretch_wanted, next, memory_order_release);
+            if (cfb_vid_open) {
+                if (cfb_fs_retry_stage == 0u)
+                    cfb_fullscreen_wanted = vid_is_fullscreen () ? TRUE : FALSE;
+                vid_close ();
+                cfb_vid_open = FALSE;
+                }
             break;
             }
         case ALPHA_MENU_BREAK:
@@ -1377,6 +1445,34 @@ while (alpha_macos_menu_pop (&act, path, sizeof (path))) {
         default:
             break;
         }
+    }
+}
+#endif
+
+#ifdef USE_SIM_VIDEO
+static void cfb_open_window (void)
+{
+int flags = SIM_VID_RESIZABLE;
+#if defined(HAVE_LIBSDL)
+if (getenv ("SDL_RENDER_SCALE_QUALITY") == NULL)
+    (void) SDL_SetHint (SDL_HINT_RENDER_SCALE_QUALITY, "linear");
+#endif
+if (atomic_load_explicit (&cfb_stretch_wanted, memory_order_acquire))
+    flags |= SIM_VID_IGNORE_VBAR;
+if (vid_open (&cfb_dev, "simh-ng Alpha 3000 PMAGB-BA (1280x1024x8)", CFB_WIDTH, CFB_HEIGHT, flags) == SCPE_OK) {
+    cfb_vid_open = TRUE;
+    cfb_dirty = TRUE;
+    vid_register_quit_callback (cfb_quit_callback);
+    cfb_install_macos_menu ();
+    if (cfb_fullscreen_wanted) {
+        vid_set_fullscreen (TRUE);
+        cfb_fs_retry_base_ms = sim_os_msec ();
+        cfb_fs_retry_stage = 1u;
+        }
+    else {
+        cfb_fs_retry_stage = 0u;
+        }
+    alpha_macos_menu_set_fullscreen (cfb_fullscreen_wanted ? 1 : 0);
     }
 }
 #endif
@@ -1402,15 +1498,24 @@ if (0 && !cfb_irq && (sfb_regs[0x1Du] & 1u) != 0u && (kn15aa_imr & 0x001u) == 0u
     kn15aa_eval_irq ();
     }
 #ifdef USE_SIM_VIDEO
-if (cfb_window_en && !cfb_vid_open) {
-    if (vid_open (&cfb_dev, "simh-ng Alpha 3000 PMAGB-BA (1280x1024x8)", CFB_WIDTH, CFB_HEIGHT, SIM_VID_RESIZABLE) == SCPE_OK) {
-        cfb_vid_open = TRUE;
-        cfb_dirty = TRUE;
-        vid_register_quit_callback (cfb_quit_callback);
-        cfb_install_macos_menu ();
-        if (cfb_fullscreen_wanted)
-            vid_set_fullscreen (TRUE);
-        alpha_macos_menu_set_fullscreen (cfb_fullscreen_wanted ? 1 : 0);
+if (cfb_window_en && !cfb_vid_open)
+    cfb_open_window ();
+if (cfb_vid_open && cfb_fs_retry_stage != 0u) {
+    if (!cfb_fullscreen_wanted) {
+        cfb_fs_retry_stage = 0u;
+        }
+    else {
+        uint32 elapsed = (uint32) (sim_os_msec () - cfb_fs_retry_base_ms);
+        if (cfb_fs_retry_stage == 1u && elapsed >= CFB_FS_RETRY1_MS) {
+            if (!vid_is_fullscreen ())
+                vid_set_fullscreen (TRUE);
+            cfb_fs_retry_stage = 2u;
+            }
+        else if (cfb_fs_retry_stage == 2u && elapsed >= CFB_FS_RETRY2_MS) {
+            if (!vid_is_fullscreen ())
+                vid_set_fullscreen (TRUE);
+            cfb_fs_retry_stage = 0u;
+            }
         }
     }
 if (cfb_vid_open) {
@@ -1420,6 +1525,7 @@ if (cfb_vid_open) {
         if (alpha_fb_hotkey_filter (&cfb_fb_hotkey, kev.key, kev.state, &toggle_fs) && toggle_fs) {
             t_bool next = !vid_is_fullscreen ();
             cfb_fullscreen_wanted = next;
+            cfb_fs_retry_stage = 0u;
             vid_set_fullscreen (next);
             alpha_macos_menu_set_fullscreen (next ? 1 : 0);
             }
@@ -1445,6 +1551,7 @@ return SCPE_OK;
 static t_stat cfb_reset (DEVICE *dptr)
 {
 uint32 i;
+cfb_fs_retry_stage = 0u;
 alpha_fb_hotkey_reset (&cfb_fb_hotkey);
 memset (cfb_vram, 0, sizeof (cfb_vram));
 memset (sfb_regs, 0, sizeof (sfb_regs));

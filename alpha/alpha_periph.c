@@ -37,6 +37,7 @@
 #include "alpha_defs.h"
 #include "alpha_sys_defs.h"
 #include "alpha_fb_hotkey.h"
+#include <stdatomic.h>
 #include "sim_tape.h"
 
 /* ======================================================================
@@ -4036,8 +4037,29 @@ else {
 }
 #endif
 
+#define VGA_RESIZE_DEBOUNCE_MS  350u
+#define VGA_FS_RETRY1_MS        500u
+#define VGA_FS_RETRY2_MS        1000u
+
 static t_bool vga_fullscreen_wanted = FALSE;
+static _Atomic int vga_stretch_wanted = 0;
+static uint32 vga_fs_retry_base_ms = 0u;
+static uint32 vga_fs_retry_stage = 0u;   /* 0=idle, 1=wait +500ms, 2=wait +1000ms */
+static t_bool vga_resize_pending = FALSE;
+static uint32 vga_resize_w = 0u;
+static uint32 vga_resize_h = 0u;
+static uint32 vga_resize_since_ms = 0u;
 static ALPHA_FB_HOTKEY vga_fb_hotkey;
+
+int alpha_vid_get_stretch (void)
+{
+#ifdef ALPHA_DEC3000
+extern int cfb_get_stretch (void);
+return cfb_get_stretch ();
+#else
+return atomic_load_explicit (&vga_stretch_wanted, memory_order_acquire);
+#endif
+}
 
 static void kbd_poll_video (void)
 {
@@ -4051,6 +4073,7 @@ while (vid_poll_kb (&kev) == SCPE_OK) {
         if (toggle_fs) {
             t_bool next = !vid_is_fullscreen ();
             vga_fullscreen_wanted = next;
+            vga_fs_retry_stage = 0u;
             vid_set_fullscreen (next);
             alpha_macos_menu_set_fullscreen (next ? 1 : 0);
             }
@@ -4256,6 +4279,9 @@ if (atomic_exchange_explicit (&vga_close_req, 0, memory_order_acq_rel)) {
     if (vga_vid_open) {
         vid_close ();
         vga_vid_open = FALSE;
+        vga_resize_pending = FALSE;
+        vga_fs_retry_stage = 0u;
+        vga_fullscreen_wanted = FALSE;
         alpha_fb_hotkey_reset (&vga_fb_hotkey);
         }
     vga_window_en = FALSE;
@@ -4401,8 +4427,21 @@ while (alpha_macos_menu_pop (&act, path, sizeof (path))) {
         case ALPHA_MENU_TOGGLE_FULLSCREEN: {
             t_bool next = !vid_is_fullscreen ();
             vga_fullscreen_wanted = next;
+            vga_fs_retry_stage = 0u;
             vid_set_fullscreen (next);
             alpha_macos_menu_set_fullscreen (next ? 1 : 0);
+            break;
+            }
+        case ALPHA_MENU_TOGGLE_STRETCH: {
+            int next = atomic_load_explicit (&vga_stretch_wanted, memory_order_acquire) ? 0 : 1;
+            atomic_store_explicit (&vga_stretch_wanted, next, memory_order_release);
+            if (vga_vid_open) {
+                if (vga_fs_retry_stage == 0u)
+                    vga_fullscreen_wanted = vid_is_fullscreen () ? TRUE : FALSE;
+                vid_close ();
+                vga_vid_open = FALSE;
+                vga_resize_pending = FALSE;
+                }
             break;
             }
         case ALPHA_MENU_BREAK:
@@ -5027,10 +5066,49 @@ switch (reg & 0x0Fu) {
     }
 }
 
+#ifdef USE_SIM_VIDEO
+static void vga_open_window (uint32 w, uint32 h)
+{
+int flags = SIM_VID_RESIZABLE | (vga_capture_en? SIM_VID_INPUTCAPTURED: 0);
+#if defined(HAVE_LIBSDL)
+if (getenv ("SDL_RENDER_SCALE_QUALITY") == NULL)
+    (void) SDL_SetHint (SDL_HINT_RENDER_SCALE_QUALITY, "linear");
+#endif
+if (atomic_load_explicit (&vga_stretch_wanted, memory_order_acquire))
+    flags |= SIM_VID_IGNORE_VBAR;
+if (vid_open (&vga_dev, vga_win_title, w, h, flags) == SCPE_OK) {
+    vga_vid_open = TRUE;
+    vga_vid_w = w;
+    vga_vid_h = h;
+    vga_resize_pending = FALSE;
+    vga_cmap_dirty = TRUE;
+    vga_lut_valid = FALSE;
+    vga_mark_dirty_all ();
+    vid_register_quit_callback (vga_quit_callback);
+    vga_install_macos_menu ();
+    if (vga_fullscreen_wanted) {
+        vid_set_fullscreen (TRUE);
+        vga_fs_retry_base_ms = sim_os_msec ();
+        vga_fs_retry_stage = 1u;
+        }
+    else {
+        vga_fs_retry_stage = 0u;
+        }
+    alpha_macos_menu_set_fullscreen (vga_fullscreen_wanted ? 1 : 0);
+    if (!vga_capture_en) {
+        static uint8 blank[8] = { 0 };
+        vid_set_cursor (TRUE, 8, 8, blank, blank, 0, 0);
+        }
+    }
+}
+#endif
+
 static t_stat vga_reset (DEVICE *dptr)
 {
 uint32 i, w, h;
 (void) dptr;
+vga_resize_pending = FALSE;
+vga_fs_retry_stage = 0u;
 alpha_fb_hotkey_reset (&vga_fb_hotkey);
 vga_init_pci_cfg ();
 memset (vga_regs, 0, sizeof (vga_regs));
@@ -5125,25 +5203,12 @@ vga_get_dims (&w, &h);
 if (vga_vid_open && (!alpha_vga_enabled () || !vga_window_en)) {
     vid_close ();
     vga_vid_open = FALSE;
+    vga_resize_pending = FALSE;
+    vga_fs_retry_stage = 0u;
     alpha_fb_hotkey_reset (&vga_fb_hotkey);
     }
-if (alpha_vga_enabled () && vga_window_en && !vga_vid_open) {
-    int flags = SIM_VID_RESIZABLE | (vga_capture_en? SIM_VID_INPUTCAPTURED: 0);
-    if (vid_open (&vga_dev, vga_win_title, w, h, flags) == SCPE_OK) {
-        vga_vid_open = TRUE;
-        vga_vid_w = w;
-        vga_vid_h = h;
-        vid_register_quit_callback (vga_quit_callback);
-        vga_install_macos_menu ();
-        if (vga_fullscreen_wanted)
-            vid_set_fullscreen (TRUE);
-        alpha_macos_menu_set_fullscreen (vga_fullscreen_wanted ? 1 : 0);
-        if (!vga_capture_en) {
-            static uint8 blank[8] = { 0 };
-            vid_set_cursor (TRUE, 8, 8, blank, blank, 0, 0);
-            }
-        }
-    }
+if (alpha_vga_enabled () && vga_window_en && !vga_vid_open)
+    vga_open_window (w, h);
 #endif
 if (!alpha_vga_enabled ())
     sim_cancel (&vga_unit);
@@ -5192,6 +5257,7 @@ static t_stat vga_set_fullscreen (UNIT *uptr, int32 val, CONST char *cptr, void 
 {
 (void) uptr; (void) cptr; (void) desc;
 vga_fullscreen_wanted = (val != 0);
+vga_fs_retry_stage = 0u;
 #ifdef USE_SIM_VIDEO
 if (vga_vid_open)
     vid_set_fullscreen (vga_fullscreen_wanted);
@@ -5204,6 +5270,38 @@ static t_stat vga_show_fullscreen (FILE *st, UNIT *uptr, int32 val, CONST void *
 {
 (void) uptr; (void) val; (void) desc;
 fprintf (st, "fullscreen=%s", vga_fullscreen_wanted ? "ON" : "OFF");
+return SCPE_OK;
+}
+
+static t_stat vga_set_stretch (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+int want = (val != 0) ? 1 : 0;
+int prev;
+(void) uptr; (void) cptr; (void) desc;
+prev = atomic_exchange_explicit (&vga_stretch_wanted, want, memory_order_acq_rel);
+#ifdef USE_SIM_VIDEO
+if (vga_vid_open && prev != want) {
+    uint32 w, h;
+    if (vga_fs_retry_stage == 0u)
+        vga_fullscreen_wanted = vid_is_fullscreen () ? TRUE : FALSE;
+    vid_close ();
+    vga_vid_open = FALSE;
+    vga_resize_pending = FALSE;
+    vga_get_dims (&w, &h);
+    if (alpha_vga_enabled () && vga_window_en)
+        vga_open_window (w, h);
+    }
+#else
+(void) prev;
+#endif
+return SCPE_OK;
+}
+
+static t_stat vga_show_stretch (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+t_bool on = atomic_load_explicit (&vga_stretch_wanted, memory_order_acquire) ? TRUE : FALSE;
+(void) uptr; (void) val; (void) desc;
+fprintf (st, "stretch=%s", on ? "ON" : "OFF");
 return SCPE_OK;
 }
 
@@ -5461,6 +5559,12 @@ static MTAB vga_mod[] = {
       &vga_set_fullscreen, NULL, NULL, "Disable native fullscreen mode" },
     { MTAB_XTD|MTAB_VDV, 0, "FULLSCREEN", NULL,
       NULL, &vga_show_fullscreen, NULL, "Show fullscreen state" },
+    { MTAB_XTD|MTAB_VDV, 1, NULL, "STRETCH",
+      &vga_set_stretch, NULL, NULL, "Stretch image to fill window/screen" },
+    { MTAB_XTD|MTAB_VDV, 0, NULL, "NOSTRETCH",
+      &vga_set_stretch, NULL, NULL, "Preserve aspect ratio (default)" },
+    { MTAB_XTD|MTAB_VDV, 0, "STRETCH", NULL,
+      NULL, &vga_show_stretch, NULL, "Show stretch-to-fill state" },
     { MTAB_XTD|MTAB_VDV, 1, NULL, "CAPTURE",
       &vga_set_capture, NULL, NULL, "Capture mouse/keyboard in SDL2 window" },
     { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, NULL, "DUMP",
@@ -5547,28 +5651,47 @@ if (alpha_vga_enabled ()) {
         }
     vga_get_dims (&w, &h);
 #ifdef USE_SIM_VIDEO
-    if (vga_vid_open && (w != vga_vid_w || h != vga_vid_h)) {
-        int flags = SIM_VID_RESIZABLE | (vga_capture_en? SIM_VID_INPUTCAPTURED: 0);
-        vid_close ();
-        vga_vid_open = FALSE;
-        if (vid_open (&vga_dev, vga_win_title, w, h, flags) == SCPE_OK) {
-            vga_vid_open = TRUE;
-            vga_vid_w = w;
-            vga_vid_h = h;
-            vga_cmap_dirty = TRUE;
-            vga_lut_valid = FALSE;
-            vga_mark_dirty_all ();
-            vid_register_quit_callback (vga_quit_callback);
-            vga_install_macos_menu ();
-            if (vga_fullscreen_wanted)
-                vid_set_fullscreen (TRUE);
-            alpha_macos_menu_set_fullscreen (vga_fullscreen_wanted ? 1 : 0);
-            if (!vga_capture_en) {
-                static uint8 blank[8] = { 0 };
-                vid_set_cursor (TRUE, 8, 8, blank, blank, 0, 0);
+    if (vga_vid_open && vga_fs_retry_stage != 0u) {
+        if (!vga_fullscreen_wanted) {
+            vga_fs_retry_stage = 0u;
+            }
+        else {
+            uint32 elapsed = (uint32) (sim_os_msec () - vga_fs_retry_base_ms);
+            if (vga_fs_retry_stage == 1u && elapsed >= VGA_FS_RETRY1_MS) {
+                if (!vid_is_fullscreen ())
+                    vid_set_fullscreen (TRUE);
+                vga_fs_retry_stage = 2u;
+                }
+            else if (vga_fs_retry_stage == 2u && elapsed >= VGA_FS_RETRY2_MS) {
+                if (!vid_is_fullscreen ())
+                    vid_set_fullscreen (TRUE);
+                vga_fs_retry_stage = 0u;
                 }
             }
         }
+    if (vga_vid_open) {
+        if (w == vga_vid_w && h == vga_vid_h) {
+            vga_resize_pending = FALSE;
+            }
+        else {
+            uint32 now = sim_os_msec ();
+            if (!vga_resize_pending || w != vga_resize_w || h != vga_resize_h) {
+                vga_resize_pending = TRUE;
+                vga_resize_w = w;
+                vga_resize_h = h;
+                vga_resize_since_ms = now;
+                }
+            else if ((uint32) (now - vga_resize_since_ms) >= VGA_RESIZE_DEBOUNCE_MS) {
+                if (vga_fs_retry_stage == 0u)
+                    vga_fullscreen_wanted = vid_is_fullscreen () ? TRUE : FALSE;
+                vid_close ();
+                vga_vid_open = FALSE;
+                vga_resize_pending = FALSE;
+                }
+            }
+        }
+    if (vga_window_en && !vga_vid_open)
+        vga_open_window (w, h);
     if (vga_vid_open) {
         uint32 y, span = 0;
         t_bool any = FALSE;

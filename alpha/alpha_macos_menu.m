@@ -12,6 +12,8 @@
 #if defined(__APPLE__) && defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
 
 #import <AppKit/AppKit.h>
+#include "sim_defs.h"
+#include "sim_video.h"
 #include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -189,7 +191,7 @@ int alpha_macos_menu_pop (AlphaMenuAction *act, char *path_out, size_t path_sz)
     return found;
 }
 
-@interface AlphaMenuTarget : NSObject
+@interface AlphaMenuTarget : NSObject <NSMenuItemValidation>
 - (void)onSendCAD:(id)sender;
 - (void)onSendCtrlEsc:(id)sender;
 - (void)onSendBreak:(id)sender;
@@ -204,10 +206,24 @@ int alpha_macos_menu_pop (AlphaMenuAction *act, char *path_out, size_t path_sz)
 - (void)onDetachHostFS:(id)sender;
 - (void)onScreenshot:(id)sender;
 - (void)onToggleFullscreen:(id)sender;
+- (void)onToggleStretch:(id)sender;
 - (void)onBreak:(id)sender;
 @end
 
 @implementation AlphaMenuTarget
+
+- (BOOL)validateMenuItem:(NSMenuItem *)menuItem
+{
+    if (menuItem.action == @selector(onToggleFullscreen:)) {
+        t_bool fs = vid_is_fullscreen ();
+        menuItem.title = fs ? @"Exit Full Screen" : @"Enter Full Screen";
+        menuItem.state = fs ? NSControlStateValueOn : NSControlStateValueOff;
+    } else if (menuItem.action == @selector(onToggleStretch:)) {
+        extern int alpha_vid_get_stretch (void);
+        menuItem.state = alpha_vid_get_stretch () ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    return YES;
+}
 
 - (void)onSendCAD:(id)sender
 {
@@ -351,6 +367,12 @@ int alpha_macos_menu_pop (AlphaMenuAction *act, char *path_out, size_t path_sz)
     menu_enqueue (ALPHA_MENU_TOGGLE_FULLSCREEN, NULL);
 }
 
+- (void)onToggleStretch:(id)sender
+{
+    (void) sender;
+    menu_enqueue (ALPHA_MENU_TOGGLE_STRETCH, NULL);
+}
+
 - (void)onBreak:(id)sender
 {
     (void) sender;
@@ -447,14 +469,24 @@ static void install_on_main_thread (AlphaMenuConfig cfg)
         [mainMenu addItem:mediaTop];
     }
 
-    NSMenuItem *viewTop = [[NSMenuItem alloc] initWithTitle:@"View" action:nil keyEquivalent:@""];
-    NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
-    g_fs_item = make_item (@"Enter Full Screen", @selector(onToggleFullscreen:), @"f",
-                           NSEventModifierFlagControl | NSEventModifierFlagCommand);
-    g_fs_item.state = NSControlStateValueOff;
-    [viewMenu addItem:g_fs_item];
-    viewTop.submenu = viewMenu;
-    [mainMenu addItem:viewTop];
+    @autoreleasepool {
+        NSMenuItem *viewTop = [[NSMenuItem alloc] initWithTitle:@"View" action:nil keyEquivalent:@""];
+        NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
+        g_fs_item = make_item (@"Enter Full Screen", @selector(onToggleFullscreen:), @"f",
+                               NSEventModifierFlagControl | NSEventModifierFlagCommand);
+        g_fs_item.state = NSControlStateValueOff;
+        [viewMenu addItem:g_fs_item];
+        NSMenuItem *stItem = make_item (@"Stretch to Fill Screen", @selector(onToggleStretch:), @"", 0);
+        stItem.state = NSControlStateValueOff;
+        [viewMenu addItem:stItem];
+        viewTop.submenu = viewMenu;
+        [mainMenu addItem:viewTop];
+#if !__has_feature(objc_arc)
+        [stItem release];
+        [viewMenu release];
+        [viewTop release];
+#endif
+    }
 
     NSMenuItem *machTop = [[NSMenuItem alloc] initWithTitle:@"Machine" action:nil keyEquivalent:@""];
     NSMenu *machMenu = [[NSMenu alloc] initWithTitle:@"Machine"];
