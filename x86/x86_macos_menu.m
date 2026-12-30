@@ -12,6 +12,8 @@
 #if defined(__APPLE__) && defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
 
 #import <AppKit/AppKit.h>
+#include "sim_defs.h"
+#include "sim_video.h"
 #include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -75,9 +77,10 @@ int x86_macos_menu_pop (X86MenuAction *act, char *path_out, size_t path_sz)
     return found;
 }
 
-@interface X86MenuTarget : NSObject
+@interface X86MenuTarget : NSObject <NSMenuItemValidation>
 - (void)onSendCAD:(id)sender;
 - (void)onSendCtrlEsc:(id)sender;
+- (void)onToggleFullscreen:(id)sender;
 - (void)onMountCD:(id)sender;
 - (void)onEjectCD:(id)sender;
 - (void)onMountFD0:(id)sender;
@@ -89,6 +92,22 @@ int x86_macos_menu_pop (X86MenuAction *act, char *path_out, size_t path_sz)
 @end
 
 @implementation X86MenuTarget
+
+- (BOOL)validateMenuItem:(NSMenuItem *)menuItem
+{
+    if (menuItem.action == @selector(onToggleFullscreen:)) {
+        t_bool fs = vid_is_fullscreen ();
+        menuItem.title = fs ? @"Exit Full Screen" : @"Enter Full Screen";
+        menuItem.state = fs ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    return YES;
+}
+
+- (void)onToggleFullscreen:(id)sender
+{
+    (void)sender;
+    menu_enqueue (X86_MENU_TOGGLE_FULLSCREEN, NULL);
+}
 
 - (void)onSendCAD:(id)sender
 {
@@ -234,6 +253,20 @@ static void install_on_main_thread (void)
         }
         keysTop.submenu = keysMenu;
         [mainMenu addItem:keysTop];
+    }
+
+    /* View menu (native macOS Spaces fullscreen) */
+    @autoreleasepool {
+        NSMenuItem *viewTop = [[NSMenuItem alloc] initWithTitle:@"View" action:nil keyEquivalent:@""];
+        NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
+        NSMenuItem *fsItem = make_item (@"Enter Full Screen", @selector(onToggleFullscreen:), @"f",
+                                        NSEventModifierFlagControl | NSEventModifierFlagCommand);
+        [viewMenu addItem:fsItem];
+        [fsItem release];
+        viewTop.submenu = viewMenu;
+        [mainMenu addItem:viewTop];
+        [viewMenu release];
+        [viewTop release];
     }
 
     /* Media menu */

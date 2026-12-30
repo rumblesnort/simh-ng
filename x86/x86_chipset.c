@@ -2508,6 +2508,9 @@ static MTAB vga_mod[] = {
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, "SCREENSHOT", "SCREENSHOT", &x86_vga_set_screenshot, NULL, NULL, "Dump rendered VGA/SVGA frame to PPM" },
     { MTAB_XTD | MTAB_VDV, 1, NULL, "WINDOW", &x86_vga_set_window, NULL, NULL, "Open SDL2 VGA/SVGA display window" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOWINDOW", &x86_vga_set_window, NULL, NULL, "Close SDL2 VGA/SVGA display window" },
+    { MTAB_XTD | MTAB_VDV, 1, NULL, "FULLSCREEN", &x86_vga_set_fullscreen, NULL, NULL, "Enable native fullscreen mode" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NOFULLSCREEN", &x86_vga_set_fullscreen, NULL, NULL, "Disable fullscreen mode (windowed)" },
+    { MTAB_XTD | MTAB_VDV, 0, "FULLSCREEN", NULL, NULL, &x86_vga_show_fullscreen, NULL, "Display fullscreen state" },
     { 0 }
 };
 

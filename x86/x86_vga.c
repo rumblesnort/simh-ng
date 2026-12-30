@@ -2166,6 +2166,9 @@ uint32 *vga_render_frame (uint32 *out_w, uint32 *out_h)
     return vga_render_from_snap (&vga_snap, out_w, out_h);
 }
 
+/* Persistent user preference for native fullscreen mode (survives vid_close/vid_open). */
+static _Atomic int vga_fullscreen_wanted = 0;
+
 #if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
 /* Dynamic SDL2 framebuffer window (auto-resizes 640x400 -> 640x480 -> 800x600 -> 1920x1080) */
 static t_bool vga_vid_open = FALSE;
@@ -2296,6 +2299,8 @@ t_stat x86_vga_open_window (DEVICE *dptr)
         vga_win_h = h;
         vga.dirty = TRUE;
         x86_macos_menu_install (&x86_menu_cfg);
+        if (atomic_load_explicit (&vga_fullscreen_wanted, memory_order_acquire))
+            (void)vid_set_fullscreen (TRUE);
     }
     return r;
 }
@@ -2382,6 +2387,12 @@ static void vga_process_menu_actions (void)
                 sim_printf ("%%X86-MENU: Screenshot %s (%s)\n",
                             (rc == 0) ? "saved" : "failed", path);
             }
+            break;
+        }
+        case X86_MENU_TOGGLE_FULLSCREEN: {
+            t_bool next = !vid_is_fullscreen ();
+            atomic_store_explicit (&vga_fullscreen_wanted, next ? 1 : 0, memory_order_release);
+            (void)vid_set_fullscreen (next);
             break;
         }
         case X86_MENU_BREAK:
@@ -2511,6 +2522,32 @@ t_stat x86_vga_set_window (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
     return SCPE_NOFNC;
 }
 #endif
+
+/* SET VGA FULLSCREEN / NOFULLSCREEN: persist preference and toggle active SDL2 window. */
+t_stat x86_vga_set_fullscreen (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr;
+    (void)cptr;
+    (void)desc;
+    t_bool want = (val != 0);
+    atomic_store_explicit (&vga_fullscreen_wanted, want ? 1 : 0, memory_order_release);
+#if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
+    if (vga_vid_open)
+        (void)vid_set_fullscreen (want);
+#endif
+    return SCPE_OK;
+}
+
+/* SHOW VGA / SHOW VGA FULLSCREEN: print deterministic fullscreen state. */
+t_stat x86_vga_show_fullscreen (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr;
+    (void)val;
+    (void)desc;
+    t_bool on = atomic_load_explicit (&vga_fullscreen_wanted, memory_order_acquire) ? TRUE : FALSE;
+    fprintf (st, "fullscreen=%s\n", on ? "ON" : "OFF");
+    return SCPE_OK;
+}
 
 /* Periodic poll: console stdin + paced XT scancodes -> i8042 IRQ 1 + SDL refresh */
 t_stat x86_vga_poll (void)
