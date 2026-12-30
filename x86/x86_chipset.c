@@ -22,9 +22,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#if !defined(_WIN32)
-#include <unistd.h>
-#endif
 
 /* Strict lock ordering: x86_io_lock -> x86_apic_lock (never reverse).
  * x86_io_lock is recursive so internal device->PIC/DMA callbacks never deadlock.
@@ -1603,12 +1600,8 @@ static void ide_cmd (int ch, uint8 cmd)
         break;
     case 0xE7u:                 /* [ATA2] FLUSH CACHE */
     case 0xEAu:                 /* [ATA6] FLUSH CACHE EXT */
-        if ((u->flags & UNIT_ATT) && !(u->flags & UNIT_RO) && u->fileref) {
-            fflush (u->fileref);
-#if !defined(_WIN32)
-            (void)fsync (fileno (u->fileref));
-#endif
-        }
+        if ((u->flags & UNIT_ATT) && !(u->flags & UNIT_RO) && u->io_flush)
+            u->io_flush (u);
         ide->status = IDE_SR_DRDY | IDE_SR_DSC;
         ide_raise_irq (ch);
         break;
