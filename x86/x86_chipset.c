@@ -664,17 +664,18 @@ static void cmos_reset (void)
 }
 
 /* =========================================================================
- * 4 x NS16550A Serial Ports (COM1-COM4) + USRobotics Modem on COM2
+ * 2 x NS16550A Serial Ports (COM1-COM2) + USRobotics Modem on COM2
  *   COM1: 0x3F8-0x3FF (IRQ 4) - wired to SIMH console
  *   COM2: 0x2F8-0x2FF (IRQ 3) - wired to USRobotics Sportster 56k AT modem
- *   COM3: 0x3E8-0x3EF (IRQ 4) - 16550A loopback/stub
- *   COM4: 0x2E8-0x2EF (IRQ 3) - 16550A loopback/stub
+ * Legacy ISA COM3/COM4 are omitted so Windows 2000 Device Manager does
+ * not mark COM1-COM4 with non-shared ISA IRQ 4/3 conflicts; expansion ports
+ * are provided by the OX16PCI954 PCI quad-UART card (MSER, shared INTA#).
  * ========================================================================= */
-#define X86_NUM_UARTS       4
+#define X86_NUM_UARTS       2
 #define MODEM_BUF_SIZE      256
 
-static const uint16 uart_bases[X86_NUM_UARTS] = { 0x3F8u, 0x2F8u, 0x3E8u, 0x2E8u };
-static const uint32 uart_irqs[X86_NUM_UARTS]  = { 4u, 3u, 4u, 3u };
+static const uint16 uart_bases[X86_NUM_UARTS] = { 0x3F8u, 0x2F8u };
+static const uint32 uart_irqs[X86_NUM_UARTS]  = { 4u, 3u };
 
 typedef struct {
     uint8  ier, iir, lcr, mcr, scr, dll, dlm;
@@ -822,6 +823,8 @@ static void uart_update_irq (int idx)
     if (rx || tx) {
         if ((u->mcr & 0x08u) || idx == 0)
             x86_pic_set_irq (uart_irqs[idx], TRUE);
+        else
+            x86_pic_set_irq (uart_irqs[idx], FALSE);
     } else {
         x86_pic_set_irq (uart_irqs[idx], FALSE);
     }
@@ -913,6 +916,7 @@ static void uart_wr (int idx, uint16 off, uint8 val)
         break;
     case 4:
         u->mcr = val;
+        uart_update_irq (idx);
         break;
     case 7:
         u->scr = val;

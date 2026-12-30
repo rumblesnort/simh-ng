@@ -2,11 +2,11 @@
 ; BIOS parameter block
 
 bios_data:
-	dw 0x3F8, 0x2F8, 0x3E8, 0x2E8	; 0x00 - COM port numbers
+	dw 0x3F8, 0x2F8, 0, 0		; 0x00 - COM1/COM2 only (no ISA IRQ 4/3 conflict with COM3/COM4)
 	dw 0x378, 0x278, 0, 0x9FC0	; 0x08 - LPT1-3 + EBDA segment (0x9FC00 MP 1.4 table)
 
 bios_equip:
-	dw 0x082F		; 0x10 - equipment ([IBM-PCAT]: floppy + x87 FPU + PS/2 mouse + 80x25 color + 4 COM)
+	dw 0x042F		; 0x10 - equipment ([IBM-PCAT]: floppy + x87 FPU + PS/2 mouse + 80x25 color + 2 COM)
 
 	db 0			; 0x12 - OEM codes
 lowram_size:

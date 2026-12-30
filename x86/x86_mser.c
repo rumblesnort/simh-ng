@@ -177,6 +177,9 @@ static uint8 mser_compute_gis (void)
 {
     uint8 gis = 0;
     for (uint32 i = 0; i < MSER_NUM_PORTS; i++) {
+        /* [NS16550A] MCR.OUT2 tri-state gates interrupt output to bus IRQ/GIS */
+        if (!(mser.port[i].mcr & MCR_OUT2))
+            continue;
         uint8 iir = mser_compute_iir (&mser.port[i]);
         if ((iir & 0x01u) == 0u)
             gis |= (uint8)(1u << i);
@@ -536,6 +539,7 @@ static void mser_exec_at (int idx, const char *raw)
         }
         case 'D': {
             if (*s == 'T' || *s == 'P') s++;
+            while (*s == ' ' || *s == '\t') s++;
             int target = -1;
             if (strncmp (s, "LOOP", 4) == 0 && isdigit ((unsigned char)s[4]))
                 target = s[4] - '0';

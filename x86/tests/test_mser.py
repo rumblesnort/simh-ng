@@ -94,6 +94,22 @@ def main():
             failed += 1
         else:
             print(f"PASS: {name}")
+
+    # Verify [NS16550A] MCR.OUT2 tri-state gating and ATDT/ATDP whitespace skip in source.
+    mser_c = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "x86_mser.c")
+    with open(mser_c, "r", encoding="utf-8") as f:
+        src = f.read()
+    src_checks = [
+        ("MCR.OUT2 GIS gate", r"if\s*\(\s*!\(\s*mser\.port\[i\]\.mcr\s*&\s*MCR_OUT2\s*\)\s*\)\s*continue;"),
+        ("ATDT whitespace skip", r"if\s*\(\s*\*s\s*==\s*'T'\s*\|\|\s*\*s\s*==\s*'P'\s*\)\s*s\+\+;\s*while\s*\(\s*\*s\s*==\s*' '\s*\|\|\s*\*s\s*==\s*'\\t'\s*\)\s*s\+\+;"),
+    ]
+    for name, pat in src_checks:
+        if not re.search(pat, src):
+            print(f"FAIL: {name} (pattern {pat!r})", file=sys.stderr)
+            failed += 1
+        else:
+            print(f"PASS: {name}")
+
     if rc != 0:
         print(f"FAIL: unexpected exit code {rc}", file=sys.stderr)
         failed += 1
