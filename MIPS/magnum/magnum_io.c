@@ -38,6 +38,7 @@
 
 #include "magnum_defs.h"
 #include "../mips_hostfs.h"
+#include "../mips_banner.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
 #endif
@@ -1319,7 +1320,10 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
             *val = magnum_sound_read(sub);
             return TRUE;
         case MAGNUM_HOSTFS_OFF:
-            *val = mips_hostfs_read(sub);
+            if (sub >= 0x10u && sub < 0x20u)
+                *val = mips_banner_read(sub - 0x10u);
+            else
+                *val = mips_hostfs_read(sub);
             return TRUE;
         case MAGNUM_LED_OFF:
             *val = (sub == 4u) ? magnum_fb_get_mode() : magnum_led;
@@ -1456,7 +1460,10 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
             magnum_sound_write(sub, (uint32)val);
             return TRUE;
         case MAGNUM_HOSTFS_OFF:
-            mips_hostfs_write(sub, (uint32)val);
+            if (sub >= 0x10u && sub < 0x20u)
+                mips_banner_write(sub - 0x10u, (uint32)val);
+            else
+                mips_hostfs_write(sub, (uint32)val);
             return TRUE;
         case MAGNUM_LED_OFF:
             magnum_led = (uint32)val;

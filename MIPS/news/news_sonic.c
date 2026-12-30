@@ -99,6 +99,11 @@ static uint8  sn_sram[SN_SRAM_SIZE];
 static uint32 sn_board_csr = 0;
 static uint16 sn_regs[64];
 static uint8  sn_mac[6] = { 0x08, 0x00, 0x46, 0x50, 0x00, 0x01 };
+
+const uint8 *news_sonic_get_mac(void)
+{
+    return sn_mac;
+}
 static uint8  sn_cam_mac[16][6];
 static uint16 sn_cam_en = 0;
 static uint8  sn_rba_seq = 0;

@@ -1883,6 +1883,11 @@ static t_stat ng1_show_depth(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
     return SCPE_OK;
 }
 
+t_bool ip22_ng1_is_24bit(void)
+{
+    return !ng1.is_8bit;
+}
+
 static t_stat ng1_set_snapshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 {
     FILE *fp;

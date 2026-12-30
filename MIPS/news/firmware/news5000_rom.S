@@ -76,6 +76,37 @@ reset_entry:
     jal     init_btinfo
     nop
 
+    # Stream dynamic clean-room boot banner via BN01 MMIO (PA 0x1FBF0010) [FB-021]
+    li      $s0, 0xBFBF0010
+    lw      $t0, 0($s0)
+    li      $t1, 0x424E3031     # "BN01"
+    bne     $t0, $t1, banner_fallback
+    nop
+    sw      $zero, 4($s0)       # Snapshot live hardware topology & rewind cursor
+banner_bn_loop:
+    lw      $a0, 8($s0)
+    beqz    $a0, banner_bn_done
+    nop
+    li      $t0, 10
+    bne     $a0, $t0, banner_bn_ch
+    nop
+    li      $a0, 13
+    jal     prom_putchar
+    nop
+    li      $a0, 10
+banner_bn_ch:
+    jal     prom_putchar
+    nop
+    b       banner_bn_loop
+    nop
+banner_bn_done:
+    la      $a0, str_banner_ftr
+    jal     prom_puts
+    nop
+    b       prompt_loop
+    nop
+
+banner_fallback:
     la      $a0, str_banner
     jal     prom_puts
     nop
@@ -773,6 +804,7 @@ sn_eq:
     nop
 
 str_banner:  .asciiz "\nsimh-ng MIPS NEWS-5000 Clean-Room ROM Firmware V1.0\n"
+str_banner_ftr: .asciiz "Type 'help' for a list of commands.\n"
 str_prompt:  .asciiz "NEWS> "
 str_unknown: .asciiz "?Unknown command\n"
 cmd_halt:    .asciiz "halt"

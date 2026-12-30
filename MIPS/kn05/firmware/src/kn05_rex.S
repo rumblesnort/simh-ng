@@ -384,7 +384,54 @@ skip_pmax_env:
     nop
 skip_cca_env:
 
-    # Print banner
+    # Stream dynamic clean-room boot banner via BN01 MMIO (PA 0x1FBF0010) [FB-021]
+    li      $s0, 0xBFBF0010
+    lw      $t0, 0($s0)
+    li      $t1, 0x424E3031     # "BN01"
+    bne     $t0, $t1, banner_fallback
+    nop
+    sw      $zero, 4($s0)       # Snapshot live hardware topology & rewind cursor
+banner_bn_loop:
+    lw      $a0, 8($s0)         # Read next byte from snapshot (0 at EOF)
+    beqz    $a0, banner_bn_done
+    nop
+    jal     rex_putchar
+    nop
+    b       banner_bn_loop
+    nop
+banner_bn_done:
+    # Print live firmware environment summary from WS_ENV
+    la      $a0, str_env_hdr
+    jal     rex_puts
+    nop
+    la      $a0, env_boot_k
+    jal     rex_getenv
+    nop
+    beqz    $v0, banner_env_cons
+    nop
+    la      $a0, str_env_boot
+    move    $a1, $v0
+    jal     rex_printf
+    nop
+banner_env_cons:
+    la      $a0, env_cons_k
+    jal     rex_getenv
+    nop
+    beqz    $v0, banner_env_done
+    nop
+    la      $a0, str_env_cons
+    move    $a1, $v0
+    jal     rex_printf
+    nop
+banner_env_done:
+    la      $a0, str_env_ftr
+    jal     rex_puts
+    nop
+    b       prompt_loop
+    nop
+
+banner_fallback:
+    # Print static fallback banner if BN01 MMIO is absent
     la      $a0, str_banner
     li      $t0, HAS_CCA
     beqz    $t0, banner_print
@@ -2926,6 +2973,10 @@ tcinfo_data:
 
 str_banner:   .asciiz "\nsimh-ng MIPS KN05 Clean-Room REX Firmware V1.0\nDECsystem 5900/260 (R4400SC, %d MB RAM)\n"
 str_banner_kn5800: .asciiz "\nsimh-ng MIPS KN5800 Clean-Room REX Firmware V1.0\nDECsystem 5800 Series (KN58A R3000, %d MB RAM)\n"
+str_env_hdr:  .asciiz "Environment:\n"
+str_env_boot: .asciiz "  boot       %s\n"
+str_env_cons: .asciiz "  console    %s\n"
+str_env_ftr:  .asciiz "\nType '?' for a list of commands.\n"
 str_prompt:   .asciiz ">> "
 str_exc:      .asciiz "\n?EXC cause=0x%x epc=0x%x badva=0x%x\n"
 str_cnfg:     .asciiz "KN05-AA  DECsystem 5900/260  R4400SC  %d MB\n"

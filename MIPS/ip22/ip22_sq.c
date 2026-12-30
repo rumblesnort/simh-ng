@@ -510,3 +510,8 @@ static t_stat sq_detach(UNIT *uptr)
     sim_cancel(&sq_unit);
     return SCPE_OK;
 }
+
+const uint8 *ip22_sq_get_mac(void)
+{
+    return sq.mac;
+}

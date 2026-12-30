@@ -187,6 +187,11 @@ static void xna_load_mac_regs(void)
                ((uint32)xna_mac[5] << 8);
 }
 
+const uint8 *kn5800_xna_get_mac(void)
+{
+    return xna_mac;
+}
+
 static void xna_apply_filter(void)
 {
     if (xna_eth == NULL)

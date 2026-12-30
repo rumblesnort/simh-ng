@@ -169,7 +169,38 @@ reset_entry:
     jal     arc_init_spb
     nop
 
-    # Banner
+    # Stream dynamic clean-room boot banner via BN01 MMIO (VA 0xE000E010) [FB-021]
+    li      $s0, 0xE000E010
+    lw      $t0, 0($s0)
+    li      $t1, 0x424E3031     # "BN01"
+    bne     $t0, $t1, banner_fallback
+    nop
+    sw      $zero, 4($s0)       # Snapshot live hardware topology & rewind cursor
+banner_bn_loop:
+    lw      $a0, 8($s0)
+    beqz    $a0, banner_bn_done
+    nop
+    li      $t0, 10
+    bne     $a0, $t0, banner_bn_ch
+    nop
+    li      $a0, 13
+    jal     arc_putchar
+    nop
+    li      $a0, 10
+banner_bn_ch:
+    jal     arc_putchar
+    nop
+    b       banner_bn_loop
+    nop
+banner_bn_done:
+    la      $a0, str_banner_ftr
+    jal     arc_puts
+    nop
+    b       banner_done
+    nop
+
+banner_fallback:
+    # Banner fallback
     la      $a0, str_banner
     jal     arc_puts
     nop
@@ -186,6 +217,7 @@ reset_entry:
     la      $a0, str_spb_ok
     jal     arc_puts
     nop
+banner_done:
 
     # Diagnostic LED = 0x00 (ready)
     li      $t0, LED_VA
@@ -3944,6 +3976,8 @@ mbh_done:
 # ----------------------------------------------------------------------------
 str_banner:
     .asciiz "\r\nsimh-ng MIPS Magnum R4000 Clean-Room ARC 1.2 Firmware v0.2 (Little-Endian)\r\n"
+str_banner_ftr:
+    .asciiz "Press ESC to stop autoboot, or enter the ARC Command Monitor.\r\n"
 str_rev:
     .asciiz "R4030 Revision: 0x"
 str_spb_ok:

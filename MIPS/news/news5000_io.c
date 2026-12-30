@@ -40,6 +40,7 @@
 
 #include "kn05/kn05_defs.h"
 #include "mips_hostfs.h"
+#include "mips_banner.h"
 #include <stdlib.h>
 #include <time.h>
 
@@ -656,6 +657,11 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
         *val = mips_hostfs_read((uint32)(pa - MIPS_HOSTFS_PHYS_BASE));
         return TRUE;
     }
+    /* Dynamic Clean-Room Firmware Boot Banner MMIO (PA 0x1FBF0010..0x1FBF001F) [FB-021] */
+    if (pa >= MIPS_BANNER_PHYS_BASE && pa < MIPS_BANNER_PHYS_BASE + MIPS_BANNER_MMIO_SIZE) {
+        *val = mips_banner_read((uint32)(pa - MIPS_BANNER_PHYS_BASE));
+        return TRUE;
+    }
 
     /* PROM ROM (PA 0x1FC00000..0x1FC3FFFF) */
     if (pa >= 0x1FC00000ULL && pa < 0x1FC00000ULL + NEWS5000_ROM_SIZE) {
@@ -881,6 +887,11 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
     /* Clean-Room Firmware HOSTFS doorbell (PA 0x1FBF0000..0x1FBF000F) [SIMH-HOSTFS] */
     if (pa >= MIPS_HOSTFS_PHYS_BASE && pa < MIPS_HOSTFS_PHYS_BASE + MIPS_HOSTFS_MMIO_SIZE) {
         mips_hostfs_write((uint32)(pa - MIPS_HOSTFS_PHYS_BASE), (uint32)val);
+        return TRUE;
+    }
+    /* Dynamic Clean-Room Firmware Boot Banner MMIO (PA 0x1FBF0010..0x1FBF001F) [FB-021] */
+    if (pa >= MIPS_BANNER_PHYS_BASE && pa < MIPS_BANNER_PHYS_BASE + MIPS_BANNER_MMIO_SIZE) {
+        mips_banner_write((uint32)(pa - MIPS_BANNER_PHYS_BASE), (uint32)val);
         return TRUE;
     }
 

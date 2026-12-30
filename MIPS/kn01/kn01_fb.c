@@ -64,6 +64,11 @@ extern void mips_lk201_paste_from_host(void);
 
 static uint8 *pm_vram = NULL;
 static t_bool pm_color = FALSE; /* FALSE = 1bpp mono, TRUE = 8bpp color */
+
+t_bool kn01_fb_is_color(void)
+{
+    return pm_color;
+}
 static uint32 pm_cmap[256];
 static uint8  pm_dac_addr = 0;
 static uint8  pm_dac_rgb_idx = 0;

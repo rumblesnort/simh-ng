@@ -45,6 +45,7 @@
 
 #include "ip22_defs.h"
 #include "../mips_hostfs.h"
+#include "../mips_banner.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -1447,6 +1448,15 @@ static t_bool ip22_phys_rw(t_uint64 pa, uint32 width, t_uint64 *val, t_bool is_w
             mips_hostfs_write(off, (uint32)*val);
         else
             *val = mips_hostfs_read(off);
+        return TRUE;
+    }
+    /* Dynamic Clean-Room Firmware Boot Banner MMIO (PA 0x1FBF0010..0x1FBF001F) [FB-021] */
+    if (pa >= MIPS_BANNER_PHYS_BASE && pa < MIPS_BANNER_PHYS_BASE + MIPS_BANNER_MMIO_SIZE) {
+        uint32 off = (uint32)(pa - MIPS_BANNER_PHYS_BASE);
+        if (is_write)
+            mips_banner_write(off, (uint32)*val);
+        else
+            *val = mips_banner_read(off);
         return TRUE;
     }
 

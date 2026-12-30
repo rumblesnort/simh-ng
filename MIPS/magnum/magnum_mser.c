@@ -144,6 +144,11 @@ typedef struct {
 
 static mser_port_t mser_ports[MSER_NUM_PORTS];
 static t_bool mser_enabled = TRUE;
+
+t_bool magnum_mser_is_enabled(void)
+{
+    return mser_enabled;
+}
 static uint32 mser_gis_mask = 0;
 
 static t_stat mser_reset(DEVICE *dptr);

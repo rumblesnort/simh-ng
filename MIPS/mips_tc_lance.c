@@ -73,6 +73,11 @@ static uint16 ln1_rap = 0;
 static uint16 ln1_csr[4] = { LN1_CSR0_STOP, 0, 0, 0 };
 static uint16 ln1_mode = 0;
 static uint8  ln1_mac[6] = { 0x08, 0x00, 0x2B, 0x59, 0x01, 0x01 };
+
+const uint8 *mips_tc_lance_get_mac(void)
+{
+    return ln1_mac;
+}
 static uint8  pmad1_sram[PMAD_SRAM_SIZE];
 static uint32 ln1_rx_ring = 0;
 static uint32 ln1_rx_len = 0;

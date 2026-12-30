@@ -41,6 +41,7 @@
 */
 
 #include "kn05/kn05_defs.h"
+#include "mips_banner.h"
 #include <stdlib.h>
 
 extern UNIT cpu_unit;
@@ -300,6 +301,11 @@ t_bool mips_phys_read(t_uint64 pa, uint32 width, t_uint64 *val)
         *val = v;
         return TRUE;
     }
+    /* Dynamic Clean-Room Firmware Boot Banner MMIO (PA 0x1FBF0010..0x1FBF001F) [FB-021] */
+    if (pa >= MIPS_BANNER_PHYS_BASE && pa < MIPS_BANNER_PHYS_BASE + MIPS_BANNER_MMIO_SIZE) {
+        *val = mips_banner_read((uint32)(pa - MIPS_BANNER_PHYS_BASE));
+        return TRUE;
+    }
     if (pa < KN02_PHYS_TC0)
         return FALSE;
 
@@ -404,6 +410,11 @@ t_bool mips_phys_write(t_uint64 pa, uint32 width, t_uint64 val)
     if (pa < kn02_ram_size) {
         memcpy(kn02_ram + pa, &val, width);
         mips_ifetch_invalidate_phys(pa, width);
+        return TRUE;
+    }
+    /* Dynamic Clean-Room Firmware Boot Banner MMIO (PA 0x1FBF0010..0x1FBF001F) [FB-021] */
+    if (pa >= MIPS_BANNER_PHYS_BASE && pa < MIPS_BANNER_PHYS_BASE + MIPS_BANNER_MMIO_SIZE) {
+        mips_banner_write((uint32)(pa - MIPS_BANNER_PHYS_BASE), (uint32)val);
         return TRUE;
     }
     if (pa < KN02_PHYS_TC0)

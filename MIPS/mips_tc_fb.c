@@ -67,6 +67,11 @@ extern void mips_tc_irq_clr(uint32 slot);
 #define FB_TYPE_PMAG_JA     3   /* TFB: 1280x1024x24 true color */
 
 static uint32 fb_type = FB_TYPE_PMAG_BA;
+
+uint32 mips_tc_fb_get_type(void)
+{
+    return fb_type;
+}
 static uint8 *fb_vram = NULL;
 static uint32 fb_vram_size = 0x200000u; /* 2 MB */
 static uint32 fb_cmap[256];

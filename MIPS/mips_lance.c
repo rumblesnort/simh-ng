@@ -64,6 +64,11 @@ static uint16 ln_rap = 0;
 static uint16 ln_csr[4] = { LN_CSR0_STOP, 0, 0, 0 };
 static uint16 ln_mode = 0;
 static uint8  ln_mac[6] = { 0x08, 0x00, 0x2B, 0x59, 0x00, 0x01 };
+
+const uint8 *mips_lance_get_mac(void)
+{
+    return ln_mac;
+}
 static uint32 ln_rx_ring = 0;
 static uint32 ln_rx_len = 0;
 static uint32 ln_rx_idx = 0;
