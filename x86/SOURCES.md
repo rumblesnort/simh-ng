@@ -92,6 +92,10 @@ All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_ji
 22. **`[OX16PCI954]`, `[NS16550A]`, `[ITU-V250]`, `[PNP-SER10A]`, & `[USR-AT]` — _Oxford Semiconductor OX16PCI954 Quad UART Datasheet_, _National Semiconductor NS16550A Datasheet_, _ITU-T V.250_, _Microsoft/Hayes External COM Device PnP Spec 1.0a_, & _U.S. Robotics 56K External Modem AT Command Reference_**
     - Used for: Clean-room 4-port PCI 16550A multiport serial expansion card (`MSER`, PCI `00:04.0`, Vendor/Device `1415:9501`, Class `07:00:02`, Rev `0x01`, 32-byte I/O `BAR0` for 4× 8-byte UART banks at 1.8432 MHz / 115,200 bps max DTE, 32-byte I/O `BAR1` Global Interrupt Status `GIS` at `+0x00`, shared level-triggered `INTA#`), plus 4× default-attached clean-room U.S. Robotics 56K FAX EXT virtual modems with Serial PnP 1.0a `RTS 0->1` identification and `ATDT LOOP0..3` sibling loopback (`x86/x86_mser.c`, `x86/drivers/ox16pci954.inf`).
 
+23. **`[PCI-BIOS21]` — _PCI BIOS Specification, Revision 2.1_**
+    - PCI Special Interest Group (PCI-SIG), August 26, 1994
+    - Used for: Clean-room real-mode PCI BIOS 2.1 `INT 1Ah AH=B1h` Mechanism #1 services (`AL=01h` Installation Check, `AL=02h` Find PCI Device, `AL=03h` Find PCI Class Code, `AL=08h`–`0Dh` Configuration Space Byte/Word/Dword Read/Write via `0xCF8`/`0xCFC`) in `x86/BIOS/isr/int1a_rtc.asm`.
+
 ## 2. Vendored Permissive BIOS (`x86/BIOS/`, MIT License)
 
 - **Origin**: Vendored from MIT-licensed `b-dmitry1/BIOS` (`Copyright (c) 2025 b-dmitry1`, license preserved verbatim in `x86/BIOS/LICENSE`). Unused upstream FPGA hardware drivers (`chipselect`, `spi`, `pll`, `cache`, `compact_fpga_*`, `usb`, `sdcard`, `hdd_hyper`) and `_make.bat` were pruned in favor of a clean-room BSD-3-Clause `x86/BIOS/Makefile` (`NASM -f bin -Werror`, exact 65,536-byte assertion).

@@ -15,30 +15,30 @@ DriverVer=12/29/2026,1.0.0.0
 %Mfg%=Models
 
 [Models]
+%OX954.DeviceDesc%=OX954_Install, PCI\VEN_1415&DEV_9501&SUBSYS_00001415
 %OX954.DeviceDesc%=OX954_Install, PCI\VEN_1415&DEV_9501
 
 [OX954_Install]
 Include=mf.inf
 Needs=MFINSTALL.mf
+
+[OX954_Install.HW]
 AddReg=OX954.AddReg
 
 [OX954.AddReg]
-HKR,,Child0000,0,"MF\OX954_PORT0"
-HKR,,Child0001,0,"MF\OX954_PORT1"
-HKR,,Child0002,0,"MF\OX954_PORT2"
-HKR,,Child0003,0,"MF\OX954_PORT3"
-HKR,Child0000,HardwareID,0x00010000,"*PNP0501"
-HKR,Child0000,ResourceMap,0x00000001,00,02
-HKR,Child0000,VaryingResourceMap,0x00000001,00,00,00,00,00,08,00,00,00
-HKR,Child0001,HardwareID,0x00010000,"*PNP0501"
-HKR,Child0001,ResourceMap,0x00000001,00,02
-HKR,Child0001,VaryingResourceMap,0x00000001,00,08,00,00,00,08,00,00,00
-HKR,Child0002,HardwareID,0x00010000,"*PNP0501"
-HKR,Child0002,ResourceMap,0x00000001,00,02
-HKR,Child0002,VaryingResourceMap,0x00000001,00,10,00,00,00,08,00,00,00
-HKR,Child0003,HardwareID,0x00010000,"*PNP0501"
-HKR,Child0003,ResourceMap,0x00000001,00,02
-HKR,Child0003,VaryingResourceMap,0x00000001,00,18,00,00,00,08,00,00,00
+; Win2K pci.sys emits a DevicePrivate descriptor after each BAR in the parent
+; CM_PARTIAL_RESOURCE_LIST:
+;   00/01=BAR0(32B)+Priv, 02/03=BAR1(32B GIS)+Priv,
+;   04/05=BAR2(Port0 8B)+Priv, 06/07=BAR3(Port1 8B)+Priv,
+;   08/09=BAR4(Port2 8B)+Priv, 0A/0B=BAR5(Port3 8B)+Priv, 0C=IRQ9
+HKR,Child0000,HardwareID,,*PNP0501
+HKR,Child0000,ResourceMap,1,04,0C
+HKR,Child0001,HardwareID,,*PNP0501
+HKR,Child0001,ResourceMap,1,06,0C
+HKR,Child0002,HardwareID,,*PNP0501
+HKR,Child0002,ResourceMap,1,08,0C
+HKR,Child0003,HardwareID,,*PNP0501
+HKR,Child0003,ResourceMap,1,0A,0C
 
 [OX954_Install.Services]
 Include=mf.inf

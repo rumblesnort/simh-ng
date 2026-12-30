@@ -1059,15 +1059,20 @@ static void s3_exec_cmd (uint16 cmd)
     }
 
     if (type == 7u) { /* Pattern Fill (8x8 VRAM pattern tile at CUR_X, CUR_Y -> DESTX, DESTY) */
-        int32 pat_x0 = vga.s3_cur_x & ~7;
-        int32 pat_y0 = vga.s3_cur_y & ~7;
+        /* [S3-TRIO64VP] §19.12: Index within [CUR_X..CUR_X+7] x [CUR_Y..CUR_Y+7]
+         * preserving screen modulo-8 phase. When CUR_Y is not 8-aligned (e.g.
+         * Win2K s3.dll at 1280x1024x16 in 4 MB VRAM placing the tile at Y=1630..1637
+         * because 4194304/2560 = 1638 rows), masking CUR_Y with ~7 reads rows
+         * 1624..1629 (blank VRAM) and leaves 6-of-8 scanlines black. */
+        int32 pat_x0 = vga.s3_cur_x;
+        int32 pat_y0 = vga.s3_cur_y;
         t_bool vram_mono = ((vga.s3_pix_cntl & 0x00C0u) == 0x00C0u);
         for (uint32 r = 0; r < h; r++) {
             int32 ty = vga.s3_dest_y + (int32)r * dy;
-            int32 py = pat_y0 + (ty & 7);
+            int32 py = pat_y0 + ((ty - pat_y0) & 7);
             for (uint32 c = 0; c < w; c++) {
                 int32 tx = vga.s3_dest_x + (int32)c * dx;
-                int32 px = pat_x0 + (tx & 7);
+                int32 px = pat_x0 + ((tx - pat_x0) & 7);
                 uint32 sp = s3_vram_rd_pix (px, py, bpp, pitch);
                 uint8 mix = (uint8)vga.s3_frgd_mix;
                 if (vram_mono)
@@ -2213,9 +2218,17 @@ static _Atomic int vga_fullscreen_wanted = 0;
 static _Atomic int vga_stretch_wanted = 0;
 
 #if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
-/* Dynamic SDL2 framebuffer window (auto-resizes 640x400 -> 640x480 -> 800x600 -> 1920x1080) */
+/* Dynamic SDL2 framebuffer window (auto-resizes 640x400 -> 640x480 -> 800x600 -> 1920x1200) */
+#define VGA_RESIZE_DEBOUNCE_MS  350u
+#define VGA_FS_RETRY1_MS        500u
+#define VGA_FS_RETRY2_MS        1000u
+
 static t_bool vga_vid_open = FALSE;
 static uint32 vga_win_w = 0, vga_win_h = 0;
+static uint32 vga_pending_w = 0, vga_pending_h = 0;
+static uint32 vga_pending_since_ms = 0;
+static uint32 vga_fs_retry_base_ms = 0;
+static uint32 vga_fs_retry_stage = 0; /* 0=idle, 1=wait +500ms, 2=wait +1000ms */
 
 static uint8 vga_sim_key_to_xt (uint32 k, t_bool *is_ext)
 {
@@ -2297,6 +2310,8 @@ static t_bool vga_check_close_request (void)
         vid_close ();
         vga_vid_open = FALSE;
         vga_win_w = vga_win_h = 0;
+        vga_pending_w = vga_pending_h = vga_pending_since_ms = 0;
+        vga_fs_retry_stage = 0;
         vga_fs_hotkey_reset ();
     }
     sim_printf ("%%X86-VIDEO: Window closed; broke to sim>\n");
@@ -2329,8 +2344,12 @@ t_stat x86_vga_open_window (DEVICE *dptr)
     if (vga_vid_open && vga_win_w == w && vga_win_h == h)
         return SCPE_OK;
     if (vga_vid_open) {
-        if (vid_is_fullscreen ())
-            atomic_store_explicit (&vga_fullscreen_wanted, 1, memory_order_release);
+        /* Sync persistent fullscreen preference with macOS green-button state
+         * when not inside a post-reopen Spaces retry window. */
+        if (vga_fs_retry_stage == 0u)
+            atomic_store_explicit (&vga_fullscreen_wanted,
+                                   vid_is_fullscreen () ? 1 : 0,
+                                   memory_order_release);
         vid_close ();
         vga_vid_open = FALSE;
     }
@@ -2347,10 +2366,16 @@ t_stat x86_vga_open_window (DEVICE *dptr)
         vga_vid_open = TRUE;
         vga_win_w = w;
         vga_win_h = h;
+        vga_pending_w = vga_pending_h = vga_pending_since_ms = 0;
         vga.dirty = TRUE;
         x86_macos_menu_install (&x86_menu_cfg);
-        if (atomic_load_explicit (&vga_fullscreen_wanted, memory_order_acquire))
+        if (atomic_load_explicit (&vga_fullscreen_wanted, memory_order_acquire)) {
             (void)vid_set_fullscreen (TRUE);
+            vga_fs_retry_base_ms = sim_os_msec ();
+            vga_fs_retry_stage = 1u;
+        } else {
+            vga_fs_retry_stage = 0u;
+        }
     }
     return r;
 }
@@ -2442,6 +2467,7 @@ static void vga_process_menu_actions (void)
         case X86_MENU_TOGGLE_FULLSCREEN: {
             t_bool next = !vid_is_fullscreen ();
             atomic_store_explicit (&vga_fullscreen_wanted, next ? 1 : 0, memory_order_release);
+            vga_fs_retry_stage = 0u;
             (void)vid_set_fullscreen (next);
             break;
         }
@@ -2449,6 +2475,10 @@ static void vga_process_menu_actions (void)
             int next = atomic_load_explicit (&vga_stretch_wanted, memory_order_acquire) ? 0 : 1;
             atomic_store_explicit (&vga_stretch_wanted, next, memory_order_release);
             if (vga_vid_open) {
+                if (vga_fs_retry_stage == 0u)
+                    atomic_store_explicit (&vga_fullscreen_wanted,
+                                           vid_is_fullscreen () ? 1 : 0,
+                                           memory_order_release);
                 vid_close ();
                 vga_vid_open = FALSE;
                 (void)x86_vga_open_window (&vga_dev);
@@ -2495,6 +2525,7 @@ static void vga_poll_sdl_input (void)
                 if (is_down) {
                     t_bool next = !vid_is_fullscreen ();
                     atomic_store_explicit (&vga_fullscreen_wanted, next ? 1 : 0, memory_order_release);
+                    vga_fs_retry_stage = 0u;
                     (void)vid_set_fullscreen (next);
                     vga_fs_hotkey.swallow_f_up = TRUE;
                 }
@@ -2548,33 +2579,83 @@ void x86_vga_refresh (void)
 {
     if (vga_check_close_request ())
         return;
+    if (!vga_vid_open)
+        return;
+
+    uint32 now = sim_os_msec ();
+
+    /* Post-animation macOS Spaces fullscreen retry (+500 ms and +1000 ms).
+     * Explicit exits (View menu, Ctrl+Alt+F, SET VGA NOFULLSCREEN) clear
+     * vga_fullscreen_wanted and vga_fs_retry_stage immediately so retry never
+     * fights the user. */
+    if (vga_fs_retry_stage != 0u) {
+        if (!atomic_load_explicit (&vga_fullscreen_wanted, memory_order_acquire)) {
+            vga_fs_retry_stage = 0u;
+        } else {
+            uint32 elapsed = now - vga_fs_retry_base_ms;
+            if (vga_fs_retry_stage == 1u && elapsed >= VGA_FS_RETRY1_MS) {
+                if (!vid_is_fullscreen ())
+                    (void)vid_set_fullscreen (TRUE);
+                vga_fs_retry_stage = 2u;
+            } else if (vga_fs_retry_stage == 2u && elapsed >= VGA_FS_RETRY2_MS) {
+                if (!vid_is_fullscreen ())
+                    (void)vid_set_fullscreen (TRUE);
+                vga_fs_retry_stage = 0u;
+            }
+        }
+    }
 
     /* [P2] Snapshot active VGA registers + VRAM briefly under x86_io_lock,
-     * then render pixels and call SDL2 vid_draw/vid_refresh completely unlocked. */
+     * then render pixels and call SDL2 vid_draw/vid_refresh completely unlocked.
+     * Debounce mode switches for 350 ms so transient 50 ms intermediate VGA
+     * modes during Win2K resolution changes never trigger back-to-back
+     * vid_close()/vid_open() cycles. */
     t_bool do_render = FALSE;
+    t_bool do_resize = FALSE;
     x86_io_lock_acquire ();
     if (vga_vid_open) {
-        uint32 now = sim_os_msec ();
-        uint32 dt = now - vga.last_refresh_ms;
-        if (atomic_load_explicit (&vga.dirty, memory_order_acquire) && dt >= 33u &&
-            (!vga.s3_xfer_active || dt >= 100u)) {
-            vga.last_refresh_ms = now;
-            atomic_store_explicit (&vga.dirty, 0, memory_order_release);
-            do_render = vga_capture_snap (&vga_snap);
+        uint32 cur_w = vga_win_w, cur_h = vga_win_h, bpp = 0u, stride = 0u;
+        const char *desc = NULL;
+        vga_detect_geometry (&cur_w, &cur_h, &bpp, &stride, &desc);
+        if (cur_w != vga_win_w || cur_h != vga_win_h) {
+            if (cur_w != vga_pending_w || cur_h != vga_pending_h) {
+                vga_pending_w = cur_w;
+                vga_pending_h = cur_h;
+                vga_pending_since_ms = now;
+            } else if ((now - vga_pending_since_ms) >= VGA_RESIZE_DEBOUNCE_MS) {
+                do_resize = TRUE;
+            }
+        } else {
+            vga_pending_w = 0u;
+            vga_pending_h = 0u;
+            vga_pending_since_ms = 0u;
+            uint32 dt = now - vga.last_refresh_ms;
+            if (atomic_load_explicit (&vga.dirty, memory_order_acquire) && dt >= 33u &&
+                (!vga.s3_xfer_active || dt >= 100u)) {
+                vga.last_refresh_ms = now;
+                atomic_store_explicit (&vga.dirty, 0, memory_order_release);
+                do_render = vga_capture_snap (&vga_snap);
+            }
         }
     }
     x86_io_lock_release ();
+
+    if (do_resize) {
+        if (x86_vga_open_window (&vga_dev) != SCPE_OK)
+            return;
+        x86_io_lock_acquire ();
+        vga.last_refresh_ms = now;
+        atomic_store_explicit (&vga.dirty, 0, memory_order_release);
+        do_render = vga_capture_snap (&vga_snap);
+        x86_io_lock_release ();
+    }
     if (!do_render)
         return;
 
     uint32 w = 640u, h = 400u;
     uint32 *fb = vga_render_from_snap (&vga_snap, &w, &h);
-    if (!fb)
+    if (!fb || w != vga_win_w || h != vga_win_h)
         return;
-    if (w != vga_win_w || h != vga_win_h) {
-        if (x86_vga_open_window (&vga_dev) != SCPE_OK)
-            return;
-    }
     vid_draw (0, 0, (int32)w, (int32)h, fb);
     vid_refresh ();
 }
@@ -2590,6 +2671,8 @@ t_stat x86_vga_set_window (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
         vid_close ();
         vga_vid_open = FALSE;
         vga_win_w = vga_win_h = 0;
+        vga_pending_w = vga_pending_h = vga_pending_since_ms = 0;
+        vga_fs_retry_stage = 0;
         vga_fs_hotkey_reset ();
     }
     return SCPE_OK;
@@ -2622,6 +2705,7 @@ t_stat x86_vga_set_fullscreen (UNIT *uptr, int32 val, CONST char *cptr, void *de
     t_bool want = (val != 0);
     atomic_store_explicit (&vga_fullscreen_wanted, want ? 1 : 0, memory_order_release);
 #if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
+    vga_fs_retry_stage = 0u;
     if (vga_vid_open)
         (void)vid_set_fullscreen (want);
 #endif
@@ -2654,6 +2738,10 @@ t_stat x86_vga_set_stretch (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
     int prev = atomic_exchange_explicit (&vga_stretch_wanted, want, memory_order_acq_rel);
 #if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
     if (vga_vid_open && prev != want) {
+        if (vga_fs_retry_stage == 0u)
+            atomic_store_explicit (&vga_fullscreen_wanted,
+                                   vid_is_fullscreen () ? 1 : 0,
+                                   memory_order_release);
         vid_close ();
         vga_vid_open = FALSE;
         (void)x86_vga_open_window (&vga_dev);
@@ -2766,12 +2854,13 @@ t_stat x86_vga_show_mode (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
     }
     uint8 imr0 = 0, irr0 = 0, isr0 = 0, imr1 = 0, irr1 = 0, isr1 = 0;
     x86_pic_get_debug (&imr0, &irr0, &isr0, &imr1, &irr1, &isr1);
-    fprintf (st, "VGA Mode: %s | %ux%u | %u bpp | stride=%u | VBE=%s | LFB=%08X | bank=%u | a000_wr=%u | s3_ge=%u | s3(%02X/%02X/%02X/%02X/%02X/%04X cr01=%02X cr13=%02X cr51=%02X sr15=%02X sr18=%02X) | kbd(cmd=%02X q=%u/%u pace=%u/%u mouse=%d) | pic(%02X/%02X/%02X %02X/%02X/%02X) | nonblack=%u/%u\n",
+    fprintf (st, "VGA Mode: %s | %ux%u | %u bpp | stride=%u | VBE=%s | LFB=%08X | bank=%u | a000_wr=%u | s3_ge=%u | s3(%02X/%02X/%02X/%02X/%02X/%04X cr01=%02X cr13=%02X cr51=%02X sr15=%02X sr18=%02X cr5d=%02X cr12=%02X cr07=%02X cr5e=%02X) | kbd(cmd=%02X q=%u/%u pace=%u/%u mouse=%d) | pic(%02X/%02X/%02X %02X/%02X/%02X) | nonblack=%u/%u\n",
              mdesc, w, h, bpp, stride, vga.vbe_enabled ? "ON" : "OFF",
              x86_vga_get_lfb_base (), vga.svga_bank, vga.a000_wr_cnt, vga.s3_ge_ops,
              vga.crtc[0x31], vga.crtc[0x50], vga.crtc[0x53], vga.crtc[0x58],
              vga.crtc[0x67], vga.s3_advfunc,
              vga.crtc[0x01], vga.crtc[0x13], vga.crtc[0x51], vga.seq[0x15], vga.seq[0x18],
+             vga.crtc[0x5D], vga.crtc[0x12], vga.crtc[0x07], vga.crtc[0x5E],
              kbd.cmd_byte, kbd.q_head, kbd.q_tail, kbd.pace_head, kbd.pace_tail,
              (int)kbd.mouse_enabled,
              imr0, irr0, isr0, imr1, irr1, isr1,

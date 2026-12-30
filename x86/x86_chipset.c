@@ -3107,11 +3107,19 @@ void x86_mp_build_tables (void)
         entries++;
     }
 
-    /* Bus entry: ISA (Type 1, 8 bytes) */
+    /* Bus entries (Type 1, 8 bytes each): Bus 0 = PCI, Bus 1 = ISA [MP14] §4.3.2 */
     {
         uint8 *e = ct + off;
         e[0] = 1;                               /* Entry type: Bus */
-        e[1] = 0;                               /* Bus ID 0 */
+        e[1] = 0;                               /* Bus ID 0: PCI */
+        memcpy (e + 2, "PCI   ", 6);
+        off += 8;
+        entries++;
+    }
+    {
+        uint8 *e = ct + off;
+        e[0] = 1;                               /* Entry type: Bus */
+        e[1] = 1;                               /* Bus ID 1: ISA */
         memcpy (e + 2, "ISA   ", 6);
         off += 8;
         entries++;
@@ -3129,16 +3137,51 @@ void x86_mp_build_tables (void)
         entries++;
     }
 
-    /* I/O Interrupt Assignment entries (Type 3, 8 bytes each) for ISA IRQs 0..15 [INTEL-MP14] */
+    /* I/O Interrupt Assignment entries (Type 3, 8 bytes each) [MP14] §4.3.4:
+     * ISA IRQs 0..15 on Bus 1, reserving INTIN 9 (MSER) and INTIN 11 (RTL8139)
+     * for level-triggered PCI INTA# entries on Bus 0 when present. */
+    t_bool has_mser = x86_mser_is_enabled ();
+    t_bool has_rl   = x86_rtl8139_is_attached ();
     for (uint8 irq = 0; irq < 16; irq++) {
+        if (has_mser && irq == 9)
+            continue;
+        if (has_rl && irq == 11)
+            continue;
         uint8 *e = ct + off;
         e[0] = 3;                               /* Entry type: I/O Interrupt Assignment */
         e[1] = 0;                               /* INT (vectored) */
         wr_le16 (e + 2, 0);                     /* Default polarity/trigger (ISA edge) */
-        e[4] = 0;                               /* Source bus: ISA */
+        e[4] = 1;                               /* Source bus: ISA (Bus ID 1) */
         e[5] = irq;                             /* Source bus IRQ */
         e[6] = 2;                               /* Destination I/O APIC ID = 2 */
         e[7] = irq;                             /* Destination I/O APIC INTIN */
+        off += 8;
+        entries++;
+    }
+
+    /* PCI Bus 0 INTA# entries (Type 3): active-low, level-triggered (flags=0x000F).
+     * Source Bus IRQ encoding: bits [7:2] = PCI device number, bits [1:0] = pin (0=INTA#). */
+    if (has_rl) {
+        uint8 *e = ct + off;
+        e[0] = 3;                               /* Entry type: I/O Interrupt Assignment */
+        e[1] = 0;                               /* INT (vectored) */
+        wr_le16 (e + 2, 0x000Fu);               /* Active-low, level-triggered */
+        e[4] = 0;                               /* Source bus: PCI (Bus ID 0) */
+        e[5] = (uint8)((3u << 2) | 0u);         /* PCI 00:03.0 INTA# (RTL8139) */
+        e[6] = 2;                               /* Destination I/O APIC ID = 2 */
+        e[7] = 11;                              /* Destination I/O APIC INTIN 11 */
+        off += 8;
+        entries++;
+    }
+    if (has_mser) {
+        uint8 *e = ct + off;
+        e[0] = 3;                               /* Entry type: I/O Interrupt Assignment */
+        e[1] = 0;                               /* INT (vectored) */
+        wr_le16 (e + 2, 0x000Fu);               /* Active-low, level-triggered */
+        e[4] = 0;                               /* Source bus: PCI (Bus ID 0) */
+        e[5] = (uint8)((4u << 2) | 0u);         /* PCI 00:04.0 INTA# (OX16PCI954 MSER) */
+        e[6] = 2;                               /* Destination I/O APIC ID = 2 */
+        e[7] = 9;                               /* Destination I/O APIC INTIN 9 */
         off += 8;
         entries++;
     }
@@ -3149,7 +3192,7 @@ void x86_mp_build_tables (void)
         e[0] = 4;                               /* Local Interrupt Assignment */
         e[1] = (lint == 0) ? 3 : 1;             /* LINT0 = ExtINT, LINT1 = NMI */
         wr_le16 (e + 2, 0);                     /* Default polarity/trigger */
-        e[4] = 0;                               /* Source bus ISA */
+        e[4] = 1;                               /* Source bus: ISA (Bus ID 1) */
         e[5] = 0;                               /* Source IRQ */
         e[6] = 0xFF;                            /* All Local APICs */
         e[7] = lint;

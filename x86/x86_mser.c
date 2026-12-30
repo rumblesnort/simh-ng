@@ -138,8 +138,10 @@ typedef struct {
     /* PCI config state */
     uint32 bar0;
     uint32 bar1;
+    uint32 bar_port[MSER_NUM_PORTS];    /* BAR2..BAR5: per-port 8B I/O aliases for Win2K mf.sys */
     t_bool bar0_probe;
     t_bool bar1_probe;
+    t_bool bar_port_probe[MSER_NUM_PORTS];
     uint16 pci_cmd;
     uint8  irq_line;
     t_bool irq_asserted;
@@ -267,24 +269,18 @@ static void mser_emit_result (MSER_PORT *p, int code, const char *text)
     }
 }
 
-/* [PNP-SER10A] Emit 7-bit External Serial PnP 1.0a ID packet */
+/* [PNP-SER10A] §4.2: Emit 7-bit External Serial PnP 1.0a ID packet */
 static void mser_emit_pnp_id (MSER_PORT *p)
 {
-    /* Body between '(' and checksum: '$' Rev 1.0 + EISA ID + '\' + serial + '\MODEM\' + desc
-     * USR3040 matches inbox Windows 2000 mdmusrk1.inf ("Sportster 56k Data Fax PnP", WHQL,
-     * non-interactive) instead of USR3070 which has no inbox Win2K INF entry. */
-    static const char body[] = "$USR3040\\00000001\\MODEM\\U.S. Robotics 56K FAX EXT";
-    uint8 csum = 0;
-    mser_rx_push (p, '(');
-    for (size_t i = 0; body[i] != '\0'; i++) {
-        uint8 c = (uint8)body[i];
-        mser_rx_push (p, c);
-        csum = (uint8)(csum + c);
-    }
-    char tail[4];
-    snprintf (tail, sizeof (tail), "%02X)", (unsigned)csum);
-    mser_rx_push_str (p, tail);
-    sim_debug (MSER_DBG_AT, &mser_dev, "PnP 1.0a ID emitted (csum=%02X)\n", csum);
+    /* [PNP-SER10A] §4.2.1-4.2.3: Minimal 7-bit PnP COM ID packet (no extended
+     * fields, so no checksum required):
+     *   '(' (0x28) + Rev 1.00 ("!$" = 0x21,0x24) + EISA("USR") + ProdID("3040")
+     *   + ')' (0x29).
+     * Win2K serenum.sys parses this into SERENUM\USR3040, which matches inbox
+     * WHQL mdmusrk1.inf ("Sportster 56k Data Fax PnP", 115,200 bps). */
+    static const char pkt[] = "(!$USR3040)";
+    mser_rx_push_str (p, pkt);
+    sim_debug (MSER_DBG_AT, &mser_dev, "PnP 1.0a ID emitted: %s\n", pkt);
 }
 
 static void mser_modem_defaults (MSER_PORT *p, t_bool full_reset)
@@ -660,6 +656,8 @@ static uint8 mser_uart_rd8 (int idx, uint32 reg)
             p->rx_count--;
             if (p->rx_count == 0)
                 p->lsr &= (uint8)~LSR_DR;
+            sim_debug (MSER_DBG_DATA, &mser_dev, "port%d RX 0x%02X '%c' (rem=%u)\n",
+                       idx, v, (v >= 0x20 && v < 0x7F) ? (char)v : '.', p->rx_count);
         }
         break;
     case UART_IER:
@@ -715,6 +713,7 @@ static void mser_uart_wr8 (int idx, uint32 reg, uint8 val)
         }
         break;
     case UART_FCR:
+        sim_debug (MSER_DBG_IO, &mser_dev, "port%d WR FCR=0x%02X (rx_cnt=%u)\n", idx, val, p->rx_count);
         p->fcr = (uint8)(val & 0xC1u);
         if (val & 0x02u) {
             p->rx_head = p->rx_tail = p->rx_count = 0;
@@ -724,16 +723,22 @@ static void mser_uart_wr8 (int idx, uint32 reg, uint8 val)
             p->thre_ip = TRUE;
         break;
     case UART_LCR:
+        sim_debug (MSER_DBG_IO, &mser_dev, "port%d WR LCR=0x%02X (baud=%u)\n", idx, val, mser_port_baud (p));
         p->lcr = val;
         break;
     case UART_MCR: {
         uint8 prev = p->mcr;
         p->mcr = (uint8)(val & 0x1Fu);
+        sim_debug (MSER_DBG_IO, &mser_dev, "port%d WR MCR=0x%02X (prev=0x%02X baud=%u lcr=0x%02X)\n",
+                   idx, p->mcr, prev, mser_port_baud (p), p->lcr);
         if ((p->mcr & MCR_LOOP) != (prev & MCR_LOOP))
             mser_update_modem_lines (p);
-        /* [PNP-SER10A] Emit PnP ID strictly on DTR=1 + RTS 0->1 while idle */
+        /* [PNP-SER10A] §3.1: Emit PnP ID strictly at 1200 bps 7-bit (LCR[1:0]==2)
+         * on DTR=1 + RTS 0->1 while idle so serenum.sys enumerates USR3040 without
+         * injecting PnP bytes when apps open the port in 8-bit mode. */
         if (p->modem_enabled && p->state == MODEM_CMD && !(p->mcr & MCR_LOOP)) {
-            if ((p->mcr & MCR_DTR) && !(prev & MCR_RTS) && (p->mcr & MCR_RTS))
+            if (mser_port_baud (p) == 1200u && (p->lcr & 0x03u) == 0x02u &&
+                (p->mcr & MCR_DTR) && !(prev & MCR_RTS) && (p->mcr & MCR_RTS))
                 mser_emit_pnp_id (p);
             /* &D2: DTR drop hangs up active call */
             if (p->at_amp_d >= 2 && (prev & MCR_DTR) && !(p->mcr & MCR_DTR))
@@ -761,6 +766,10 @@ static void mser_reset (const X86_BUS_CB *cb)
     mser.bar1 = MSER_DEFAULT_BAR1;
     mser.bar0_probe = FALSE;
     mser.bar1_probe = FALSE;
+    for (uint32 i = 0; i < MSER_NUM_PORTS; i++) {
+        mser.bar_port[i] = ((MSER_DEFAULT_BAR1 & 0xFFE0u) + 0x20u + i * 8u) | 0x01u;
+        mser.bar_port_probe[i] = FALSE;
+    }
     mser.pci_cmd = 0x0001u; /* I/O space enabled */
     mser.irq_line = MSER_DEFAULT_IRQ;
     mser.irq_asserted = FALSE;
@@ -790,6 +799,14 @@ uint32 x86_mser_pci_rd (uint32 reg)
     case 0x0Cu: return 0x00000000u; /* Header Type 0 */
     case 0x10u: return mser.bar0_probe ? 0xFFFFFFE1u : mser.bar0;
     case 0x14u: return mser.bar1_probe ? 0xFFFFFFE1u : mser.bar1;
+    /* Guest workaround (Windows 2000 mf.sys): Win2K mf.sys does not support
+     * XP's VaryingResourceMap; exposing 4 per-port 8-byte I/O BAR aliases
+     * (BAR2..BAR5 at 0xC240..0xC25F) allows ox16pci954.inf to map each child
+     * *PNP0501 via whole-BAR ResourceMap while preserving BAR0/BAR1 for Unix. */
+    case 0x18u: return mser.bar_port_probe[0] ? 0xFFFFFFF9u : mser.bar_port[0];
+    case 0x1Cu: return mser.bar_port_probe[1] ? 0xFFFFFFF9u : mser.bar_port[1];
+    case 0x20u: return mser.bar_port_probe[2] ? 0xFFFFFFF9u : mser.bar_port[2];
+    case 0x24u: return mser.bar_port_probe[3] ? 0xFFFFFFF9u : mser.bar_port[3];
     case 0x2Cu: return 0x00001415u; /* Subsystem VID/DID */
     case 0x3Cu: return (uint32)mser.irq_line | 0x00000100u; /* INTA# */
     default:    return 0x00000000u;
@@ -821,6 +838,20 @@ void x86_mser_pci_wr (uint32 reg, uint32 val)
             x86_io_port_tabs_clear ();
         }
         break;
+    case 0x18u:
+    case 0x1Cu:
+    case 0x20u:
+    case 0x24u: {
+        uint32 idx = ((reg & 0xFCu) - 0x18u) >> 2;
+        if (val == 0xFFFFFFFFu) {
+            mser.bar_port_probe[idx] = TRUE;
+        } else {
+            mser.bar_port_probe[idx] = FALSE;
+            mser.bar_port[idx] = (val & 0x0000FFF8u) | 0x01u;
+            x86_io_port_tabs_clear ();
+        }
+        break;
+    }
     case 0x3Cu:
         mser.irq_line = (uint8)(val & 0xFFu);
         break;
@@ -850,6 +881,19 @@ static t_bool mser_io_rd (uint16 port, uint32 size, uint32 *val)
         *val = (port == b1) ? (uint32)mser_compute_gis () : 0u;
         return TRUE;
     }
+    for (int idx = 0; idx < (int)MSER_NUM_PORTS; idx++) {
+        uint16 bp = (uint16)(mser.bar_port[idx] & 0xFFF8u);
+        if (bp && port >= bp && port < (uint16)(bp + 8u)) {
+            uint32 v = 0;
+            for (uint32 i = 0; i < size; i++) {
+                uint32 off = (uint32)((port + i) - bp);
+                if (off < 8u)
+                    v |= (uint32)mser_uart_rd8 (idx, off) << (i * 8u);
+            }
+            *val = v;
+            return TRUE;
+        }
+    }
     return FALSE;
 }
 
@@ -870,6 +914,17 @@ static t_bool mser_io_wr (uint16 port, uint32 val, uint32 size)
     }
     if (b1 && port >= b1 && port < (uint16)(b1 + 32u))
         return TRUE;
+    for (int idx = 0; idx < (int)MSER_NUM_PORTS; idx++) {
+        uint16 bp = (uint16)(mser.bar_port[idx] & 0xFFF8u);
+        if (bp && port >= bp && port < (uint16)(bp + 8u)) {
+            for (uint32 i = 0; i < size; i++) {
+                uint32 off = (uint32)((port + i) - bp);
+                if (off < 8u)
+                    mser_uart_wr8 (idx, off, (uint8)((val >> (i * 8u)) & 0xFFu));
+            }
+            return TRUE;
+        }
+    }
     return FALSE;
 }
 

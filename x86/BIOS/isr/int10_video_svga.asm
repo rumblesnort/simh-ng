@@ -11,12 +11,18 @@ svga_modes:
 	dw 0x0101		; 640x480   x 8bpp
 	dw 0x0103		; 800x600   x 8bpp
 	dw 0x0105		; 1024x768  x 8bpp
+	dw 0x0107		; 1280x1024 x 8bpp
 	dw 0x0111		; 640x480   x 16bpp (RGB565)
 	dw 0x0112		; 640x480   x 32bpp (XRGB8888)
 	dw 0x0114		; 800x600   x 16bpp (RGB565)
 	dw 0x0115		; 800x600   x 32bpp (XRGB8888)
 	dw 0x0117		; 1024x768  x 16bpp (RGB565)
 	dw 0x0118		; 1024x768  x 32bpp (XRGB8888)
+	dw 0x011A		; 1280x1024 x 16bpp (RGB565)
+	dw 0x011B		; 1280x1024 x 32bpp (XRGB8888)
+	dw 0x011C		; 1600x1200 x 8bpp
+	dw 0x011E		; 1600x1200 x 16bpp (RGB565)
+	dw 0x011F		; 1600x1200 x 32bpp (XRGB8888)
 	dw 0x0140		; 1920x1080 x 8bpp
 	dw 0x0141		; 1920x1080 x 16bpp (RGB565)
 	dw 0x0142		; 1920x1080 x 32bpp (XRGB8888)
@@ -24,6 +30,8 @@ svga_modes:
 	dw 0x0144		; 1280x720  x 32bpp (XRGB8888)
 	dw 0x0145		; 1600x900  x 16bpp (RGB565)
 	dw 0x0146		; 1600x900  x 32bpp (XRGB8888)
+	dw 0x0207		; 1152x864  x 8bpp  (S3 Trio64V+ extended)
+	dw 0x0211		; 1152x864  x 16bpp (S3 Trio64V+ extended)
 	dw 0xFFFF
 
 ; Mode descriptor table: 10 bytes per entry
@@ -38,6 +46,8 @@ svga_mode_table:
 	db 8,  4
 	dw 0x0105, 1024,  768, 1024
 	db 8,  4
+	dw 0x0107, 1280, 1024, 1280
+	db 8,  4
 	dw 0x0111,  640,  480, 1280
 	db 16, 6
 	dw 0x0112,  640,  480, 2560
@@ -49,6 +59,16 @@ svga_mode_table:
 	dw 0x0117, 1024,  768, 2048
 	db 16, 6
 	dw 0x0118, 1024,  768, 4096
+	db 32, 6
+	dw 0x011A, 1280, 1024, 2560
+	db 16, 6
+	dw 0x011B, 1280, 1024, 5120
+	db 32, 6
+	dw 0x011C, 1600, 1200, 1600
+	db 8,  4
+	dw 0x011E, 1600, 1200, 3200
+	db 16, 6
+	dw 0x011F, 1600, 1200, 6400
 	db 32, 6
 	dw 0x0140, 1920, 1080, 1920
 	db 8,  4
@@ -64,6 +84,10 @@ svga_mode_table:
 	db 16, 6
 	dw 0x0146, 1600,  900, 6400
 	db 32, 6
+	dw 0x0207, 1152,  864, 1152
+	db 8,  4
+	dw 0x0211, 1152,  864, 2304
+	db 16, 6
 	dw 0xFFFF		; terminator
 
 svga_oem_str:

@@ -139,11 +139,15 @@ def main():
         ("X86_VGA_MAX_W >= 1920", r"#define\s+X86_VGA_MAX_W\s+1920u"),
         ("X86_VGA_MAX_H >= 1200", r"#define\s+X86_VGA_MAX_H\s+1200u"),
         ("s3_coord_y clip_b guard", r"if\s*\(\s*vga\.s3_clip_b\s*>\s*2047u\s*\)\s*return\s*\(int32\)v;"),
+        ("Pattern Fill non-8-aligned pat_y0", r"int32\s+py\s*=\s*pat_y0\s*\+\s*\(\(ty\s*-\s*pat_y0\)\s*&\s*7\);"),
         ("CR01 2304x864 halving", r"w\s*==\s*2304u\s*&&\s*h\s*==\s*864u"),
         ("CR01 2560x1024 halving", r"w\s*==\s*2560u\s*&&\s*h\s*==\s*1024u"),
         ("CR01 3200x1200 halving", r"w\s*==\s*3200u\s*&&\s*h\s*==\s*1200u"),
         ("CR01 3840x1080 halving", r"w\s*==\s*3840u\s*&&\s*h\s*==\s*1080u"),
-        ("preserve fullscreen before vid_close", r"if\s*\(\s*vid_is_fullscreen\s*\(\s*\)\s*\)\s*atomic_store_explicit\s*\(\s*&vga_fullscreen_wanted,\s*1"),
+        ("350ms mode-switch debounce", r"#define\s+VGA_RESIZE_DEBOUNCE_MS\s+350u"),
+        ("500ms fullscreen retry 1", r"#define\s+VGA_FS_RETRY1_MS\s+500u"),
+        ("1000ms fullscreen retry 2", r"#define\s+VGA_FS_RETRY2_MS\s+1000u"),
+        ("preserve fullscreen before vid_close", r"atomic_store_explicit\s*\(\s*&vga_fullscreen_wanted,\s*vid_is_fullscreen\s*\(\s*\)\s*\?\s*1\s*:\s*0"),
     ]
     for name, pat in src_checks:
         if not re.search(pat, vga_src):
@@ -156,6 +160,12 @@ def main():
         asm_src = f.read()
 
     vbe_modes = [
+        ("VBE 1280x1024x8",  r"dw\s+0x0107,\s*1280,\s*1024,\s*1280"),
+        ("VBE 1280x1024x16", r"dw\s+0x011A,\s*1280,\s*1024,\s*2560"),
+        ("VBE 1280x1024x32", r"dw\s+0x011B,\s*1280,\s*1024,\s*5120"),
+        ("VBE 1600x1200x16", r"dw\s+0x011E,\s*1600,\s*1200,\s*3200"),
+        ("VBE 1152x864x8",   r"dw\s+0x0207,\s*1152,\s*864,\s*1152"),
+        ("VBE 1152x864x16",  r"dw\s+0x0211,\s*1152,\s*864,\s*2304"),
         ("VBE 1920x1080x8",  r"dw\s+0x0140,\s*1920,\s*1080,\s*1920"),
         ("VBE 1920x1080x16", r"dw\s+0x0141,\s*1920,\s*1080,\s*3840"),
         ("VBE 1920x1080x32", r"dw\s+0x0142,\s*1920,\s*1080,\s*7680"),
