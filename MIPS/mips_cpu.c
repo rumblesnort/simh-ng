@@ -611,6 +611,34 @@ static t_stat cpu_set_model(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
     return cpu_reset(&cpu_dev);
 }
 
+#if MIPS_HAS_ARM64_JIT
+static t_bool mips_jit_runtime_en = TRUE;
+#endif
+
+static t_stat cpu_set_jit(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr; (void)cptr; (void)desc;
+#if MIPS_HAS_ARM64_JIT
+    mips_jit_runtime_en = (val != 0);
+    if (!mips_jit_runtime_en)
+        mips_jit_invalidate_all();
+    return SCPE_OK;
+#else
+    return (val == 0) ? SCPE_OK : SCPE_NOFNC;
+#endif
+}
+
+static t_stat cpu_show_jit(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr; (void)val; (void)desc;
+#if MIPS_HAS_ARM64_JIT
+    fprintf(st, "%s", mips_jit_runtime_en ? "JIT" : "NOJIT");
+#else
+    fprintf(st, "NOJIT (disabled at build)");
+#endif
+    return SCPE_OK;
+}
+
 static t_stat cpu_show_cfg(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
     (void)uptr; (void)val; (void)desc;
@@ -621,7 +649,8 @@ static t_stat cpu_show_cfg(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
     {
         t_uint64 bc, be, ie, inv, used, resets;
         mips_jit_stats(&bc, &be, &ie, &inv, &used, &resets);
-        fprintf(st, ", ARM64-JIT(compiled=%llu, exec=%llu, insns=%llu, inval=%llu, arena_used=%llu, arena_resets=%llu)",
+        fprintf(st, ", ARM64-JIT(%s, compiled=%llu, exec=%llu, insns=%llu, inval=%llu, arena_used=%llu, arena_resets=%llu)",
+                mips_jit_runtime_en ? "ON" : "OFF",
                 (unsigned long long)bc, (unsigned long long)be,
                 (unsigned long long)ie, (unsigned long long)inv,
                 (unsigned long long)used, (unsigned long long)resets);
@@ -664,6 +693,8 @@ static MTAB cpu_mod[] = {
 #endif
     { MTAB_XTD|MTAB_VDV, 0, "IDLE", "IDLE", &sim_set_idle, &sim_show_idle },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "NOIDLE", &sim_clr_idle, NULL },
+    { MTAB_XTD|MTAB_VDV, 1, "JIT", "JIT", &cpu_set_jit, &cpu_show_jit, NULL, "Enable ARM64 JIT" },
+    { MTAB_XTD|MTAB_VDV, 0, NULL, "NOJIT", &cpu_set_jit, NULL, NULL, "Disable ARM64 JIT (interpreter only)" },
     { MTAB_XTD|MTAB_VDV, 16u*1024u*1024u,  NULL, "16M",  &cpu_set_size, NULL },
     { MTAB_XTD|MTAB_VDV, 24u*1024u*1024u,  NULL, "24M",  &cpu_set_size, NULL },
     { MTAB_XTD|MTAB_VDV, 32u*1024u*1024u,  NULL, "32M",  &cpu_set_size, NULL },
@@ -1551,7 +1582,7 @@ static t_stat mips_cpu_run_loop(MIPS_CPU *c, t_bool is_secondary)
 
         c->cur_ctx = utlb_ctx(c);
 #if MIPS_HAS_ARM64_JIT
-        if ((is_secondary || !sim_brk_summ) && !c->in_delay_slot && *interval_ptr >= (int32)MIPS_JIT_MAX_INSNS &&
+        if (mips_jit_runtime_en && (is_secondary || !sim_brk_summ) && !c->in_delay_slot && *interval_ptr >= (int32)MIPS_JIT_MAX_INSNS &&
             !(c->is_r3000 && (c->cp0[CP0_STATUS] & ST_R3K_ISC)) &&
             !(!c->is_r3000 && (c->cp0[CP0_STATUS] & ST_ERL))) {
             uint32 jit_budget = (uint32)*interval_ptr;
@@ -2782,6 +2813,7 @@ t_stat sim_instr(void)
 #if MIPS_HAS_PTHREAD
     mips_smp_pause_all();
 #endif
+    mips_async_io_wait_all();
 #ifdef USE_SIM_VIDEO
     mips_vid_run_close_hooks();
 #endif
