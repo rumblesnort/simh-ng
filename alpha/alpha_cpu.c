@@ -123,6 +123,7 @@
 */
 
 #include "alpha_defs.h"
+#include "alpha_banner.h"
 #include "sim_timer.h"
 #if ALPHA_HAS_NEON
 #include <arm_neon.h>
@@ -596,6 +597,7 @@ int abortval;
 t_bool tracing;
 
 PC = PC | pc_align;                                     /* put PC together */
+alpha_banner_maybe_print ();
 abortval = setjmp (save_env);                           /* set abort hdlr */
 if (abortval != 0) {                                    /* exception? */
     if (abortval < 0) {                                 /* SCP stop? */
@@ -2262,6 +2264,7 @@ alpha_aio_drain ();
 alpha_smp_reset_all ();
 alpha_utlb_flush ();
 alpha_jit_init ();
+alpha_banner_reset ();
 alpha_irq_dirty = 1u;
 pcq_r = find_reg ("PCQ", NULL, dptr);
 if (pcq_r) pcq_r->qptr = 0;

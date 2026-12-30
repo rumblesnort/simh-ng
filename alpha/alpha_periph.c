@@ -6771,3 +6771,15 @@ else {
         vga_mark_dirty_row (y + 1u);
     }
 }
+
+const char *alpha_vga_model_desc (void)
+{
+if (vga_model_idx < VGA_NUM_MODELS)
+    return vga_models[vga_model_idx].desc;
+return "VGA Graphics";
+}
+
+t_bool alpha_vga_is_graphics_console (void)
+{
+return vga_console_graphics || vga_window_en;
+}

@@ -1018,3 +1018,12 @@ eth_mac_fmt (tu_nics[idx].mac, buf);
 fprintf (st, "MAC=%s", buf);
 return SCPE_OK;
 }
+
+t_bool alpha_tulip_get_mac (uint8 out[6])
+{
+if (out == NULL)
+    return FALSE;
+tu_ensure_init ();
+memcpy (out, tu_nics[0].mac, 6);
+return TRUE;
+}

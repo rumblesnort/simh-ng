@@ -3415,3 +3415,16 @@ else if (ccb_op == 0x14) {                              /* CCB_WRITE */
 
 return FALSE;
 }
+
+t_bool alpha_miata_is_arc (void)
+{
+if (rom == NULL || (rom_unit.flags & UNIT_ATT) == 0)
+    return FALSE;
+if ((rom_get_l (0x00) == ALPHA_ROM_MAGIC0) &&
+    (rom_get_l (0x04) == ALPHA_ROM_MAGIC1))
+    return (rom_get_l (0x20) == 1u);
+if ((rom_get_l (0x200) == ALPHA_ROM_MAGIC0) &&
+    (rom_get_l (0x204) == ALPHA_ROM_MAGIC1))
+    return (rom_get_l (0x220) == 1u);
+return FALSE;
+}

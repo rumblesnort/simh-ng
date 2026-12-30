@@ -3171,3 +3171,16 @@ void pyxis_set_irq (uint32 irq, t_bool active) { (void) irq; (void) active; }
 void pyxis_set_pci_irq (uint8 cfg3c, uint32 default_bit, uint32 *asserted_bit, t_bool active) { (void) cfg3c; (void) default_bit; (void) asserted_bit; (void) active; }
 /* alpha_pci_cfg_wr_bytes() is provided by shared alpha_cia.c */
 void isa_set_irq_ext (uint32 irq, t_bool active) { (void) irq; (void) active; }
+
+t_bool alpha_dec3000_get_ln_mac (uint8 out[6])
+{
+if (out == NULL)
+    return FALSE;
+memcpy (out, ln_esar_mac, 6);
+return TRUE;
+}
+
+t_bool alpha_dec3000_cfb_enabled (void)
+{
+return cfb_enabled;
+}
