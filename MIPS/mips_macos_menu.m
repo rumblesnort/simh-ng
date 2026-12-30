@@ -35,6 +35,7 @@ static BOOL g_menu_installed = NO;
 static char g_default_png[128] = "simh-mips-screenshot.png";
 static char g_cd_label[64] = "RZ4";
 static atomic_int g_stretch_state = 0;
+static atomic_int g_menu_ready = 0;
 
 void mips_macos_menu_set_stretch (int on)
 {
@@ -198,6 +199,7 @@ static void show_hostfs_mount_popup (NSString *attachedPath)
 - (void)onDetachHostFS:(id)sender;
 - (void)onToggleFullscreen:(id)sender;
 - (void)onToggleStretch:(id)sender;
+- (void)onPaste:(id)sender;
 - (void)onScreenshot:(id)sender;
 - (void)onBreak:(id)sender;
 @end
@@ -304,6 +306,12 @@ static void show_hostfs_mount_popup (NSString *attachedPath)
     menu_enqueue (MIPS_MENU_TOGGLE_STRETCH, NULL);
 }
 
+- (void)onPaste:(id)sender
+{
+    (void)sender;
+    menu_enqueue (MIPS_MENU_PASTE, NULL);
+}
+
 - (void)onScreenshot:(id)sender
 {
     (void)sender;
@@ -364,6 +372,18 @@ static void install_on_main_thread (MipsMenuConfig cfg)
             g_cd_label[sizeof (g_cd_label) - 1] = '\0';
         }
 
+        {
+            NSMenuItem *editTop = [[[NSMenuItem alloc] initWithTitle:@"Edit" action:nil keyEquivalent:@""] autorelease];
+            NSMenu *editMenu = [[[NSMenu alloc] initWithTitle:@"Edit"] autorelease];
+            [editMenu addItem:make_item (@"Paste", @selector(onPaste:), @"v",
+                                         NSEventModifierFlagCommand)];
+            editTop.submenu = editMenu;
+            if (mainMenu.numberOfItems > 1)
+                [mainMenu insertItem:editTop atIndex:1];
+            else
+                [mainMenu addItem:editTop];
+        }
+
         if (cfg.has_cad || cfg.has_ctrl_esc || cfg.has_break) {
             NSMenuItem *keysTop = [[[NSMenuItem alloc] initWithTitle:@"Keys" action:nil keyEquivalent:@""] autorelease];
             NSMenu *keysMenu = [[[NSMenu alloc] initWithTitle:@"Keys"] autorelease];
@@ -420,6 +440,7 @@ static void install_on_main_thread (MipsMenuConfig cfg)
         [mainMenu addItem:machTop];
 
         g_menu_installed = YES;
+        atomic_store_explicit (&g_menu_ready, 1, memory_order_release);
     }
 }
 
@@ -478,6 +499,67 @@ int mips_macos_save_png (const char *path, const uint32_t *argb, uint32_t w, uin
     }
     free (rgb);
     return rc;
+}
+
+static char *clip_get_on_main (void)
+{
+    char *result = NULL;
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSString *s = pb ? [pb stringForType:NSPasteboardTypeString] : nil;
+        if (s) {
+            const char *utf8 = [s UTF8String];
+            if (utf8)
+                result = strdup (utf8);
+        }
+    }
+    return result;
+}
+
+char *mips_macos_clip_get (void)
+{
+    if (!atomic_load_explicit (&g_menu_ready, memory_order_acquire))
+        return NULL;
+    if ([NSThread isMainThread])
+        return clip_get_on_main ();
+    __block char *out = NULL;
+    dispatch_sync (dispatch_get_main_queue (), ^{
+        out = clip_get_on_main ();
+    });
+    return out;
+}
+
+void mips_macos_clip_set (const char *utf8)
+{
+    if (!atomic_load_explicit (&g_menu_ready, memory_order_acquire))
+        return;
+    if (!utf8)
+        utf8 = "";
+    if ([NSThread isMainThread]) {
+        @autoreleasepool {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            NSString *s = [NSString stringWithUTF8String:utf8];
+            if (pb && s) {
+                [pb clearContents];
+                [pb setString:s forType:NSPasteboardTypeString];
+            }
+        }
+        return;
+    }
+    char *copy = strdup (utf8);
+    if (!copy)
+        return;
+    dispatch_async (dispatch_get_main_queue (), ^{
+        @autoreleasepool {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            NSString *s = [NSString stringWithUTF8String:copy];
+            if (pb && s) {
+                [pb clearContents];
+                [pb setString:s forType:NSPasteboardTypeString];
+            }
+        }
+        free (copy);
+    });
 }
 
 #endif /* __APPLE__ && USE_SIM_VIDEO && HAVE_LIBSDL */

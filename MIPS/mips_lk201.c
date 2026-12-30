@@ -35,6 +35,7 @@
 */
 
 #include "mips_defs.h"
+#include "mips_clip.h"
 #include <string.h>
 
 #ifdef USE_SIM_VIDEO
@@ -397,17 +398,20 @@ void mips_lk201_paste_tick(void)
     }
 }
 
-#ifdef USE_SIM_VIDEO
-static void mips_lk201_paste_from_clipboard(void)
+void mips_lk201_paste_from_host(void)
 {
-#if defined(HAVE_LIBSDL)
-    char *text = SDL_GetClipboardText();
+    char *text = mips_clip_get_host_utf8();
     if (text != NULL) {
         if (text[0] != '\0')
             mips_lk201_paste_text(text);
-        SDL_free(text);
+        free(text);
     }
-#endif
+}
+
+#ifdef USE_SIM_VIDEO
+static void mips_lk201_paste_from_clipboard(void)
+{
+    mips_lk201_paste_from_host();
 }
 
 static uint8 sim_key_to_lk201(uint32 k)

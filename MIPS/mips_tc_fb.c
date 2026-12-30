@@ -57,6 +57,7 @@ static void tc_fb_quit_callback(void)
 
 extern void mips_lk201_poll_video(t_bool *fullscreen_wanted);
 extern void mips_lk201_hotkey_reset(void);
+extern void mips_lk201_paste_from_host(void);
 extern void mips_tc_irq_set(uint32 slot);
 extern void mips_tc_irq_clr(uint32 slot);
 
@@ -533,6 +534,9 @@ static void tc_fb_process_menu_actions(void)
             (void)fb_set_stretch(&fb_unit, want, NULL, NULL);
             break;
         }
+        case MIPS_MENU_PASTE:
+            mips_lk201_paste_from_host();
+            break;
         case MIPS_MENU_BREAK:
             stop_cpu = 1;
             break;

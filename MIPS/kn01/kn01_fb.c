@@ -56,6 +56,7 @@ extern void mips_lk201_poll_video(t_bool *fullscreen_wanted);
 extern void mips_lk201_hotkey_reset(void);
 extern void mips_lk201_paste_text(const char *text);
 extern void mips_lk201_paste_tick(void);
+extern void mips_lk201_paste_from_host(void);
 
 #define KN01_VRAM_SIZE  (1024u * 1024u) /* 1 MB */
 #define KN01_FB_W       1024u
@@ -294,6 +295,9 @@ static void pm_process_menu_actions(void)
             (void)pm_set_stretch(&pm_unit, want, NULL, NULL);
             break;
         }
+        case MIPS_MENU_PASTE:
+            mips_lk201_paste_from_host();
+            break;
         case MIPS_MENU_BREAK:
             stop_cpu = 1;
             break;

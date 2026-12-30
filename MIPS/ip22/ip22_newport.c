@@ -45,6 +45,7 @@
 #include "sim_video.h"
 #include "mips_fb_hotkey.h"
 static MipsFbHotkeyState ng1_fs_hotkey;
+static MipsFbPasteQueue ng1_paste_q;
 static _Atomic int ng1_close_req = 0;
 
 static void ng1_quit_callback(void)
@@ -1480,6 +1481,7 @@ static void ng1_handle_close_req(void)
             vid_close();
             ng1.vid_open = FALSE;
             mips_fb_hotkey_reset(&ng1_fs_hotkey);
+    mips_fb_paste_reset(&ng1_paste_q);
             mips_fb_fs_retry_reset(&ng1_fs_retry);
         }
         ng1.fullscreen_wanted = FALSE;
@@ -1569,6 +1571,9 @@ static void ng1_process_menu_actions(void)
             (void)ng1_set_stretch(&ng1_unit, want, NULL, NULL);
             break;
         }
+        case MIPS_MENU_PASTE:
+            mips_fb_paste_from_host(&ng1_paste_q);
+            break;
         case MIPS_MENU_BREAK:
             stop_cpu = 1;
             break;
@@ -1617,6 +1622,7 @@ static t_stat ng1_svc(UNIT *uptr)
         vid_close();
         ng1.vid_open = FALSE;
         mips_fb_hotkey_reset(&ng1_fs_hotkey);
+    mips_fb_paste_reset(&ng1_paste_q);
         mips_fb_fs_retry_reset(&ng1_fs_retry);
     }
     if (ng1.vid_open && ng1.vram != NULL) {
@@ -1630,6 +1636,8 @@ static t_stat ng1_svc(UNIT *uptr)
         while (vid_poll_kb(&kev) == SCPE_OK) {
             if (mips_fb_hotkey_check_ex(&ng1_fs_hotkey, &kev, &ng1.fullscreen_wanted, &ng1_fs_retry))
                 continue;
+            if (mips_fb_hotkey_check_paste(&ng1_fs_hotkey, &kev, &ng1_paste_q, ip22_kbc_key_event))
+                continue;
             if (kev.state == SIM_KEYPRESS_DOWN || kev.state == SIM_KEYPRESS_UP) {
                 t_bool dn = (kev.state == SIM_KEYPRESS_DOWN);
                 if (kev.key == SIM_KEY_WIN_L)      ng1.mod_cmd_l = dn;
@@ -1639,6 +1647,7 @@ static t_stat ng1_svc(UNIT *uptr)
             }
             ip22_kbc_key_event(kev.key, kev.state);
         }
+        mips_fb_paste_tick(&ng1_paste_q, ip22_kbc_key_event);
         {
             int32 acc_dx = 0, acc_dy = 0;
             while (vid_poll_mouse(&mev) == SCPE_OK) {
@@ -1822,6 +1831,7 @@ static t_stat ng1_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *des
         vid_close();
         ng1.vid_open = FALSE;
         mips_fb_hotkey_reset(&ng1_fs_hotkey);
+    mips_fb_paste_reset(&ng1_paste_q);
         vid_register_quit_callback(ng1_quit_callback);
         mips_vid_register_close_hook(ng1_handle_close_req);
         mips_fb_set_linear_scale_hint();
@@ -2047,6 +2057,7 @@ static t_stat ng1_reset(DEVICE *dptr)
     ng1.mod_alt_r = FALSE;
 #ifdef USE_SIM_VIDEO
     mips_fb_hotkey_reset(&ng1_fs_hotkey);
+    mips_fb_paste_reset(&ng1_paste_q);
     mips_fb_fs_retry_reset(&ng1_fs_retry);
 #endif
     if (!ng1.capture_inited) {
@@ -2084,6 +2095,7 @@ static t_stat ng1_reset(DEVICE *dptr)
         vid_close();
         ng1.vid_open = FALSE;
         mips_fb_hotkey_reset(&ng1_fs_hotkey);
+    mips_fb_paste_reset(&ng1_paste_q);
         mips_fb_fs_retry_reset(&ng1_fs_retry);
     }
 #endif

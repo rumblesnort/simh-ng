@@ -30,6 +30,7 @@ typedef enum {
     MIPS_MENU_SCREENSHOT,
     MIPS_MENU_TOGGLE_FULLSCREEN,
     MIPS_MENU_TOGGLE_STRETCH,
+    MIPS_MENU_PASTE,
     MIPS_MENU_BREAK
 } MipsMenuAction;
 
@@ -49,6 +50,8 @@ void mips_macos_menu_install (const MipsMenuConfig *cfg);
 int  mips_macos_menu_pop (MipsMenuAction *act, char *path_out, size_t path_sz);
 void mips_macos_menu_set_stretch (int on);
 int  mips_macos_save_png (const char *path, const uint32_t *argb, uint32_t w, uint32_t h);
+char *mips_macos_clip_get (void);
+void mips_macos_clip_set (const char *utf8);
 
 #else
 
@@ -72,6 +75,16 @@ static inline int mips_macos_save_png (const char *path, const uint32_t *argb, u
 {
     (void)path; (void)argb; (void)w; (void)h;
     return -1;
+}
+
+static inline char *mips_macos_clip_get (void)
+{
+    return NULL;
+}
+
+static inline void mips_macos_clip_set (const char *utf8)
+{
+    (void)utf8;
 }
 
 #endif

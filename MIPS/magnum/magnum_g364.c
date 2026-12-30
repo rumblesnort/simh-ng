@@ -42,6 +42,7 @@
 #include "sim_video.h"
 #include "mips_fb_hotkey.h"
 static MipsFbHotkeyState g364_fs_hotkey;
+static MipsFbPasteQueue g364_paste_q;
 #endif
 #include <stdlib.h>
 #include <string.h>
@@ -335,6 +336,7 @@ static void g364_handle_close_req(void)
             vid_close();
             g364_vid_open = FALSE;
             mips_fb_hotkey_reset(&g364_fs_hotkey);
+    mips_fb_paste_reset(&g364_paste_q);
             mips_fb_fs_retry_reset(&g364_fs_retry);
         }
         g364_fullscreen_wanted = FALSE;
@@ -427,6 +429,9 @@ static void g364_process_menu_actions(void)
             (void)fb_set_stretch(&fb_unit, want, NULL, NULL);
             break;
         }
+        case MIPS_MENU_PASTE:
+            mips_fb_paste_from_host(&g364_paste_q);
+            break;
         case MIPS_MENU_BREAK:
             stop_cpu = 1;
             break;
@@ -466,6 +471,7 @@ static t_stat fb_svc(UNIT *uptr)
                 vid_close();
                 g364_vid_open = FALSE;
                 mips_fb_hotkey_reset(&g364_fs_hotkey);
+    mips_fb_paste_reset(&g364_paste_q);
             }
             vid_register_quit_callback(g364_quit_callback);
             mips_vid_register_close_hook(g364_handle_close_req);
@@ -498,8 +504,11 @@ static t_stat fb_svc(UNIT *uptr)
             while (vid_poll_kb(&kev) == SCPE_OK) {
                 if (mips_fb_hotkey_check_ex(&g364_fs_hotkey, &kev, &g364_fullscreen_wanted, &g364_fs_retry))
                     continue;
+                if (mips_fb_hotkey_check_paste(&g364_fs_hotkey, &kev, &g364_paste_q, magnum_kbc_key_event))
+                    continue;
                 magnum_kbc_key_event(kev.key, kev.state);
             }
+            mips_fb_paste_tick(&g364_paste_q, magnum_kbc_key_event);
             while (vid_poll_mouse(&mev) == SCPE_OK)
                 magnum_kbc_mouse_event(mev.x_rel, mev.y_rel, mev.b1_state, mev.b2_state, mev.b3_state);
             if ((g364_dirty || (g364_fb_mode == 1u && magnum_vxl_dirty())) && g364_vram && g364_scan) {
@@ -604,6 +613,7 @@ static t_stat fb_svc(UNIT *uptr)
         vid_close();
         g364_vid_open = FALSE;
         mips_fb_hotkey_reset(&g364_fs_hotkey);
+    mips_fb_paste_reset(&g364_paste_q);
         mips_fb_fs_retry_reset(&g364_fs_retry);
     }
 #endif
@@ -616,6 +626,7 @@ static t_stat fb_reset(DEVICE *dptr)
     (void)dptr;
 #ifdef USE_SIM_VIDEO
     mips_fb_hotkey_reset(&g364_fs_hotkey);
+    mips_fb_paste_reset(&g364_paste_q);
     mips_fb_fs_retry_reset(&g364_fs_retry);
 #endif
     if (!g364_vram)
@@ -719,6 +730,7 @@ static t_stat fb_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc
         vid_close();
         g364_vid_open = FALSE;
         mips_fb_hotkey_reset(&g364_fs_hotkey);
+    mips_fb_paste_reset(&g364_paste_q);
         vid_register_quit_callback(g364_quit_callback);
         mips_vid_register_close_hook(g364_handle_close_req);
         mips_fb_set_linear_scale_hint();

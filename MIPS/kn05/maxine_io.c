@@ -46,6 +46,7 @@
 #include "sim_video.h"
 #include "mips_fb_hotkey.h"
 static MipsFbHotkeyState dtop_fs_hotkey;
+static MipsFbPasteQueue dtop_paste_q;
 static _Atomic int xcfb_close_req = 0;
 
 static void xcfb_quit_callback(void)
@@ -185,6 +186,7 @@ static t_stat dtop_reset(DEVICE *dptr)
     dtop_rx_head = dtop_rx_tail = 0;
 #ifdef USE_SIM_VIDEO
     mips_fb_hotkey_reset(&dtop_fs_hotkey);
+    mips_fb_paste_reset(&dtop_paste_q);
     mips_fb_fs_retry_reset(&xcfb_fs_retry);
 #endif
     return SCPE_OK;
@@ -212,21 +214,40 @@ DEVICE dtop_dev = {
     NULL, NULL, NULL, NULL, NULL, &dtop_description
 };
 
+static void maxine_dtop_push_byte(uint8 b)
+{
+    uint32 next = (dtop_rx_head + 1u) & 63u;
+    if (next != dtop_rx_tail) {
+        dtop_rx_buf[dtop_rx_head] = b;
+        dtop_rx_head = next;
+    }
+}
+
+#ifdef USE_SIM_VIDEO
+static void maxine_dtop_paste_key(uint32 key, uint32 state)
+{
+    if (state != SIM_KEYPRESS_DOWN)
+        return;
+    if (key == SIM_KEY_SHIFT_L || key == SIM_KEY_SHIFT_R ||
+        key == SIM_KEY_CTRL_L || key == SIM_KEY_CTRL_R)
+        return;
+    maxine_dtop_push_byte((uint8)(key & 0xFFu));
+}
+#endif
+
 static void maxine_dtop_poll_video(void)
 {
 #ifdef USE_SIM_VIDEO
     SIM_KEY_EVENT kev;
     SIM_MOUSE_EVENT mev;
     while (vid_poll_kb(&kev) == SCPE_OK) {
-        uint32 next;
         if (mips_fb_hotkey_check_ex(&dtop_fs_hotkey, &kev, &xcfb_fullscreen_wanted, &xcfb_fs_retry))
             continue;
-        next = (dtop_rx_head + 1u) & 63u;
-        if (next != dtop_rx_tail) {
-            dtop_rx_buf[dtop_rx_head] = (uint8)(kev.key & 0xFFu);
-            dtop_rx_head = next;
-        }
+        if (mips_fb_hotkey_check_paste(&dtop_fs_hotkey, &kev, &dtop_paste_q, maxine_dtop_paste_key))
+            continue;
+        maxine_dtop_push_byte((uint8)(kev.key & 0xFFu));
     }
+    mips_fb_paste_tick(&dtop_paste_q, maxine_dtop_paste_key);
     while (vid_poll_mouse(&mev) == SCPE_OK) {
         (void)mev;
     }
@@ -388,6 +409,7 @@ static void xcfb_handle_close_req(void)
             vid_close();
             xcfb_vid_open = FALSE;
             mips_fb_hotkey_reset(&dtop_fs_hotkey);
+    mips_fb_paste_reset(&dtop_paste_q);
             mips_fb_fs_retry_reset(&xcfb_fs_retry);
         }
         xcfb_fullscreen_wanted = FALSE;
@@ -430,6 +452,9 @@ static void xcfb_process_menu_actions(void)
             (void)xcfb_set_stretch(&xcfb_unit, want, NULL, NULL);
             break;
         }
+        case MIPS_MENU_PASTE:
+            mips_fb_paste_from_host(&dtop_paste_q);
+            break;
         case MIPS_MENU_BREAK:
             stop_cpu = 1;
             break;
@@ -492,6 +517,7 @@ static t_stat xcfb_reset(DEVICE *dptr)
     (void)dptr;
 #ifdef USE_SIM_VIDEO
     mips_fb_hotkey_reset(&dtop_fs_hotkey);
+    mips_fb_paste_reset(&dtop_paste_q);
     mips_fb_fs_retry_reset(&xcfb_fs_retry);
 #endif
     if (xcfb_vram == NULL)
@@ -530,6 +556,7 @@ static t_stat xcfb_reset(DEVICE *dptr)
         vid_close();
         xcfb_vid_open = FALSE;
         mips_fb_hotkey_reset(&dtop_fs_hotkey);
+    mips_fb_paste_reset(&dtop_paste_q);
         mips_fb_fs_retry_reset(&xcfb_fs_retry);
     }
 #endif
@@ -594,6 +621,7 @@ static t_stat xcfb_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *de
         vid_close();
         xcfb_vid_open = FALSE;
         mips_fb_hotkey_reset(&dtop_fs_hotkey);
+    mips_fb_paste_reset(&dtop_paste_q);
         vid_register_quit_callback(xcfb_quit_callback);
         mips_vid_register_close_hook(xcfb_handle_close_req);
         mips_fb_set_linear_scale_hint();

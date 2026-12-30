@@ -18,18 +18,32 @@
 
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
+#include "mips_clip.h"
 #include <stdlib.h>
+#include <string.h>
 #if defined(HAVE_LIBSDL)
 #include <SDL.h>
 #endif
+
+#define MIPS_FB_PASTE_MAX 4096u
 
 typedef struct {
     t_bool ctrl_l;
     t_bool ctrl_r;
     t_bool alt_l;
     t_bool alt_r;
+    t_bool shift_l;
+    t_bool shift_r;
     t_bool swallow_f_up;
+    t_bool swallow_v_up;
 } MipsFbHotkeyState;
+
+typedef struct {
+    char   buf[MIPS_FB_PASTE_MAX];
+    uint32 head;
+    uint32 len;
+    t_bool skip_lf;
+} MipsFbPasteQueue;
 
 typedef struct {
     uint32 retry_stage;       /* 0=idle, 1=wait +500ms, 2=wait +1000ms */
@@ -143,7 +157,137 @@ static inline void mips_fb_hotkey_reset (MipsFbHotkeyState *st)
     st->ctrl_r = FALSE;
     st->alt_l = FALSE;
     st->alt_r = FALSE;
+    st->shift_l = FALSE;
+    st->shift_r = FALSE;
     st->swallow_f_up = FALSE;
+    st->swallow_v_up = FALSE;
+}
+
+static inline void mips_fb_paste_reset (MipsFbPasteQueue *pq)
+{
+    if (!pq)
+        return;
+    pq->head = 0u;
+    pq->len = 0u;
+    pq->skip_lf = FALSE;
+}
+
+static inline void mips_fb_paste_enqueue (MipsFbPasteQueue *pq, const char *text)
+{
+    size_t n;
+    if (!pq || !text || text[0] == '\0')
+        return;
+    n = strlen(text);
+    if (n > MIPS_FB_PASTE_MAX)
+        n = MIPS_FB_PASTE_MAX;
+    memcpy(pq->buf, text, n);
+    pq->head = 0u;
+    pq->len = (uint32)n;
+    pq->skip_lf = FALSE;
+}
+
+static inline void mips_fb_paste_from_host (MipsFbPasteQueue *pq)
+{
+    char *text;
+    if (!pq)
+        return;
+    text = mips_clip_get_host_utf8();
+    if (text != NULL) {
+        if (text[0] != '\0')
+            mips_fb_paste_enqueue(pq, text);
+        free(text);
+    }
+}
+
+static inline t_bool mips_fb_ascii_to_sim_key (unsigned char ch, uint32 *sim_key, t_bool *need_shift)
+{
+    *need_shift = FALSE;
+    if (ch >= 'a' && ch <= 'z') {
+        *sim_key = (uint32)(SIM_KEY_A + (ch - 'a'));
+        return TRUE;
+    }
+    if (ch >= 'A' && ch <= 'Z') {
+        *sim_key = (uint32)(SIM_KEY_A + (ch - 'A'));
+        *need_shift = TRUE;
+        return TRUE;
+    }
+    switch (ch) {
+    case '0': *sim_key = SIM_KEY_0; return TRUE;
+    case '1': *sim_key = SIM_KEY_1; return TRUE;
+    case '2': *sim_key = SIM_KEY_2; return TRUE;
+    case '3': *sim_key = SIM_KEY_3; return TRUE;
+    case '4': *sim_key = SIM_KEY_4; return TRUE;
+    case '5': *sim_key = SIM_KEY_5; return TRUE;
+    case '6': *sim_key = SIM_KEY_6; return TRUE;
+    case '7': *sim_key = SIM_KEY_7; return TRUE;
+    case '8': *sim_key = SIM_KEY_8; return TRUE;
+    case '9': *sim_key = SIM_KEY_9; return TRUE;
+    case ')': *sim_key = SIM_KEY_0; *need_shift = TRUE; return TRUE;
+    case '!': *sim_key = SIM_KEY_1; *need_shift = TRUE; return TRUE;
+    case '@': *sim_key = SIM_KEY_2; *need_shift = TRUE; return TRUE;
+    case '#': *sim_key = SIM_KEY_3; *need_shift = TRUE; return TRUE;
+    case '$': *sim_key = SIM_KEY_4; *need_shift = TRUE; return TRUE;
+    case '%': *sim_key = SIM_KEY_5; *need_shift = TRUE; return TRUE;
+    case '^': *sim_key = SIM_KEY_6; *need_shift = TRUE; return TRUE;
+    case '&': *sim_key = SIM_KEY_7; *need_shift = TRUE; return TRUE;
+    case '*': *sim_key = SIM_KEY_8; *need_shift = TRUE; return TRUE;
+    case '(': *sim_key = SIM_KEY_9; *need_shift = TRUE; return TRUE;
+    case '-': *sim_key = SIM_KEY_MINUS; return TRUE;
+    case '_': *sim_key = SIM_KEY_MINUS; *need_shift = TRUE; return TRUE;
+    case '=': *sim_key = SIM_KEY_EQUALS; return TRUE;
+    case '+': *sim_key = SIM_KEY_EQUALS; *need_shift = TRUE; return TRUE;
+    case '[': *sim_key = SIM_KEY_LEFT_BRACKET; return TRUE;
+    case '{': *sim_key = SIM_KEY_LEFT_BRACKET; *need_shift = TRUE; return TRUE;
+    case ']': *sim_key = SIM_KEY_RIGHT_BRACKET; return TRUE;
+    case '}': *sim_key = SIM_KEY_RIGHT_BRACKET; *need_shift = TRUE; return TRUE;
+    case ';': *sim_key = SIM_KEY_SEMICOLON; return TRUE;
+    case ':': *sim_key = SIM_KEY_SEMICOLON; *need_shift = TRUE; return TRUE;
+    case '\'': *sim_key = SIM_KEY_SINGLE_QUOTE; return TRUE;
+    case '"': *sim_key = SIM_KEY_SINGLE_QUOTE; *need_shift = TRUE; return TRUE;
+    case ',': *sim_key = SIM_KEY_COMMA; return TRUE;
+    case '<': *sim_key = SIM_KEY_COMMA; *need_shift = TRUE; return TRUE;
+    case '.': *sim_key = SIM_KEY_PERIOD; return TRUE;
+    case '>': *sim_key = SIM_KEY_PERIOD; *need_shift = TRUE; return TRUE;
+    case '/': *sim_key = SIM_KEY_SLASH; return TRUE;
+    case '?': *sim_key = SIM_KEY_SLASH; *need_shift = TRUE; return TRUE;
+    case '\\': *sim_key = SIM_KEY_BACKSLASH; return TRUE;
+    case '|': *sim_key = SIM_KEY_BACKSLASH; *need_shift = TRUE; return TRUE;
+    case '`': *sim_key = SIM_KEY_BACKQUOTE; return TRUE;
+    case '~': *sim_key = SIM_KEY_BACKQUOTE; *need_shift = TRUE; return TRUE;
+    case ' ': *sim_key = SIM_KEY_SPACE; return TRUE;
+    case '\t': *sim_key = SIM_KEY_TAB; return TRUE;
+    case '\r':
+    case '\n': *sim_key = SIM_KEY_ENTER; return TRUE;
+    default: return FALSE;
+    }
+}
+
+static inline void mips_fb_paste_tick (MipsFbPasteQueue *pq,
+                                       void (*emit_key)(uint32 key, uint32 state))
+{
+    if (!pq || !emit_key)
+        return;
+    while (pq->head < pq->len) {
+        unsigned char ch = (unsigned char)pq->buf[pq->head++];
+        uint32 sk = 0u;
+        t_bool need_shift = FALSE;
+        if (pq->skip_lf) {
+            pq->skip_lf = FALSE;
+            if (ch == '\n')
+                continue;
+        }
+        if (ch == '\r')
+            pq->skip_lf = TRUE;
+        if (!mips_fb_ascii_to_sim_key(ch, &sk, &need_shift))
+            continue;
+        if (need_shift)
+            emit_key(SIM_KEY_SHIFT_L, SIM_KEYPRESS_DOWN);
+        emit_key(sk, SIM_KEYPRESS_DOWN);
+        emit_key(sk, SIM_KEYPRESS_UP);
+        if (need_shift)
+            emit_key(SIM_KEY_SHIFT_L, SIM_KEYPRESS_UP);
+        return;
+    }
 }
 
 static inline t_bool mips_fb_hotkey_check_ex (MipsFbHotkeyState *st,
@@ -157,10 +301,12 @@ static inline t_bool mips_fb_hotkey_check_ex (MipsFbHotkeyState *st,
     if (ev->state == SIM_KEYPRESS_DOWN || ev->state == SIM_KEYPRESS_UP) {
         t_bool dn = (ev->state == SIM_KEYPRESS_DOWN);
         switch (ev->key) {
-        case SIM_KEY_CTRL_L: st->ctrl_l = dn; break;
-        case SIM_KEY_CTRL_R: st->ctrl_r = dn; break;
-        case SIM_KEY_ALT_L:  st->alt_l  = dn; break;
-        case SIM_KEY_ALT_R:  st->alt_r  = dn; break;
+        case SIM_KEY_CTRL_L:  st->ctrl_l  = dn; break;
+        case SIM_KEY_CTRL_R:  st->ctrl_r  = dn; break;
+        case SIM_KEY_ALT_L:   st->alt_l   = dn; break;
+        case SIM_KEY_ALT_R:   st->alt_r   = dn; break;
+        case SIM_KEY_SHIFT_L: st->shift_l = dn; break;
+        case SIM_KEY_SHIFT_R: st->shift_r = dn; break;
         default: break;
         }
     }
@@ -185,6 +331,37 @@ static inline t_bool mips_fb_hotkey_check_ex (MipsFbHotkeyState *st,
         }
     }
 
+    return FALSE;
+}
+
+/* Returns TRUE when Ctrl+Shift+V paste hotkey matched (or repeat/up swallowed).
+ * Call after mips_fb_hotkey_check_ex() so modifier state is already updated. */
+static inline t_bool mips_fb_hotkey_check_paste (MipsFbHotkeyState *st,
+                                                 const SIM_KEY_EVENT *ev,
+                                                 MipsFbPasteQueue *pq,
+                                                 void (*emit_key)(uint32 key, uint32 state))
+{
+    if (!st || !ev || ev->key != SIM_KEY_V)
+        return FALSE;
+    if (ev->state == SIM_KEYPRESS_DOWN &&
+        (st->ctrl_l || st->ctrl_r) &&
+        (st->shift_l || st->shift_r)) {
+        if (emit_key) {
+            if (st->shift_l) emit_key(SIM_KEY_SHIFT_L, SIM_KEYPRESS_UP);
+            if (st->shift_r) emit_key(SIM_KEY_SHIFT_R, SIM_KEYPRESS_UP);
+            if (st->ctrl_l)  emit_key(SIM_KEY_CTRL_L, SIM_KEYPRESS_UP);
+            if (st->ctrl_r)  emit_key(SIM_KEY_CTRL_R, SIM_KEYPRESS_UP);
+        }
+        mips_fb_paste_from_host(pq);
+        st->swallow_v_up = TRUE;
+        return TRUE;
+    }
+    if (ev->state == SIM_KEYPRESS_REPEAT && st->swallow_v_up)
+        return TRUE;
+    if (ev->state == SIM_KEYPRESS_UP && st->swallow_v_up) {
+        st->swallow_v_up = FALSE;
+        return TRUE;
+    }
     return FALSE;
 }
 

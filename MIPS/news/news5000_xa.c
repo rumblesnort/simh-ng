@@ -42,6 +42,7 @@
 #include "sim_video.h"
 #include "mips_fb_hotkey.h"
 static MipsFbHotkeyState xa_fs_hotkey;
+static MipsFbPasteQueue xa_paste_q;
 #endif
 #include <stdlib.h>
 #include <string.h>
@@ -467,6 +468,7 @@ static void xa_handle_close_req(void)
             vid_close();
             xa_vid_open = FALSE;
             mips_fb_hotkey_reset(&xa_fs_hotkey);
+    mips_fb_paste_reset(&xa_paste_q);
             mips_fb_fs_retry_reset(&xa_fs_retry);
         }
         xa_fullscreen_wanted = FALSE;
@@ -580,6 +582,9 @@ static void xa_process_menu_actions(void)
             (void)xa_set_stretch(&xa_unit, want, NULL, NULL);
             break;
         }
+        case MIPS_MENU_PASTE:
+            mips_fb_paste_from_host(&xa_paste_q);
+            break;
         case MIPS_MENU_BREAK:
             stop_cpu = 1;
             break;
@@ -587,6 +592,16 @@ static void xa_process_menu_actions(void)
             break;
         }
     }
+}
+static void xa_paste_key(uint32 key, uint32 state)
+{
+    uint8 sc = sim_key_to_news(key);
+    if (sc == 0u)
+        return;
+    if (state == SIM_KEYPRESS_DOWN)
+        kb_fifo_push(sc);
+    else if (state == SIM_KEYPRESS_UP)
+        kb_fifo_push((uint8)(sc | 0x80u));
 }
 #endif /* USE_SIM_VIDEO */
 
@@ -628,6 +643,8 @@ static t_stat xa_svc(UNIT *uptr)
                 uint8 sc;
                 if (mips_fb_hotkey_check_ex(&xa_fs_hotkey, &kev, &xa_fullscreen_wanted, &xa_fs_retry))
                     continue;
+                if (mips_fb_hotkey_check_paste(&xa_fs_hotkey, &kev, &xa_paste_q, xa_paste_key))
+                    continue;
                 sc = sim_key_to_news(kev.key);
                 if (sc != 0u) {
                     if (kev.state == SIM_KEYPRESS_DOWN)
@@ -636,6 +653,7 @@ static t_stat xa_svc(UNIT *uptr)
                         kb_fifo_push((uint8)(sc | 0x80u));
                 }
             }
+            mips_fb_paste_tick(&xa_paste_q, xa_paste_key);
             while (vid_poll_mouse(&mev) == SCPE_OK) {
                 uint8 nb = 0;
                 int32 dx = 0, dy = 0;
@@ -697,6 +715,7 @@ static t_stat xa_svc(UNIT *uptr)
         vid_close();
         xa_vid_open = FALSE;
         mips_fb_hotkey_reset(&xa_fs_hotkey);
+    mips_fb_paste_reset(&xa_paste_q);
         mips_fb_fs_retry_reset(&xa_fs_retry);
     }
 #endif
@@ -711,6 +730,7 @@ static t_stat xa_reset(DEVICE *dptr)
     (void)dptr;
 #ifdef USE_SIM_VIDEO
     mips_fb_hotkey_reset(&xa_fs_hotkey);
+    mips_fb_paste_reset(&xa_paste_q);
     mips_fb_fs_retry_reset(&xa_fs_retry);
 #endif
     xa_ensure_vram();
@@ -792,6 +812,7 @@ static t_stat xa_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc
         vid_close();
         xa_vid_open = FALSE;
         mips_fb_hotkey_reset(&xa_fs_hotkey);
+    mips_fb_paste_reset(&xa_paste_q);
         vid_register_quit_callback(xa_quit_callback);
         mips_vid_register_close_hook(xa_handle_close_req);
         mips_fb_set_linear_scale_hint();

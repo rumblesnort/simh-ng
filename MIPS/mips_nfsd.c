@@ -38,6 +38,7 @@
 */
 
 #include "mips_nfsd.h"
+#include "mips_clip.h"
 #include "mips_hostfs.h"
 
 #include <dirent.h>
@@ -1428,6 +1429,8 @@ t_bool mips_nfsd_handle_tx(const uint8 *pkt, uint32 pkt_len,
 
     if (pkt == NULL || deliver_rx == NULL)
         return FALSE;
+    if (mips_clip_handle_tx(pkt, pkt_len, deliver_rx))
+        return TRUE;
     if (!mips_hostfs_get_root_copy(root, sizeof(root), &ro))
         return FALSE;
     if (pkt_len < 34u || pkt[12] != 0x08u || pkt[13] != 0x00u)
