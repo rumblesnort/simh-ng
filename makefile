@@ -711,33 +711,16 @@ ifeq (${WIN32},)  #*nix Environments (&& cygwin)
       $(info using libpng: $(call find_lib,png) $(call find_include,png))
     endif
   endif
-  # Prefer zlib-ng (native zng_* SIMD API + gz* API) over standard zlib for faster
-  # multi-threaded .gz/.iso.gz/.vhd.gz image handling in Alpha; fall back to
-  # pkg-config (for /usr/local installs on Linux), then standard zlib / macOS libz.tbd.
-  ifneq (,$(and $(call find_include,zlib-ng),$(call find_lib,z-ng)))
-    ZLIB_NG_INC := $(patsubst %/,%,$(dir $(call find_include,zlib-ng)))
-    ZLIB_NG_LIB := $(patsubst %/,%,$(dir $(call find_lib,z-ng)))
-    OS_CCDEFS += -DHAVE_ZLIB_NG -DWITH_GZFILEOP -DHAVE_ZLIB -I$(ZLIB_NG_INC)
-    OS_LDFLAGS += -L$(ZLIB_NG_LIB) -lz-ng
-    $(info using zlib-ng: $(call find_lib,z-ng) $(call find_include,zlib-ng))
-  else
-    ifneq (,$(shell pkg-config --exists zlib-ng 2>/dev/null && echo yes))
-      OS_CCDEFS += -DHAVE_ZLIB_NG -DWITH_GZFILEOP $(shell pkg-config --cflags zlib-ng) -DHAVE_ZLIB
-      OS_LDFLAGS += $(shell pkg-config --libs zlib-ng)
-      $(info using pkg-config zlib-ng: $(shell pkg-config --libs zlib-ng))
+  ifneq (,$(call find_include,zlib))
+    ifneq (,$(call find_lib,z))
+      OS_CCDEFS += -DHAVE_ZLIB
+      OS_LDFLAGS += -lz
+      $(info using zlib: $(call find_lib,z) $(call find_include,zlib))
     else
-      ifneq (,$(call find_include,zlib))
-        ifneq (,$(call find_lib,z))
-          OS_CCDEFS += -DHAVE_ZLIB
-          OS_LDFLAGS += -lz
-          $(info using zlib: $(call find_lib,z) $(call find_include,zlib))
-        else
-          ifeq (Darwin,$(OSTYPE))
-            OS_CCDEFS += -DHAVE_ZLIB
-            OS_LDFLAGS += -lz
-            $(info using macOS zlib: $(call find_include,zlib))
-          endif
-        endif
+      ifeq (Darwin,$(OSTYPE))
+        OS_CCDEFS += -DHAVE_ZLIB
+        OS_LDFLAGS += -lz
+        $(info using macOS zlib: $(call find_include,zlib))
       endif
     endif
   endif
