@@ -94,6 +94,7 @@ static struct {
     t_bool  dirty;
     t_bool  geom_dirty;
     t_bool  window_en;
+    t_bool  fullscreen_wanted;
     t_bool  vid_open;
     t_bool  screen_cons;
     t_bool  kbd_shift;
@@ -108,6 +109,8 @@ static t_stat m64_svc(UNIT *uptr);
 static t_stat m64_reset(DEVICE *dptr);
 static t_stat m64_set_display(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat m64_show_display(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+static t_stat m64_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat m64_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat m64_set_console(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat m64_show_console(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat m64_set_snapshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
@@ -121,6 +124,8 @@ static const char *m64_description(DEVICE *dptr)
 static MTAB m64_mod[] = {
     { MTAB_XTD | MTAB_VDV, 1, "DISPLAY", "WINDOW", &m64_set_display, &m64_show_display, NULL, "Enable SDL2 display window" },
     { MTAB_XTD | MTAB_VDV, 0, NULL,      "HEADLESS", &m64_set_display, NULL, NULL, "Disable display window (headless)" },
+    { MTAB_XTD | MTAB_VDV, 1, "FULLSCREEN", "FULLSCREEN", &m64_set_fullscreen, &m64_show_fullscreen, NULL, "Enable fullscreen display (native macOS Spaces)" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL,         "NOFULLSCREEN", &m64_set_fullscreen, NULL, NULL, "Disable fullscreen display (windowed)" },
     { MTAB_XTD | MTAB_VDV, 1, "CONSOLE", "SCREENCONS", &m64_set_console, &m64_show_console, NULL, "Set OpenBoot output-device=screen" },
     { MTAB_XTD | MTAB_VDV, 0, NULL,      "SERIALCONS", &m64_set_console, NULL, NULL, "Set OpenBoot output-device=ttya" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, NULL, "SNAPSHOT", &m64_set_snapshot, NULL, NULL, "Write PPM framebuffer snapshot" },
@@ -793,6 +798,22 @@ void ultra5_m64_handle_close(void)
 #define M64_PNG_DEFAULT "ultra5-screenshot.png"
 #endif
 
+static int m64_menu_is_fullscreen(void)
+{
+    if (!m64.vid_open)
+        return 0;
+    return vid_is_fullscreen() ? 1 : 0;
+}
+
+static void m64_menu_toggle_fullscreen(void)
+{
+    if (!m64.vid_open)
+        return;
+    t_bool next = !vid_is_fullscreen();
+    __atomic_store_n(&m64.fullscreen_wanted, next, __ATOMIC_RELEASE);
+    vid_set_fullscreen(next);
+}
+
 static const SparcMenuConfig m64_menu_cfg = {
     M64_PNG_DEFAULT,
     "IDE2",
@@ -800,7 +821,9 @@ static const SparcMenuConfig m64_menu_cfg = {
     1, /* has_ctrl_c */
     1, /* has_console_toggle */
     1, /* has_cd */
-    1  /* has_hostfs */
+    1, /* has_hostfs */
+    m64_menu_is_fullscreen,
+    m64_menu_toggle_fullscreen
 };
 
 static void m64_quit_callback(void)
@@ -820,6 +843,8 @@ static t_bool m64_open_window(void)
         m64.mse_have_pos = FALSE;
         vid_register_quit_callback(&m64_quit_callback);
         sparc_macos_menu_install(&m64_menu_cfg);
+        if (__atomic_load_n(&m64.fullscreen_wanted, __ATOMIC_ACQUIRE))
+            vid_set_fullscreen(TRUE);
         return TRUE;
     }
     return FALSE;
@@ -1079,6 +1104,26 @@ static t_stat m64_show_display(FILE *st, UNIT *uptr, int32 val, CONST void *desc
     (void)uptr; (void)val; (void)desc;
     fprintf(st, "%s (%s)", m64.window_en ? "WINDOW" : "HEADLESS",
             m64.vid_open ? "open" : "closed");
+    return SCPE_OK;
+}
+
+static t_stat m64_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    t_bool want = (val != 0);
+    (void)uptr; (void)cptr; (void)desc;
+    __atomic_store_n(&m64.fullscreen_wanted, want, __ATOMIC_RELEASE);
+#ifdef USE_SIM_VIDEO
+    if (m64.vid_open)
+        vid_set_fullscreen(want);
+#endif
+    return SCPE_OK;
+}
+
+static t_stat m64_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    t_bool want = __atomic_load_n(&m64.fullscreen_wanted, __ATOMIC_ACQUIRE);
+    (void)uptr; (void)val; (void)desc;
+    fprintf(st, "fullscreen=%s", want ? "ON" : "OFF");
     return SCPE_OK;
 }
 
