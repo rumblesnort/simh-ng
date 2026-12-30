@@ -448,9 +448,15 @@ static uint32 m64_reg_read(uint32 reg)
     case 0x00E4: /* CONFIG_STAT0 */
         res = 0x00000004u;
         break;
-    case 0x0310: /* FIFO_STAT */
-    case 0x0338: /* GUI_STAT */
+    case 0x0310: /* FIFO_STAT: bitmask of occupied slots (0 = all empty) */
         res = 0x00000000u;
+        break;
+    case 0x0338: /* [MACH64] GUI_STAT: GUI_ACTIVE=0 (bit 0), FIFO_CNT=64 free slots (bits 22:16) */
+        /* Solaris 9 ddxSUNWm64.so.1 m64PolyFillSGRAM1Rect spins in bcs,a until
+         * GUI_STAT >= 0x000a0000 (10 free slots) and >= 0x00100000 (16 free slots).
+         * Returning 0 (or 0x00100000 after subtracting reserved slots) deadlocks
+         * Xsun behind the CDE dthello splash screen. */
+        res = 0x00400000u;
         break;
     default:
         res = m64.regs[reg >> 2];
