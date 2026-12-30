@@ -366,6 +366,22 @@ static void mouse_handle_cmd (uint8 b)
     }
 }
 
+#if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
+/* Cross-platform Ctrl+Alt+F fullscreen toggle state (swallows F down/repeat/up). */
+static struct {
+    t_bool ctrl_l;
+    t_bool ctrl_r;
+    t_bool alt_l;
+    t_bool alt_r;
+    t_bool swallow_f_up;
+} vga_fs_hotkey;
+
+static void vga_fs_hotkey_reset (void)
+{
+    memset (&vga_fs_hotkey, 0, sizeof (vga_fs_hotkey));
+}
+#endif
+
 static void vga_kbd_reset (const X86_BUS_CB *cb)
 {
     uint8 *saved_vram = vga.vram;
@@ -407,6 +423,9 @@ static void vga_kbd_reset (const X86_BUS_CB *cb)
     kbd.out_port = 0xDFu;           /* A20 enabled when written */
     kbd.mouse_rate = 100;
     kbd.mouse_res = 2;
+#if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
+    vga_fs_hotkey_reset ();
+#endif
 }
 
 /* =========================================================================
@@ -2254,6 +2273,7 @@ static t_bool vga_check_close_request (void)
         vid_close ();
         vga_vid_open = FALSE;
         vga_win_w = vga_win_h = 0;
+        vga_fs_hotkey_reset ();
     }
     sim_printf ("%%X86-VIDEO: Window closed; broke to sim>\n");
     stop_cpu = 1;
@@ -2415,6 +2435,33 @@ static void vga_poll_sdl_input (void)
     vga_process_menu_actions ();
     SIM_KEY_EVENT kev;
     while (vid_poll_kb (&kev) == SCPE_OK) {
+        /* Track Ctrl/Alt modifiers for cross-platform Ctrl+Alt+F fullscreen toggle. */
+        t_bool is_down = (kev.state == SIM_KEYPRESS_DOWN);
+        t_bool is_up   = (kev.state == SIM_KEYPRESS_UP);
+        switch (kev.key) {
+        case SIM_KEY_CTRL_L: if (is_down) vga_fs_hotkey.ctrl_l = TRUE; else if (is_up) vga_fs_hotkey.ctrl_l = FALSE; break;
+        case SIM_KEY_CTRL_R: if (is_down) vga_fs_hotkey.ctrl_r = TRUE; else if (is_up) vga_fs_hotkey.ctrl_r = FALSE; break;
+        case SIM_KEY_ALT_L:  if (is_down) vga_fs_hotkey.alt_l  = TRUE; else if (is_up) vga_fs_hotkey.alt_l  = FALSE; break;
+        case SIM_KEY_ALT_R:  if (is_down) vga_fs_hotkey.alt_r  = TRUE; else if (is_up) vga_fs_hotkey.alt_r  = FALSE; break;
+        default: break;
+        }
+        if (kev.key == SIM_KEY_F) {
+            if (is_up && vga_fs_hotkey.swallow_f_up) {
+                vga_fs_hotkey.swallow_f_up = FALSE;
+                continue;
+            }
+            if ((vga_fs_hotkey.ctrl_l || vga_fs_hotkey.ctrl_r) &&
+                (vga_fs_hotkey.alt_l  || vga_fs_hotkey.alt_r)) {
+                if (is_down) {
+                    t_bool next = !vid_is_fullscreen ();
+                    atomic_store_explicit (&vga_fullscreen_wanted, next ? 1 : 0, memory_order_release);
+                    (void)vid_set_fullscreen (next);
+                    vga_fs_hotkey.swallow_f_up = TRUE;
+                }
+                /* Swallow DOWN and REPEAT while Ctrl+Alt is held so guest never sees 'f'. */
+                continue;
+            }
+        }
         t_bool ext = FALSE;
         uint8 sc = vga_sim_key_to_xt (kev.key, &ext);
         if (sc) {
@@ -2501,6 +2548,7 @@ t_stat x86_vga_set_window (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
         vid_close ();
         vga_vid_open = FALSE;
         vga_win_w = vga_win_h = 0;
+        vga_fs_hotkey_reset ();
     }
     return SCPE_OK;
 }
