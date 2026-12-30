@@ -209,6 +209,7 @@ def test_mser_unit() -> None:
         p = subprocess.run(
             [
                 cc, "-std=c99", "-Werror", "-O2",
+                "-D_GNU_SOURCE",
                 "-include", "time.h",
                 f"-I{REPO_ROOT}",
                 f"-I{REPO_ROOT / 'alpha'}",
@@ -222,7 +223,7 @@ def test_mser_unit() -> None:
             timeout=30,
         )
         if p.returncode != 0:
-            print("FAIL: standalone C stub compile failed:", p.stderr.strip()[:400])
+            print("FAIL: standalone C stub compile failed:", p.stderr.strip()[-800:])
             raise SystemExit(1)
         r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
         assert r.returncode == 0, f"unit test failed:\n{r.stdout}\n{r.stderr}"
