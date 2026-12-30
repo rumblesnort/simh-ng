@@ -43,7 +43,9 @@
 #include "kn05/kn05_defs.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
+#include "mips_fb_hotkey.h"
 static _Atomic int tc_fb_close_req = 0;
+static MipsFbFsRetry fb_fs_retry;
 
 static void tc_fb_quit_callback(void)
 {
@@ -84,6 +86,7 @@ static uint8  fb_bt455_idx = 0, fb_bt455_rgb_idx = 0;
 static t_bool fb_window_en = FALSE;
 static t_bool fb_capture_en = FALSE;
 static t_bool fb_fullscreen_wanted = FALSE;
+static _Atomic int fb_stretch_wanted = 0;
 static t_bool fb_vid_open = FALSE;
 static uint32 fb_vram_writes = 0;
 static t_bool fb_dirty[1024];
@@ -108,6 +111,8 @@ static t_stat fb_show_display(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 static t_stat fb_set_capture(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat fb_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat fb_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+static t_stat fb_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat fb_show_stretch(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat fb_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
 static UNIT fb_unit = { UDATA(&fb_svc, 0, 0), 16667 };
@@ -142,6 +147,8 @@ static MTAB fb_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOCAPTURE",&fb_set_capture, NULL, NULL, "Do not capture mouse/keyboard" },
     { MTAB_XTD | MTAB_VDV, 1, "FULLSCREEN", "FULLSCREEN", &fb_set_fullscreen, &fb_show_fullscreen, NULL, "Enable fullscreen SDL2 display" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOFULLSCREEN", &fb_set_fullscreen, NULL, NULL, "Use windowed SDL2 display" },
+    { MTAB_XTD | MTAB_VDV, 1, "STRETCH", "STRETCH", &fb_set_stretch, &fb_show_stretch, NULL, "Stretch display to fill window/screen" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NOSTRETCH", &fb_set_stretch, NULL, NULL, "Preserve aspect ratio (default)" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, NULL, "SCREENSHOT", &fb_set_screenshot, NULL, NULL, "Save framebuffer to PPM file" },
     { 0 }
 };
@@ -429,7 +436,9 @@ static void tc_fb_handle_close_req(void)
             vid_close();
             fb_vid_open = FALSE;
             mips_lk201_hotkey_reset();
+            mips_fb_fs_retry_reset(&fb_fs_retry);
         }
+        fb_fullscreen_wanted = FALSE;
         sim_printf("%%FB: Window closed; broke to sim>\n");
         stop_cpu = 1;
     }
@@ -517,7 +526,13 @@ static void tc_fb_process_menu_actions(void)
         }
         case MIPS_MENU_TOGGLE_FULLSCREEN:
             fb_fullscreen_wanted = (path[0] == '1');
+            mips_fb_fs_retry_disarm(&fb_fs_retry);
             break;
+        case MIPS_MENU_TOGGLE_STRETCH: {
+            int want = atomic_load_explicit(&fb_stretch_wanted, memory_order_acquire) ? 0 : 1;
+            (void)fb_set_stretch(&fb_unit, want, NULL, NULL);
+            break;
+        }
         case MIPS_MENU_BREAK:
             stop_cpu = 1;
             break;
@@ -536,11 +551,21 @@ static t_stat fb_svc(UNIT *uptr)
             fb_cur_x = (int32)(((uint32)fb_bt459_ctl[0x0302] << 8) | fb_bt459_ctl[0x0301]) - 219;
             fb_cur_y = (int32)(((uint32)fb_bt459_ctl[0x0304] << 8) | fb_bt459_ctl[0x0303]) - 34;
         }
-        mips_lk201_poll_video(&fb_fullscreen_wanted);
+        {
+            t_bool prev_fs = fb_fullscreen_wanted;
+            mips_lk201_poll_video(&fb_fullscreen_wanted);
+#ifdef USE_SIM_VIDEO
+            if (fb_fullscreen_wanted != prev_fs)
+                mips_fb_fs_retry_disarm(&fb_fs_retry);
+#else
+            (void)prev_fs;
+#endif
+        }
 #ifdef USE_SIM_VIDEO
         tc_fb_handle_close_req();
         if (fb_vid_open && fb_vram != NULL) {
             tc_fb_process_menu_actions();
+            mips_fb_fs_retry_tick(&fb_fs_retry, fb_vid_open, &fb_fullscreen_wanted);
             uint32 w = (fb_type == FB_TYPE_PMAG_AA || fb_type == FB_TYPE_PMAGB_BA) ? 1280u : 1024u;
             uint32 h = (fb_type == FB_TYPE_PMAG_AA || fb_type == FB_TYPE_PMAGB_BA) ? 1024u : 864u;
             uint32 stride = (fb_type == FB_TYPE_PMAG_AA) ? 2048u :
@@ -670,16 +695,24 @@ static t_stat fb_reset(DEVICE *dptr)
     if (!(fb_dev.flags & DEV_DIS) && fb_window_en && !fb_vid_open) {
         uint32 w = (fb_type == FB_TYPE_PMAG_AA || fb_type == FB_TYPE_PMAGB_BA) ? 1280u : 1024u;
         uint32 h = (fb_type == FB_TYPE_PMAG_AA || fb_type == FB_TYPE_PMAGB_BA) ? 1024u : 864u;
-        int flags = SIM_VID_RESIZABLE | (fb_capture_en ? SIM_VID_INPUTCAPTURED : 0);
+        int flags = SIM_VID_RESIZABLE |
+                    (fb_capture_en ? SIM_VID_INPUTCAPTURED : 0) |
+                    (atomic_load_explicit(&fb_stretch_wanted, memory_order_acquire) ? SIM_VID_IGNORE_VBAR : 0);
         vid_register_quit_callback(tc_fb_quit_callback);
         mips_vid_register_close_hook(tc_fb_handle_close_req);
+        mips_fb_set_linear_scale_hint();
         if (vid_open(&fb_dev, "DECstation Framebuffer", w, h, flags) == SCPE_OK) {
             static const MipsMenuConfig mcfg = {
                 "simh-decstation-screenshot.png", "RZ4", 0, 0, 1, 1, 1
             };
             fb_vid_open = TRUE;
-            if (fb_fullscreen_wanted)
+            mips_macos_menu_set_stretch(atomic_load_explicit(&fb_stretch_wanted, memory_order_acquire));
+            if (fb_fullscreen_wanted) {
                 (void)vid_set_fullscreen(TRUE);
+                mips_fb_fs_retry_arm(&fb_fs_retry, TRUE);
+            } else {
+                mips_fb_fs_retry_disarm(&fb_fs_retry);
+            }
             mips_macos_menu_install(&mcfg);
         }
     }
@@ -687,6 +720,7 @@ static t_stat fb_reset(DEVICE *dptr)
         vid_close();
         fb_vid_open = FALSE;
         mips_lk201_hotkey_reset();
+        mips_fb_fs_retry_reset(&fb_fs_retry);
     }
 #endif
     if (fb_dev.flags & DEV_DIS)
@@ -729,6 +763,8 @@ static t_stat fb_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *d
     (void)uptr; (void)cptr; (void)desc;
     fb_fullscreen_wanted = (val != 0);
 #ifdef USE_SIM_VIDEO
+    if (!fb_fullscreen_wanted)
+        mips_fb_fs_retry_disarm(&fb_fs_retry);
     if (fb_vid_open)
         (void)vid_set_fullscreen(fb_fullscreen_wanted);
 #endif
@@ -744,6 +780,52 @@ static t_stat fb_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *de
         active = vid_is_fullscreen();
 #endif
     fprintf(st, "fullscreen=%s", active ? "ON" : "OFF");
+    return SCPE_OK;
+}
+
+static t_stat fb_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    int want = (val != 0) ? 1 : 0;
+    int prev = atomic_exchange_explicit(&fb_stretch_wanted, want, memory_order_acq_rel);
+    (void)uptr; (void)cptr; (void)desc;
+    mips_macos_menu_set_stretch(want);
+#ifdef USE_SIM_VIDEO
+    if (prev != want && fb_vid_open) {
+        uint32 w = (fb_type == FB_TYPE_PMAG_AA || fb_type == FB_TYPE_PMAGB_BA) ? 1280u : 1024u;
+        uint32 h = (fb_type == FB_TYPE_PMAG_AA || fb_type == FB_TYPE_PMAGB_BA) ? 1024u : 864u;
+        int flags = SIM_VID_RESIZABLE |
+                    (fb_capture_en ? SIM_VID_INPUTCAPTURED : 0) |
+                    (want ? SIM_VID_IGNORE_VBAR : 0);
+        mips_fb_fs_preserve_before_close(&fb_fs_retry, &fb_fullscreen_wanted);
+        vid_close();
+        fb_vid_open = FALSE;
+        mips_lk201_hotkey_reset();
+        vid_register_quit_callback(tc_fb_quit_callback);
+        mips_vid_register_close_hook(tc_fb_handle_close_req);
+        mips_fb_set_linear_scale_hint();
+        if (vid_open(&fb_dev, "DECstation Framebuffer", w, h, flags) == SCPE_OK) {
+            fb_vid_open = TRUE;
+            memset(fb_dirty, 1, sizeof(fb_dirty));
+            fb_cmap_dirty = TRUE;
+            if (fb_fullscreen_wanted) {
+                (void)vid_set_fullscreen(TRUE);
+                mips_fb_fs_retry_arm(&fb_fs_retry, TRUE);
+            } else {
+                mips_fb_fs_retry_disarm(&fb_fs_retry);
+            }
+        }
+    }
+#else
+    (void)prev;
+#endif
+    return SCPE_OK;
+}
+
+static t_stat fb_show_stretch(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr; (void)val; (void)desc;
+    fprintf(st, "stretch=%s",
+            atomic_load_explicit(&fb_stretch_wanted, memory_order_acquire) ? "ON" : "OFF");
     return SCPE_OK;
 }
 

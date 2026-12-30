@@ -40,7 +40,9 @@
 #include "mips_async_io.h"
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
+#include "mips_fb_hotkey.h"
 static _Atomic int pm_close_req = 0;
+static MipsFbFsRetry pm_fs_retry;
 
 static void pm_quit_callback(void)
 {
@@ -70,6 +72,7 @@ static uint16 pm_pcc_regs[16];
 static t_bool pm_window_en = FALSE;
 static t_bool pm_capture_en = FALSE;
 static t_bool pm_fullscreen_wanted = FALSE;
+static _Atomic int pm_stretch_wanted = 0;
 static t_bool pm_vid_open = FALSE;
 static uint32 pm_vram_writes = 0;
 static t_bool pm_dirty[KN01_FB_H];
@@ -90,6 +93,8 @@ static t_stat pm_show_display(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 static t_stat pm_set_capture(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat pm_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat pm_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+static t_stat pm_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat pm_show_stretch(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat pm_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat pm_set_type(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
@@ -121,6 +126,8 @@ static MTAB pm_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOCAPTURE",&pm_set_capture, NULL, NULL, "Do not capture mouse/keyboard" },
     { MTAB_XTD | MTAB_VDV, 1, "FULLSCREEN", "FULLSCREEN", &pm_set_fullscreen, &pm_show_fullscreen, NULL, "Enable fullscreen SDL2 display" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOFULLSCREEN", &pm_set_fullscreen, NULL, NULL, "Use windowed SDL2 display" },
+    { MTAB_XTD | MTAB_VDV, 1, "STRETCH", "STRETCH", &pm_set_stretch, &pm_show_stretch, NULL, "Stretch display to fill window/screen" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NOSTRETCH", &pm_set_stretch, NULL, NULL, "Preserve aspect ratio (default)" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, NULL, "SCREENSHOT", &pm_set_screenshot, NULL, NULL, "Save framebuffer to PPM file" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, NULL, "TYPE", &pm_set_type, NULL, NULL, "Inject LK201 keystrokes (<cr> for Enter)" },
     { 0 }
@@ -237,7 +244,9 @@ static void pm_handle_close_req(void)
             vid_close();
             pm_vid_open = FALSE;
             mips_lk201_hotkey_reset();
+            mips_fb_fs_retry_reset(&pm_fs_retry);
         }
+        pm_fullscreen_wanted = FALSE;
         sim_printf("%%PM0: Window closed; broke to sim>\n");
         stop_cpu = 1;
     }
@@ -278,7 +287,13 @@ static void pm_process_menu_actions(void)
         }
         case MIPS_MENU_TOGGLE_FULLSCREEN:
             pm_fullscreen_wanted = (path[0] == '1');
+            mips_fb_fs_retry_disarm(&pm_fs_retry);
             break;
+        case MIPS_MENU_TOGGLE_STRETCH: {
+            int want = atomic_load_explicit(&pm_stretch_wanted, memory_order_acquire) ? 0 : 1;
+            (void)pm_set_stretch(&pm_unit, want, NULL, NULL);
+            break;
+        }
         case MIPS_MENU_BREAK:
             stop_cpu = 1;
             break;
@@ -292,7 +307,16 @@ static void pm_process_menu_actions(void)
 static t_stat pm_svc(UNIT *uptr)
 {
     if (!(fb_dev.flags & DEV_DIS)) {
-        mips_lk201_poll_video(&pm_fullscreen_wanted);
+        {
+            t_bool prev_fs = pm_fullscreen_wanted;
+            mips_lk201_poll_video(&pm_fullscreen_wanted);
+#ifdef USE_SIM_VIDEO
+            if (pm_fullscreen_wanted != prev_fs)
+                mips_fb_fs_retry_disarm(&pm_fs_retry);
+#else
+            (void)prev_fs;
+#endif
+        }
 #ifndef USE_SIM_VIDEO
         mips_lk201_paste_tick();
 #endif
@@ -300,6 +324,7 @@ static t_stat pm_svc(UNIT *uptr)
         pm_handle_close_req();
         if (pm_vid_open && pm_vram != NULL) {
             pm_process_menu_actions();
+            mips_fb_fs_retry_tick(&pm_fs_retry, pm_vid_open, &pm_fullscreen_wanted);
             uint32 y, span = 0;
             t_bool any = FALSE;
             if (pm_cmap_dirty || !pm_pal_inited) {
@@ -367,16 +392,24 @@ static t_stat pm_reset(DEVICE *dptr)
 
 #ifdef USE_SIM_VIDEO
     if (!(fb_dev.flags & DEV_DIS) && pm_window_en && !pm_vid_open) {
-        int flags = SIM_VID_RESIZABLE | (pm_capture_en ? SIM_VID_INPUTCAPTURED : 0);
+        int flags = SIM_VID_RESIZABLE |
+                    (pm_capture_en ? SIM_VID_INPUTCAPTURED : 0) |
+                    (atomic_load_explicit(&pm_stretch_wanted, memory_order_acquire) ? SIM_VID_IGNORE_VBAR : 0);
         vid_register_quit_callback(pm_quit_callback);
         mips_vid_register_close_hook(pm_handle_close_req);
+        mips_fb_set_linear_scale_hint();
         if (vid_open(&fb_dev, "DECstation 3100 pm0", KN01_FB_W, KN01_FB_H, flags) == SCPE_OK) {
             static const MipsMenuConfig mcfg = {
                 "simh-pmax-screenshot.png", "RZ4", 0, 0, 0, 0, 0
             };
             pm_vid_open = TRUE;
-            if (pm_fullscreen_wanted)
+            mips_macos_menu_set_stretch(atomic_load_explicit(&pm_stretch_wanted, memory_order_acquire));
+            if (pm_fullscreen_wanted) {
                 (void)vid_set_fullscreen(TRUE);
+                mips_fb_fs_retry_arm(&pm_fs_retry, TRUE);
+            } else {
+                mips_fb_fs_retry_disarm(&pm_fs_retry);
+            }
             mips_macos_menu_install(&mcfg);
         }
     }
@@ -384,6 +417,7 @@ static t_stat pm_reset(DEVICE *dptr)
         vid_close();
         pm_vid_open = FALSE;
         mips_lk201_hotkey_reset();
+        mips_fb_fs_retry_reset(&pm_fs_retry);
     }
 #endif
     if (fb_dev.flags & DEV_DIS)
@@ -426,6 +460,8 @@ static t_stat pm_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *d
     (void)uptr; (void)cptr; (void)desc;
     pm_fullscreen_wanted = (val != 0);
 #ifdef USE_SIM_VIDEO
+    if (!pm_fullscreen_wanted)
+        mips_fb_fs_retry_disarm(&pm_fs_retry);
     if (pm_vid_open)
         (void)vid_set_fullscreen(pm_fullscreen_wanted);
 #endif
@@ -441,6 +477,50 @@ static t_stat pm_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *de
         active = vid_is_fullscreen();
 #endif
     fprintf(st, "fullscreen=%s", active ? "ON" : "OFF");
+    return SCPE_OK;
+}
+
+static t_stat pm_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    int want = (val != 0) ? 1 : 0;
+    int prev = atomic_exchange_explicit(&pm_stretch_wanted, want, memory_order_acq_rel);
+    (void)uptr; (void)cptr; (void)desc;
+    mips_macos_menu_set_stretch(want);
+#ifdef USE_SIM_VIDEO
+    if (prev != want && pm_vid_open) {
+        int flags = SIM_VID_RESIZABLE |
+                    (pm_capture_en ? SIM_VID_INPUTCAPTURED : 0) |
+                    (want ? SIM_VID_IGNORE_VBAR : 0);
+        mips_fb_fs_preserve_before_close(&pm_fs_retry, &pm_fullscreen_wanted);
+        vid_close();
+        pm_vid_open = FALSE;
+        mips_lk201_hotkey_reset();
+        vid_register_quit_callback(pm_quit_callback);
+        mips_vid_register_close_hook(pm_handle_close_req);
+        mips_fb_set_linear_scale_hint();
+        if (vid_open(&fb_dev, "DECstation 3100 pm0", KN01_FB_W, KN01_FB_H, flags) == SCPE_OK) {
+            pm_vid_open = TRUE;
+            memset(pm_dirty, 1, sizeof(pm_dirty));
+            pm_cmap_dirty = TRUE;
+            if (pm_fullscreen_wanted) {
+                (void)vid_set_fullscreen(TRUE);
+                mips_fb_fs_retry_arm(&pm_fs_retry, TRUE);
+            } else {
+                mips_fb_fs_retry_disarm(&pm_fs_retry);
+            }
+        }
+    }
+#else
+    (void)prev;
+#endif
+    return SCPE_OK;
+}
+
+static t_stat pm_show_stretch(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr; (void)val; (void)desc;
+    fprintf(st, "stretch=%s",
+            atomic_load_explicit(&pm_stretch_wanted, memory_order_acquire) ? "ON" : "OFF");
     return SCPE_OK;
 }
 

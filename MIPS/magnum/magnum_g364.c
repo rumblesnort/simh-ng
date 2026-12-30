@@ -79,6 +79,10 @@ static t_bool  g364_cur_dirty = TRUE;
 static t_bool  g364_row_dirty[G364_MAX_H];
 static t_bool  g364_window_en = FALSE;
 static t_bool  g364_fullscreen_wanted = FALSE;
+static _Atomic int g364_stretch_wanted = 0;
+#ifdef USE_SIM_VIDEO
+static MipsFbFsRetry g364_fs_retry;
+#endif
 static uint32  g364_fb_mode = 0u;    /* 0 = Jazz G364, 1 = Jazz VXL484 */
 
 static void g364_mark_all_dirty(void)
@@ -93,6 +97,8 @@ static t_stat fb_set_window(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 static t_stat fb_show_window(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat fb_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat fb_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+static t_stat fb_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat fb_show_stretch(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat fb_set_mode(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat fb_show_mode(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat fb_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
@@ -105,6 +111,8 @@ static MTAB fb_mod[] = {
     { MTAB_XTD|MTAB_VDV, 0, NULL, "NOWINDOW", &fb_set_window, NULL, NULL, "Disable SDL2 framebuffer window" },
     { MTAB_XTD|MTAB_VDV, 1, "FULLSCREEN", "FULLSCREEN", &fb_set_fullscreen, &fb_show_fullscreen, NULL, "Enable fullscreen SDL2 display" },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "NOFULLSCREEN", &fb_set_fullscreen, NULL, NULL, "Use windowed SDL2 display" },
+    { MTAB_XTD|MTAB_VDV, 1, "STRETCH", "STRETCH", &fb_set_stretch, &fb_show_stretch, NULL, "Stretch display to fill window/screen" },
+    { MTAB_XTD|MTAB_VDV, 0, NULL, "NOSTRETCH", &fb_set_stretch, NULL, NULL, "Preserve aspect ratio (default)" },
     { MTAB_XTD|MTAB_VDV, 0, "MODE", "G364", &fb_set_mode, &fb_show_mode, NULL, "Select Jazz G364 video adapter (default)" },
     { MTAB_XTD|MTAB_VDV, 1, NULL, "VXL484", &fb_set_mode, NULL, NULL, "Select Jazz VXL484 (Bt484/Jaguar) video adapter" },
     { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, NULL, "SCREENSHOT", &fb_set_screenshot, NULL, NULL, "Save framebuffer to PPM file" },
@@ -327,7 +335,9 @@ static void g364_handle_close_req(void)
             vid_close();
             g364_vid_open = FALSE;
             mips_fb_hotkey_reset(&g364_fs_hotkey);
+            mips_fb_fs_retry_reset(&g364_fs_retry);
         }
+        g364_fullscreen_wanted = FALSE;
         sim_printf("%%MAGNUM-FB: Window closed; broke to sim>\n");
         stop_cpu = 1;
     }
@@ -410,7 +420,13 @@ static void g364_process_menu_actions(void)
         }
         case MIPS_MENU_TOGGLE_FULLSCREEN:
             g364_fullscreen_wanted = (path[0] == '1');
+            mips_fb_fs_retry_disarm(&g364_fs_retry);
             break;
+        case MIPS_MENU_TOGGLE_STRETCH: {
+            int want = atomic_load_explicit(&g364_stretch_wanted, memory_order_acquire) ? 0 : 1;
+            (void)fb_set_stretch(&fb_unit, want, NULL, NULL);
+            break;
+        }
         case MIPS_MENU_BREAK:
             stop_cpu = 1;
             break;
@@ -441,15 +457,20 @@ static t_stat fb_svc(UNIT *uptr)
                 g364_h = vh;
             }
         }
-        if (!g364_vid_open || g364_vid_w != g364_w || g364_vid_h != g364_h) {
+        if (!g364_vid_open ||
+            mips_fb_mode_debounce_ready(&g364_fs_retry, g364_vid_w, g364_vid_h, g364_w, g364_h)) {
+            int flags = SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED |
+                        (atomic_load_explicit(&g364_stretch_wanted, memory_order_acquire) ? SIM_VID_IGNORE_VBAR : 0);
             if (g364_vid_open) {
+                mips_fb_fs_preserve_before_close(&g364_fs_retry, &g364_fullscreen_wanted);
                 vid_close();
                 g364_vid_open = FALSE;
+                mips_fb_hotkey_reset(&g364_fs_hotkey);
             }
             vid_register_quit_callback(g364_quit_callback);
             mips_vid_register_close_hook(g364_handle_close_req);
-            if (vid_open(&fb_dev, "simh-ng MIPS Magnum G364", g364_w, g364_h,
-                         SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED) == SCPE_OK) {
+            mips_fb_set_linear_scale_hint();
+            if (vid_open(&fb_dev, "simh-ng MIPS Magnum G364", g364_w, g364_h, flags) == SCPE_OK) {
                 static const MipsMenuConfig mcfg = {
                     "simh-magnum-screenshot.png", "RZ4", 1, 1, 0, 1, 1
                 };
@@ -459,8 +480,13 @@ static t_stat fb_svc(UNIT *uptr)
                 g364_pal_dirty = TRUE;
                 g364_cur_dirty = TRUE;
                 g364_mark_all_dirty();
-                if (g364_fullscreen_wanted)
+                mips_macos_menu_set_stretch(atomic_load_explicit(&g364_stretch_wanted, memory_order_acquire));
+                if (g364_fullscreen_wanted) {
                     (void)vid_set_fullscreen(TRUE);
+                    mips_fb_fs_retry_arm(&g364_fs_retry, TRUE);
+                } else {
+                    mips_fb_fs_retry_disarm(&g364_fs_retry);
+                }
                 mips_macos_menu_install(&mcfg);
             }
         }
@@ -468,8 +494,9 @@ static t_stat fb_svc(UNIT *uptr)
             SIM_KEY_EVENT kev;
             SIM_MOUSE_EVENT mev;
             g364_process_menu_actions();
+            mips_fb_fs_retry_tick(&g364_fs_retry, g364_vid_open, &g364_fullscreen_wanted);
             while (vid_poll_kb(&kev) == SCPE_OK) {
-                if (mips_fb_hotkey_check(&g364_fs_hotkey, &kev, &g364_fullscreen_wanted))
+                if (mips_fb_hotkey_check_ex(&g364_fs_hotkey, &kev, &g364_fullscreen_wanted, &g364_fs_retry))
                     continue;
                 magnum_kbc_key_event(kev.key, kev.state);
             }
@@ -577,6 +604,7 @@ static t_stat fb_svc(UNIT *uptr)
         vid_close();
         g364_vid_open = FALSE;
         mips_fb_hotkey_reset(&g364_fs_hotkey);
+        mips_fb_fs_retry_reset(&g364_fs_retry);
     }
 #endif
     sim_activate_after(uptr, G364_VBLANK_US);
@@ -588,6 +616,7 @@ static t_stat fb_reset(DEVICE *dptr)
     (void)dptr;
 #ifdef USE_SIM_VIDEO
     mips_fb_hotkey_reset(&g364_fs_hotkey);
+    mips_fb_fs_retry_reset(&g364_fs_retry);
 #endif
     if (!g364_vram)
         g364_vram = (uint8 *)calloc(1, MAGNUM_FB_RAM_SIZE);
@@ -656,6 +685,8 @@ static t_stat fb_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *d
     (void)uptr; (void)cptr; (void)desc;
     g364_fullscreen_wanted = (val != 0);
 #ifdef USE_SIM_VIDEO
+    if (!g364_fullscreen_wanted)
+        mips_fb_fs_retry_disarm(&g364_fs_retry);
     if (g364_vid_open)
         (void)vid_set_fullscreen(g364_fullscreen_wanted);
 #endif
@@ -671,6 +702,52 @@ static t_stat fb_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *de
         active = vid_is_fullscreen();
 #endif
     fprintf(st, "fullscreen=%s", active ? "ON" : "OFF");
+    return SCPE_OK;
+}
+
+static t_stat fb_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    int want = (val != 0) ? 1 : 0;
+    int prev = atomic_exchange_explicit(&g364_stretch_wanted, want, memory_order_acq_rel);
+    (void)uptr; (void)cptr; (void)desc;
+    mips_macos_menu_set_stretch(want);
+#ifdef USE_SIM_VIDEO
+    if (prev != want && g364_vid_open) {
+        int flags = SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED |
+                    (want ? SIM_VID_IGNORE_VBAR : 0);
+        mips_fb_fs_preserve_before_close(&g364_fs_retry, &g364_fullscreen_wanted);
+        vid_close();
+        g364_vid_open = FALSE;
+        mips_fb_hotkey_reset(&g364_fs_hotkey);
+        vid_register_quit_callback(g364_quit_callback);
+        mips_vid_register_close_hook(g364_handle_close_req);
+        mips_fb_set_linear_scale_hint();
+        if (vid_open(&fb_dev, "simh-ng MIPS Magnum G364", g364_w, g364_h, flags) == SCPE_OK) {
+            g364_vid_open = TRUE;
+            g364_vid_w = g364_w;
+            g364_vid_h = g364_h;
+            g364_pal_dirty = TRUE;
+            g364_cur_dirty = TRUE;
+            g364_mark_all_dirty();
+            if (g364_fullscreen_wanted) {
+                (void)vid_set_fullscreen(TRUE);
+                mips_fb_fs_retry_arm(&g364_fs_retry, TRUE);
+            } else {
+                mips_fb_fs_retry_disarm(&g364_fs_retry);
+            }
+        }
+    }
+#else
+    (void)prev;
+#endif
+    return SCPE_OK;
+}
+
+static t_stat fb_show_stretch(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr; (void)val; (void)desc;
+    fprintf(st, "stretch=%s",
+            atomic_load_explicit(&g364_stretch_wanted, memory_order_acquire) ? "ON" : "OFF");
     return SCPE_OK;
 }
 

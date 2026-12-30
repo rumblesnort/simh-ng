@@ -108,7 +108,11 @@ int main(void) {
         }
     }
 
-    /* 2. Serial PnP 1.0a ID frame on DTR=1 + RTS 0->1 with valid checksum */
+    /* 2. Serial PnP 1.0a ID frame: simultaneous DTR+RTS open must NOT emit;
+     * DTR held at 1 with RTS 0->1 pulse in command mode MUST emit valid frame. */
+    magnum_mser_write(0x2A0 + 4, 0x00); /* DTR=0, RTS=0 */
+    magnum_mser_write(0x2A0 + 4, 0x03); /* Simultaneous DTR=1, RTS=1 */
+    assert(rd_all(0x2A0, buf, sizeof(buf)) == 0);
     magnum_mser_write(0x2A0 + 4, 0x01); /* DTR=1, RTS=0 */
     magnum_mser_write(0x2A0 + 4, 0x03); /* DTR=1, RTS=1 */
     rd_all(0x2A0, buf, sizeof(buf));

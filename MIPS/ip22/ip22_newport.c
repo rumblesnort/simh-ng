@@ -231,6 +231,12 @@ static t_stat ng1_show_depth(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat ng1_set_capture(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat ng1_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat ng1_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+static t_stat ng1_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat ng1_show_stretch(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+static _Atomic int ng1_stretch_wanted = 0;
+#ifdef USE_SIM_VIDEO
+static MipsFbFsRetry ng1_fs_retry;
+#endif
 static t_stat ng1_set_snapshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
 static UNIT ng1_unit = { UDATA(&ng1_svc, 0, 0), 16667 };
@@ -263,6 +269,8 @@ static MTAB ng1_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOCAPTURE",&ng1_set_capture, NULL, NULL, "Do not capture mouse in SDL2 window" },
     { MTAB_XTD | MTAB_VDV, 1, "FULLSCREEN", "FULLSCREEN", &ng1_set_fullscreen, &ng1_show_fullscreen, NULL, "Enable fullscreen SDL2 display" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOFULLSCREEN", &ng1_set_fullscreen, NULL, NULL, "Use windowed SDL2 display" },
+    { MTAB_XTD | MTAB_VDV, 1, "STRETCH", "STRETCH", &ng1_set_stretch, &ng1_show_stretch, NULL, "Stretch display to fill window/screen" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NOSTRETCH", &ng1_set_stretch, NULL, NULL, "Preserve aspect ratio (default)" },
     { MTAB_XTD | MTAB_VDV, 1, NULL, "8BIT",     &ng1_set_depth,   NULL, NULL, "Configure as Indy 8-bit" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "24BIT",    &ng1_set_depth,   NULL, NULL, "Configure as Indy 24-bit" },
     { MTAB_XTD | MTAB_VDV, 0, "DEPTH", NULL, NULL, &ng1_show_depth, NULL, "Show color depth" },
@@ -1472,7 +1480,9 @@ static void ng1_handle_close_req(void)
             vid_close();
             ng1.vid_open = FALSE;
             mips_fb_hotkey_reset(&ng1_fs_hotkey);
+            mips_fb_fs_retry_reset(&ng1_fs_retry);
         }
+        ng1.fullscreen_wanted = FALSE;
         sim_printf("%%NG1: Window closed; broke to sim>\n");
         stop_cpu = 1;
     }
@@ -1552,7 +1562,13 @@ static void ng1_process_menu_actions(void)
         }
         case MIPS_MENU_TOGGLE_FULLSCREEN:
             ng1.fullscreen_wanted = (path[0] == '1');
+            mips_fb_fs_retry_disarm(&ng1_fs_retry);
             break;
+        case MIPS_MENU_TOGGLE_STRETCH: {
+            int want = atomic_load_explicit(&ng1_stretch_wanted, memory_order_acquire) ? 0 : 1;
+            (void)ng1_set_stretch(&ng1_unit, want, NULL, NULL);
+            break;
+        }
         case MIPS_MENU_BREAK:
             stop_cpu = 1;
             break;
@@ -1575,17 +1591,25 @@ static t_stat ng1_svc(UNIT *uptr)
 #ifdef USE_SIM_VIDEO
     ng1_handle_close_req();
     if (!(ng1_dev.flags & DEV_DIS) && ng1.window_en && !ng1.vid_open && !stop_cpu) {
-        int flags = SIM_VID_RESIZABLE | (ng1.capture_en ? SIM_VID_INPUTCAPTURED : 0);
+        int flags = SIM_VID_RESIZABLE |
+                    (ng1.capture_en ? SIM_VID_INPUTCAPTURED : 0) |
+                    (atomic_load_explicit(&ng1_stretch_wanted, memory_order_acquire) ? SIM_VID_IGNORE_VBAR : 0);
         vid_register_quit_callback(ng1_quit_callback);
         mips_vid_register_close_hook(ng1_handle_close_req);
+        mips_fb_set_linear_scale_hint();
         if (vid_open(&ng1_dev, "SGI Indy Newport (NG1)", NG1_W, NG1_H, flags) == SCPE_OK) {
             static const MipsMenuConfig mcfg = {
                 "simh-ip22-screenshot.png", "RZ4", 0, 0, 1, 1, 1
             };
             ng1.vid_open = TRUE;
             memset(ng1.dirty, 1, sizeof(ng1.dirty));
-            if (ng1.fullscreen_wanted)
+            mips_macos_menu_set_stretch(atomic_load_explicit(&ng1_stretch_wanted, memory_order_acquire));
+            if (ng1.fullscreen_wanted) {
                 (void)vid_set_fullscreen(TRUE);
+                mips_fb_fs_retry_arm(&ng1_fs_retry, TRUE);
+            } else {
+                mips_fb_fs_retry_disarm(&ng1_fs_retry);
+            }
             mips_macos_menu_install(&mcfg);
         }
     }
@@ -1593,6 +1617,7 @@ static t_stat ng1_svc(UNIT *uptr)
         vid_close();
         ng1.vid_open = FALSE;
         mips_fb_hotkey_reset(&ng1_fs_hotkey);
+        mips_fb_fs_retry_reset(&ng1_fs_retry);
     }
     if (ng1.vid_open && ng1.vram != NULL) {
         uint32 y, span = 0;
@@ -1601,8 +1626,9 @@ static t_stat ng1_svc(UNIT *uptr)
         SIM_MOUSE_EVENT mev;
 
         ng1_process_menu_actions();
+        mips_fb_fs_retry_tick(&ng1_fs_retry, ng1.vid_open, &ng1.fullscreen_wanted);
         while (vid_poll_kb(&kev) == SCPE_OK) {
-            if (mips_fb_hotkey_check(&ng1_fs_hotkey, &kev, &ng1.fullscreen_wanted))
+            if (mips_fb_hotkey_check_ex(&ng1_fs_hotkey, &kev, &ng1.fullscreen_wanted, &ng1_fs_retry))
                 continue;
             if (kev.state == SIM_KEYPRESS_DOWN || kev.state == SIM_KEYPRESS_UP) {
                 t_bool dn = (kev.state == SIM_KEYPRESS_DOWN);
@@ -1761,6 +1787,8 @@ static t_stat ng1_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *
     (void)uptr; (void)cptr; (void)desc;
     ng1.fullscreen_wanted = (val != 0);
 #ifdef USE_SIM_VIDEO
+    if (!ng1.fullscreen_wanted)
+        mips_fb_fs_retry_disarm(&ng1_fs_retry);
     if (ng1.vid_open)
         (void)vid_set_fullscreen(ng1.fullscreen_wanted);
 #endif
@@ -1776,6 +1804,49 @@ static t_stat ng1_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *d
         active = vid_is_fullscreen();
 #endif
     fprintf(st, "fullscreen=%s", active ? "ON" : "OFF");
+    return SCPE_OK;
+}
+
+static t_stat ng1_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    int want = (val != 0) ? 1 : 0;
+    int prev = atomic_exchange_explicit(&ng1_stretch_wanted, want, memory_order_acq_rel);
+    (void)uptr; (void)cptr; (void)desc;
+    mips_macos_menu_set_stretch(want);
+#ifdef USE_SIM_VIDEO
+    if (prev != want && ng1.vid_open) {
+        int flags = SIM_VID_RESIZABLE |
+                    (ng1.capture_en ? SIM_VID_INPUTCAPTURED : 0) |
+                    (want ? SIM_VID_IGNORE_VBAR : 0);
+        mips_fb_fs_preserve_before_close(&ng1_fs_retry, &ng1.fullscreen_wanted);
+        vid_close();
+        ng1.vid_open = FALSE;
+        mips_fb_hotkey_reset(&ng1_fs_hotkey);
+        vid_register_quit_callback(ng1_quit_callback);
+        mips_vid_register_close_hook(ng1_handle_close_req);
+        mips_fb_set_linear_scale_hint();
+        if (vid_open(&ng1_dev, "SGI Indy Newport (NG1)", NG1_W, NG1_H, flags) == SCPE_OK) {
+            ng1.vid_open = TRUE;
+            memset(ng1.dirty, 1, sizeof(ng1.dirty));
+            if (ng1.fullscreen_wanted) {
+                (void)vid_set_fullscreen(TRUE);
+                mips_fb_fs_retry_arm(&ng1_fs_retry, TRUE);
+            } else {
+                mips_fb_fs_retry_disarm(&ng1_fs_retry);
+            }
+        }
+    }
+#else
+    (void)prev;
+#endif
+    return SCPE_OK;
+}
+
+static t_stat ng1_show_stretch(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr; (void)val; (void)desc;
+    fprintf(st, "stretch=%s",
+            atomic_load_explicit(&ng1_stretch_wanted, memory_order_acquire) ? "ON" : "OFF");
     return SCPE_OK;
 }
 
@@ -1976,6 +2047,7 @@ static t_stat ng1_reset(DEVICE *dptr)
     ng1.mod_alt_r = FALSE;
 #ifdef USE_SIM_VIDEO
     mips_fb_hotkey_reset(&ng1_fs_hotkey);
+    mips_fb_fs_retry_reset(&ng1_fs_retry);
 #endif
     if (!ng1.capture_inited) {
         ng1.capture_en = TRUE;
@@ -1983,9 +2055,12 @@ static t_stat ng1_reset(DEVICE *dptr)
     }
 #ifdef USE_SIM_VIDEO
     if (!(ng1_dev.flags & DEV_DIS) && ng1.window_en && !ng1.vid_open) {
-        int flags = SIM_VID_RESIZABLE | (ng1.capture_en ? SIM_VID_INPUTCAPTURED : 0);
+        int flags = SIM_VID_RESIZABLE |
+                    (ng1.capture_en ? SIM_VID_INPUTCAPTURED : 0) |
+                    (atomic_load_explicit(&ng1_stretch_wanted, memory_order_acquire) ? SIM_VID_IGNORE_VBAR : 0);
         vid_register_quit_callback(ng1_quit_callback);
         mips_vid_register_close_hook(ng1_handle_close_req);
+        mips_fb_set_linear_scale_hint();
         t_stat st = vid_open(&ng1_dev, "SGI Indy Newport (NG1)", NG1_W, NG1_H, flags);
         if (st == SCPE_OK) {
             static const MipsMenuConfig mcfg = {
@@ -1993,8 +2068,13 @@ static t_stat ng1_reset(DEVICE *dptr)
             };
             ng1.vid_open = TRUE;
             memset(ng1.dirty, 1, sizeof(ng1.dirty));
-            if (ng1.fullscreen_wanted)
+            mips_macos_menu_set_stretch(atomic_load_explicit(&ng1_stretch_wanted, memory_order_acquire));
+            if (ng1.fullscreen_wanted) {
                 (void)vid_set_fullscreen(TRUE);
+                mips_fb_fs_retry_arm(&ng1_fs_retry, TRUE);
+            } else {
+                mips_fb_fs_retry_disarm(&ng1_fs_retry);
+            }
             mips_macos_menu_install(&mcfg);
         } else {
             sim_printf("NG1: vid_open() failed (status=%d)\n", st);
@@ -2004,6 +2084,7 @@ static t_stat ng1_reset(DEVICE *dptr)
         vid_close();
         ng1.vid_open = FALSE;
         mips_fb_hotkey_reset(&ng1_fs_hotkey);
+        mips_fb_fs_retry_reset(&ng1_fs_retry);
     }
 #endif
     if (!(ng1_dev.flags & DEV_DIS))

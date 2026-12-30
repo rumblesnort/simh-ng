@@ -16,6 +16,7 @@
 #include "sim_video.h"
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -33,6 +34,12 @@ static unsigned g_menu_tail = 0;
 static BOOL g_menu_installed = NO;
 static char g_default_png[128] = "simh-mips-screenshot.png";
 static char g_cd_label[64] = "RZ4";
+static atomic_int g_stretch_state = 0;
+
+void mips_macos_menu_set_stretch (int on)
+{
+    atomic_store_explicit (&g_stretch_state, on ? 1 : 0, memory_order_release);
+}
 
 static void menu_enqueue (MipsMenuAction act, const char *path)
 {
@@ -190,6 +197,7 @@ static void show_hostfs_mount_popup (NSString *attachedPath)
 - (void)onShowHostFSMount:(id)sender;
 - (void)onDetachHostFS:(id)sender;
 - (void)onToggleFullscreen:(id)sender;
+- (void)onToggleStretch:(id)sender;
 - (void)onScreenshot:(id)sender;
 - (void)onBreak:(id)sender;
 @end
@@ -275,6 +283,9 @@ static void show_hostfs_mount_popup (NSString *attachedPath)
         t_bool fs = vid_is_fullscreen ();
         menuItem.title = fs ? @"Exit Full Screen" : @"Enter Full Screen";
         menuItem.state = fs ? NSControlStateValueOn : NSControlStateValueOff;
+    } else if (menuItem && menuItem.action == @selector(onToggleStretch:)) {
+        int st = atomic_load_explicit (&g_stretch_state, memory_order_acquire);
+        menuItem.state = st ? NSControlStateValueOn : NSControlStateValueOff;
     }
     return YES;
 }
@@ -285,6 +296,12 @@ static void show_hostfs_mount_popup (NSString *attachedPath)
     t_bool next = !vid_is_fullscreen ();
     menu_enqueue (MIPS_MENU_TOGGLE_FULLSCREEN, next ? "1" : "0");
     (void)vid_set_fullscreen (next);
+}
+
+- (void)onToggleStretch:(id)sender
+{
+    (void)sender;
+    menu_enqueue (MIPS_MENU_TOGGLE_STRETCH, NULL);
 }
 
 - (void)onScreenshot:(id)sender
@@ -390,6 +407,7 @@ static void install_on_main_thread (MipsMenuConfig cfg)
         NSMenu *viewMenu = [[[NSMenu alloc] initWithTitle:@"View"] autorelease];
         [viewMenu addItem:make_item (@"Toggle Full Screen", @selector(onToggleFullscreen:), @"f",
                                      NSEventModifierFlagControl | NSEventModifierFlagCommand)];
+        [viewMenu addItem:make_item (@"Stretch to Fill Screen", @selector(onToggleStretch:), @"", 0)];
         viewTop.submenu = viewMenu;
         [mainMenu addItem:viewTop];
 

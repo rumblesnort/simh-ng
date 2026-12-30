@@ -75,6 +75,10 @@ static t_bool  xa_pal_dirty = TRUE;
 static t_bool  xa_row_dirty[XA_HEIGHT];
 static t_bool  xa_window_en = FALSE;
 static t_bool  xa_fullscreen_wanted = FALSE;
+static _Atomic int xa_stretch_wanted = 0;
+#ifdef USE_SIM_VIDEO
+static MipsFbFsRetry xa_fs_retry;
+#endif
 static t_bool  xa_console_en = FALSE; /* DIPSW bit 0: 0 = serial console (safe for NetBSD 11.1 GENERIC), 1 = FB console */
 
 /* APbus Keyboard (kb_ap) state [NETBSD-NEWS] */
@@ -98,6 +102,8 @@ static t_stat xa_set_window(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 static t_stat xa_show_window(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat xa_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat xa_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+static t_stat xa_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat xa_show_stretch(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat xa_set_console(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat xa_show_console(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat xa_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
@@ -109,6 +115,8 @@ static MTAB xa_mod[] = {
     { MTAB_XTD|MTAB_VDV, 0, NULL, "NOWINDOW", &xa_set_window, NULL, NULL, "Disable SDL2 framebuffer window" },
     { MTAB_XTD|MTAB_VDV, 1, "FULLSCREEN", "FULLSCREEN", &xa_set_fullscreen, &xa_show_fullscreen, NULL, "Enable fullscreen SDL2 display" },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "NOFULLSCREEN", &xa_set_fullscreen, NULL, NULL, "Use windowed SDL2 display" },
+    { MTAB_XTD|MTAB_VDV, 1, "STRETCH", "STRETCH", &xa_set_stretch, &xa_show_stretch, NULL, "Stretch display to fill window/screen" },
+    { MTAB_XTD|MTAB_VDV, 0, NULL, "NOSTRETCH", &xa_set_stretch, NULL, NULL, "Preserve aspect ratio (default)" },
     { MTAB_XTD|MTAB_VDV, 1, "CONSOLE", "CONSOLE", &xa_set_console, &xa_show_console, NULL, "Set DIPSW bit 0 for framebuffer boot console" },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "NOCONSOLE", &xa_set_console, NULL, NULL, "Clear DIPSW bit 0 for serial boot console (default)" },
     { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, NULL, "SCREENSHOT", &xa_set_screenshot, NULL, NULL, "Save framebuffer to PPM file" },
@@ -459,7 +467,9 @@ static void xa_handle_close_req(void)
             vid_close();
             xa_vid_open = FALSE;
             mips_fb_hotkey_reset(&xa_fs_hotkey);
+            mips_fb_fs_retry_reset(&xa_fs_retry);
         }
+        xa_fullscreen_wanted = FALSE;
         sim_printf("%%NEWS5000-XA: Window closed; broke to sim>\n");
         stop_cpu = 1;
         mips_idle_wake();
@@ -563,7 +573,13 @@ static void xa_process_menu_actions(void)
         }
         case MIPS_MENU_TOGGLE_FULLSCREEN:
             xa_fullscreen_wanted = (path[0] == '1');
+            mips_fb_fs_retry_disarm(&xa_fs_retry);
             break;
+        case MIPS_MENU_TOGGLE_STRETCH: {
+            int want = atomic_load_explicit(&xa_stretch_wanted, memory_order_acquire) ? 0 : 1;
+            (void)xa_set_stretch(&xa_unit, want, NULL, NULL);
+            break;
+        }
         case MIPS_MENU_BREAK:
             stop_cpu = 1;
             break;
@@ -580,10 +596,12 @@ static t_stat xa_svc(UNIT *uptr)
     xa_handle_close_req();
     if (!(xa_dev.flags & DEV_DIS) && xa_window_en && !stop_cpu) {
         if (!xa_vid_open) {
+            int flags = SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED |
+                        (atomic_load_explicit(&xa_stretch_wanted, memory_order_acquire) ? SIM_VID_IGNORE_VBAR : 0);
             vid_register_quit_callback(xa_quit_callback);
             mips_vid_register_close_hook(xa_handle_close_req);
-            if (vid_open(&xa_dev, "simh-ng NEWS-5000 XA", XA_WIDTH, XA_HEIGHT,
-                         SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED) == SCPE_OK) {
+            mips_fb_set_linear_scale_hint();
+            if (vid_open(&xa_dev, "simh-ng NEWS-5000 XA", XA_WIDTH, XA_HEIGHT, flags) == SCPE_OK) {
                 static const MipsMenuConfig mcfg = {
                     "simh-news5000-screenshot.png", "RZ6", 0, 0, 0, 1, 1
                 };
@@ -591,8 +609,13 @@ static t_stat xa_svc(UNIT *uptr)
                 xa_pal_dirty = TRUE;
                 memset(xa_row_dirty, 1, sizeof(xa_row_dirty));
                 xa_dirty = TRUE;
-                if (xa_fullscreen_wanted)
+                mips_macos_menu_set_stretch(atomic_load_explicit(&xa_stretch_wanted, memory_order_acquire));
+                if (xa_fullscreen_wanted) {
                     (void)vid_set_fullscreen(TRUE);
+                    mips_fb_fs_retry_arm(&xa_fs_retry, TRUE);
+                } else {
+                    mips_fb_fs_retry_disarm(&xa_fs_retry);
+                }
                 mips_macos_menu_install(&mcfg);
             }
         }
@@ -600,9 +623,10 @@ static t_stat xa_svc(UNIT *uptr)
             SIM_KEY_EVENT kev;
             SIM_MOUSE_EVENT mev;
             xa_process_menu_actions();
+            mips_fb_fs_retry_tick(&xa_fs_retry, xa_vid_open, &xa_fullscreen_wanted);
             while (vid_poll_kb(&kev) == SCPE_OK) {
                 uint8 sc;
-                if (mips_fb_hotkey_check(&xa_fs_hotkey, &kev, &xa_fullscreen_wanted))
+                if (mips_fb_hotkey_check_ex(&xa_fs_hotkey, &kev, &xa_fullscreen_wanted, &xa_fs_retry))
                     continue;
                 sc = sim_key_to_news(kev.key);
                 if (sc != 0u) {
@@ -673,6 +697,7 @@ static t_stat xa_svc(UNIT *uptr)
         vid_close();
         xa_vid_open = FALSE;
         mips_fb_hotkey_reset(&xa_fs_hotkey);
+        mips_fb_fs_retry_reset(&xa_fs_retry);
     }
 #endif
     if (!(xa_dev.flags & DEV_DIS) && xa_window_en)
@@ -686,6 +711,7 @@ static t_stat xa_reset(DEVICE *dptr)
     (void)dptr;
 #ifdef USE_SIM_VIDEO
     mips_fb_hotkey_reset(&xa_fs_hotkey);
+    mips_fb_fs_retry_reset(&xa_fs_retry);
 #endif
     xa_ensure_vram();
 #ifdef USE_SIM_VIDEO
@@ -732,6 +758,8 @@ static t_stat xa_set_fullscreen(UNIT *uptr, int32 val, CONST char *cptr, void *d
     (void)uptr; (void)cptr; (void)desc;
     xa_fullscreen_wanted = (val != 0);
 #ifdef USE_SIM_VIDEO
+    if (!xa_fullscreen_wanted)
+        mips_fb_fs_retry_disarm(&xa_fs_retry);
     if (xa_vid_open)
         (void)vid_set_fullscreen(xa_fullscreen_wanted);
 #endif
@@ -747,6 +775,50 @@ static t_stat xa_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *de
         active = vid_is_fullscreen();
 #endif
     fprintf(st, "fullscreen=%s", active ? "ON" : "OFF");
+    return SCPE_OK;
+}
+
+static t_stat xa_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    int want = (val != 0) ? 1 : 0;
+    int prev = atomic_exchange_explicit(&xa_stretch_wanted, want, memory_order_acq_rel);
+    (void)uptr; (void)cptr; (void)desc;
+    mips_macos_menu_set_stretch(want);
+#ifdef USE_SIM_VIDEO
+    if (prev != want && xa_vid_open) {
+        int flags = SIM_VID_RESIZABLE | SIM_VID_INPUTCAPTURED |
+                    (want ? SIM_VID_IGNORE_VBAR : 0);
+        mips_fb_fs_preserve_before_close(&xa_fs_retry, &xa_fullscreen_wanted);
+        vid_close();
+        xa_vid_open = FALSE;
+        mips_fb_hotkey_reset(&xa_fs_hotkey);
+        vid_register_quit_callback(xa_quit_callback);
+        mips_vid_register_close_hook(xa_handle_close_req);
+        mips_fb_set_linear_scale_hint();
+        if (vid_open(&xa_dev, "simh-ng NEWS-5000 XA", XA_WIDTH, XA_HEIGHT, flags) == SCPE_OK) {
+            xa_vid_open = TRUE;
+            xa_pal_dirty = TRUE;
+            memset(xa_row_dirty, 1, sizeof(xa_row_dirty));
+            xa_dirty = TRUE;
+            if (xa_fullscreen_wanted) {
+                (void)vid_set_fullscreen(TRUE);
+                mips_fb_fs_retry_arm(&xa_fs_retry, TRUE);
+            } else {
+                mips_fb_fs_retry_disarm(&xa_fs_retry);
+            }
+        }
+    }
+#else
+    (void)prev;
+#endif
+    return SCPE_OK;
+}
+
+static t_stat xa_show_stretch(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr; (void)val; (void)desc;
+    fprintf(st, "stretch=%s",
+            atomic_load_explicit(&xa_stretch_wanted, memory_order_acquire) ? "ON" : "OFF");
     return SCPE_OK;
 }
 

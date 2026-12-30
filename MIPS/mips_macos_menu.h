@@ -29,6 +29,7 @@ typedef enum {
     MIPS_MENU_DETACH_HOSTFS,
     MIPS_MENU_SCREENSHOT,
     MIPS_MENU_TOGGLE_FULLSCREEN,
+    MIPS_MENU_TOGGLE_STRETCH,
     MIPS_MENU_BREAK
 } MipsMenuAction;
 
@@ -46,6 +47,7 @@ typedef struct {
 
 void mips_macos_menu_install (const MipsMenuConfig *cfg);
 int  mips_macos_menu_pop (MipsMenuAction *act, char *path_out, size_t path_sz);
+void mips_macos_menu_set_stretch (int on);
 int  mips_macos_save_png (const char *path, const uint32_t *argb, uint32_t w, uint32_t h);
 
 #else
@@ -59,6 +61,11 @@ static inline int mips_macos_menu_pop (MipsMenuAction *act, char *path_out, size
 {
     (void)act; (void)path_out; (void)path_sz;
     return 0;
+}
+
+static inline void mips_macos_menu_set_stretch (int on)
+{
+    (void)on;
 }
 
 static inline int mips_macos_save_png (const char *path, const uint32_t *argb, uint32_t w, uint32_t h)

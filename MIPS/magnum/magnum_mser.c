@@ -792,9 +792,9 @@ void magnum_mser_write(uint32 port, uint32 val)
             mser_set_msr_lines(p, loop_msr);
         } else {
             mser_update_carrier(p);
-            /* [PNP-SER10A] DTR=1 with RTS 0->1 pulse in command mode emits PnP ID. */
+            /* [PNP-SER10A] §4.2: DTR held at 1 with RTS 0->1 pulse in command mode emits PnP ID. */
             if (p->modem_enabled && p->mstate == MODEM_IDLE &&
-                new_dtr && !p->prev_rts && new_rts) {
+                p->prev_dtr && new_dtr && !p->prev_rts && new_rts) {
                 mser_modem_emit_pnp(idx);
             }
         }
