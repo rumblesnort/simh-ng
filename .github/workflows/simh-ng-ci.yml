@@ -132,7 +132,8 @@ jobs:
             alpha/PALcode/tests/test_alpha_asm.py \
             alpha/tests/test_kseg_smc.py \
             alpha/tests/test_alpha_fp.py \
-            alpha/miata/firmware/tests/test_pal_nt.py; do
+            alpha/miata/firmware/tests/test_pal_nt.py \
+            alpha/tests/test_alpha_banner.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done

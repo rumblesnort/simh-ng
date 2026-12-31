@@ -14,7 +14,8 @@ BIN_DIR = os.path.join(ROOT, "BIN")
 
 
 def run_sim(sim_name, commands, timeout=30):
-    sim_path = os.path.join(BIN_DIR, sim_name)
+    exe = ".exe" if os.name == "nt" else ""
+    sim_path = os.path.join(BIN_DIR, f"{sim_name}{exe}")
     if not os.path.exists(sim_path):
         raise unittest.SkipTest(f"missing binary: {sim_path}")
     script = "\n".join(commands) + "\nQUIT\n"

@@ -188,10 +188,11 @@ def run_case(sim_path: str, fw_elf: str, nojit: bool, arch: str) -> bool:
 
 
 def main() -> int:
+    exe = ".exe" if os.name == "nt" else ""
     targets = [
-        ("alcor", "ev5", os.path.join(REPO_ROOT, "BIN", "alcor"), os.path.join(REPO_ROOT, "alpha", "alcor", "firmware", "build", "alcor_fw.elf")),
-        ("miata", "ev5", os.path.join(REPO_ROOT, "BIN", "miata"), os.path.join(REPO_ROOT, "alpha", "miata", "firmware", "build", "miata_fw.elf")),
-        ("clipper", "ev6", os.path.join(REPO_ROOT, "BIN", "clipper"), os.path.join(REPO_ROOT, "alpha", "clipper", "firmware", "build", "clipper_fw.elf")),
+        ("alcor", "ev5", os.path.join(REPO_ROOT, "BIN", f"alcor{exe}"), os.path.join(REPO_ROOT, "alpha", "alcor", "firmware", "build", "alcor_fw.elf")),
+        ("miata", "ev5", os.path.join(REPO_ROOT, "BIN", f"miata{exe}"), os.path.join(REPO_ROOT, "alpha", "miata", "firmware", "build", "miata_fw.elf")),
+        ("clipper", "ev6", os.path.join(REPO_ROOT, "BIN", f"clipper{exe}"), os.path.join(REPO_ROOT, "alpha", "clipper", "firmware", "build", "clipper_fw.elf")),
     ]
     checked = 0
     ok = True

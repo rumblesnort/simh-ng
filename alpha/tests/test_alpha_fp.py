@@ -339,7 +339,8 @@ def run_all(sim_path: str, nojit: bool) -> None:
 
 
 def main() -> int:
-    sim = os.path.join(REPO_ROOT, "BIN", "clipper")
+    exe = ".exe" if os.name == "nt" else ""
+    sim = os.path.join(REPO_ROOT, "BIN", f"clipper{exe}")
     if len(sys.argv) > 1:
         sim = sys.argv[1]
     if not os.path.exists(sim):
