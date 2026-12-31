@@ -59,8 +59,7 @@ typedef struct device {
 } DEVICE;
 
 static uint32 g_irq_asserted = 0;
-static int g_irq_count = 0;
-void magnum_irq_set(uint32 bit) { if (bit == MAGNUM_IRQ_EISA_MSER) { g_irq_asserted = 1; g_irq_count++; } }
+void magnum_irq_set(uint32 bit) { if (bit == MAGNUM_IRQ_EISA_MSER) { g_irq_asserted = 1; } }
 void magnum_irq_clr(uint32 bit) { if (bit == MAGNUM_IRQ_EISA_MSER) { g_irq_asserted = 0; } }
 void sim_debug(uint32 mask, DEVICE *dptr, const char *fmt, ...) { (void)mask; (void)dptr; (void)fmt; }
 static void sim_cancel(UNIT *u) { (void)u; }
