@@ -660,6 +660,14 @@ static inline void emit32(JIT_CTX *j, uint32 insn)
         j->overflow = TRUE;
 }
 
+static inline void patch_or(JIT_CTX *j, uint32 idx, uint32 bits)
+{
+    if (idx < j->cap)
+        j->buf[idx] |= bits;
+    else
+        j->overflow = TRUE;
+}
+
 static void emit_mov_imm64(JIT_CTX *j, uint32 rd, t_uint64 val)
 {
     uint32 hw0 = (uint32)(val & 0xFFFFu);
@@ -1052,7 +1060,7 @@ static void emit_chain_to_target(JIT_CTX *j, const MIPS_CPU *c, MIPS_JIT_STATE *
             int32 diff = (int32)(loop_entry_idx - j->len);
             emit32(j, 0x14000000u | ((uint32)diff & 0x3FFFFFFu));
         }
-        j->buf[patch_budget] |= ((j->len - patch_budget) & 0x7FFFFu) << 5;
+        patch_or(j, patch_budget, ((j->len - patch_budget) & 0x7FFFFu) << 5);
         emit_writeback_dirty(j, written_mask);
         emit_mov_imm64(j, A64_X14, target_pc);
         emit_str64_off(j, A64_X14, A64_X19, (uint32)offsetof(MIPS_CPU, pc));
@@ -1225,7 +1233,7 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
             uint32 patch_done = j->len;
             emit32(j, 0x14000000u);
             /* uTLB fallback for non-KSEG0/1 in kernel mode */
-            j->buf[patch_miss] |= ((j->len - patch_miss) & 0x7FFFFu) << 5;
+            patch_or(j, patch_miss, ((j->len - patch_miss) & 0x7FFFFu) << 5);
             {
                 uint32 tbl_off = is_store ? (uint32)offsetof(MIPS_CPU, utlb_write)
                                           : (uint32)offsetof(MIPS_CPU, utlb_read);
@@ -1257,7 +1265,7 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
                 emit_ldr64_off(j, A64_X13, A64_X15, (uint32)offsetof(MIPS_UTLB_ENTRY, phys_page));
                 emit32(j, 0x8B000000u | (A64_X14 << 16) | (A64_X13 << 5) | x_pa);
             }
-            j->buf[patch_done] |= ((j->len - patch_done) & 0x3FFFFFFu);
+            patch_or(j, patch_done, ((j->len - patch_done) & 0x3FFFFFFu));
         }
     } else {
         /* User/Supervisor mode: uTLB lookup (mapped writes exclude code pages) */
@@ -1329,7 +1337,7 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
                 emit32(j, 0x9AC02400u | (A64_X13 << 16) | (A64_X14 << 5) | A64_X14); /* LSR x14, x14, x13 */
                 emit32(j, 0xF240001Fu | (A64_X14 << 5)); /* TST x14, #1 */
                 emit_bail_bcond(j, A64_COND_NE, pc, executed);
-                j->buf[skip_bmp] |= ((j->len - skip_bmp) & 0x7FFFFu) << 5;
+                patch_or(j, skip_bmp, ((j->len - skip_bmp) & 0x7FFFFu) << 5);
             }
         }
 
@@ -1373,7 +1381,7 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
             emit_mov_imm64(j, A64_X14, (t_uint64)(uintptr_t)&mips_llsc_clear_pa);
             emit32(j, 0xD63F0000u | (A64_X14 << 5)); /* BLR x14 */
             emit32(j, 0xA8C17FEFu); /* LDP x15, xzr, [sp], #16 */
-            j->buf[skip_llsc] |= ((j->len - skip_llsc) & 0x7FFFFu) << 5;
+            patch_or(j, skip_llsc, ((j->len - skip_llsc) & 0x7FFFFu) << 5);
         } else
 #endif
         {
@@ -1389,8 +1397,8 @@ static void emit_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ctx,
                 skip_ll2 = j->len;
                 emit32(j, 0xB5000000u | A64_X14); /* CBNZ x14, skip_ll */
                 emit_str32_off(j, A64_XZR, A64_X19, (uint32)offsetof(MIPS_CPU, ll_bit));
-                j->buf[skip_ll]  |= ((j->len - skip_ll)  & 0x7FFFFu) << 5;
-                j->buf[skip_ll2] |= ((j->len - skip_ll2) & 0x7FFFFu) << 5;
+                patch_or(j, skip_ll,  ((j->len - skip_ll)  & 0x7FFFFu) << 5);
+                patch_or(j, skip_ll2, ((j->len - skip_ll2) & 0x7FFFFu) << 5);
             }
         }
     } else {
@@ -1482,7 +1490,7 @@ static void emit_unaligned_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ct
         {
             uint32 patch_done = j->len;
             emit32(j, 0x14000000u);
-            j->buf[patch_miss] |= ((j->len - patch_miss) & 0x7FFFFu) << 5;
+            patch_or(j, patch_miss, ((j->len - patch_miss) & 0x7FFFFu) << 5);
             {
                 uint32 tbl_off = is_store ? (uint32)offsetof(MIPS_CPU, utlb_write)
                                           : (uint32)offsetof(MIPS_CPU, utlb_read);
@@ -1514,7 +1522,7 @@ static void emit_unaligned_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ct
                 emit_ldr64_off(j, A64_X13, A64_X15, (uint32)offsetof(MIPS_UTLB_ENTRY, phys_page));
                 emit32(j, 0x8B000000u | (A64_X14 << 16) | (A64_X13 << 5) | x_pa);
             }
-            j->buf[patch_done] |= ((j->len - patch_done) & 0x3FFFFFFu);
+            patch_or(j, patch_done, ((j->len - patch_done) & 0x3FFFFFFu));
         }
     } else {
         uint32 tbl_off = is_store ? (uint32)offsetof(MIPS_CPU, utlb_write)
@@ -1583,7 +1591,7 @@ static void emit_unaligned_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ct
             emit32(j, 0x1AC02000u | (A64_X15 << 16) | (A64_X13 << 5) | A64_X13); /* lsl w13, w13, w15 */
             emit32(j, 0x0A000000u | (A64_X13 << 16) | (cur << 5) | A64_X14); /* and w14, w_cur, w13 */
             emit32(j, 0x2A000000u | (A64_X14 << 16) | (A64_X10 << 5) | A64_X10); /* orr w10, w10, w14 */
-            j->buf[skip_merge] |= ((j->len - skip_merge) & 0x7FFFFu) << 5;
+            patch_or(j, skip_merge, ((j->len - skip_merge) & 0x7FFFFu) << 5);
             emit32(j, 0x2A0003E0u | (A64_X10 << 16) | dst);
         }
         emit_sxtw(j, dst, dst);
@@ -1617,7 +1625,7 @@ static void emit_unaligned_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ct
                 emit32(j, 0x9AC02400u | (A64_X15 << 16) | (A64_X14 << 5) | A64_X14);
                 emit32(j, 0xF240001Fu | (A64_X14 << 5));
                 emit_bail_bcond(j, A64_COND_NE, pc, executed);
-                j->buf[skip_bmp] |= ((j->len - skip_bmp) & 0x7FFFFu) << 5;
+                patch_or(j, skip_bmp, ((j->len - skip_bmp) & 0x7FFFFu) << 5);
             }
         }
         {
@@ -1633,7 +1641,7 @@ static void emit_unaligned_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ct
                 emit32(j, 0x52800020u | A64_X15); /* movz w15, #1 */
                 emit32(j, 0x1AC02000u | (A64_X14 << 16) | (A64_X15 << 5) | A64_X15); /* lsl w15, w15, w14 */
                 emit32(j, 0x51000400u | (A64_X15 << 5) | A64_X15); /* sub w15, w15, #1 */
-                j->buf[p_have_mask] |= ((j->len - p_have_mask) & 0x7FFFFu) << 5;
+                patch_or(j, p_have_mask, ((j->len - p_have_mask) & 0x7FFFFu) << 5);
                 emit32(j, 0x0A200000u | (A64_X15 << 16) | (A64_X10 << 5) | A64_X10); /* bic w10, w10, w15 */
                 emit32(j, 0x52800300u | A64_X14); /* movz w14, #24 */
                 emit32(j, 0x4B000000u | (A64_X13 << 16) | (A64_X14 << 5) | A64_X14); /* sub w14, w14, w13 */
@@ -1665,7 +1673,7 @@ static void emit_unaligned_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ct
             emit_mov_imm64(j, A64_X14, (t_uint64)(uintptr_t)&mips_llsc_clear_pa);
             emit32(j, 0xD63F0000u | (A64_X14 << 5)); /* BLR x14 */
             emit32(j, 0xA8C17FEFu); /* LDP x15, xzr, [sp], #16 */
-            j->buf[skip_llsc] |= ((j->len - skip_llsc) & 0x7FFFFu) << 5;
+            patch_or(j, skip_llsc, ((j->len - skip_llsc) & 0x7FFFFu) << 5);
         } else
 #endif
         {
@@ -1680,8 +1688,8 @@ static void emit_unaligned_mem_op(JIT_CTX *j, const MIPS_CPU *c, uint16 block_ct
                 skip_ll2 = j->len;
                 emit32(j, 0xB5000000u | A64_X14);
                 emit_str32_off(j, A64_XZR, A64_X19, (uint32)offsetof(MIPS_CPU, ll_bit));
-                j->buf[skip_ll]  |= ((j->len - skip_ll)  & 0x7FFFFu) << 5;
-                j->buf[skip_ll2] |= ((j->len - skip_ll2) & 0x7FFFFu) << 5;
+                patch_or(j, skip_ll,  ((j->len - skip_ll)  & 0x7FFFFu) << 5);
+                patch_or(j, skip_ll2, ((j->len - skip_ll2) & 0x7FFFFu) << 5);
             }
         }
     }
@@ -2200,8 +2208,16 @@ static jit_block_fn compile_block(MIPS_CPU *c, MIPS_JIT_STATE *js, uint16 block_
     loop_entry_idx = j.len;
 
     uint32 body_count = has_branch ? (count - 2u) : count;
-    for (uint32 i = 0; i < body_count; i++)
+    for (uint32 i = 0; i < body_count; i++) {
         emit_alu_insn(&j, c, block_ctx, insns[i], start_pc + (t_uint64)i * 4ULL, i);
+        if (j.overflow)
+            break;
+    }
+
+    if (j.overflow) {
+        jit_write_end(js, j.rx_buf, 8192u);
+        return NULL;
+    }
 
     if (!has_branch) {
         t_uint64 fall_pc = start_pc + (t_uint64)count * 4ULL;
@@ -2293,7 +2309,7 @@ static jit_block_fn compile_block(MIPS_CPU *c, MIPS_JIT_STATE *js, uint16 block_
                 emit32(&j, 0x11000000u | ((count & 0xFFFu) << 10) | (A64_X27 << 5) | A64_X27);
                 emit_chain_to_target(&j, c, js, block_ctx, start_pc, ppage, target_pc, loop_entry_idx, j.written_mask, is_kseg_kern);
                 /* Not-taken path: delay slot skipped, charge count, chain to fall_pc */
-                j.buf[patch_fall] |= ((j.len - patch_fall) & 0x7FFFFu) << 5;
+                patch_or(&j, patch_fall, ((j.len - patch_fall) & 0x7FFFFu) << 5);
                 emit32(&j, 0x51000000u | ((count & 0xFFFu) << 10) | (A64_X26 << 5) | A64_X26);
                 emit32(&j, 0x11000000u | ((count & 0xFFFu) << 10) | (A64_X27 << 5) | A64_X27);
                 emit_chain_to_target(&j, c, js, block_ctx, start_pc, ppage, fall_pc, loop_entry_idx, j.written_mask, is_kseg_kern);
@@ -2304,14 +2320,14 @@ static jit_block_fn compile_block(MIPS_CPU *c, MIPS_JIT_STATE *js, uint16 block_
                 patch_fall = j.len;
                 emit32(&j, 0xB4000000u | A64_X15); /* cbz x15, fall_path */
                 emit_chain_to_target(&j, c, js, block_ctx, start_pc, ppage, target_pc, loop_entry_idx, j.written_mask, is_kseg_kern);
-                j.buf[patch_fall] |= ((j.len - patch_fall) & 0x7FFFFu) << 5;
+                patch_or(&j, patch_fall, ((j.len - patch_fall) & 0x7FFFFu) << 5);
                 emit_chain_to_target(&j, c, js, block_ctx, start_pc, ppage, fall_pc, loop_entry_idx, j.written_mask, is_kseg_kern);
             }
         }
     }
 
     /* Emit deduplicated bailout stubs -> shared epilogue */
-    if (j.bail_count > 0u) {
+    if (!j.overflow && j.bail_count > 0u) {
         uint32 stub_addrs[256];
         uint32 stub_count = 0;
         uint32 epilogue_patch[256];
@@ -2334,19 +2350,23 @@ static jit_block_fn compile_block(MIPS_CPU *c, MIPS_JIT_STATE *js, uint16 block_
             }
             {
                 uint32 patch = j.bail_patches[b];
-                uint32 op_word = j.buf[patch];
-                int32 diff = (int32)(stub_addrs[s] - patch);
-                if ((op_word & 0xFF000000u) == 0x54000000u)
-                    j.buf[patch] = (op_word & 0xFF00001Fu) | (((uint32)diff & 0x7FFFFu) << 5);
-                else
-                    j.buf[patch] = (op_word & 0xFC000000u) | ((uint32)diff & 0x3FFFFFFu);
+                if (patch < j.cap) {
+                    uint32 op_word = j.buf[patch];
+                    int32 diff = (int32)(stub_addrs[s] - patch);
+                    if ((op_word & 0xFF000000u) == 0x54000000u)
+                        j.buf[patch] = (op_word & 0xFF00001Fu) | (((uint32)diff & 0x7FFFFu) << 5);
+                    else
+                        j.buf[patch] = (op_word & 0xFC000000u) | ((uint32)diff & 0x3FFFFFFu);
+                } else {
+                    j.overflow = TRUE;
+                }
             }
         }
         {
             uint32 shared_ep = j.len;
             for (uint32 s = 0; s < stub_count; s++) {
                 uint32 p = epilogue_patch[s];
-                j.buf[p] |= ((shared_ep - p) & 0x3FFFFFFu);
+                patch_or(&j, p, ((shared_ep - p) & 0x3FFFFFFu));
             }
             emit_writeback_dirty(&j, j.mapped_mask);
             emit_epilogue_restore_ret(&j);

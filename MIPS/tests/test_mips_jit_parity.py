@@ -260,6 +260,19 @@ def build_stress_program(code_pa, data_pa):
     patch_call2 = len(insns)
     emit(NOP)  # placeholder for JAL smc_helper
     emit(NOP)
+
+    # --- Test 6: [QA-014-M1] Basic-block emit overflow guard (>2048 ARM64 insns) ---
+    # 30 consecutive SWL instructions inside one hot basic block exceed j.cap=2048
+    # inside emit_mem_op(). Prior to patch_or(), j->buf[idx] |= ... wrote past the
+    # end of the 8 KB block slot (SIGSEGV at the 32 MB MAP_JIT arena guard page).
+    emit(ADDIU(T0, R0, 32))
+    emit(ADDIU(T1, R0, 0x5A))
+    ovf_loop = len(insns)
+    for k in range(30):
+        emit(SWL(T1, 64 + (k % 4), T7))
+    emit(ADDIU(T0, T0, -1))
+    emit(BNE(T0, R0, ovf_loop - (len(insns) + 1)))
+    emit(ADDIU(S4, S4, 1))
     emit(HALT)
 
     # smc_helper: 64 iterations of `addiu $s5, $s5, 1` (patched to +7 on 2nd call)
