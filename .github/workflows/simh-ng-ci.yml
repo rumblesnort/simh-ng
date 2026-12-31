@@ -1,0 +1,168 @@
+# Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# simh-ng Multi-OS CI (Linux x86_64, Linux ARM64 JIT, Windows 10/11 MSYS2 UCRT64)
+# Additive workflow; upstream Open SIMH workflows remain untouched.
+
+name: simh-ng CI
+
+on:
+  push:
+    branches: [alpha, mips, sparc, bios, main]
+    paths-ignore:
+      - '**/*.md'
+  pull_request:
+    branches: [alpha, mips, sparc, bios, main]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+    inputs:
+      run_riscv:
+        description: 'Run optional self-hosted linux-riscv64 job'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: simh-ng-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x86_64:
+    name: Linux x86_64 (-Werror, SDL2 dummy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SDL_VIDEODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc make libsdl2-dev libpng-dev zlib1g-dev \
+            libpcap-dev libedit-dev libpcre2-dev python3
+      - name: Build Alpha targets (-Werror)
+        run: |
+          mkdir -p BIN
+          make dec3000 alcor miata clipper CFLAGS_G="-Werror"
+      - name: Run Alpha unit & banner tests
+        run: |
+          for t in \
+            alpha/PALcode/tests/test_alpha_asm.py \
+            alpha/tests/test_kseg_smc.py \
+            alpha/tests/test_hostfs.py \
+            alpha/tests/test_alpha_fp.py \
+            alpha/miata/firmware/tests/test_pal_nt.py \
+            alpha/tests/test_mser.py \
+            alpha/tests/test_alpha_clip.py \
+            alpha/tests/test_alpha_banner.py; do
+            echo "=== $t ==="
+            timeout 180 python3 "$t"
+          done
+
+  linux-arm64:
+    name: Linux ARM64 (-fPIC -Werror, JIT=1)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    env:
+      SDL_VIDEODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc make libsdl2-dev libpng-dev zlib1g-dev \
+            libpcap-dev libedit-dev libpcre2-dev python3
+      - name: Build Alpha targets (-fPIC -Werror)
+        run: |
+          mkdir -p BIN
+          make dec3000 alcor miata clipper CFLAGS_G="-fPIC -Werror"
+      - name: Run Alpha unit & banner tests (ARM64 JIT)
+        run: |
+          for t in \
+            alpha/PALcode/tests/test_alpha_asm.py \
+            alpha/tests/test_kseg_smc.py \
+            alpha/tests/test_hostfs.py \
+            alpha/tests/test_alpha_fp.py \
+            alpha/miata/firmware/tests/test_pal_nt.py \
+            alpha/tests/test_mser.py \
+            alpha/tests/test_alpha_clip.py \
+            alpha/tests/test_alpha_banner.py; do
+            echo "=== $t ==="
+            timeout 180 python3 "$t"
+          done
+
+  windows-amd64:
+    name: Windows 10/11 amd64 (MSYS2 UCRT64, -Werror)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      SDL_VIDEODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-python
+            zip
+      - name: Build Alpha native .exe targets (-Werror)
+        run: |
+          mkdir -p BIN
+          mingw32-make dec3000 alcor miata clipper WIN32=1 CFLAGS_G="-Werror"
+          ls -la BIN/*.exe
+      - name: Run Windows-safe CLI smoke & unit tests
+        run: |
+          for sim in dec3000 alcor miata clipper; do
+            echo "=== SHOW VERSION: $sim ==="
+            printf "SHOW VERSION\nQUIT\n" | "./BIN/${sim}.exe" | head -n 20
+          done
+          for t in \
+            alpha/PALcode/tests/test_alpha_asm.py \
+            alpha/tests/test_kseg_smc.py \
+            alpha/tests/test_alpha_fp.py \
+            alpha/miata/firmware/tests/test_pal_nt.py; do
+            echo "=== $t ==="
+            timeout 180 python3 "$t"
+          done
+      - name: Package Windows amd64 artifact
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir -p dist/simh-ng-alpha-win-amd64
+          cp BIN/dec3000.exe BIN/alcor.exe BIN/miata.exe BIN/clipper.exe dist/simh-ng-alpha-win-amd64/
+          cp /ucrt64/bin/SDL2.dll /ucrt64/bin/libpng16-16.dll /ucrt64/bin/zlib1.dll /ucrt64/bin/libwinpthread-1.dll dist/simh-ng-alpha-win-amd64/ 2>/dev/null || true
+          cp LICENSE.txt dist/simh-ng-alpha-win-amd64/
+          (cd dist && zip -r simh-ng-alpha-win-amd64.zip simh-ng-alpha-win-amd64)
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: simh-ng-alpha-win-amd64
+          path: dist/simh-ng-alpha-win-amd64.zip
+
+  linux-riscv64:
+    name: Linux RISC-V 64 (self-hosted, optional)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_riscv == true }}
+    runs-on: [self-hosted, linux, riscv64]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Alpha targets (-Werror)
+        run: |
+          mkdir -p BIN
+          make dec3000 alcor miata clipper CFLAGS_G="-Werror"
+      - name: Run Alpha unit tests
+        run: |
+          python3 alpha/PALcode/tests/test_alpha_asm.py
+          python3 alpha/tests/test_kseg_smc.py
+          python3 alpha/tests/test_alpha_fp.py

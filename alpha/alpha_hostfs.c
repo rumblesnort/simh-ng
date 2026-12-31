@@ -40,6 +40,74 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(_WIN32)
+#include <direct.h>
+#include <io.h>
+#include <windows.h>
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef S_ISLNK
+#define S_ISLNK(m) 0
+#endif
+#define lstat(p, st) stat ((p), (st))
+static char *hostfs_win32_realpath (const char *path, char *out)
+{
+char *p;
+if (_fullpath (out, path, PATH_MAX) == NULL)
+    return NULL;
+for (p = out; *p != '\0'; p++) {
+    if (*p == '\\')
+        *p = '/';
+    }
+if (stat (out, &(struct stat){0}) != 0)
+    return NULL;
+return out;
+}
+#define realpath(p, out) hostfs_win32_realpath ((p), (out))
+static ssize_t hostfs_win32_pread (int fd, void *buf, size_t count, off_t off)
+{
+HANDLE h = (HANDLE) _get_osfhandle (fd);
+OVERLAPPED ov;
+DWORD nread = 0;
+if (h == INVALID_HANDLE_VALUE) {
+    errno = EBADF;
+    return -1;
+    }
+memset (&ov, 0, sizeof (ov));
+ov.Offset = (DWORD) ((uint64_t) off & 0xFFFFFFFFu);
+ov.OffsetHigh = (DWORD) (((uint64_t) off >> 32) & 0xFFFFFFFFu);
+if (!ReadFile (h, buf, (DWORD) count, &nread, &ov)) {
+    DWORD err = GetLastError ();
+    if (err == ERROR_HANDLE_EOF)
+        return 0;
+    errno = EIO;
+    return -1;
+    }
+return (ssize_t) nread;
+}
+static ssize_t hostfs_win32_pwrite (int fd, const void *buf, size_t count, off_t off)
+{
+HANDLE h = (HANDLE) _get_osfhandle (fd);
+OVERLAPPED ov;
+DWORD nwritten = 0;
+if (h == INVALID_HANDLE_VALUE) {
+    errno = EBADF;
+    return -1;
+    }
+memset (&ov, 0, sizeof (ov));
+ov.Offset = (DWORD) ((uint64_t) off & 0xFFFFFFFFu);
+ov.OffsetHigh = (DWORD) (((uint64_t) off >> 32) & 0xFFFFFFFFu);
+if (!WriteFile (h, buf, (DWORD) count, &nwritten, &ov)) {
+    errno = EIO;
+    return -1;
+    }
+return (ssize_t) nwritten;
+}
+#define pread(fd, buf, len, off) hostfs_win32_pread ((fd), (buf), (len), (off))
+#define pwrite(fd, buf, len, off) hostfs_win32_pwrite ((fd), (buf), (len), (off))
+#endif
+
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif

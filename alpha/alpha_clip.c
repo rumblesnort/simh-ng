@@ -35,7 +35,9 @@
 #include <string.h>
 #include <time.h>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <pthread.h>
 #endif
 
@@ -81,10 +83,14 @@ static inline void clip_unlock (void)
 
 static uint64_t clip_now_ms (void)
 {
+#if defined(_WIN32)
+    return (uint64_t) GetTickCount64 ();
+#else
     struct timespec ts;
     if (clock_gettime (CLOCK_MONOTONIC, &ts) == 0)
         return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
     return 0u;
+#endif
 }
 
 static uint32_t clip_fnv1a (const uint8_t *data, uint32_t len)

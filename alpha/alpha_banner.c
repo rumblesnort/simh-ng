@@ -18,7 +18,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <io.h>
+#else
 #include <unistd.h>
 #endif
 
@@ -39,10 +41,13 @@ return ((dptr->flags & DEV_DIS) == 0);
 
 static t_bool banner_use_ansi_color (void)
 {
-#if !defined(_WIN32)
 const char *no_color = getenv ("NO_COLOR");
 if (no_color != NULL && no_color[0] != '\0')
     return FALSE;
+#if defined(_WIN32)
+if (_isatty (_fileno (stdout)))
+    return TRUE;
+#else
 if (isatty (STDOUT_FILENO))
     return TRUE;
 #endif
