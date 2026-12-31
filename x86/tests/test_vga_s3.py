@@ -5,12 +5,19 @@
 fullscreen preservation, and clean-room VBE 2.0 widescreen mode table."""
 
 import os
+import pty
 import re
+import select
+import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO_ROOT = os.path.dirname(ROOT)
+SIM_BIN = os.path.join(REPO_ROOT, "BIN", "x86")
 VGA_C = os.path.join(ROOT, "x86_vga.c")
 MENU_M = os.path.join(ROOT, "x86_macos_menu.m")
 BIOS_ASM = os.path.join(ROOT, "BIOS", "bios.asm")
@@ -75,7 +82,7 @@ static uint32 decode_s3_w_h(uint32 raw_w, uint32 raw_h, uint8 cm, uint32 *out_w,
         w >>= 1;
     *out_w = w;
     *out_h = h;
-    return (w >= 320u && w <= 1920u && h >= 200u && h <= 1200u) ? 1u : 0u;
+    return (w >= 320u && w <= 2560u && h >= 200u && h <= 1600u) ? 1u : 0u;
 }
 
 int main(void)
@@ -114,6 +121,13 @@ int main(void)
         { 1280u, 1024u, 1280u, 1024u, 0x05u },
         { 1600u, 1200u, 1600u, 1200u, 0x0Du },
         { 1920u, 1080u, 1920u, 1080u, 0x0Du },
+        /* MacBook Pro 16" Retina 16:10 / XDR modes */
+        { 1440u,  900u, 1440u,  900u, 0x05u },
+        { 1728u, 1117u, 1728u, 1117u, 0x05u },
+        { 1920u, 1200u, 1920u, 1200u, 0x0Du },
+        { 2056u, 1329u, 2056u, 1329u, 0x05u },
+        { 2560u, 1600u, 2560u, 1600u, 0x05u },
+        { 2560u, 1600u, 2560u, 1600u, 0x0Du },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         uint32 w = 0, h = 0;
@@ -124,11 +138,184 @@ int main(void)
             fail++;
         }
     }
+    /* 3. 16 MB VRAM fit check for 2560x1600x32 and 1728x1117x16 */
+    if ((uint64_t)2560u * 1600u * 4u > (16u * 1024u * 1024u) ||
+        (uint64_t)1728u * 1117u * 2u > (16u * 1024u * 1024u)) {
+        fprintf(stderr, "FAIL: Retina VBE VRAM size exceeds 16 MB\n");
+        fail++;
+    }
     if (!fail)
         printf("PASS: C S3 coord_y + %zu geometry cases\n", sizeof(cases) / sizeof(cases[0]));
     return fail ? 1 : 0;
 }
 """
+
+
+def _build_vbe_lfb_prog(w, h, bpp, tl_pix, br_pix):
+    """Assemble tiny 16-bit real-mode code at 0x7C00 that sets VBE Dispi
+    w x h x bpp, writes tl_pix at (0,0) and br_pix at (w-1,h-1) via banked
+    0xA0000, and halts."""
+    bpp_bytes = (bpp + 7) // 8
+    stride = w * bpp_bytes
+    br_off = (h - 1) * stride + (w - 1) * bpp_bytes
+    br_bank = br_off >> 16
+    br_win = br_off & 0xFFFF
+
+    code = bytearray()
+
+    def out_dispi(idx, val):
+        code.extend(b"\xBA\xCE\x01")            # mov dx, 0x01CE
+        code.extend(b"\xB8" + struct.pack("<H", idx))
+        code.extend(b"\xEF")                    # out dx, ax
+        code.extend(b"\x42")                    # inc dx (0x01CF)
+        code.extend(b"\xB8" + struct.pack("<H", val))
+        code.extend(b"\xEF")                    # out dx, ax
+
+    out_dispi(4, 0x0000)                        # disable
+    out_dispi(1, w)                             # xres
+    out_dispi(2, h)                             # yres
+    out_dispi(3, bpp)                           # bpp
+    out_dispi(5, 0)                             # bank 0
+    out_dispi(4, 0x0041)                        # ENABLE | LFB (clears VRAM)
+
+    code.extend(b"\xB8\x00\xA0\x8E\xC0")        # mov ax, 0xA000; mov es, ax
+    # Write top-left pixel at es:[0]
+    code.extend(b"\xBF\x00\x00")                # mov di, 0
+    if bpp == 16:
+        code.extend(b"\xB8" + struct.pack("<H", tl_pix & 0xFFFF))
+        code.extend(b"\x26\x89\x05")            # mov [es:di], ax
+    else:
+        code.extend(b"\xB8" + struct.pack("<H", tl_pix & 0xFFFF))
+        code.extend(b"\x26\x89\x05")            # mov [es:di], ax
+        code.extend(b"\xB8" + struct.pack("<H", (tl_pix >> 16) & 0xFFFF))
+        code.extend(b"\x26\x89\x45\x02")        # mov [es:di+2], ax
+
+    # Switch bank to bottom-right pixel and write it
+    out_dispi(5, br_bank)
+    code.extend(b"\xBF" + struct.pack("<H", br_win))
+    if bpp == 16:
+        code.extend(b"\xB8" + struct.pack("<H", br_pix & 0xFFFF))
+        code.extend(b"\x26\x89\x05")            # mov [es:di], ax
+    else:
+        code.extend(b"\xB8" + struct.pack("<H", br_pix & 0xFFFF))
+        code.extend(b"\x26\x89\x05")            # mov [es:di], ax
+        code.extend(b"\xB8" + struct.pack("<H", (br_pix >> 16) & 0xFFFF))
+        code.extend(b"\x26\x89\x45\x02")        # mov [es:di+2], ax
+
+    code.extend(b"\xF4")                        # hlt
+    return bytes(code)
+
+
+def _run_live_vbe_lfb_test(w, h, bpp, tl_pix, tl_rgb, br_pix, br_rgb):
+    """Run BIN/x86 bare-metal to verify SHOW VGA MODE and SET VGA SCREENSHOT=
+    at w x h x bpp with corner-pixel validation and zero overflow."""
+    if not os.path.exists(SIM_BIN):
+        print(f"SKIP: live {w}x{h}x{bpp} LFB test (BIN/x86 not built)")
+        return True
+
+    scratch_base = os.path.join(os.environ.get("SIMH_IMG_DIR", "/Volumes/Games/Atlas"), "x86")
+    td_parent = scratch_base if (os.path.isdir(scratch_base) and os.access(scratch_base, os.W_OK)) else None
+
+    code = _build_vbe_lfb_prog(w, h, bpp, tl_pix, br_pix)
+    stride = w * ((bpp + 7) // 8)
+
+    with tempfile.TemporaryDirectory(dir=td_parent, prefix="tmp_vga_s3_") as td:
+        ppm_path = os.path.join(td, f"fb_{w}x{h}x{bpp}.ppm")
+        ini_path = os.path.join(td, "run.ini")
+        lines = [
+            "SET CPU NOJIT",
+            "SET VGA NOWINDOW",
+            "DEP CS 0",
+            "DEP EIP 7C00",
+        ]
+        for i, b in enumerate(code):
+            lines.append(f"DEP {0x7C00 + i:X} {b:02X}")
+        lines += [
+            "GO",
+            "SHOW VGA MODE",
+            f"SET VGA SCREENSHOT={ppm_path}",
+            "QUIT",
+        ]
+        with open(ini_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            [SIM_BIN, ini_path],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            start_new_session=True,
+            close_fds=True,
+        )
+        os.close(slave)
+        out = bytearray()
+        deadline = time.monotonic() + 20.0
+        try:
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    while True:
+                        r, _, _ = select.select([master], [], [], 0.05)
+                        if not r:
+                            break
+                        try:
+                            chunk = os.read(master, 4096)
+                            if not chunk:
+                                break
+                            out.extend(chunk)
+                        except OSError:
+                            break
+                    break
+                r, _, _ = select.select([master], [], [], 0.1)
+                if r:
+                    try:
+                        chunk = os.read(master, 4096)
+                        if chunk:
+                            out.extend(chunk)
+                    except OSError:
+                        break
+            else:
+                os.killpg(proc.pid, signal.SIGKILL)
+                print(f"FAIL: live {w}x{h}x{bpp} timed out", file=sys.stderr)
+                return False
+        finally:
+            try:
+                os.close(master)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                proc.wait(timeout=3)
+
+        text = out.decode("latin1", errors="replace")
+        expect_mode = f"| {w}x{h} | {bpp} bpp | stride={stride} | VBE=ON"
+        if expect_mode not in text:
+            print(f"FAIL: live {w}x{h}x{bpp} missing {expect_mode!r}\n{text[-800:]}", file=sys.stderr)
+            return False
+        if not os.path.exists(ppm_path):
+            print(f"FAIL: live {w}x{h}x{bpp} screenshot not written", file=sys.stderr)
+            return False
+        with open(ppm_path, "rb") as f:
+            ppm = f.read()
+        hdr = f"P6\n{w} {h}\n255\n".encode("ascii")
+        if not ppm.startswith(hdr):
+            print(f"FAIL: live {w}x{h}x{bpp} bad PPM header {ppm[:32]!r}", file=sys.stderr)
+            return False
+        pix = ppm[len(hdr):]
+        expect_len = w * h * 3
+        if len(pix) != expect_len:
+            print(f"FAIL: live {w}x{h}x{bpp} PPM payload {len(pix)} != {expect_len}", file=sys.stderr)
+            return False
+        got_tl = tuple(pix[0:3])
+        got_br = tuple(pix[-3:])
+        if got_tl != tl_rgb or got_br != br_rgb:
+            print(f"FAIL: live {w}x{h}x{bpp} corners got TL={got_tl} BR={got_br}, want TL={tl_rgb} BR={br_rgb}", file=sys.stderr)
+            return False
+        print(f"PASS: live BIN/x86 LFB render {w}x{h}x{bpp} (stride={stride}, TL={got_tl}, BR={got_br})")
+        return True
 
 
 def main():
@@ -138,8 +325,9 @@ def main():
         vga_src = f.read()
 
     src_checks = [
-        ("X86_VGA_MAX_W >= 1920", r"#define\s+X86_VGA_MAX_W\s+1920u"),
-        ("X86_VGA_MAX_H >= 1200", r"#define\s+X86_VGA_MAX_H\s+1200u"),
+        ("X86_VGA_MAX_W == 2560", r"#define\s+X86_VGA_MAX_W\s+2560u"),
+        ("X86_VGA_MAX_H == 1600", r"#define\s+X86_VGA_MAX_H\s+1600u"),
+        ("VBE stride > 8184B S3 CRTC bypass", r"vbe_stride\s*>\s*8184ull"),
         ("s3_coord_y clip_b guard", r"if\s*\(\s*vga\.s3_clip_b\s*>\s*2047u\s*\)\s*return\s*\(int32\)v;"),
         ("Pattern Fill non-8-aligned pat_y0", r"int32\s+py\s*=\s*pat_y0\s*\+\s*\(\(ty\s*-\s*pat_y0\)\s*&\s*7\);"),
         ("CR01 2304x864 halving", r"w\s*==\s*2304u\s*&&\s*h\s*==\s*864u"),
@@ -179,6 +367,26 @@ def main():
         ("VBE 1280x720x32",  r"dw\s+0x0144,\s*1280,\s*720,\s*5120"),
         ("VBE 1600x900x16",  r"dw\s+0x0145,\s*1600,\s*900,\s*3200"),
         ("VBE 1600x900x32",  r"dw\s+0x0146,\s*1600,\s*900,\s*6400"),
+        ("VBE 1152x720x16",  r"dw\s+0x0147,\s*1152,\s*720,\s*2304"),
+        ("VBE 1152x720x32",  r"dw\s+0x0148,\s*1152,\s*720,\s*4608"),
+        ("VBE 1312x848x16",  r"dw\s+0x0149,\s*1312,\s*848,\s*2624"),
+        ("VBE 1312x848x32",  r"dw\s+0x014A,\s*1312,\s*848,\s*5248"),
+        ("VBE 1440x900x16",  r"dw\s+0x014B,\s*1440,\s*900,\s*2880"),
+        ("VBE 1440x900x32",  r"dw\s+0x014C,\s*1440,\s*900,\s*5760"),
+        ("VBE 1496x967x16",  r"dw\s+0x014D,\s*1496,\s*967,\s*2992"),
+        ("VBE 1496x967x32",  r"dw\s+0x014E,\s*1496,\s*967,\s*5984"),
+        ("VBE 1680x1050x16", r"dw\s+0x014F,\s*1680,\s*1050,\s*3360"),
+        ("VBE 1680x1050x32", r"dw\s+0x0150,\s*1680,\s*1050,\s*6720"),
+        ("VBE 1728x1080x16", r"dw\s+0x0151,\s*1728,\s*1080,\s*3456"),
+        ("VBE 1728x1080x32", r"dw\s+0x0152,\s*1728,\s*1080,\s*6912"),
+        ("VBE 1728x1117x16", r"dw\s+0x0153,\s*1728,\s*1117,\s*3456"),
+        ("VBE 1728x1117x32", r"dw\s+0x0154,\s*1728,\s*1117,\s*6912"),
+        ("VBE 1920x1200x16", r"dw\s+0x0155,\s*1920,\s*1200,\s*3840"),
+        ("VBE 1920x1200x32", r"dw\s+0x0156,\s*1920,\s*1200,\s*7680"),
+        ("VBE 2056x1329x16", r"dw\s+0x0157,\s*2056,\s*1329,\s*4112"),
+        ("VBE 2056x1329x32", r"dw\s+0x0158,\s*2056,\s*1329,\s*8224"),
+        ("VBE 2560x1600x16", r"dw\s+0x0159,\s*2560,\s*1600,\s*5120"),
+        ("VBE 2560x1600x32", r"dw\s+0x015A,\s*2560,\s*1600,\s*10240"),
     ]
     for name, pat in vbe_modes:
         if not re.search(pat, asm_src):
@@ -245,6 +453,11 @@ def main():
         rc = subprocess.run([exe]).returncode
         if rc != 0:
             return 1
+
+    if not _run_live_vbe_lfb_test(1728, 1117, 16, 0xF800, (255, 0, 0), 0x07E0, (0, 255, 0)):
+        failed += 1
+    if not _run_live_vbe_lfb_test(2560, 1600, 32, 0x00123456, (0x12, 0x34, 0x56), 0x00ABCDEF, (0xAB, 0xCD, 0xEF)):
+        failed += 1
 
     return 1 if failed else 0
 

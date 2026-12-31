@@ -11,7 +11,7 @@
  *   - 80x25 VGA Text Mode (640x400)
  *   - VGA 16-color planar modes: Mode 0Dh/0Eh/10h/12h (640x480), Mode 6Ah/102h (800x600)
  *   - VGA Mode 13h (320x200 256-color, 2x scaled to 640x400)
- *   - VBE 2.0 / Bochs Dispi & S3 Trio64V+ SVGA modes up to 1920x1080 at 4/8/15/16/24/32 bpp
+ *   - VBE 2.0 / Bochs Dispi & S3 Trio64V+ SVGA modes up to 2560x1600 at 4/8/15/16/24/32 bpp
  *
  * References:
  *   - IBM VGA Technical Reference (Graphics Controller, Sequencer, CRTC, DAC)
@@ -33,8 +33,8 @@
 #include <SDL.h>
 #endif
 
-#define X86_VGA_MAX_W       1920u
-#define X86_VGA_MAX_H       1200u
+#define X86_VGA_MAX_W       2560u
+#define X86_VGA_MAX_H       1600u
 
 /* Bochs VBE Dispi register indices (ports 0x01CE index / 0x01CF data) */
 #define VBE_DISPI_INDEX_ID          0x00u
@@ -123,7 +123,7 @@ static struct {
     uint32 a000_wr_cnt;
 } vga;
 
-static uint32 *vga_fb = NULL;       /* ARGB8888 render target (up to 1920x1080) */
+static uint32 *vga_fb = NULL;       /* ARGB8888 render target (up to 2560x1600) */
 static uint32  vga_fb_cap = 0;
 
 /* Standard 64-entry EGA-compatible 6-bit DAC defaults (covers 0x00..0x07, 0x14, 0x38..0x3F) */
@@ -147,9 +147,10 @@ static void vga_init_default_dac (void)
 
 static uint32 *vga_ensure_fb (uint32 w, uint32 h)
 {
-    uint32 need = w * h;
-    if (need == 0)
+    t_uint64 need64 = (t_uint64)w * (t_uint64)h;
+    if (need64 == 0ull || need64 > (t_uint64)X86_VGA_MAX_W * (t_uint64)X86_VGA_MAX_H)
         return NULL;
+    uint32 need = (uint32)need64;
     /* Guarantee at least 640x400 so Mode 13h 2x scaling can never overrun. */
     if (need < 640u * 400u)
         need = 640u * 400u;
@@ -489,8 +490,9 @@ static void vbe_update_mode (void)
         uint32 vw = (vga.vbe_reg[VBE_DISPI_INDEX_VIRT_WIDTH] >= w)
                     ? vga.vbe_reg[VBE_DISPI_INDEX_VIRT_WIDTH] : w;
         if (bpp >= 8u && bpp_bytes > 0u) {
-            uint32 max_vw = 8184u / bpp_bytes; /* CR13/CR51 max pitch = 8184 B */
-            if (max_vw < w) max_vw = w;
+            uint32 max_vw = X86_VGA_MAX_W;
+            uint32 crtc_max_vw = 8184u / bpp_bytes; /* CR13/CR51 10-bit max pitch = 8184 B */
+            if (crtc_max_vw > max_vw) max_vw = crtc_max_vw;
             if (vw > max_vw) vw = max_vw;
         }
         vga.vbe_virt_w = vw;
@@ -518,6 +520,7 @@ static void vbe_update_mode (void)
             uint32 bpp_bytes = (bpp + 7u) / 8u;
             uint32 stride = vga.vbe_virt_w * bpp_bytes;
             uint32 pitch8 = stride >> 3;
+            uint32 s3_pitch8 = (pitch8 > 0x3FFu) ? 0x3FFu : pitch8;
             uint32 hd = (w >> 3) - 1u;
             uint32 vd = h - 1u;
             vga.gc[6] = (uint8)((vga.gc[6] & ~0x0Cu) | 0x05u);  /* Graphics, 64KB @ A0000 */
@@ -529,8 +532,8 @@ static void vbe_update_mode (void)
                                      ((vd & 0x100u) ? 0x02u : 0u) |
                                      ((vd & 0x200u) ? 0x40u : 0u));
             vga.crtc[0x5E] = (uint8)((vga.crtc[0x5E] & ~0x02u) | ((vd & 0x400u) ? 0x02u : 0u));
-            vga.crtc[0x13] = (uint8)(pitch8 & 0xFFu);
-            vga.crtc[0x51] = (uint8)((vga.crtc[0x51] & ~0x30u) | (((pitch8 >> 8) & 3u) << 4));
+            vga.crtc[0x13] = (uint8)(s3_pitch8 & 0xFFu);
+            vga.crtc[0x51] = (uint8)((vga.crtc[0x51] & ~0x30u) | (((s3_pitch8 >> 8) & 3u) << 4));
             vga.crtc[0x31] = (uint8)((vga.crtc[0x31] & ~0x09u) | 0x09u);
             vga.crtc[0x58] = 0x13u;                             /* Linear addressing + 4 MB LAW */
             uint8 cr50_w = (w == 640u) ? 0x40u : (w == 800u) ? 0x80u :
@@ -1814,6 +1817,20 @@ static VGA_MODE_KIND vga_detect_geometry (uint32 *out_w, uint32 *out_h, uint32 *
         *out_desc = "VGA Text 80x25";
         return VGA_MODE_TEXT;
     }
+    /* VBE modes whose stride exceeds S3's 10-bit CR13/CR51 pitch ceiling
+     * (8184 B, e.g. 2056x1329x32 = 8224 B, 2560x1600x32 = 10240 B) or whose
+     * width is not 8-pixel-aligned must bypass S3 CRTC geometry decoding. */
+    if (vga.vbe_enabled && vga.vbe_w >= 320u && vga.vbe_h >= 200u) {
+        t_uint64 vbe_stride = (t_uint64)vga.vbe_virt_w * ((vga.vbe_bpp + 7u) / 8u);
+        if (vbe_stride > 8184ull || (vga.vbe_w & 7u) != 0u) {
+            *out_w = vga.vbe_w;
+            *out_h = vga.vbe_h;
+            *out_bpp = vga.vbe_bpp;
+            *out_stride = (uint32)vbe_stride;
+            *out_desc = "VBE SVGA";
+            return VGA_MODE_PACKED;
+        }
+    }
     /* S3 Trio64V+ extended CRTC mode (also synced by VBE packed/direct modes) */
     if ((vga.crtc[0x31] & 0x08u) || (vga.crtc[0x58] & 0x10u) || (vga.s3_advfunc & 0x0001u)) {
         uint32 hd = (uint32)vga.crtc[1] | (((uint32)vga.crtc[0x5D] & 0x02u) << 7);
@@ -2145,7 +2162,7 @@ static uint32 *vga_render_from_snap (const VGA_FRAME_SNAP *s, uint32 *out_w, uin
         return fb;
     }
 
-    /* Packed Linear/Banked SVGA: 8 / 15 / 16 / 24 / 32 bpp (up to 1920x1080) */
+    /* Packed Linear/Banked SVGA: 8 / 15 / 16 / 24 / 32 bpp (up to 2560x1600) */
     uint32 xoff = s->xoff;
     uint32 bpp_bytes = (bpp + 7u) / 8u;
 
@@ -2276,7 +2293,7 @@ static _Atomic int vga_fullscreen_wanted = 0;
 static _Atomic int vga_stretch_wanted = 0;
 
 #if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
-/* Dynamic SDL2 framebuffer window (auto-resizes 640x400 -> 640x480 -> 800x600 -> 1920x1200) */
+/* Dynamic SDL2 framebuffer window (auto-resizes 640x400 -> 640x480 -> 800x600 -> 2560x1600) */
 #define VGA_RESIZE_DEBOUNCE_MS  350u
 #define VGA_FS_RETRY1_MS        500u
 #define VGA_FS_RETRY2_MS        1000u

@@ -46,7 +46,7 @@ All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_ji
 
 11. **`[VBE20]` — _VESA BIOS Extension (VBE) Core Functions Standard, Version 2.0_**
     - Video Electronics Standards Association (VESA), November 1994
-    - Used for: `INT 10h AX=4F00h`–`4F05h` controller/mode info structures and mode switching (`x86/BIOS/isr/int10_video_svga.asm`) supporting `640×480`, `800×600`, `1024×768`, and `1920×1080` at 4/8/16/32 bpp.
+    - Used for: `INT 10h AX=4F00h`–`4F05h` controller/mode info structures and mode switching (`x86/BIOS/isr/int10_video_svga.asm`) supporting 4:3, 16:9, and 16:10 / Retina XDR modes up to `2560×1600` at 4/8/16/32 bpp.
     - **Clean-room note on VBE Dispi ports (`0x01CE`/`0x01CF`)**: The 16-bit index/data register numbers (`0x01CE`/`0x01CF`, indices `0..9`, ID `0xB0C5`) in `x86/x86_vga.c` and `x86/BIOS/isr/int10_video_svga.asm` are clean-room hardware-interface constants only (no LGPL Bochs/QEMU source code was copied or adapted). Standard VGA Mode `6Ah` (`800×600×4bpp` planar) and S3 Trio64V+ CRTC geometry registers operate independently of `0x01CE`/`0x01CF`; the 16-bit-only Dispi interface provides a clean virtual mode-set backplane for VBE 2.0 `INT 10h AX=4F02h` high-resolution linear framebuffer modes (`1024×768`, `1920×1080`) without colliding with 8-bit ATI Mach32 probes.
 
 12. **`[ATA2]` & `[SFF8020I]` — _ANSI X3.279-1996 (ATA-2)_ & _SFF-8020i ATAPI CD-ROM Specification (Rev. 2.6)_**
@@ -103,7 +103,7 @@ All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_ji
   - `bios.asm`: `empty_slave_hw_int` PIC EOI for IRQ 8–15, `int76_hdd` IDE completion flag, IDE/ATAPI/El Torito boot integration, clean-room 2 KB VGA Option ROM header at `0xC0000` (`55 AA 04`, `'PCIR'` `5333:8811` per PCI Local Bus Spec §6.3.3.1, `C000:0010 -> F000:int10` trampoline), and safe `"No bootable device found."` / `INT 18h` fallback.
   - `data/biosdata.asm`: 635 KB conventional RAM reservation for El Torito / FDC bounce / EBDA MP 1.4 (`0x9FC00`), standard PC/AT `0x1E..0x3E` keyboard ring buffer, PS/2 mouse callback fields, and `0x082F` equipment word with x87 FPU bit set (`[IBM-PCAT]`).
   - `isr/int08_timer.asm`, `isr/int09_keyboard.asm`, `isr/int19.asm`, `isr/traps.asm`: midnight rollover flag `1`, `0x50`-byte ASCII table bounds check + Ctrl translation, clean `INT 19h` reboot, and safe `INT 03h`/`04h`/`05h` `IRET` handlers (`[IBM-PCAT]`).
-  - `isr/int10_video_setmode.asm` & `isr/int10_video_svga.asm`: VGA Mode `6Ah` (`800×600×4bpp`), 64-entry EGA/VGA DAC palette initialization, and clean-room VBE 2.0 (`INT 10h AH=4Fh`: `4F00h`–`4F09h`) up to `1920×1080`.
+  - `isr/int10_video_setmode.asm` & `isr/int10_video_svga.asm`: VGA Mode `6Ah` (`800×600×4bpp`), 64-entry EGA/VGA DAC palette initialization, and clean-room VBE 2.0 (`INT 10h AH=4Fh`: `4F00h`–`4F09h`) up to `2560×1600`.
   - `isr/int13_disk.asm`: Extended LBA `INT 13h` (`AH=41h`–`48h`, `AH=4Bh`) (`[EDD]`) and ATAPI/El Torito CD-ROM boot support with read-only floppy-emulation write-protect (`[ELTORITO]`).
   - `isr/int15_at.asm`: Extended memory queries (`AH=87h` Move Block, `AH=88h`, conformant `AX=E801h` + ACPI `AX=E820h` `'SMAP'` memory map backed by CMOS `0x34`/`0x35`), System Configuration table (`AH=C0h`, feature byte `0xE4` indicating PS/2 pointing device), APM CPU idle (`AX=5305h`), and IBM PS/2 mouse BIOS (`AH=C2h`, subfunctions `00h`–`07h`, `INT 74h`).
   - `isr/int1a_rtc.asm`: RTC date/time read/write (`AH=02h`–`05h`) and PCI BIOS (`AX=B101h`–`B10Dh`).

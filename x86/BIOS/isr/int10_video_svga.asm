@@ -2,7 +2,7 @@
 ; SPDX-License-Identifier: BSD-3-Clause
 ;
 ; Clean-room VESA VBE 2.0 BIOS Extension (INT 10h AH=4Fh)
-; Supports 640x480, 800x600, 1024x768, 1280x720, 1600x900, and 1920x1080 (4/8/16/32 bpp)
+; Supports 4:3, 16:9, and 16:10 / Retina XDR modes up to 2560x1600 (4/8/16/32 bpp)
 ; backed by Bochs VBE Dispi (0x01CE/0x01CF) and 16 MB PCI LFB at 0xE0000000.
 ; Reference: VESA BIOS Extension (VBE) Core Functions Standard v2.0.
 
@@ -30,6 +30,26 @@ svga_modes:
 	dw 0x0144		; 1280x720  x 32bpp (XRGB8888)
 	dw 0x0145		; 1600x900  x 16bpp (RGB565)
 	dw 0x0146		; 1600x900  x 32bpp (XRGB8888)
+	dw 0x0147		; 1152x720  x 16bpp (16:10 Retina)
+	dw 0x0148		; 1152x720  x 32bpp (16:10 Retina)
+	dw 0x0149		; 1312x848  x 16bpp (Retina XDR)
+	dw 0x014A		; 1312x848  x 32bpp (Retina XDR)
+	dw 0x014B		; 1440x900  x 16bpp (16:10 Retina)
+	dw 0x014C		; 1440x900  x 32bpp (16:10 Retina)
+	dw 0x014D		; 1496x967  x 16bpp (Retina XDR)
+	dw 0x014E		; 1496x967  x 32bpp (Retina XDR)
+	dw 0x014F		; 1680x1050 x 16bpp (16:10 Retina)
+	dw 0x0150		; 1680x1050 x 32bpp (16:10 Retina)
+	dw 0x0151		; 1728x1080 x 16bpp (16:10 Retina)
+	dw 0x0152		; 1728x1080 x 32bpp (16:10 Retina)
+	dw 0x0153		; 1728x1117 x 16bpp (Retina XDR 16" default)
+	dw 0x0154		; 1728x1117 x 32bpp (Retina XDR 16" default)
+	dw 0x0155		; 1920x1200 x 16bpp (16:10 WUXGA)
+	dw 0x0156		; 1920x1200 x 32bpp (16:10 WUXGA)
+	dw 0x0157		; 2056x1329 x 16bpp (Retina XDR 16" More Space)
+	dw 0x0158		; 2056x1329 x 32bpp (Retina XDR 16" More Space)
+	dw 0x0159		; 2560x1600 x 16bpp (16:10 WQXGA)
+	dw 0x015A		; 2560x1600 x 32bpp (16:10 WQXGA)
 	dw 0x0207		; 1152x864  x 8bpp  (S3 Trio64V+ extended)
 	dw 0x0211		; 1152x864  x 16bpp (S3 Trio64V+ extended)
 	dw 0xFFFF
@@ -83,6 +103,46 @@ svga_mode_table:
 	dw 0x0145, 1600,  900, 3200
 	db 16, 6
 	dw 0x0146, 1600,  900, 6400
+	db 32, 6
+	dw 0x0147, 1152,  720, 2304
+	db 16, 6
+	dw 0x0148, 1152,  720, 4608
+	db 32, 6
+	dw 0x0149, 1312,  848, 2624
+	db 16, 6
+	dw 0x014A, 1312,  848, 5248
+	db 32, 6
+	dw 0x014B, 1440,  900, 2880
+	db 16, 6
+	dw 0x014C, 1440,  900, 5760
+	db 32, 6
+	dw 0x014D, 1496,  967, 2992
+	db 16, 6
+	dw 0x014E, 1496,  967, 5984
+	db 32, 6
+	dw 0x014F, 1680, 1050, 3360
+	db 16, 6
+	dw 0x0150, 1680, 1050, 6720
+	db 32, 6
+	dw 0x0151, 1728, 1080, 3456
+	db 16, 6
+	dw 0x0152, 1728, 1080, 6912
+	db 32, 6
+	dw 0x0153, 1728, 1117, 3456
+	db 16, 6
+	dw 0x0154, 1728, 1117, 6912
+	db 32, 6
+	dw 0x0155, 1920, 1200, 3840
+	db 16, 6
+	dw 0x0156, 1920, 1200, 7680
+	db 32, 6
+	dw 0x0157, 2056, 1329, 4112
+	db 16, 6
+	dw 0x0158, 2056, 1329, 8224
+	db 32, 6
+	dw 0x0159, 2560, 1600, 5120
+	db 16, 6
+	dw 0x015A, 2560, 1600, 10240
 	db 32, 6
 	dw 0x0207, 1152,  864, 1152
 	db 8,  4
