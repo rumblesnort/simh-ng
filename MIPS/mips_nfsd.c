@@ -122,6 +122,7 @@ static int mips_nfsd_win32_utimes(const char *path, const struct timeval tv[2])
     return _utime(path, &ut);
 }
 #define utimes(p, tv) mips_nfsd_win32_utimes((p), (tv))
+typedef long mips_suseconds_t;
 static ssize_t mips_nfsd_win32_readlink(const char *path, char *buf, size_t sz)
 {
     (void)path; (void)buf; (void)sz;
@@ -189,6 +190,7 @@ static ssize_t mips_nfsd_win32_pwrite(int fd, const void *buf, size_t count, off
 #ifndef O_BINARY
 #define O_BINARY 0
 #endif
+typedef suseconds_t mips_suseconds_t;
 #endif
 
 /* SLiRP gateway IPv4 address (10.0.2.2) and RPC service UDP ports */
@@ -925,9 +927,9 @@ static uint32 nfsd_dispatch_nfs(uint32 vers, uint32 proc, NFSD_XDR_IN *in, NFSD_
         if (at_sec != 0xFFFFFFFFu || mt_sec != 0xFFFFFFFFu) {
             struct timeval tv[2];
             tv[0].tv_sec = (at_sec != 0xFFFFFFFFu) ? (time_t)at_sec : st.st_atime;
-            tv[0].tv_usec = (at_usec != 0xFFFFFFFFu) ? (suseconds_t)(at_usec % 1000000u) : 0;
+            tv[0].tv_usec = (at_usec != 0xFFFFFFFFu) ? (mips_suseconds_t)(at_usec % 1000000u) : 0;
             tv[1].tv_sec = (mt_sec != 0xFFFFFFFFu) ? (time_t)mt_sec : st.st_mtime;
-            tv[1].tv_usec = (mt_usec != 0xFFFFFFFFu) ? (suseconds_t)(mt_usec % 1000000u) : 0;
+            tv[1].tv_usec = (mt_usec != 0xFFFFFFFFu) ? (mips_suseconds_t)(mt_usec % 1000000u) : 0;
             if (utimes(abs_p, tv) != 0) {
                 /* Best-effort timestamp update */
                 (void)errno;
