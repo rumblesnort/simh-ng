@@ -118,14 +118,17 @@ static void bn_fmt_mac(char *out, size_t sz, const uint8 *mac, char sep)
              mac[3], sep, mac[4], sep, mac[5]);
 }
 
-static void bn_box(BnWriter *w, const char *title)
+static void bn_box(BnWriter *w, const char *title, const char *console_line)
 {
-    bn_printf(w, "*******************************************************************************\n");
-    bn_printf(w, "*  %-74.74s *\n", title);
-    bn_printf(w, "*  (C) 2026 Richard Fogle                                                     *\n");
-    bn_printf(w, "*  Licensed under the BSD 3-Clause License (SPDX-License-Identifier:          *\n");
-    bn_printf(w, "*  BSD-3-Clause). Upstream SIMH components MIT licensed.                      *\n");
-    bn_printf(w, "*******************************************************************************\n\n");
+    /* Canonical 6-line compact side-by-side Interlocking S-Diamond ASCII mark
+     * (STYLE_GUIDE.md §1.3). Strictly pure 7-bit monochrome ASCII (zero ANSI
+     * escapes) for VT100 / guest serial ROM / os_regress.py compatibility. */
+    bn_printf(w, "     ______     %.64s\n", title);
+    bn_printf(w, "   /###/\\###\\   (C) 2026 Richard Fogle\n");
+    bn_printf(w, "  |###|\\_ \\##|  Licensed under the BSD 3-Clause License\n");
+    bn_printf(w, "  |###\\ _\\/##|  SPDX-License-Identifier: BSD-3-Clause\n");
+    bn_printf(w, "   \\###\\/###/   Upstream SIMH components MIT licensed.\n");
+    bn_printf(w, "     ------     %.64s\n\n", console_line ? console_line : "Console: Serial (VT100)");
 }
 
 static t_bool bn_dev_enabled(const char *name)
@@ -164,6 +167,10 @@ static void bn_probe_rz(BnWriter *w, const char *fmt_disk, const char *fmt_cd, c
 
         if (!(uptr->flags & UNIT_ATT) || (uptr->flags & UNIT_DIS))
             continue;
+        if (w->len + 128u >= w->sz) {
+            bn_printf(w, "  ... (output truncated)\n");
+            return;
+        }
         kind = bn_scsi_kind(uptr);
         bn_fmt_cap(cap, sizeof(cap), bn_unit_bytes(uptr));
         if (kind == 1) {
@@ -192,6 +199,10 @@ static void bn_probe_mscp(BnWriter *w, const char *ctrl_name)
             char cap[32];
             if (!(uptr->flags & UNIT_ATT) || (uptr->flags & UNIT_DIS))
                 continue;
+            if (w->len + 128u >= w->sz) {
+                bn_printf(w, "  ... (output truncated)\n");
+                return;
+            }
             bn_fmt_cap(cap, sizeof(cap), bn_unit_bytes(uptr));
             bn_printf(w, "  ra%-3u (%s)  SIMH-NG VIRTUAL DISK   %-8s (disk)\n", i, ctrl_name, cap);
             found = 1;
@@ -202,6 +213,10 @@ static void bn_probe_mscp(BnWriter *w, const char *ctrl_name)
             UNIT *uptr = &tq->units[i];
             if (!(uptr->flags & UNIT_ATT) || (uptr->flags & UNIT_DIS))
                 continue;
+            if (w->len + 128u >= w->sz) {
+                bn_printf(w, "  ... (output truncated)\n");
+                return;
+            }
             bn_printf(w, "  mu%-3u (%s)  SIMH-NG VIRTUAL TAPE   TK50     (tape)\n", i, ctrl_name);
             found = 1;
         }
@@ -246,7 +261,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
         bn_fmt_mac(mac_str, sizeof(mac_str), mac, ':');
 
         bn_printf(&w, "\n");
-        bn_box(&w, "simh-ng SGI IP22 (Indy / Indigo2) ARCS PROM V1.0 (Clean-Room HLE)");
+        bn_box(&w, "simh-ng SGI IP22 (Indy / Indigo2) ARCS PROM V1.0 (Clean-Room HLE)",
+               ng1_en ? (ng1_24 ? "Console: GIO64 NG1 (1280x1024x24)" : "Console: GIO64 NG1 (1280x1024x8)")
+                      : "Console: Serial (IOC2 Z85230, 9600 8N1, VT100)");
         bn_printf(&w, "Running power-on diagnostics...\n");
         bn_printf(&w, "  CPU:   MIPS R4400SC / R4600 (%u CPU%s)                             OK\n",
                   ncpus, (ncpus == 1u) ? "" : "s");
@@ -292,7 +309,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
         bn_fmt_mac(mac_str, sizeof(mac_str), mac, ':');
 
         bn_printf(&w, "\n");
-        bn_box(&w, "simh-ng MIPS Magnum 4000 (R4000) ARC Firmware V1.0 (Clean-Room HLE)");
+        bn_box(&w, "simh-ng MIPS Magnum 4000 (R4000) ARC Firmware V1.0 (Clean-Room HLE)",
+               fb_en ? ((fb_mode == 1u) ? "Console: Jaguar VXL (1024x768x8)" : "Console: Inmos G364 (1024x768x8)")
+                     : "Console: Serial (COM1 16550A, 9600 8N1, VT100)");
         bn_printf(&w, "Running power-on diagnostics...\n");
         bn_printf(&w, "  CPU:   MIPS R4000PC/SC (%u CPU%s)                                  OK\n",
                   ncpus, (ncpus == 1u) ? "" : "s");
@@ -339,7 +358,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
         bn_fmt_mac(mac_str, sizeof(mac_str), mac, ':');
 
         bn_printf(&w, "\n");
-        bn_box(&w, "simh-ng Sony NEWS NWS-5000 (R4400) ROM Monitor V1.0 (Clean-Room HLE)");
+        bn_box(&w, "simh-ng Sony NEWS NWS-5000 (R4400) ROM Monitor V1.0 (Clean-Room HLE)",
+               xa_en ? "Console: APbus XA / NWB-251 (1280x1024x8)"
+                     : "Console: Serial (Z85C30, 9600 8N1, VT100)");
         bn_printf(&w, "Running power-on diagnostics...\n");
         bn_printf(&w, "  CPU:   MIPS R4400SC (%u CPU%s, Big-Endian)                         OK\n",
                   ncpus, (ncpus == 1u) ? "" : "s");
@@ -379,7 +400,8 @@ void mips_banner_snapshot(char *buf, size_t sz)
 
         bn_printf(&w, "\nKN5800 V1.0  (Clean-Room HLE)\n");
         bn_printf(&w, "simh-ng DECsystem 5840 (%u-CPU SMP / MIPS R3000 @ 25 MHz)\n\n", ncpus);
-        bn_box(&w, "simh-ng OpenKN5800 Firmware V1.0 (DECsystem 5800 / MIPS R3000 HLE)");
+        bn_box(&w, "simh-ng OpenKN5800 Firmware V1.0 (DECsystem 5800 / MIPS R3000 HLE)",
+               "Console: Serial (SSC, 9600 8N1, VT100)");
         bn_printf(&w, "Initializing XMI backplane...\n");
         for (i = 0; i < ncpus; i++) {
             bn_printf(&w, "  XMI Node %u: T2014  CPU%u  (R3000 rev 2.0, 25 MHz, 64KB I / 64KB D)  OK\n",
@@ -425,7 +447,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
 
         bn_printf(&w, "\nKN01 V1.0  (Clean-Room HLE)\n");
         bn_printf(&w, "simh-ng DECstation 3100 (PMAX / R2000-R3000 @ 16.67 MHz)\n\n");
-        bn_box(&w, "simh-ng OpenKN01 Firmware V1.0 (DECstation 3100 / MIPS R3000 HLE)");
+        bn_box(&w, "simh-ng OpenKN01 Firmware V1.0 (DECstation 3100 / MIPS R3000 HLE)",
+               fb_en ? (color ? "Console: Onboard pm0 (1024x864x8)" : "Console: Onboard pm0 (1024x864x1)")
+                     : "Console: Serial (DC7085, 9600 8N1, VT100)");
         bn_printf(&w, "Self-test diagnostics...\n");
         bn_printf(&w, "  CPU:   R2000/R3000 (16.67 MHz, 64KB I-cache, 64KB D-cache)        OK\n");
         bn_printf(&w, "  FPU:   R2010/R3010                                                OK\n");
@@ -454,7 +478,8 @@ void mips_banner_snapshot(char *buf, size_t sz)
 
         bn_printf(&w, "\nKN230 V1.0  (Clean-Room HLE)\n");
         bn_printf(&w, "simh-ng DECsystem 5100 (MIPSmate / R3000 @ 20 MHz)\n\n");
-        bn_box(&w, "simh-ng OpenKN230 Firmware V1.0 (DECsystem 5100 / MIPS R3000 HLE)");
+        bn_box(&w, "simh-ng OpenKN230 Firmware V1.0 (DECsystem 5100 / MIPS R3000 HLE)",
+               "Console: Serial (DC7085, 9600 8N1, VT100)");
         bn_printf(&w, "Self-test diagnostics...\n");
         bn_printf(&w, "  CPU:   R3000 (20 MHz, 64KB I-cache, 64KB D-cache)                 OK\n");
         bn_printf(&w, "  FPU:   R3010                                                      OK\n");
@@ -478,7 +503,8 @@ void mips_banner_snapshot(char *buf, size_t sz)
 
         bn_printf(&w, "\nKN210 V1.0  (Clean-Room HLE)\n");
         bn_printf(&w, "simh-ng DECsystem 5400/5500 (MIPSfair / R3000 @ 20/30 MHz)\n\n");
-        bn_box(&w, "simh-ng OpenKN210 Firmware V1.0 (DECsystem 5400 / MIPS R3000 HLE)");
+        bn_box(&w, "simh-ng OpenKN210 Firmware V1.0 (DECsystem 5400 / MIPS R3000 HLE)",
+               "Console: Serial (SSC, 9600 8N1, VT100)");
         bn_printf(&w, "Self-test diagnostics...\n");
         bn_printf(&w, "  CPU:   R3000/R3000A (20/30 MHz, 64KB I-cache, 64KB D-cache)       OK\n");
         bn_printf(&w, "  FPU:   R3010                                                      OK\n");
@@ -504,7 +530,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
 #if defined(MIPS_MACH_MAXINE)
         bn_printf(&w, "\nKN02-CA/KN04-CA V1.0  (Clean-Room HLE)\n");
         bn_printf(&w, "simh-ng Personal DECstation 5000/50 (MAXINE / R4000 @ 50 MHz)\n\n");
-        bn_box(&w, "simh-ng OpenKN02-CA/KN04-CA Firmware V1.0 (MAXINE / MIPS HLE)");
+        bn_box(&w, "simh-ng OpenKN02-CA/KN04-CA Firmware V1.0 (MAXINE / MIPS HLE)",
+               xcfb_en ? "Console: Onboard xcfb0 (1024x768x8)"
+                       : "Console: Serial (SCC, 9600 8N1, VT100)");
         bn_printf(&w, "Self-test diagnostics...\n");
         bn_printf(&w, "  CPU:    R3000A/R4000 (%u CPU%s)                                     OK\n",
                   ncpus, (ncpus == 1u) ? "" : "s");
@@ -529,7 +557,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
 #elif defined(MIPS_MACH_3MIN)
         bn_printf(&w, "\nKN02-BA/KN04-BA V1.0  (Clean-Room HLE)\n");
         bn_printf(&w, "simh-ng DECstation 5000/150 (3MIN / R4000 @ 50 MHz)\n\n");
-        bn_box(&w, "simh-ng OpenKN02-BA/KN04-BA Firmware V1.0 (3MIN / MIPS HLE)");
+        bn_box(&w, "simh-ng OpenKN02-BA/KN04-BA Firmware V1.0 (3MIN / MIPS HLE)",
+               fb_en ? "Console: TURBOchannel FB (TC 0)"
+                     : "Console: Serial (SCC, 9600 8N1, VT100)");
         bn_printf(&w, "Self-test diagnostics...\n");
         bn_printf(&w, "  CPU:    R3000A/R4000 (%u CPU%s)                                     OK\n",
                   ncpus, (ncpus == 1u) ? "" : "s");
@@ -551,7 +581,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
 #elif defined(MIPS_MACH_3MAX)
         bn_printf(&w, "\nKN02 V1.0  (Clean-Room HLE)\n");
         bn_printf(&w, "simh-ng DECstation 5000/200 (3MAX / R3000 @ 25 MHz)\n\n");
-        bn_box(&w, "simh-ng OpenKN02 Firmware V1.0 (DECstation 5000/200 / MIPS HLE)");
+        bn_box(&w, "simh-ng OpenKN02 Firmware V1.0 (DECstation 5000/200 / MIPS HLE)",
+               fb_en ? "Console: TURBOchannel FB (TC 0)"
+                     : "Console: Serial (DC7085, 9600 8N1, VT100)");
         bn_printf(&w, "Self-test diagnostics...\n");
         bn_printf(&w, "  CPU:  R3000 (25 MHz, 64KB I-cache, 64KB D-cache)                  OK\n");
         bn_printf(&w, "  FPU:  R3010                                                       OK\n");
@@ -574,7 +606,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
 #elif defined(MIPS_MACH_3MAXPLUS)
         bn_printf(&w, "\nKN03 V1.0  (Clean-Room HLE)\n");
         bn_printf(&w, "simh-ng DECstation 5000/240 (3MAX+ / R3000A @ 40 MHz)\n\n");
-        bn_box(&w, "simh-ng OpenKN03 Firmware V1.0 (DECstation 5000/240 / MIPS HLE)");
+        bn_box(&w, "simh-ng OpenKN03 Firmware V1.0 (DECstation 5000/240 / MIPS HLE)",
+               fb_en ? "Console: TURBOchannel FB (TC 0)"
+                     : "Console: Serial (SCC, 9600 8N1, VT100)");
         bn_printf(&w, "Self-test diagnostics...\n");
         bn_printf(&w, "  CPU:    R3000A/R4400 (%u CPU%s)                                     OK\n",
                   ncpus, (ncpus == 1u) ? "" : "s");
@@ -596,7 +630,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
 #else /* ds5900 / KN05 */
         bn_printf(&w, "\nKN05 V1.0  (Clean-Room HLE)\n");
         bn_printf(&w, "simh-ng DECsystem 5900-260 (3MAX+ / R4400SC @ 60 MHz)\n\n");
-        bn_box(&w, "simh-ng OpenKN05 Firmware V1.0 (DECsystem 5900-260 / R4400 HLE)");
+        bn_box(&w, "simh-ng OpenKN05 Firmware V1.0 (DECsystem 5900-260 / R4400 HLE)",
+               fb_en ? "Console: TURBOchannel FB (TC 0)"
+                     : "Console: Serial (SCC, 9600 8N1, VT100)");
         bn_printf(&w, "Self-test diagnostics...\n");
         bn_printf(&w, "  CPU:    R4400SC (%u CPU%s, 60 MHz, 16KB I / 8KB D / 1MB L2)         OK\n",
                   ncpus, (ncpus == 1u) ? "" : "s");

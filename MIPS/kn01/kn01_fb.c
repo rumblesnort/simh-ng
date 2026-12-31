@@ -41,6 +41,7 @@
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
 #include "mips_fb_hotkey.h"
+#include "mips_splash.h"
 static _Atomic int pm_close_req = 0;
 static MipsFbFsRetry pm_fs_retry;
 
@@ -407,11 +408,17 @@ static t_stat pm_reset(DEVICE *dptr)
         vid_register_quit_callback(pm_quit_callback);
         mips_vid_register_close_hook(pm_handle_close_req);
         mips_fb_set_linear_scale_hint();
-        if (vid_open(&fb_dev, "DECstation 3100 pm0", KN01_FB_W, KN01_FB_H, flags) == SCPE_OK) {
+        if (vid_open(&fb_dev, "simh-ng: DECstation 3100 (OpenKN01 / pm0)", KN01_FB_W, KN01_FB_H, flags) == SCPE_OK) {
             static const MipsMenuConfig mcfg = {
                 "simh-pmax-screenshot.png", "RZ4", 0, 0, 0, 0, 0
             };
             pm_vid_open = TRUE;
+#ifdef USE_SIM_VIDEO
+            if (pm_color)
+                mips_splash_paint_8bit(KN01_FB_W, KN01_FB_H, MIPS_SPLASH_ACCENT_DEC);
+            else
+                mips_splash_paint_1bit(KN01_FB_W, KN01_FB_H);
+#endif
             mips_macos_menu_set_stretch(atomic_load_explicit(&pm_stretch_wanted, memory_order_acquire));
             if (pm_fullscreen_wanted) {
                 (void)vid_set_fullscreen(TRUE);
@@ -507,7 +514,7 @@ static t_stat pm_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc
         vid_register_quit_callback(pm_quit_callback);
         mips_vid_register_close_hook(pm_handle_close_req);
         mips_fb_set_linear_scale_hint();
-        if (vid_open(&fb_dev, "DECstation 3100 pm0", KN01_FB_W, KN01_FB_H, flags) == SCPE_OK) {
+        if (vid_open(&fb_dev, "simh-ng: DECstation 3100 (OpenKN01 / pm0)", KN01_FB_W, KN01_FB_H, flags) == SCPE_OK) {
             pm_vid_open = TRUE;
             memset(pm_dirty, 1, sizeof(pm_dirty));
             pm_cmap_dirty = TRUE;

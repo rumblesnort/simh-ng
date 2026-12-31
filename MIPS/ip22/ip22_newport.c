@@ -44,6 +44,7 @@
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
 #include "mips_fb_hotkey.h"
+#include "mips_splash.h"
 static MipsFbHotkeyState ng1_fs_hotkey;
 static MipsFbPasteQueue ng1_paste_q;
 static _Atomic int ng1_close_req = 0;
@@ -1602,11 +1603,14 @@ static t_stat ng1_svc(UNIT *uptr)
         vid_register_quit_callback(ng1_quit_callback);
         mips_vid_register_close_hook(ng1_handle_close_req);
         mips_fb_set_linear_scale_hint();
-        if (vid_open(&ng1_dev, "SGI Indy Newport (NG1)", NG1_W, NG1_H, flags) == SCPE_OK) {
+        if (vid_open(&ng1_dev, "simh-ng: SGI Indy (ARCS / NG1)", NG1_W, NG1_H, flags) == SCPE_OK) {
             static const MipsMenuConfig mcfg = {
                 "simh-ip22-screenshot.png", "RZ4", 0, 0, 1, 1, 1
             };
             ng1.vid_open = TRUE;
+#ifdef USE_SIM_VIDEO
+            mips_splash_paint_32bit(NG1_W, NG1_H, MIPS_SPLASH_ACCENT_SGI);
+#endif
             memset(ng1.dirty, 1, sizeof(ng1.dirty));
             mips_macos_menu_set_stretch(atomic_load_explicit(&ng1_stretch_wanted, memory_order_acquire));
             if (ng1.fullscreen_wanted) {
@@ -1835,8 +1839,11 @@ static t_stat ng1_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *des
         vid_register_quit_callback(ng1_quit_callback);
         mips_vid_register_close_hook(ng1_handle_close_req);
         mips_fb_set_linear_scale_hint();
-        if (vid_open(&ng1_dev, "SGI Indy Newport (NG1)", NG1_W, NG1_H, flags) == SCPE_OK) {
+        if (vid_open(&ng1_dev, "simh-ng: SGI Indy (ARCS / NG1)", NG1_W, NG1_H, flags) == SCPE_OK) {
             ng1.vid_open = TRUE;
+#ifdef USE_SIM_VIDEO
+            mips_splash_paint_32bit(NG1_W, NG1_H, MIPS_SPLASH_ACCENT_SGI);
+#endif
             memset(ng1.dirty, 1, sizeof(ng1.dirty));
             if (ng1.fullscreen_wanted) {
                 (void)vid_set_fullscreen(TRUE);
@@ -2077,12 +2084,15 @@ static t_stat ng1_reset(DEVICE *dptr)
         vid_register_quit_callback(ng1_quit_callback);
         mips_vid_register_close_hook(ng1_handle_close_req);
         mips_fb_set_linear_scale_hint();
-        t_stat st = vid_open(&ng1_dev, "SGI Indy Newport (NG1)", NG1_W, NG1_H, flags);
+        t_stat st = vid_open(&ng1_dev, "simh-ng: SGI Indy (ARCS / NG1)", NG1_W, NG1_H, flags);
         if (st == SCPE_OK) {
             static const MipsMenuConfig mcfg = {
                 "simh-ip22-screenshot.png", "RZ4", 0, 0, 1, 1, 1
             };
             ng1.vid_open = TRUE;
+#ifdef USE_SIM_VIDEO
+            mips_splash_paint_32bit(NG1_W, NG1_H, MIPS_SPLASH_ACCENT_SGI);
+#endif
             memset(ng1.dirty, 1, sizeof(ng1.dirty));
             mips_macos_menu_set_stretch(atomic_load_explicit(&ng1_stretch_wanted, memory_order_acquire));
             if (ng1.fullscreen_wanted) {

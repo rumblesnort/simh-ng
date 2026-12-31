@@ -41,6 +41,7 @@
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
 #include "mips_fb_hotkey.h"
+#include "mips_splash.h"
 static MipsFbHotkeyState g364_fs_hotkey;
 static MipsFbPasteQueue g364_paste_q;
 #endif
@@ -476,13 +477,16 @@ static t_stat fb_svc(UNIT *uptr)
             vid_register_quit_callback(g364_quit_callback);
             mips_vid_register_close_hook(g364_handle_close_req);
             mips_fb_set_linear_scale_hint();
-            if (vid_open(&fb_dev, "simh-ng MIPS Magnum G364", g364_w, g364_h, flags) == SCPE_OK) {
+            if (vid_open(&fb_dev, "simh-ng: MIPS Magnum 4000 (ARC / G364)", g364_w, g364_h, flags) == SCPE_OK) {
                 static const MipsMenuConfig mcfg = {
                     "simh-magnum-screenshot.png", "RZ4", 1, 1, 0, 1, 1
                 };
                 g364_vid_open = TRUE;
                 g364_vid_w = g364_w;
                 g364_vid_h = g364_h;
+#ifdef USE_SIM_VIDEO
+                mips_splash_paint_8bit(g364_w, g364_h, MIPS_SPLASH_ACCENT_SGI);
+#endif
                 g364_pal_dirty = TRUE;
                 g364_cur_dirty = TRUE;
                 g364_mark_all_dirty();
@@ -734,7 +738,7 @@ static t_stat fb_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc
         vid_register_quit_callback(g364_quit_callback);
         mips_vid_register_close_hook(g364_handle_close_req);
         mips_fb_set_linear_scale_hint();
-        if (vid_open(&fb_dev, "simh-ng MIPS Magnum G364", g364_w, g364_h, flags) == SCPE_OK) {
+        if (vid_open(&fb_dev, "simh-ng: MIPS Magnum 4000 (ARC / G364)", g364_w, g364_h, flags) == SCPE_OK) {
             g364_vid_open = TRUE;
             g364_vid_w = g364_w;
             g364_vid_h = g364_h;

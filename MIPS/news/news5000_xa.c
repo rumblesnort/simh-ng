@@ -41,6 +41,7 @@
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
 #include "mips_fb_hotkey.h"
+#include "mips_splash.h"
 static MipsFbHotkeyState xa_fs_hotkey;
 static MipsFbPasteQueue xa_paste_q;
 #endif
@@ -616,11 +617,14 @@ static t_stat xa_svc(UNIT *uptr)
             vid_register_quit_callback(xa_quit_callback);
             mips_vid_register_close_hook(xa_handle_close_req);
             mips_fb_set_linear_scale_hint();
-            if (vid_open(&xa_dev, "simh-ng NEWS-5000 XA", XA_WIDTH, XA_HEIGHT, flags) == SCPE_OK) {
+            if (vid_open(&xa_dev, "simh-ng: Sony NEWS-5000 (ROM / XA)", XA_WIDTH, XA_HEIGHT, flags) == SCPE_OK) {
                 static const MipsMenuConfig mcfg = {
                     "simh-news5000-screenshot.png", "RZ6", 0, 0, 0, 1, 1
                 };
                 xa_vid_open = TRUE;
+#ifdef USE_SIM_VIDEO
+                mips_splash_paint_8bit(XA_WIDTH, XA_HEIGHT, MIPS_SPLASH_ACCENT_SGI);
+#endif
                 xa_pal_dirty = TRUE;
                 memset(xa_row_dirty, 1, sizeof(xa_row_dirty));
                 xa_dirty = TRUE;
@@ -816,7 +820,7 @@ static t_stat xa_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc
         vid_register_quit_callback(xa_quit_callback);
         mips_vid_register_close_hook(xa_handle_close_req);
         mips_fb_set_linear_scale_hint();
-        if (vid_open(&xa_dev, "simh-ng NEWS-5000 XA", XA_WIDTH, XA_HEIGHT, flags) == SCPE_OK) {
+        if (vid_open(&xa_dev, "simh-ng: Sony NEWS-5000 (ROM / XA)", XA_WIDTH, XA_HEIGHT, flags) == SCPE_OK) {
             xa_vid_open = TRUE;
             xa_pal_dirty = TRUE;
             memset(xa_row_dirty, 1, sizeof(xa_row_dirty));

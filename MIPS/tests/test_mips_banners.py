@@ -151,11 +151,17 @@ def main():
         disk_path = os.path.join(td, "dummy_32m.dsk")
         make_dummy_disk(disk_path, 32)
 
-        # 1. Smoke-check BSD-3-Clause box & exact prompt on ALL 12 targets
+        # 1. Smoke-check 6-line S-Diamond ASCII mark, pure 7-bit ASCII, BSD-3-Clause & exact prompt on ALL 12 targets
         for sim in ROM_MAP:
             out = run_banner(sim, ["SET CPU 64M"] if sim != "pmax" else ["SET CPU 16M"])
+            assert_contains(out, "/###/\\###\\", sim)
+            assert_contains(out, "\\###\\/###/", sim)
             assert_contains(out, "(C) 2026 Richard Fogle", sim)
             assert_contains(out, "BSD-3-Clause", sim)
+            assert_absent(out, "\x1b[", sim)
+            non_ascii = [ch for ch in out if ord(ch) > 0x7F]
+            if non_ascii:
+                raise AssertionError(f"[{sim}] non-7-bit ASCII byte in banner: {non_ascii[:5]!r}")
             prompt = PROMPT_MAP.get(sim, b">> ").decode("ascii").strip()
             assert_contains(out, prompt, sim)
             print(f"  PASS smoke {sim}")

@@ -12,6 +12,7 @@
 #if defined(__APPLE__) && defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
 
 #import <AppKit/AppKit.h>
+#include "mips_icon_32bit.h"
 #include "mips_hostfs.h"
 #include "sim_video.h"
 #include <limits.h>
@@ -355,6 +356,15 @@ static void install_on_main_thread (MipsMenuConfig cfg)
         NSApplication *app = [NSApplication sharedApplication];
         if (!app)
             return;
+        /* Apply 128x128 32-bit Interlocking S-Diamond Dock icon (STYLE_GUIDE.md §4) */
+        NSData *iconData = [NSData dataWithBytesNoCopy:(void *)mips_icon_32bit_png
+                                                length:MIPS_ICON_32BIT_PNG_LEN
+                                          freeWhenDone:NO];
+        if (iconData) {
+            NSImage *iconImg = [[[NSImage alloc] initWithData:iconData] autorelease];
+            if (iconImg)
+                [app setApplicationIconImage:iconImg];
+        }
         NSMenu *mainMenu = app.mainMenu;
         if (!mainMenu) {
             mainMenu = [[[NSMenu alloc] init] autorelease];

@@ -45,6 +45,7 @@
 #ifdef USE_SIM_VIDEO
 #include "sim_video.h"
 #include "mips_fb_hotkey.h"
+#include "mips_splash.h"
 static MipsFbHotkeyState dtop_fs_hotkey;
 static MipsFbPasteQueue dtop_paste_q;
 static _Atomic int xcfb_close_req = 0;
@@ -537,11 +538,14 @@ static t_stat xcfb_reset(DEVICE *dptr)
         vid_register_quit_callback(xcfb_quit_callback);
         mips_vid_register_close_hook(xcfb_handle_close_req);
         mips_fb_set_linear_scale_hint();
-        if (vid_open(&xcfb_dev, "Personal DECstation xcfb0", XCFB_W, XCFB_H, flags) == SCPE_OK) {
+        if (vid_open(&xcfb_dev, "simh-ng: Personal DECstation 5000/50 (OpenKN02 / xcfb0)", XCFB_W, XCFB_H, flags) == SCPE_OK) {
             static const MipsMenuConfig mcfg = {
                 "simh-maxine-screenshot.png", "RZ4", 0, 0, 0, 0, 0
             };
             xcfb_vid_open = TRUE;
+#ifdef USE_SIM_VIDEO
+            mips_splash_paint_8bit(XCFB_W, XCFB_H, MIPS_SPLASH_ACCENT_DEC);
+#endif
             mips_macos_menu_set_stretch(atomic_load_explicit(&xcfb_stretch_wanted, memory_order_acquire));
             if (xcfb_fullscreen_wanted) {
                 (void)vid_set_fullscreen(TRUE);
@@ -625,7 +629,7 @@ static t_stat xcfb_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *de
         vid_register_quit_callback(xcfb_quit_callback);
         mips_vid_register_close_hook(xcfb_handle_close_req);
         mips_fb_set_linear_scale_hint();
-        if (vid_open(&xcfb_dev, "Personal DECstation xcfb0", XCFB_W, XCFB_H, flags) == SCPE_OK) {
+        if (vid_open(&xcfb_dev, "simh-ng: Personal DECstation 5000/50 (OpenKN02 / xcfb0)", XCFB_W, XCFB_H, flags) == SCPE_OK) {
             xcfb_vid_open = TRUE;
             memset(xcfb_dirty, 1, sizeof(xcfb_dirty));
             xcfb_cmap_dirty = TRUE;
