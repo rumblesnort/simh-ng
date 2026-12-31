@@ -215,8 +215,9 @@ def _watchdog(_signum, _frame):
 
 
 def main() -> int:
-    signal.signal(signal.SIGALRM, _watchdog)
-    signal.alarm(40)
+    if hasattr(signal, "SIGALRM"):
+        signal.signal(signal.SIGALRM, _watchdog)
+        signal.alarm(40)
     ap = argparse.ArgumentParser()
     ap.add_argument("--simh", required=False, default=None)
     ap.parse_args()
