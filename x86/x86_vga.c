@@ -569,11 +569,22 @@ static t_bool vga_kbd_io_rd8 (uint16 port, uint8 *out)
         *out = vga.crtc[idx];
         return TRUE;
     }
-    case 0x3DA:
+    case 0x3DA: {
+        /* [VGA-IBMVGA] / [S3-TRIO64VP] Input Status 1: reset attribute flip-flop
+         * and synthesize real-time 60 Hz VBlank (bit 3) and 31.5 kHz HBlank (bit 0)
+         * from the unified PIT/TSC monotonic clock. Toggling bit 3 on every read
+         * makes NT 4.0 s3.dll measure a 0-tick VSYNC interval and divide by zero. */
+        t_uint64 now_ns = x86_monotonic_ns ();
+        uint8 st = 0u;
+        if ((now_ns % 16666667ull) < 1500000ull)
+            st |= 0x09u;        /* Vertical retrace + display disabled */
+        else if ((now_ns % 31746ull) < 6000ull)
+            st |= 0x01u;        /* Horizontal retrace / display disabled */
         vga.attr_flip = FALSE;
-        vga.status ^= 0x09u; /* Toggle display enable / VBlank */
-        *out = vga.status;
+        vga.status = st;
+        *out = st;
         return TRUE;
+    }
     case 0x3DC:
         *out = (uint8)(vga.svga_bank & 0xFFu);
         return TRUE;

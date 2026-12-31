@@ -481,6 +481,23 @@ static inline void x86_lin_wr8 (X86_CPU_CTX *ctx, uint32 lin, uint8 val)
     x86_cpu_phys_wr8 (ctx, pa, val);
 }
 
+/* Validate both pages of a cross-page linear write before mutating page 0.
+ * On x86 [INTEL-SDM Vol. 3A §6.15], an instruction that faults on the second
+ * page of a split write must not leave partial writes on the first page;
+ * otherwise restarted RMW instructions (e.g., Windows PE LdrRelocateImage
+ * ADD [mem], delta across a 4 KB boundary in gklayout.dll) apply the delta
+ * twice to the low bytes. */
+static inline t_bool x86_lin_wr_probe_span (X86_CPU_CTX *ctx, uint32 lin, uint32 len)
+{
+    uint32 pa0 = 0, pa1 = 0;
+    t_bool ok0 = FALSE, ok1 = FALSE;
+    (void)x86_tlb_lookup_slow (ctx, lin, TRUE, &pa0, &ok0);
+    if (!ok0)
+        return FALSE;
+    (void)x86_tlb_lookup_slow (ctx, (lin + len - 1u) & ~0xFFFu, TRUE, &pa1, &ok1);
+    return ok1;
+}
+
 static inline void x86_lin_wr16 (X86_CPU_CTX *ctx, uint32 lin, uint16 val)
 {
     if ((lin & 0xFFFu) <= 0xFFEu) {
@@ -517,6 +534,8 @@ static inline void x86_lin_wr16 (X86_CPU_CTX *ctx, uint32 lin, uint16 val)
         x86_cpu_phys_wr16 (ctx, pa, val);
         return;
     }
+    if (!x86_lin_wr_probe_span (ctx, lin, 2u))
+        return;
     x86_lin_wr8 (ctx, lin, (uint8)(val & 0xFFu));
     x86_lin_wr8 (ctx, lin + 1u, (uint8)(val >> 8));
 }
@@ -559,8 +578,12 @@ static inline void x86_lin_wr32 (X86_CPU_CTX *ctx, uint32 lin, uint32 val)
         x86_cpu_phys_wr32 (ctx, pa, val);
         return;
     }
-    x86_lin_wr16 (ctx, lin, (uint16)(val & 0xFFFFu));
-    x86_lin_wr16 (ctx, lin + 2u, (uint16)(val >> 16));
+    if (!x86_lin_wr_probe_span (ctx, lin, 4u))
+        return;
+    x86_lin_wr8 (ctx, lin, (uint8)(val & 0xFFu));
+    x86_lin_wr8 (ctx, lin + 1u, (uint8)((val >> 8) & 0xFFu));
+    x86_lin_wr8 (ctx, lin + 2u, (uint8)((val >> 16) & 0xFFu));
+    x86_lin_wr8 (ctx, lin + 3u, (uint8)(val >> 24));
 }
 
 /* Slow-path linear memory helpers callable from ARM64 JIT blocks on TLB miss */
@@ -1529,6 +1552,8 @@ static void fpu_wr_f64 (X86_CPU_CTX *ctx, uint32 ea, double d)
 {
     t_uint64 u;
     memcpy (&u, &d, sizeof (u));
+    if ((ea & 0xFFFu) > 0xFF8u && !x86_lin_wr_probe_span (ctx, ea, 8u))
+        return;
     x86_lin_wr32 (ctx, ea, (uint32)(u & 0xFFFFFFFFu));
     x86_lin_wr32 (ctx, ea + 4u, (uint32)(u >> 32));
 }
@@ -1575,6 +1600,8 @@ static void fpu_wr_f80 (X86_CPU_CTX *ctx, uint32 ea, double d)
         se |= (uint16)((exp64 - 1023 + 16383) & 0x7FFFu);
         sig = 0x8000000000000000ull | (frac << 11);
     }
+    if ((ea & 0xFFFu) > 0xFF6u && !x86_lin_wr_probe_span (ctx, ea, 10u))
+        return;
     x86_lin_wr32 (ctx, ea, (uint32)(sig & 0xFFFFFFFFu));
     x86_lin_wr32 (ctx, ea + 4u, (uint32)(sig >> 32));
     x86_lin_wr16 (ctx, ea + 8u, se);
@@ -2048,6 +2075,8 @@ static void x86_exec_fpu (X86_CPU_CTX *ctx, uint8 op)
             }
             case 7: { /* FISTP m64int */
                 t_uint64 u = fpu_to_i64 (ctx, ctx->fpu.st[fpu_idx (ctx, 0)]);
+                if ((ea & 0xFFFu) > 0xFF8u && !x86_lin_wr_probe_span (ctx, ea, 8u))
+                    break;
                 x86_lin_wr32 (ctx, ea, (uint32)(u & 0xFFFFFFFFu));
                 x86_lin_wr32 (ctx, ea + 4u, (uint32)(u >> 32));
                 (void)fpu_pop (ctx);
@@ -2795,11 +2824,15 @@ static t_stat x86_exec_0f (X86_CPU_CTX *ctx)
         switch (sub) {
         case 0: /* SGDT */
             ea = ea_calc (ctx, modrm, NULL, NULL);
+            if ((ea & 0xFFFu) > 0xFFAu && !x86_lin_wr_probe_span (ctx, ea, 6u))
+                break;
             x86_lin_wr16 (ctx, ea, ctx->gdtr.limit);
             x86_lin_wr32 (ctx, ea + 2u, ctx->gdtr.base);
             break;
         case 1: /* SIDT */
             ea = ea_calc (ctx, modrm, NULL, NULL);
+            if ((ea & 0xFFFu) > 0xFFAu && !x86_lin_wr_probe_span (ctx, ea, 6u))
+                break;
             x86_lin_wr16 (ctx, ea, ctx->idtr.limit);
             x86_lin_wr32 (ctx, ea + 2u, ctx->idtr.base);
             break;

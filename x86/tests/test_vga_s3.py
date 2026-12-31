@@ -148,6 +148,7 @@ def main():
         ("500ms fullscreen retry 1", r"#define\s+VGA_FS_RETRY1_MS\s+500u"),
         ("1000ms fullscreen retry 2", r"#define\s+VGA_FS_RETRY2_MS\s+1000u"),
         ("preserve fullscreen before vid_close", r"atomic_store_explicit\s*\(\s*&vga_fullscreen_wanted,\s*vid_is_fullscreen\s*\(\s*\)\s*\?\s*1\s*:\s*0"),
+        ("0x3DA 60Hz VBlank monotonic timing", r"case\s+0x3DA:\s*\{[\s\S]*?x86_monotonic_ns\s*\(\s*\)[\s\S]*?16666667ull"),
     ]
     for name, pat in src_checks:
         if not re.search(pat, vga_src):
