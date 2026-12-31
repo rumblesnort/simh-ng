@@ -1,7 +1,7 @@
 ! ofw_devboot.S: Clean-room SPARC v9 Device Bootloader (Sun a.out, UFS1/UFS2,
 !                ISO-9660/Rock Ridge, ELF64, Linux HdrS, Solaris Newboot)
 !
-! Copyright (c) 2026, Richard Fogle
+! Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ! SPDX-License-Identifier: BSD-3-Clause
 !
 ! Clean-Room Sources Cited:

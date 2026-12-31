@@ -1,6 +1,6 @@
 ; arc_fat16.S: Clean-Room MBR + FAT16 Filesystem Reader (SCSI Disk)
 ;
-; Copyright (c) 2026, Richard Fogle
+; Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 
 ; Cached FAT16 geometry at ARC_FS_BUF_VA + 0x3F00

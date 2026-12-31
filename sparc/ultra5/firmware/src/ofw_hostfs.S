@@ -1,6 +1,6 @@
 ! ofw_hostfs.S: Clean-room SPARC v9 leaf assembler driver for Tier 1 HostFS
 !
-! Copyright (c) 2026, Richard Fogle
+! Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ! SPDX-License-Identifier: BSD-3-Clause
 !
 ! Specification: HOSTFS_FIRMWARE_SPEC.md §2

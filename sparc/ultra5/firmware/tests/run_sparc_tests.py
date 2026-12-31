@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # run_sparc_tests.py: Clean-room SPARC v9 / Ultra 5 automated test suite
 #
-# Copyright (c) 2026, Richard Fogle
+# Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Redistribution and use in source and binary forms, with or without

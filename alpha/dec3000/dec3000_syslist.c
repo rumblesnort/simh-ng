@@ -1,6 +1,6 @@
 /* dec3000_syslist.c: DEC 3000 (KN15AA) device list
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 */
 

@@ -1,7 +1,7 @@
 /* ultra5_sbus.inc: Clean-room Sun SysIO (STP2220), Z8530 ESCC, ESP/FAS366 SCSI,
    SBus HME/LANCE glue for Sun Ultra 1 / 1E / 2 (SPARC_BUS_SBUS)
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Redistribution and use in source and binary forms, with or without

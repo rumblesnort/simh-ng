@@ -1,6 +1,6 @@
 ! ofw_boot.S: Clean-room SPARC v9 POR Banner, HostFS Loader & ELF/a.out Bootloader
 !
-! Copyright (c) 2026, Richard Fogle
+! Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ! SPDX-License-Identifier: BSD-3-Clause
 !
 ! Clean-Room Sources Cited:
@@ -1604,7 +1604,7 @@ s_por_dot_nl2:  .asciz ".\n\n"
 s_por_box:
     .ascii "*******************************************************************************\n"
     .ascii "*  simh-ng Clean-Room Open Firmware V1.0 (Sun Ultra 5 / sun4u)                *\n"
-    .ascii "*  (C) 2026 Richard Fogle                                                     *\n"
+    .ascii "*  (C) 2026 rumblesnort (github.com/rumblesnort/simh-ng)                      *\n"
     .ascii "*  Licensed under the BSD 3-Clause License (SPDX-License-Identifier:          *\n"
     .ascii "*  BSD-3-Clause). Upstream SIMH components MIT licensed.                      *\n"
     .asciz "*******************************************************************************\n\n"

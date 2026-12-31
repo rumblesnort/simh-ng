@@ -1,6 +1,6 @@
 # ip22_arcs.S: Clean-Room ARCS PROM Monitor for SGI IP22 / IP24
 #
-# Copyright (c) 2026, Richard Fogle
+# Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Redistribution and use in source and binary forms, with or without
@@ -502,6 +502,6 @@ fv_retry:
     nop
 
 str_banner:
-    .asciiz "\r\nSGI IP22/IP24 Clean-Room ARCS PROM\r\nCopyright (c) 2026 Richard Fogle (BSD-3-Clause)\r\n\r\n"
+    .asciiz "\r\nSGI IP22/IP24 Clean-Room ARCS PROM\r\nCopyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng) (BSD-3-Clause)\r\n\r\n"
 str_prompt:
     .asciiz ">> "

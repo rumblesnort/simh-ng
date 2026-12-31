@@ -1,7 +1,7 @@
 ! ofw_inflate.S: Clean-room SPARC v9 RFC 1950 (zlib) / RFC 1951 (DEFLATE)
 !                and Solaris fiocompress/DCFS ('Zcmp' v1) Decompressor
 !
-! Copyright (c) 2026, Richard Fogle
+! Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ! SPDX-License-Identifier: BSD-3-Clause
 !
 ! Clean-Room Sources Cited:

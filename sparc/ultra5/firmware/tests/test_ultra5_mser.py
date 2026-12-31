@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # test_ultra5_mser.py: Oxford OX16PCI954 4-port PCI 16550A + USR 56K modem tests
 #
-# Copyright (c) 2026, Richard Fogle
+# Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 
 import argparse

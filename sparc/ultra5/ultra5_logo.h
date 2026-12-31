@@ -1,6 +1,6 @@
 /* ultra5_logo.h: Downscaled 80x80 8-bit indexed simh-ng boot emblem
  *
- * Copyright (c) 2026, Richard Fogle
+ * Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Generated from simh-ng-logo-8bit.png (2000x2000 original asset).

@@ -1,6 +1,6 @@
 /* alpha_ev6_tlb.c - Alpha 21264 (EV6) 128-entry ITLB & DTLB simulator
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Clean-room implementation based on:

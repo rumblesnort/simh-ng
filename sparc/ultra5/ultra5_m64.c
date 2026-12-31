@@ -1,6 +1,6 @@
 /* ultra5_m64.c: ATI Mach64 / 3D Rage II+ (SUNW,m64B) PCI Framebuffer
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Redistribution and use in source and binary forms, with or without
@@ -291,7 +291,7 @@ static void m64_draw_boot_splash(void)
     /* Mirrored dynamic hardware probe readout */
     m64_splash_draw_str(28u, line_y, "simh-ng Clean-Room Open Firmware V1.0 (Sun Ultra 5 / sun4u)", 1u, 2u);
     line_y += 20u;
-    m64_splash_draw_str(28u, line_y, "(C) 2026 Richard Fogle | SPDX-License-Identifier: BSD-3-Clause", 2u, 2u);
+    m64_splash_draw_str(28u, line_y, "(C) 2026 rumblesnort (github.com/rumblesnort/simh-ng) | SPDX-License-Identifier: BSD-3-Clause", 2u, 2u);
     line_y += 28u;
 
     m64_splash_draw_str(28u, line_y, "Probing memory...", 4u, 2u);

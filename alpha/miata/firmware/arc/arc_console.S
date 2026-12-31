@@ -1,6 +1,6 @@
 ; arc_console.S: ARC Console I/O (fd 0 stdin, fd 1 stdout: COM1 + 80x25 VGA)
 ;
-; Copyright (c) 2026, Richard Fogle
+; Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 
 arc_console_init:

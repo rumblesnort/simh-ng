@@ -1,6 +1,6 @@
 ; arc_entry.S: Miata SROM-to-NT-PALcode & KSEG0 Entry Initialization
 ;
-; Copyright (c) 2026, Richard Fogle
+; Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 
 arc_srom_entry:

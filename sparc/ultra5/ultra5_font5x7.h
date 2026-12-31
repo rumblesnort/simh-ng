@@ -1,6 +1,6 @@
 /* ultra5_font5x7.h: Clean-room 5x7 printable ASCII bitmap font (0x20..0x7E)
  *
- * Copyright (c) 2026, Richard Fogle
+ * Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Each glyph stores 5 columns (LSB = top row, bit 6 = bottom row).

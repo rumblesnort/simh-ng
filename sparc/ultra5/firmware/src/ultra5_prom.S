@@ -1,5 +1,5 @@
 ! ultra5_prom.S: Clean-room sun4u Reset, Trap Table & Open Firmware PROM
-! Copyright (c) 2026, Richard Fogle
+! Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ! SPDX-License-Identifier: BSD-3-Clause
 !
 ! Clean-Room Sources Cited:

@@ -1,6 +1,6 @@
 # mips_verify.S: End-to-End Phase 1 & Phase 2 Verification Suite for DS5900/KN05
 #
-# Copyright (c) 2026, Richard Fogle
+# Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Redistribution and use in source and binary forms, with or without

@@ -1,6 +1,6 @@
 /* alcor_syslist.c: Alpha device list for Alcor (AlphaStation 500/600 KN20AA)
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 */
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """test_pal_nt.py: Automated EV56 Windows NT PALcode verification test.
 
-Copyright (c) 2026, Richard Fogle
+Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 SPDX-License-Identifier: BSD-3-Clause
 """
 

@@ -1,6 +1,6 @@
 ; alcor_hw.inc: Alcor (AlphaStation 500/600, KN20AA) Physical Hardware Map
 ;
-; Copyright (c) 2026, Richard Fogle
+; Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 
     .equ FW_BASE_PA,         0x00010000

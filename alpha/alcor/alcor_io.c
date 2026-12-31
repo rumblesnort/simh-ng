@@ -1,6 +1,6 @@
 /* alcor_io.c: Alpha 21171/21172 (CIA) & Alcor GRU I/O for AlphaStation 500/600
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 */
 

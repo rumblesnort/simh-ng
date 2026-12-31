@@ -1,7 +1,7 @@
 ! ofw_blk.S: Clean-room SPARC v9 polled console, PCI0646 IDE/ATAPI,
 !            SBus ESP/FAS SCSI, and Sun VTOC block drivers
 !
-! Copyright (c) 2026, Richard Fogle
+! Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ! SPDX-License-Identifier: BSD-3-Clause
 !
 ! Clean-Room Sources Cited:

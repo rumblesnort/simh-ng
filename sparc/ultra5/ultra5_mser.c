@@ -1,6 +1,6 @@
 /* ultra5_mser.c: Clean-room Oxford OX16PCI954 4-port PCI 16550A + USR 56K modem
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Redistribution and use in source and binary forms, with or without
