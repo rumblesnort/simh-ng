@@ -326,22 +326,6 @@ static uint32 ng1_bbggrr_to_rgb(uint32 v)
     return 0x80000000u | ((v & 0xFFu) << 16) | (v & 0x0000FF00u) | ((v >> 16) & 0xFFu);
 }
 
-/* REX3 24-bit fast-clear COLORVRAM packs bitplanes MSB-first in 3-bit groups:
- * bit 3*i+0 = R[7-i], bit 3*i+1 = G[7-i], bit 3*i+2 = B[7-i] for i = 0..7.
- * [SGI-NEWPORT] [NETBSD-SGI] */
-static uint32 ng1_colorvram_to_rgb(uint32 v)
-{
-    uint32 r = 0u, g = 0u, b = 0u;
-    uint32 i;
-    for (i = 0u; i < 8u; i++) {
-        uint32 shift = 7u - i;
-        r |= ((v >> (3u * i + 0u)) & 1u) << shift;
-        g |= ((v >> (3u * i + 1u)) & 1u) << shift;
-        b |= ((v >> (3u * i + 2u)) & 1u) << shift;
-    }
-    return 0x80000000u | (r << 16) | (g << 8) | b;
-}
-
 static uint32 ng1_logicop(uint32 lo, uint32 s, uint32 d)
 {
     switch (lo & 0x0Fu) {
@@ -523,8 +507,13 @@ static uint32 ng1_cur_color(void)
         return ng1.colori;
     }
     if (ng1.drawmode1 & REX3_DM1_FASTCLEAR) {
+        /* IRIX 6.5 Xsgi loads 0x00BBGGRR directly into REX3 COLORVRAM for
+         * fast-clear RGB fills (e.g., 0xC0C0C0 Motif menu bars, 0x999999
+         * scrollbar thumbs). De-interleaving as 3-bit MSB-first bitplanes
+         * mangles gray 0xC0C0C0 -> olive 0x242109 and 0x999999 -> orange
+         * 0xCC6633 (HT-017). [SGI-NEWPORT] */
         if (ng1.drawmode1 & REX3_DM1_RGBMODE)
-            return ng1_colorvram_to_rgb(ng1.colorvram);
+            return ng1_bbggrr_to_rgb(ng1.colorvram);
         return ng1.colorvram & 0x1FFFu;
     }
     if (ng1.drawmode1 & REX3_DM1_RGBMODE) {
