@@ -1837,7 +1837,11 @@ if (alpha_periph_sleep_enabled ()) {
     t_bool active;
     uint32 next_us;
     if (work_done || input_ev || (cfb_vid_open && cfb_dirty) ||
-        cfb_fs_retry_stage != 0u || cfb_paste_head < cfb_paste_len)
+        cfb_fs_retry_stage != 0u
+#ifdef USE_SIM_VIDEO
+        || cfb_paste_head < cfb_paste_len
+#endif
+        )
         cfb_last_active_ms = now;
     active = ((uint32) (now - cfb_last_active_ms) < ALPHA_SLEEP_FB_ACTIVE_MS);
     next_us = active ? ALPHA_SLEEP_FB_ACTIVE_US
