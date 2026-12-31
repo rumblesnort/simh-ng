@@ -1,7 +1,7 @@
 # Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# simh-ng Multi-OS CI (Linux x86_64, Linux ARM64 JIT, Windows 10/11 MSYS2 UCRT64)
+# simh-ng Multi-OS CI (Linux x86_64, Linux ARM64 JIT, Windows 10/11 amd64 & arm64)
 # Additive workflow; upstream Open SIMH workflows remain untouched.
 
 name: simh-ng CI
@@ -22,6 +22,9 @@ on:
         required: false
         default: false
         type: boolean
+
+permissions:
+  contents: read
 
 concurrency:
   group: simh-ng-ci-${{ github.ref }}
@@ -95,9 +98,13 @@ jobs:
           done
 
   windows-amd64:
-    name: Windows 10/11 amd64 (MSYS2 UCRT64, -Werror)
+    name: Windows 10/11 amd64 (MSYS2 UCRT64, static -Werror)
     runs-on: windows-latest
     timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     defaults:
       run:
         shell: msys2 {0}
@@ -117,11 +124,22 @@ jobs:
             mingw-w64-ucrt-x86_64-zlib
             mingw-w64-ucrt-x86_64-python
             zip
-      - name: Build Alpha native .exe targets (-Werror)
+      - name: Build Alpha standalone static .exe targets (-Werror)
         run: |
           mkdir -p BIN
-          mingw32-make dec3000 alcor miata clipper WIN32=1 CFLAGS_G="-Werror"
+          mingw32-make dec3000 alcor miata clipper WIN32=1 SIMH_WIN32_STATIC=1 CFLAGS_G="-Werror"
           ls -la BIN/*.exe
+      - name: Verify zero non-inbox DLL imports
+        run: |
+          for exe in BIN/dec3000.exe BIN/alcor.exe BIN/miata.exe BIN/clipper.exe; do
+            echo "=== DLL imports: $exe ==="
+            dlls=$(objdump -p "$exe" | grep "DLL Name:" | awk '{print $3}' | sort -u)
+            echo "$dlls"
+            if echo "$dlls" | grep -iE '(SDL2\.dll|libwinpthread|libgcc|libstdc\+\+|libssp|libpng|zlib|msys-|libc\+\+|libunwind)'; then
+              echo "ERROR: non-inbox DLL dependency detected in $exe" >&2
+              exit 1
+            fi
+          done
       - name: Run Windows-safe CLI smoke & unit tests
         run: |
           for sim in dec3000 alcor miata clipper; do
@@ -137,19 +155,101 @@ jobs:
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done
-      - name: Package Windows amd64 artifact
+      - name: Package Windows amd64 standalone artifact
         if: github.event_name == 'workflow_dispatch'
         run: |
           mkdir -p dist/simh-ng-alpha-win-amd64
           cp BIN/dec3000.exe BIN/alcor.exe BIN/miata.exe BIN/clipper.exe dist/simh-ng-alpha-win-amd64/
-          cp /ucrt64/bin/SDL2.dll /ucrt64/bin/libpng16-16.dll /ucrt64/bin/zlib1.dll /ucrt64/bin/libwinpthread-1.dll dist/simh-ng-alpha-win-amd64/ 2>/dev/null || true
           cp LICENSE.txt dist/simh-ng-alpha-win-amd64/
+          (cd dist/simh-ng-alpha-win-amd64 && sha256sum *.exe LICENSE.txt > SHA256SUMS.txt)
           (cd dist && zip -r simh-ng-alpha-win-amd64.zip simh-ng-alpha-win-amd64)
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'workflow_dispatch'
         with:
           name: simh-ng-alpha-win-amd64
           path: dist/simh-ng-alpha-win-amd64.zip
+      - uses: actions/attest-build-provenance@v2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          subject-path: dist/simh-ng-alpha-win-amd64.zip
+
+  windows-arm64:
+    name: Windows 11 arm64 (MSYS2 CLANGARM64, static -Werror)
+    runs-on: windows-11-arm
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      SDL_VIDEODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANGARM64
+          update: false
+          install: >-
+            mingw-w64-clang-aarch64-clang
+            mingw-w64-clang-aarch64-llvm
+            mingw-w64-clang-aarch64-make
+            mingw-w64-clang-aarch64-SDL2
+            mingw-w64-clang-aarch64-libpng
+            mingw-w64-clang-aarch64-zlib
+            mingw-w64-clang-aarch64-python
+            zip
+      - name: Build Alpha standalone static .exe targets (CLANGARM64, -Werror)
+        run: |
+          mkdir -p BIN
+          mingw32-make dec3000 alcor miata clipper GCC=clang WIN32=1 SIMH_WIN32_STATIC=1 CFLAGS_G="-DALPHA_JIT_ENABLE=0 -Werror"
+          ls -la BIN/*.exe
+      - name: Verify zero non-inbox DLL imports
+        run: |
+          OBJDUMP=$(command -v objdump || command -v llvm-objdump)
+          for exe in BIN/dec3000.exe BIN/alcor.exe BIN/miata.exe BIN/clipper.exe; do
+            echo "=== DLL imports: $exe ==="
+            dlls=$("$OBJDUMP" -p "$exe" | grep "DLL Name:" | awk '{print $3}' | sort -u)
+            echo "$dlls"
+            if echo "$dlls" | grep -iE '(SDL2\.dll|libwinpthread|libgcc|libstdc\+\+|libssp|libpng|zlib|msys-|libc\+\+|libunwind)'; then
+              echo "ERROR: non-inbox DLL dependency detected in $exe" >&2
+              exit 1
+            fi
+          done
+      - name: Run Windows ARM64 CLI smoke & unit tests
+        run: |
+          for sim in dec3000 alcor miata clipper; do
+            echo "=== SHOW VERSION: $sim ==="
+            printf "SHOW VERSION\nQUIT\n" | "./BIN/${sim}.exe" | head -n 20
+          done
+          for t in \
+            alpha/PALcode/tests/test_alpha_asm.py \
+            alpha/tests/test_kseg_smc.py \
+            alpha/tests/test_alpha_fp.py \
+            alpha/miata/firmware/tests/test_pal_nt.py \
+            alpha/tests/test_alpha_banner.py; do
+            echo "=== $t ==="
+            timeout 180 python3 "$t"
+          done
+      - name: Package Windows arm64 standalone artifact
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir -p dist/simh-ng-alpha-win-arm64
+          cp BIN/dec3000.exe BIN/alcor.exe BIN/miata.exe BIN/clipper.exe dist/simh-ng-alpha-win-arm64/
+          cp LICENSE.txt dist/simh-ng-alpha-win-arm64/
+          (cd dist/simh-ng-alpha-win-arm64 && sha256sum *.exe LICENSE.txt > SHA256SUMS.txt)
+          (cd dist && zip -r simh-ng-alpha-win-arm64.zip simh-ng-alpha-win-arm64)
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: simh-ng-alpha-win-arm64
+          path: dist/simh-ng-alpha-win-arm64.zip
+      - uses: actions/attest-build-provenance@v2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          subject-path: dist/simh-ng-alpha-win-arm64.zip
 
   linux-riscv64:
     name: Linux RISC-V 64 (self-hosted, optional)
