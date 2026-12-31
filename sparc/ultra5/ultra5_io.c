@@ -58,6 +58,26 @@
 
 /* ==================== Cached Trace Flags ==================== */
 static int u5_tr_init = 0;
+
+t_bool ultra5_periph_sleep_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("SIMH_PERIPH_SLEEP");
+        cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+    }
+    return cached ? TRUE : FALSE;
+}
+
+t_bool ultra5_sleep_trace_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("SIMH_SLEEP_TRACE");
+        cached = (env && env[0] && env[0] != '0') ? 1 : 0;
+    }
+    return cached ? TRUE : FALSE;
+}
 static int u5_tr_zs = 0;    /* 0=off, 1=on, 2=mode "2" */
 static int u5_tr_esp = 0;
 static int u5_tr_ide = 0;
@@ -993,7 +1013,23 @@ static MTAB se_mod[] = {
     { 0 }
 };
 
-UNIT se_unit = { UDATA(&se_svc, 0, 0), 10000 };
+UNIT se_unit = { UDATA(&se_svc, UNIT_IDLE, 0), 10000 };
+#define SE_ACTIVE_US      16667u   /* 60 Hz active interactive polling */
+#define SE_IDLE_US        50000u   /* 20 Hz quiet console polling */
+#define SE_IDLE_HOLD_MS   2000u    /* hold 60 Hz for 2 s after RX/TX activity */
+static uint32 se_last_active_ms = 0u;
+static t_bool se_is_idle = FALSE;
+
+static void se_note_activity(void)
+{
+    se_last_active_ms = sim_os_msec();
+    if (ultra5_periph_sleep_enabled() && se_is_idle) {
+        se_is_idle = FALSE;
+        if (ultra5_sleep_trace_enabled())
+            fprintf(stderr, "[SLEEP] SE idle -> active (%uus)\n", SE_ACTIVE_US);
+        sim_activate_after_abs(&se_unit, SE_ACTIVE_US);
+    }
+}
 DEVICE se_dev = {
     "SE", &se_unit, NULL, se_mod,
     1, 16, 8, 1, 16, 8,
@@ -1136,6 +1172,7 @@ static void se_update_irq(void)
 
 static void se_push_rx(uint8 c)
 {
+    se_note_activity();
     if (se_rx_cnt < 64u) {
         se_rx_fifo[se_rx_tail] = c;
         se_rx_tail = (se_rx_tail + 1u) & 63u;
@@ -1178,13 +1215,40 @@ void ultra5_se_inject_rx(uint8 c)
 
 static t_stat se_svc(UNIT *uptr)
 {
-    int32 c = sim_poll_kbd();
-    if (c == SCPE_STOP)
-        return SCPE_STOP;
-    if (c > 0)
-        se_push_rx((uint8)(c & 0xFF));
-    sim_activate(uptr, uptr->wait);
-    return SCPE_OK;
+    if (ultra5_periph_sleep_enabled()) {
+        int burst;
+        for (burst = 0; burst < 16 && se_rx_cnt < 48u; burst++) {
+            int32 c = sim_poll_kbd();
+            if (c == SCPE_STOP)
+                return SCPE_STOP;
+            if (c <= 0)
+                break;
+            se_push_rx((uint8)(c & 0xFF));
+        }
+        {
+            uint32 now = sim_os_msec();
+            t_bool active = ((uint32)(now - se_last_active_ms) < SE_IDLE_HOLD_MS) || (se_rx_cnt > 0u);
+            uint32 next_us = active ? SE_ACTIVE_US : SE_IDLE_US;
+            if (active == se_is_idle) {
+                se_is_idle = !active;
+                if (ultra5_sleep_trace_enabled())
+                    fprintf(stderr, "[SLEEP] SE %s -> %s (%uus)\n",
+                            se_is_idle ? "active" : "idle",
+                            se_is_idle ? "idle" : "active", next_us);
+            }
+            sim_activate_after(uptr, next_us);
+        }
+        return SCPE_OK;
+    }
+    {
+        int32 c = sim_poll_kbd();
+        if (c == SCPE_STOP)
+            return SCPE_STOP;
+        if (c > 0)
+            se_push_rx((uint8)(c & 0xFF));
+        sim_activate(uptr, uptr->wait);
+        return SCPE_OK;
+    }
 }
 
 static uint32 se_trace_cnt = 0;
@@ -1218,7 +1282,12 @@ static t_stat se_reset(DEVICE *dptr)
 #if SPARC_MACH_BUS == SPARC_BUS_SBUS
     sbus_zs_reset();
 #endif
-    sim_activate(&se_unit, se_unit.wait);
+    se_last_active_ms = sim_os_msec();
+    se_is_idle = FALSE;
+    if (ultra5_periph_sleep_enabled())
+        sim_activate_after_abs(&se_unit, SE_ACTIVE_US);
+    else
+        sim_activate(&se_unit, se_unit.wait);
     return SCPE_OK;
 }
 
@@ -1302,8 +1371,10 @@ static void se_write(uint32 off, uint8 val)
         }
     }
     if (reg < 0x20u) { /* XFIFO */
-        if (ch == 0)
+        if (ch == 0) {
+            se_note_activity();
             sim_putchar(val);
+        }
         return;
     }
     switch (reg) {
@@ -1327,8 +1398,10 @@ static void se_write(uint32 off, uint8 val)
         se_update_irq();
         break;
     case 0x35: /* TIC: Transmit Immediate Character (used by NetBSD sabtty_cnputc) */
-        if (ch == 0)
+        if (ch == 0) {
+            se_note_activity();
             sim_putchar(val);
+        }
         se_isr1[ch] |= 0x20u; /* ALLS */
         se_update_irq();
         break;
@@ -1449,8 +1522,10 @@ static void su_write_port(uint32 port_idx, uint32 r, uint8 val)
         case 0:
             if (su_uart.mcr & 0x10u)
                 su_lb_push(su_uart.lb_fifo, &su_uart.lb_head, &su_uart.lb_tail, &su_uart.lb_cnt, su_uart.fcr, val);
-            else
+            else {
+                se_note_activity();
                 sim_putchar(val);
+            }
             break;
         case 1: su_uart.ier = val; break;
         case 2:
@@ -1646,6 +1721,10 @@ static void ebus_dma_write(uint32 off, uint32 val)
         }
         if (ch == EBDMA_CH_AUDIO_PLAY || ch == EBDMA_CH_AUDIO_REC)
             cs4231_update_irq();
+        if (ch == EBDMA_CH_AUDIO_PLAY && ultra5_cs4231_is_active()) {
+            cs4231_wake_audio();
+            ultra5_m64_wake();
+        }
     } else if (r == 0x04u) {
         if ((ebus_dma[ch].dcsr & EBDMA_DCSR_A_LOADED) &&
             (ebus_dma[ch].dcsr & EBDMA_DCSR_EN_NEXT))

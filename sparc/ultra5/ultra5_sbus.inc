@@ -173,6 +173,7 @@ static void sbus_zs_write(uint32 off, uint8 val)
             fprintf(stderr, "[ZS] TX ch=%u '0x%02x' wr1_1=0x%02x wr1_9=0x%02x pc=0x%llx\n",
                     ch, val, sbus_zs.wr[ch][1], sbus_zs.wr[ch][9], (unsigned long long)sparc_cpu.pc);
         if (ch == 1u) {
+            se_note_activity();
             sim_putchar(val);
             sbus_zs.tx_irq_pend = TRUE;
             sbus_zs_update_irq();

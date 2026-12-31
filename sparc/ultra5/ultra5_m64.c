@@ -53,7 +53,17 @@
 #define M64_MAX_W           1600u
 #define M64_MAX_H           1200u
 #define M64_VRAM_SIZE       (4u * 1024u * 1024u)
-#define M64_REFRESH_TICKS   50000
+#define M64_REFRESH_TICKS       50000u   /* Legacy fixed 20 Hz (SIMH_PERIPH_SLEEP=0) */
+#define M64_ACTIVE_US           16667u   /* 60 Hz active cadence */
+#define M64_IDLE_GUI_US         50000u   /* 20 Hz idle GUI cadence */
+#define M64_IDLE_HEADLESS_US    200000u  /* 5 Hz idle headless cadence */
+#define M64_IDLE_HOLD_MS        1500u    /* hold 60 Hz for 1.5 s after activity */
+
+enum {
+    M64_SLEEP_ACTIVE = 0,
+    M64_SLEEP_IDLE_GUI = 1,
+    M64_SLEEP_IDLE_HEADLESS = 2
+};
 
 /* [MACH64] CRTC_INT_CNTL (0x018) interrupt enable, read-only status, and W1C bits */
 #define M64_CRTC_VBLANK         0x00000001u
@@ -135,7 +145,42 @@ static struct {
     int32   mse_last_y;
     t_bool  mse_have_pos;
     uint8   mse_buttons;
+    uint32  last_active_ms;
+    uint32  cur_interval_us;
+    uint8   sleep_state;
 } m64;
+
+static const char *m64_sleep_state_name(uint8 st)
+{
+    switch (st) {
+    case M64_SLEEP_ACTIVE:        return "active";
+    case M64_SLEEP_IDLE_GUI:      return "idle-gui";
+    case M64_SLEEP_IDLE_HEADLESS: return "idle-headless";
+    default:                      return "unknown";
+    }
+}
+
+extern UNIT m64_unit;
+
+void ultra5_m64_wake(void)
+{
+    m64.last_active_ms = sim_os_msec();
+    if (!ultra5_periph_sleep_enabled())
+        return;
+    if (!m64.vid_open && !ultra5_cs4231_is_active() &&
+        !(m64.regs[0x018u >> 2] & (M64_CRTC_VBLANK_INT_EN | M64_CRTC_VLINE_INT_EN)) &&
+        m64.paste_head == m64.paste_tail)
+        return;
+    if (m64.cur_interval_us > M64_ACTIVE_US) {
+        uint8 prev = m64.sleep_state;
+        m64.sleep_state = M64_SLEEP_ACTIVE;
+        m64.cur_interval_us = M64_ACTIVE_US;
+        if (ultra5_sleep_trace_enabled() && prev != M64_SLEEP_ACTIVE)
+            fprintf(stderr, "[SLEEP] M64 %s -> active (%uus)\n",
+                    m64_sleep_state_name(prev), M64_ACTIVE_US);
+        sim_activate_after_abs(&m64_unit, M64_ACTIVE_US);
+    }
+}
 
 static t_stat m64_svc(UNIT *uptr);
 static t_stat m64_reset(DEVICE *dptr);
@@ -373,7 +418,7 @@ void ultra5_m64_refresh_splash(void)
         m64_draw_boot_splash();
 }
 
-UNIT m64_unit = { UDATA(&m64_svc, 0, 0), M64_REFRESH_TICKS };
+UNIT m64_unit = { UDATA(&m64_svc, UNIT_IDLE, 0), M64_REFRESH_TICKS };
 DEVICE m64_dev = {
     "M64", &m64_unit, NULL, m64_mod,
     1, 16, 24, 4, 16, 32,
@@ -488,6 +533,7 @@ static void m64_host_data_write(uint32 val)
     if (m64.hb_y >= m64.hb_h)
         m64.hb_active = FALSE;
     m64.dirty = TRUE;
+    ultra5_m64_wake();
 }
 
 static void m64_gui_exec(void)
@@ -684,6 +730,8 @@ static void m64_reg_write(uint32 reg, uint32 val)
         uint32 status = (val & M64_CRTC_INT_W1C) ? ((cur & M64_CRTC_INT_W1C) & ~(val & M64_CRTC_INT_W1C)) : 0u;
         m64.regs[0x018u >> 2] = (val & ~(M64_CRTC_INT_W1C | M64_CRTC_VBLANK)) | status;
         m64_update_irq();
+        if (val & (M64_CRTC_VBLANK_INT_EN | M64_CRTC_VLINE_INT_EN))
+            ultra5_m64_wake();
         return;
     }
     m64.regs[reg >> 2] = val;
@@ -693,6 +741,7 @@ static void m64_reg_write(uint32 reg, uint32 val)
     } else if (reg == 0x060u || reg == 0x064u || reg == 0x068u ||
                reg == 0x06Cu || reg == 0x070u || reg == 0x0D0u) {
         m64.dirty = TRUE;
+        ultra5_m64_wake();
     } else if (reg == 0x0090u) {
         if (val & 0x00000200u) { /* PLL_WR_EN */
             uint32 pll_addr = (val >> 10) & 0x3Fu;
@@ -741,6 +790,7 @@ static void m64_dac_write_byte(uint32 b_off, uint8 v)
             m64.dac_w_idx++;
         }
         m64.dirty = TRUE;
+        ultra5_m64_wake();
         break;
     case 2u: m64.dac_mask = v; break;
     case 3u: m64.dac_r_idx = v; m64.dac_comp = 0u; break;
@@ -793,6 +843,7 @@ void ultra5_m64_write(uint32 off, uint32 size, t_uint64 val)
             m64.vram[voff + i] = (uint8)(val >> ((size - 1u - i) * 8u));
         m64.splash_active = FALSE;
         m64.dirty = TRUE;
+        ultra5_m64_wake();
         return;
     }
     if ((off >= 0x7FFC00u && off <= 0x7FFFFFu) || (off >= 0xFFFC00u && off <= 0xFFFFFFu)) {
@@ -1099,6 +1150,8 @@ static void m64_paste_text(const char *s)
         m64.paste_buf[m64.paste_head] = c;
         m64.paste_head = next;
     }
+    if (m64.paste_head != m64.paste_tail)
+        ultra5_m64_wake();
 }
 
 static void m64_paste_from_host(void)
@@ -1365,6 +1418,7 @@ static void m64_poll_input(void)
     while (vid_poll_kb(&kev) == SCPE_OK) {
         t_bool down = (kev.state == SIM_KEYPRESS_DOWN || kev.state == SIM_KEYPRESS_REPEAT);
         uint8 sun_code;
+        ultra5_m64_wake();
         /* Track left/right Shift, Ctrl and Alt for hotkeys. */
         if (kev.key == SIM_KEY_SHIFT_L)
             m64.kbd_shift_l = (kev.state != SIM_KEYPRESS_UP);
@@ -1453,6 +1507,7 @@ static void m64_poll_input(void)
         }
         if (dx != 0 || dy != 0 || btns != m64.mse_buttons) {
             m64.mse_buttons = btns;
+            ultra5_m64_wake();
             ultra5_mse_event(dx, dy, btns);
         }
     }
@@ -1528,7 +1583,35 @@ static t_stat m64_svc(UNIT *uptr)
         m64_paste_from_host();
     m64_paste_tick();
     ultra5_cs4231_tick();
-    sim_activate_after(uptr, M64_REFRESH_TICKS);
+    {
+        uint32 next_us = M64_REFRESH_TICKS;
+        if (ultra5_periph_sleep_enabled()) {
+            uint32 now_ms = sim_os_msec();
+            t_bool vblank_en = (m64.regs[0x018u >> 2] & (M64_CRTC_VBLANK_INT_EN | M64_CRTC_VLINE_INT_EN)) != 0u;
+            t_bool active = ((m64.vid_open && m64.dirty) ||
+                             vblank_en ||
+                             ultra5_cs4231_is_active() ||
+                             m64.geom_dirty ||
+                             m64.fs_retry_stage != 0u ||
+                             (m64.paste_head != m64.paste_tail) ||
+                             (m64.vid_open && (uint32)(now_ms - m64.last_active_ms) < M64_IDLE_HOLD_MS));
+            uint8 next_state = active ? M64_SLEEP_ACTIVE :
+                               (m64.vid_open ? M64_SLEEP_IDLE_GUI : M64_SLEEP_IDLE_HEADLESS);
+            next_us = active ? M64_ACTIVE_US :
+                      (m64.vid_open ? M64_IDLE_GUI_US : M64_IDLE_HEADLESS_US);
+            if (next_state != m64.sleep_state) {
+                if (ultra5_sleep_trace_enabled())
+                    fprintf(stderr, "[SLEEP] M64 %s -> %s (%uus)\n",
+                            m64_sleep_state_name(m64.sleep_state),
+                            m64_sleep_state_name(next_state), next_us);
+                m64.sleep_state = next_state;
+            }
+        } else {
+            m64.sleep_state = M64_SLEEP_IDLE_GUI;
+        }
+        m64.cur_interval_us = next_us;
+        sim_activate_after(uptr, next_us);
+    }
     return SCPE_OK;
 }
 
@@ -1591,7 +1674,10 @@ static t_stat m64_reset(DEVICE *dptr)
         m64.mse_have_pos = FALSE;
     }
 #endif
-    sim_activate_after(&m64_unit, M64_REFRESH_TICKS);
+    m64.last_active_ms = sim_os_msec();
+    m64.sleep_state = ultra5_periph_sleep_enabled() ? M64_SLEEP_ACTIVE : M64_SLEEP_IDLE_GUI;
+    m64.cur_interval_us = ultra5_periph_sleep_enabled() ? M64_ACTIVE_US : M64_REFRESH_TICKS;
+    sim_activate_after_abs(&m64_unit, m64.cur_interval_us);
     return SCPE_OK;
 }
 

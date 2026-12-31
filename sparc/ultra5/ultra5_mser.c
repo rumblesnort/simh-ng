@@ -47,6 +47,9 @@
 #define MSER_RX_Q_SIZE   256u
 #define MSER_CMD_MAX     128u
 #define MSER_COM_FREQ    1843200u
+#define MSER_ACTIVE_US   16667u   /* 60 Hz when connected or TX/RX active */
+#define MSER_IDLE_US     50000u   /* 20 Hz when attached with no clients */
+#define MSER_IDLE_HOLD_MS 2000u
 
 /* 16550A IER bits [NS16550A] */
 #define UART_IER_RDA     0x01u
@@ -153,6 +156,8 @@ static uint32 mser_ino = U5_INO_MSER;
 static uint32 mser_bar0 = U5_MSER_BAR0_BASE;
 static uint32 mser_bar1 = U5_MSER_BAR1_BASE;
 static t_bool mser_irq_asserted = FALSE;
+static uint32 mser_last_active_ms = 0u;
+static t_bool mser_is_idle = FALSE;
 
 static TMLN mser_ldsc[MSER_NUM_PORTS];
 static TMXR mser_desc = { MSER_NUM_PORTS, 0, 0, mser_ldsc };
@@ -192,6 +197,27 @@ static UNIT mser_units[MSER_NUM_PORTS] = {
     { UDATA(&mser_svc, UNIT_IDLE | UNIT_ATTABLE, 0), 1000 },
     { UDATA(&mser_svc, UNIT_IDLE | UNIT_ATTABLE, 0), 1000 }
 };
+
+static t_bool mser_any_active(void)
+{
+    uint32 i;
+    for (i = 0u; i < MSER_NUM_PORTS; i++) {
+        if (mser_ldsc[i].conn || mser_ports[i].rx_cnt > 0u)
+            return TRUE;
+    }
+    return ((uint32)(sim_os_msec() - mser_last_active_ms) < MSER_IDLE_HOLD_MS) ? TRUE : FALSE;
+}
+
+static void mser_note_activity(void)
+{
+    mser_last_active_ms = sim_os_msec();
+    if (ultra5_periph_sleep_enabled() && (mser_units[0].flags & UNIT_ATT) && mser_is_idle) {
+        mser_is_idle = FALSE;
+        if (ultra5_sleep_trace_enabled())
+            fprintf(stderr, "[SLEEP] MSER idle -> active (%uus)\n", MSER_ACTIVE_US);
+        sim_activate_after_abs(&mser_units[0], MSER_ACTIVE_US);
+    }
+}
 
 DEVICE mser_dev = {
     "MSER", mser_units, NULL, mser_mod,
@@ -617,6 +643,7 @@ static void mser_tx_byte(uint32 idx, uint8 ch)
 {
     MSER_PORT *p = &mser_ports[idx];
     p->tx_bytes++;
+    mser_note_activity();
     if (p->mcr & UART_MCR_LOOP) {
         mser_rx_push(idx, ch);
         return;
@@ -851,8 +878,22 @@ static t_stat mser_svc(UNIT *uptr)
             mser_rx_push(idx, (uint8)(c & 0xFF));
     }
     mser_update_irq();
-    if (mser_units[0].flags & UNIT_ATT)
-        sim_activate(uptr, uptr->wait);
+    if (mser_units[0].flags & UNIT_ATT) {
+        if (ultra5_periph_sleep_enabled()) {
+            t_bool active = mser_any_active();
+            uint32 next_us = active ? MSER_ACTIVE_US : MSER_IDLE_US;
+            if (active == mser_is_idle) {
+                mser_is_idle = !active;
+                if (ultra5_sleep_trace_enabled())
+                    fprintf(stderr, "[SLEEP] MSER %s -> %s (%uus)\n",
+                            mser_is_idle ? "active" : "idle",
+                            mser_is_idle ? "idle" : "active", next_us);
+            }
+            sim_activate_after(uptr, next_us);
+        } else {
+            sim_activate(uptr, uptr->wait);
+        }
+    }
     return SCPE_OK;
 }
 
@@ -863,6 +904,8 @@ static t_stat mser_reset(DEVICE *dptr)
         ultra5_set_irq(mser_ino, FALSE);
         mser_irq_asserted = FALSE;
     }
+    mser_last_active_ms = 0u;
+    mser_is_idle = FALSE;
     mser_ino = ultra5_pci_route_ino(mser_bus, mser_pci_dev, 1u);
     mser_bar0 = (mser_bus == 2u) ? U5_MSER_A_BAR0_BASE : U5_MSER_BAR0_BASE;
     mser_bar1 = (mser_bus == 2u) ? U5_MSER_A_BAR1_BASE : U5_MSER_BAR1_BASE;
@@ -887,8 +930,16 @@ static t_stat mser_attach(UNIT *uptr, CONST char *cptr)
     if (uptr != &mser_units[0])
         return SCPE_NOATT;
     st = tmxr_attach(&mser_desc, uptr, cptr);
-    if (st == SCPE_OK)
-        sim_activate(uptr, uptr->wait);
+    if (st == SCPE_OK) {
+        if (ultra5_periph_sleep_enabled()) {
+            mser_is_idle = TRUE;
+            if (ultra5_sleep_trace_enabled())
+                fprintf(stderr, "[SLEEP] MSER attach -> idle (%uus)\n", MSER_IDLE_US);
+            sim_activate_after_abs(uptr, MSER_IDLE_US);
+        } else {
+            sim_activate(uptr, uptr->wait);
+        }
+    }
     return st;
 }
 

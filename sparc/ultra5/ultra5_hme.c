@@ -39,6 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 #if SPARC_HAS_PTHREAD
+#include <errno.h>
 #include <pthread.h>
 #include <time.h>
 #endif
@@ -48,6 +49,10 @@ static void hme_deliver_rx(const uint8 *frame, uint32 flen);
 #include "sparc_clip.h"
 
 #define HME_POLL_INTERVAL   5000
+#define HME_BACKOFF_MIN_NS  1000000L   /* 1 ms active RX poll */
+#define HME_BACKOFF_MAX_NS  20000000L  /* 20 ms idle RX poll cap */
+#define HME_SYNC_MIN_US     1000u      /* 1 ms sync fallback min */
+#define HME_SYNC_MAX_US     20000u     /* 20 ms sync fallback max */
 
 /* Global Status / Interrupt bits */
 #define HME_STAT_GOTFRAME   0x00000001u
@@ -117,7 +122,7 @@ static MTAB hme_mod[] = {
     { 0 }
 };
 
-UNIT hme_unit = { UDATA(&hme_svc, UNIT_ATTABLE, 0) };
+UNIT hme_unit = { UDATA(&hme_svc, UNIT_IDLE | UNIT_ATTABLE, 0) };
 DEVICE hme_dev = {
     "HME", &hme_unit, NULL, hme_mod,
     1, 16, 16, 4, 16, 32,
@@ -180,12 +185,50 @@ static pthread_t       hme_rx_thread;
 static t_bool          hme_rx_started = FALSE;
 static t_bool          hme_rx_stop = FALSE;
 static t_bool          hme_atexit_reg = FALSE;
+static long            hme_rx_backoff_ns = HME_BACKOFF_MIN_NS;
+static uint32          hme_kick_seq = 0u;
+static t_bool          hme_rx_parked = FALSE;
+static t_bool          hme_rx_capped = FALSE;
 static void hme_lock_acquire(void) { pthread_mutex_lock(&hme_lock); }
 static void hme_lock_release(void) { pthread_mutex_unlock(&hme_lock); }
 #else
 static void hme_lock_acquire(void) {}
 static void hme_lock_release(void) {}
 #endif
+
+static uint32 hme_sync_backoff_us = HME_SYNC_MIN_US;
+
+static long hme_next_backoff_ns(long cur_ns)
+{
+    if (cur_ns < 2000000L) return 2000000L;
+    if (cur_ns < 4000000L) return 4000000L;
+    if (cur_ns < 8000000L) return 8000000L;
+    return HME_BACKOFF_MAX_NS;
+}
+
+static uint32 hme_next_backoff_us(uint32 cur_us)
+{
+    if (cur_us < 2000u) return 2000u;
+    if (cur_us < 4000u) return 4000u;
+    if (cur_us < 8000u) return 8000u;
+    return HME_SYNC_MAX_US;
+}
+
+static void hme_rx_kick_tx(void)
+{
+#if SPARC_HAS_PTHREAD
+    pthread_mutex_lock(&hme_lock);
+    hme_rx_backoff_ns = HME_BACKOFF_MIN_NS;
+    hme_rx_capped = FALSE;
+    hme_kick_seq++;
+    if (hme_rx_started)
+        pthread_cond_signal(&hme_cond);
+    pthread_mutex_unlock(&hme_lock);
+#endif
+    hme_sync_backoff_us = HME_SYNC_MIN_US;
+    if (hme_use_sync() && hme.attached && (hme.erx[0] & 1u))
+        sim_activate_after_abs(&hme_unit, HME_SYNC_MIN_US);
+}
 
 static void hme_update_irq(void)
 {
@@ -383,6 +426,7 @@ static void hme_process_tx(void)
                             pkt_len, (unsigned)sizeof(pkt.msg));
                 }
             }
+            hme_rx_kick_tx();
             hme_lock_acquire();
             hme.glob_status |= HME_STAT_TXALL | HME_STAT_HOSTTOTX | HME_STAT_SENTFRAME;
             hme_update_irq();
@@ -540,10 +584,20 @@ static void hme_reg_write(uint32 off, uint32 val)
         prev = hme.erx[idx];
         hme.erx[idx] = val;
         att = hme.attached;
+#if SPARC_HAS_PTHREAD
+        if (off == 0x4000u && !(prev & 1u) && (val & 1u)) {
+            hme_rx_backoff_ns = HME_BACKOFF_MIN_NS;
+            hme_rx_capped = FALSE;
+            hme_kick_seq++;
+            if (hme_rx_started)
+                pthread_cond_signal(&hme_cond);
+        }
+#endif
         hme_lock_release();
         if (off == 0x4000u && !(prev & 1u) && (val & 1u)) {
+            hme_sync_backoff_us = HME_SYNC_MIN_US;
             if (hme_use_sync())
-                sim_activate(&hme_unit, HME_POLL_INTERVAL);
+                sim_activate_after_abs(&hme_unit, ultra5_periph_sleep_enabled() ? HME_SYNC_MIN_US : HME_POLL_INTERVAL);
             else if (att)
                 hme_rx_start();
         }
@@ -631,27 +685,72 @@ static void *hme_rx_worker(void *arg)
         ETH_PACK pkt;
         struct timespec ts;
         t_bool active;
+        t_bool sleep_en = ultra5_periph_sleep_enabled();
+        uint32 seen_seq;
+        long wait_ns;
+        int wrc = 0;
 
         pthread_mutex_lock(&hme_lock);
         if (hme_rx_stop) {
             pthread_mutex_unlock(&hme_lock);
             break;
         }
+        seen_seq = hme_kick_seq;
 #if SPARC_MACH_BUS == SPARC_BUS_SBUS && !SPARC_MACH_HAS_HME
         active = hme.attached;
         pthread_mutex_unlock(&hme_lock);
         if (active)
             active = sbus_le_rx_active();
+        pthread_mutex_lock(&hme_lock);
+        if (hme_rx_stop) {
+            pthread_mutex_unlock(&hme_lock);
+            break;
+        }
+        active = active && hme.attached;
 #else
         active = (hme.attached && (hme.erx[0] & 1u) != 0u);
-        pthread_mutex_unlock(&hme_lock);
 #endif
 
-        if (active && eth_read(&hme.eth, &pkt, NULL) > 0) {
+        if (!active) {
+            hme_rx_backoff_ns = HME_BACKOFF_MIN_NS;
+            hme_rx_capped = FALSE;
+            if (sleep_en) {
+                if (!hme_rx_parked) {
+                    hme_rx_parked = TRUE;
+                    if (ultra5_sleep_trace_enabled())
+                        fprintf(stderr, "[SLEEP] HME active -> parked (0 wakeups/s)\n");
+                }
+                if (hme_kick_seq == seen_seq)
+                    pthread_cond_wait(&hme_cond, &hme_lock);
+            } else {
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += 2000000L; /* legacy 2 ms fixed poll */
+                if (ts.tv_nsec >= 1000000000L) {
+                    ts.tv_sec += 1;
+                    ts.tv_nsec -= 1000000000L;
+                }
+                if (hme_kick_seq == seen_seq)
+                    pthread_cond_timedwait(&hme_cond, &hme_lock, &ts);
+            }
+            pthread_mutex_unlock(&hme_lock);
+            continue;
+        }
+
+        if (hme_rx_parked) {
+            hme_rx_parked = FALSE;
+            if (ultra5_sleep_trace_enabled())
+                fprintf(stderr, "[SLEEP] HME parked -> active (1ms)\n");
+        }
+        wait_ns = sleep_en ? hme_rx_backoff_ns : 2000000L;
+        pthread_mutex_unlock(&hme_lock);
+
+        if (eth_read(&hme.eth, &pkt, NULL) > 0) {
 #if SPARC_MACH_BUS == SPARC_BUS_SBUS && !SPARC_MACH_HAS_HME
             t_bool ok;
             pthread_mutex_lock(&hme_lock);
             ok = (!hme_rx_stop && hme.attached);
+            hme_rx_backoff_ns = HME_BACKOFF_MIN_NS;
+            hme_rx_capped = FALSE;
             pthread_mutex_unlock(&hme_lock);
             if (ok) {
                 if (hme_trace()) {
@@ -662,6 +761,8 @@ static void *hme_rx_worker(void *arg)
             }
 #else
             pthread_mutex_lock(&hme_lock);
+            hme_rx_backoff_ns = HME_BACKOFF_MIN_NS;
+            hme_rx_capped = FALSE;
             if (!hme_rx_stop && hme.attached && (hme.erx[0] & 1u)) {
                 if (hme_trace()) {
                     fprintf(stderr, "[HME] RX len=%u dst=%02x:%02x:%02x:%02x:%02x:%02x\n",
@@ -675,14 +776,25 @@ static void *hme_rx_worker(void *arg)
         }
 
         clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 2000000L; /* 2 ms background RX poll */
+        ts.tv_nsec += wait_ns;
         if (ts.tv_nsec >= 1000000000L) {
             ts.tv_sec += 1;
             ts.tv_nsec -= 1000000000L;
         }
         pthread_mutex_lock(&hme_lock);
-        if (!hme_rx_stop)
-            pthread_cond_timedwait(&hme_cond, &hme_lock, &ts);
+        if (!hme_rx_stop && hme.attached && hme_kick_seq == seen_seq)
+            wrc = pthread_cond_timedwait(&hme_cond, &hme_lock, &ts);
+        if (sleep_en && wrc == ETIMEDOUT && hme_kick_seq == seen_seq) {
+            long next_ns = hme_next_backoff_ns(hme_rx_backoff_ns);
+            if (next_ns != hme_rx_backoff_ns) {
+                hme_rx_backoff_ns = next_ns;
+                if (next_ns >= HME_BACKOFF_MAX_NS && !hme_rx_capped) {
+                    hme_rx_capped = TRUE;
+                    if (ultra5_sleep_trace_enabled())
+                        fprintf(stderr, "[SLEEP] HME active -> backoff (20ms)\n");
+                }
+            }
+        }
         pthread_mutex_unlock(&hme_lock);
     }
     return NULL;
@@ -703,8 +815,12 @@ static void hme_rx_start(void)
     if (hme_use_sync())
         return;
     pthread_mutex_lock(&hme_lock);
+    hme_rx_backoff_ns = HME_BACKOFF_MIN_NS;
+    hme_rx_capped = FALSE;
+    hme_kick_seq++;
     if (!hme_rx_started) {
         hme_rx_stop = FALSE;
+        hme_rx_parked = FALSE;
         if (pthread_create(&hme_rx_thread, NULL, hme_rx_worker, NULL) == 0) {
             hme_rx_started = TRUE;
             if (!hme_atexit_reg) {
@@ -712,6 +828,8 @@ static void hme_rx_start(void)
                 hme_atexit_reg = TRUE;
             }
         }
+    } else {
+        pthread_cond_signal(&hme_cond);
     }
     pthread_mutex_unlock(&hme_lock);
 }
@@ -772,10 +890,19 @@ static t_stat hme_svc(UNIT *uptr)
         }
     }
 #endif
-    if (cnt >= 8)
-        sim_activate(uptr, HME_POLL_INTERVAL);
-    else
-        sim_clock_coschedule_tmr(uptr, TMR_CLK, 50);
+    if (ultra5_periph_sleep_enabled()) {
+        if (cnt > 0) {
+            hme_sync_backoff_us = HME_SYNC_MIN_US;
+        } else {
+            hme_sync_backoff_us = hme_next_backoff_us(hme_sync_backoff_us);
+        }
+        sim_activate_after_abs(uptr, hme_sync_backoff_us);
+    } else {
+        if (cnt >= 8)
+            sim_activate(uptr, HME_POLL_INTERVAL);
+        else
+            sim_clock_coschedule_tmr(uptr, TMR_CLK, 50);
+    }
     return SCPE_OK;
 }
 
@@ -798,6 +925,7 @@ void ultra5_net_tx_frame(const uint8 *pkt_buf, uint32 pkt_len)
                     pkt_len, (unsigned)sizeof(pkt.msg));
         }
     }
+    hme_rx_kick_tx();
 }
 
 void ultra5_net_set_filter(const uint8 mac[6], t_bool promisc, t_bool all_multi)
@@ -820,12 +948,16 @@ void ultra5_net_rx_kick(void)
     hme_lock_acquire();
     att = hme.attached;
 #if SPARC_HAS_PTHREAD
+    hme_rx_backoff_ns = HME_BACKOFF_MIN_NS;
+    hme_rx_capped = FALSE;
+    hme_kick_seq++;
     if (hme_rx_started)
         pthread_cond_signal(&hme_cond);
 #endif
     hme_lock_release();
+    hme_sync_backoff_us = HME_SYNC_MIN_US;
     if (hme_use_sync())
-        sim_activate(&hme_unit, HME_POLL_INTERVAL);
+        sim_activate_after_abs(&hme_unit, ultra5_periph_sleep_enabled() ? HME_SYNC_MIN_US : HME_POLL_INTERVAL);
     else if (att)
         hme_rx_start();
 }

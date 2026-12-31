@@ -90,6 +90,7 @@
 #define CS_HOST_RATE            44100u
 #define CS_MAX_QUEUE_BYTES      (CS_HOST_RATE * 4u / 4u) /* ~250 ms cap */
 #define CS_CHUNK_BYTES          4096u
+#define CS_IDLE_PAUSE_MS        2000u
 
 static struct {
     uint8  iar;
@@ -101,8 +102,53 @@ static struct {
     SDL_AudioDeviceID dev_id;
     t_bool sdl_tried;
     t_bool sdl_ok;
+    t_bool paused;
+    t_bool idle_timer_armed;
+    uint32 idle_since_ms;
 #endif
 } cs4231;
+
+t_bool ultra5_cs4231_is_active(void)
+{
+    return ((ebus_dma[EBDMA_CH_AUDIO_PLAY].dcsr & EBDMA_DCSR_EN_DMA) &&
+            (cs4231.iregs[CS_I_INTERFACE] & CS_IFACE_PEN)) ? TRUE : FALSE;
+}
+
+static void cs4231_wake_audio(void)
+{
+#ifdef USE_SIM_VIDEO
+    cs4231.idle_timer_armed = FALSE;
+    if (cs4231.dev_id != 0 && cs4231.paused) {
+        SDL_PauseAudioDevice(cs4231.dev_id, 0);
+        cs4231.paused = FALSE;
+        if (ultra5_sleep_trace_enabled())
+            fprintf(stderr, "[SLEEP] AUD paused -> active (unpause)\n");
+    }
+#endif
+}
+
+static void cs4231_check_idle_pause(void)
+{
+#ifdef USE_SIM_VIDEO
+    if (!ultra5_periph_sleep_enabled() || cs4231.dev_id == 0 || cs4231.paused)
+        return;
+    if (ultra5_cs4231_is_active() || SDL_GetQueuedAudioSize(cs4231.dev_id) != 0u) {
+        cs4231.idle_timer_armed = FALSE;
+        return;
+    }
+    if (!cs4231.idle_timer_armed) {
+        cs4231.idle_since_ms = sim_os_msec();
+        cs4231.idle_timer_armed = TRUE;
+        return;
+    }
+    if ((uint32)(sim_os_msec() - cs4231.idle_since_ms) >= CS_IDLE_PAUSE_MS) {
+        SDL_PauseAudioDevice(cs4231.dev_id, 1);
+        cs4231.paused = TRUE;
+        if (ultra5_sleep_trace_enabled())
+            fprintf(stderr, "[SLEEP] AUD active -> paused (idle >= %ums)\n", CS_IDLE_PAUSE_MS);
+    }
+#endif
+}
 
 static int cs4231_trace_enabled(void)
 {
@@ -181,6 +227,9 @@ static void cs4231_close_audio(void)
     }
     cs4231.sdl_tried = FALSE;
     cs4231.sdl_ok = FALSE;
+    cs4231.paused = FALSE;
+    cs4231.idle_timer_armed = FALSE;
+    cs4231.idle_since_ms = 0u;
 #endif
 }
 
@@ -208,6 +257,8 @@ static t_bool cs4231_ensure_audio(void)
     if (cs4231.dev_id == 0)
         return FALSE;
     SDL_PauseAudioDevice(cs4231.dev_id, 0);
+    cs4231.paused = FALSE;
+    cs4231.idle_timer_armed = FALSE;
     cs4231.sdl_ok = TRUE;
     return TRUE;
 #else
@@ -276,6 +327,10 @@ static void cs4231_write(uint32 off, uint8 val)
             fprintf(stderr, "[AUD] ireg[%u]=0x%02x\n", idx, val);
         if (idx == CS_I_PIN_CTRL)
             cs4231_update_irq();
+        if (idx == CS_I_INTERFACE && ultra5_cs4231_is_active()) {
+            cs4231_wake_audio();
+            ultra5_m64_wake();
+        }
         break;
     case 2u:
         /* Any write to CSR clears CS_CSR_INT and PI/CI flags */
@@ -304,6 +359,7 @@ static void cs4231_queue_pcm(const uint8 *src, uint32 nbytes)
 
     if (!cs4231_ensure_audio() || frame_bytes == 0u || rate == 0u)
         return;
+    cs4231_wake_audio();
     if (SDL_GetQueuedAudioSize(cs4231.dev_id) > CS_MAX_QUEUE_BYTES)
         return;
 
@@ -372,8 +428,10 @@ void ultra5_cs4231_tick(void)
     uint8 buf[CS_CHUNK_BYTES];
     uint32 chunk;
 
-    if (!(dcsr & EBDMA_DCSR_EN_DMA) || !(cs4231.iregs[CS_I_INTERFACE] & CS_IFACE_PEN))
+    if (!ultra5_cs4231_is_active()) {
+        cs4231_check_idle_pause();
         return;
+    }
     if (!(dcsr & EBDMA_DCSR_A_LOADED) || ebus_dma[ch].dbcr == 0u) {
         if (dcsr & EBDMA_DCSR_NA_LOADED) {
             ebus_dma[ch].dacr = ebus_dma[ch].next_dacr;
