@@ -40,6 +40,7 @@
 */
 
 #include "kn05_defs.h"
+#include "mips_sleep.h"
 #include "mips_macos_menu.h"
 #include "mips_async_io.h"
 #ifdef USE_SIM_VIDEO
@@ -96,7 +97,8 @@ static t_stat xcfb_show_fullscreen(FILE *st, UNIT *uptr, int32 val, CONST void *
 static t_stat xcfb_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat xcfb_show_stretch(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 
-static UNIT xcfb_unit = { UDATA(&xcfb_svc, 0, 0), 16667 };
+static UNIT xcfb_unit = { UDATA(&xcfb_svc, UNIT_IDLE, 0), 16667 };
+static MipsFbSleep xcfb_sleep;
 
 static REG xcfb_reg[] = {
     { FLDATA(WINDOW, xcfb_window_en, 0) },
@@ -507,7 +509,19 @@ static t_stat xcfb_svc(UNIT *uptr)
                 vid_refresh();
         }
 #endif
-        sim_activate_after(uptr, uptr->wait);
+        {
+#ifdef USE_SIM_VIDEO
+            t_bool v_open = xcfb_vid_open;
+            t_bool active_now = (v_open && xcfb_cmap_dirty);
+            if (xcfb_fs_retry.retry_stage != 0u || xcfb_fs_retry.debounce_pending != 0u ||
+                dtop_paste_q.head < dtop_paste_q.len)
+                active_now = TRUE;
+#else
+            t_bool v_open = FALSE;
+            t_bool active_now = FALSE;
+#endif
+            sim_activate_after(uptr, mips_fb_sleep_next_us(&xcfb_sleep, "XCFB", v_open, active_now));
+        }
     }
     return SCPE_OK;
 }

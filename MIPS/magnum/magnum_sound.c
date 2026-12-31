@@ -34,6 +34,7 @@
 */
 
 #include "magnum_defs.h"
+#include "../mips_sleep.h"
 #include <stdlib.h>
 #include <string.h>
 #if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
@@ -58,6 +59,8 @@ typedef struct {
 #if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
     SDL_AudioDeviceID sdl_dev;
     t_bool sdl_failed;
+    t_bool sdl_paused;
+    uint32 sdl_idle_since_ms;
 #endif
 } MAGNUM_SOUND_STATE;
 
@@ -68,7 +71,7 @@ static t_stat snd_reset(DEVICE *dptr);
 static t_stat snd_set_audio(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat snd_show_state(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 
-static UNIT snd_unit = { UDATA(&snd_svc, 0, 0), MAGNUM_SND_TICK_US };
+static UNIT snd_unit = { UDATA(&snd_svc, UNIT_IDLE, 0), MAGNUM_SND_TICK_US };
 
 static MTAB snd_mod[] = {
     { MTAB_XTD|MTAB_VDV, 1, NULL, "AUDIO",    &snd_set_audio, NULL, NULL, "Enable SDL2 audio output" },
@@ -104,6 +107,18 @@ static void snd_sdl_close(void)
     if (snd_state.sdl_dev != 0) {
         SDL_CloseAudioDevice(snd_state.sdl_dev);
         snd_state.sdl_dev = 0;
+        snd_state.sdl_paused = FALSE;
+        snd_state.sdl_idle_since_ms = 0u;
+    }
+}
+
+static void snd_wake_audio(void)
+{
+    snd_state.sdl_idle_since_ms = 0u;
+    if (snd_state.sdl_dev != 0 && snd_state.sdl_paused) {
+        SDL_PauseAudioDevice(snd_state.sdl_dev, 0);
+        snd_state.sdl_paused = FALSE;
+        mips_sleep_trace("SOUND paused -> active (unpause)");
     }
 }
 
@@ -131,16 +146,39 @@ static void snd_sdl_queue_pcm(const uint8 *pcm, uint32 bytes)
             sim_printf("SOUND: SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
             return;
         }
+        snd_state.sdl_paused = FALSE;
+        snd_state.sdl_idle_since_ms = 0u;
         SDL_PauseAudioDevice(snd_state.sdl_dev, 0);
     }
+    /* [FB-029] Instant wake (~0.1 ms) before queuing PCM */
+    snd_wake_audio();
     /* Cap queued audio at ~150 ms to avoid runaway latency */
     if (SDL_GetQueuedAudioSize(snd_state.sdl_dev) < (snd_state.rate * 4u * 150u) / 1000u)
         SDL_QueueAudio(snd_state.sdl_dev, pcm, bytes);
 }
 #else
 static void snd_sdl_close(void) {}
+static void snd_wake_audio(void) {}
 static void snd_sdl_queue_pcm(const uint8 *pcm, uint32 bytes) { (void)pcm; (void)bytes; }
 #endif
+
+t_bool magnum_sound_is_active(void)
+{
+    if (snd_state.playing)
+        return TRUE;
+#if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
+    if (snd_state.sdl_dev != 0 && !snd_state.sdl_paused)
+        return TRUE;
+#endif
+    return FALSE;
+}
+
+void magnum_sound_kick_dma(void)
+{
+    snd_wake_audio();
+    if (!sim_is_active(&snd_unit))
+        sim_activate_after(&snd_unit, MAGNUM_SND_TICK_US);
+}
 
 uint32 magnum_sound_read(uint32 off)
 {
@@ -176,6 +214,7 @@ void magnum_sound_write(uint32 off, uint32 val)
             magnum_irq_clr(MAGNUM_IRQ_AUDIO);
         } else if ((b & 0x01u) != 0u) {
             snd_state.playing = TRUE;
+            magnum_sound_kick_dma();
         } else {
             snd_state.playing = FALSE;
             magnum_irq_clr(MAGNUM_IRQ_AUDIO);
@@ -185,7 +224,9 @@ void magnum_sound_write(uint32 off, uint32 val)
 
 static t_stat snd_svc(UNIT *uptr)
 {
-    if (!(sound_dev.flags & DEV_DIS) && magnum_dma_enabled(R4030_DMA_CH_AUDIO)) {
+    t_bool active = (!(sound_dev.flags & DEV_DIS) &&
+                     magnum_dma_enabled(R4030_DMA_CH_AUDIO));
+    if (active) {
         uint8 buf[MAGNUM_SND_BUF_MAX];
         uint32 want = magnum_dma_count(R4030_DMA_CH_AUDIO);
         if (want > sizeof(buf))
@@ -213,6 +254,30 @@ static t_stat snd_svc(UNIT *uptr)
                 magnum_irq_set(MAGNUM_IRQ_AUDIO);
             }
         }
+        sim_activate_after(uptr, MAGNUM_SND_TICK_US);
+        return SCPE_OK;
+    }
+    if (mips_periph_sleep_enabled()) {
+#if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
+        if (snd_state.sdl_dev != 0 && !snd_state.sdl_paused) {
+            if (SDL_GetQueuedAudioSize(snd_state.sdl_dev) == 0u) {
+                uint32 now_ms = sim_os_msec();
+                if (snd_state.sdl_idle_since_ms == 0u)
+                    snd_state.sdl_idle_since_ms = now_ms;
+                if (now_ms - snd_state.sdl_idle_since_ms >= MIPS_SLEEP_AUDIO_IDLE_MS) {
+                    SDL_PauseAudioDevice(snd_state.sdl_dev, 1);
+                    snd_state.sdl_paused = TRUE;
+                    mips_sleep_trace("SOUND active -> paused (2000ms idle)");
+                    return SCPE_OK; /* Disarm until DMA starts */
+                }
+            } else {
+                snd_state.sdl_idle_since_ms = 0u;
+            }
+            sim_activate_after(uptr, MAGNUM_SND_TICK_US);
+            return SCPE_OK;
+        }
+#endif
+        return SCPE_OK; /* [FB-029] Disarm when DMA inactive */
     }
     sim_activate_after(uptr, MAGNUM_SND_TICK_US);
     return SCPE_OK;
@@ -232,7 +297,10 @@ static t_stat snd_reset(DEVICE *dptr)
         snd_defaulted = TRUE;
     }
     magnum_irq_clr(MAGNUM_IRQ_AUDIO);
-    sim_activate_after(&snd_unit, MAGNUM_SND_TICK_US);
+    if (mips_periph_sleep_enabled())
+        sim_cancel(&snd_unit);
+    else
+        sim_activate_after(&snd_unit, MAGNUM_SND_TICK_US);
     return SCPE_OK;
 }
 

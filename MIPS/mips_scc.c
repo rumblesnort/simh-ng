@@ -37,6 +37,7 @@
 */
 
 #include "mips_defs.h"
+#include "mips_sleep.h"
 
 extern void ioasic_irq_set(uint32 bit);
 extern t_bool ioasic_scc1_rx_dma_put(uint8 ch);
@@ -77,6 +78,35 @@ typedef struct {
 } SCC_CHIP;
 
 static SCC_CHIP scc[2];
+static uint32 scc_last_act_ms = 0u;
+static t_bool scc_is_idle = FALSE;
+
+static void scc_note_activity(void)
+{
+    scc_last_act_ms = sim_os_msec();
+    if (scc_is_idle && mips_periph_sleep_enabled()) {
+        scc_is_idle = FALSE;
+        mips_sleep_trace("SCC idle -> active (16667us)");
+    }
+}
+
+static uint32 scc_poll_interval_us(void)
+{
+    uint32 now_ms;
+    if (!mips_periph_sleep_enabled())
+        return 0u; /* legacy instruction-tick mode */
+    now_ms = sim_os_msec();
+    if (scc_last_act_ms == 0u)
+        scc_last_act_ms = now_ms;
+    if (now_ms - scc_last_act_ms >= MIPS_SLEEP_SER_IDLE_MS) {
+        if (!scc_is_idle) {
+            scc_is_idle = TRUE;
+            mips_sleep_trace("SCC active -> idle (50000us)");
+        }
+        return MIPS_SLEEP_IDLE_GUI_US;
+    }
+    return MIPS_SLEEP_ACTIVE_US;
+}
 
 static t_stat scc0_rx_svc(UNIT *uptr);
 static t_stat scc1_rx_svc(UNIT *uptr);
@@ -85,12 +115,12 @@ static t_stat scc1_tx_svc(UNIT *uptr);
 static t_stat scc_reset(DEVICE *dptr);
 
 static UNIT scc0_unit[] = {
-    { UDATA(&scc0_rx_svc, 0, 0), 10000 },
+    { UDATA(&scc0_rx_svc, UNIT_IDLE, 0), 10000 },
     { UDATA(&scc0_tx_svc, 0, 0), 200 }
 };
 
 static UNIT scc1_unit[] = {
-    { UDATA(&scc1_rx_svc, 0, 0), 10000 },
+    { UDATA(&scc1_rx_svc, UNIT_IDLE, 0), 10000 },
     { UDATA(&scc1_tx_svc, 0, 0), 200 }
 };
 
@@ -203,93 +233,153 @@ static t_stat scc_reset(DEVICE *dptr)
         scc[chip].ch[c].rr[0] = 0x2C; /* TxEmpty | DCD | CTS */
         scc[chip].ch[c].rr[1] = 0x01; /* All Sent */
     }
+    scc_last_act_ms = sim_os_msec();
+    scc_is_idle = FALSE;
 #if defined(MIPS_MACH_MAXINE) || defined(MIPS_MACH_NEWS5000) || defined(MIPS_MACH_NEWS3400) || defined(MIPS_MACH_IP22)
-    if (chip == 0)
-        sim_activate(&scc0_unit[0], scc0_unit[0].wait);
+    if (chip == 0) {
+        if (mips_periph_sleep_enabled())
+            sim_activate_after(&scc0_unit[0], MIPS_SLEEP_ACTIVE_US);
+        else
+            sim_activate(&scc0_unit[0], scc0_unit[0].wait);
+    }
 #else
     if (chip == 0) {
         mips_lk201_reset();
-        sim_activate(&scc0_unit[0], scc0_unit[0].wait);
+        if (mips_periph_sleep_enabled())
+            sim_activate_after(&scc0_unit[0], MIPS_SLEEP_ACTIVE_US);
+        else
+            sim_activate(&scc0_unit[0], scc0_unit[0].wait);
     }
-    if (chip == 1)
-        sim_activate(&scc1_unit[0], scc1_unit[0].wait);
+    if (chip == 1) {
+        if (mips_periph_sleep_enabled())
+            sim_activate_after(&scc1_unit[0], MIPS_SLEEP_ACTIVE_US);
+        else
+            sim_activate(&scc1_unit[0], scc1_unit[0].wait);
+    }
 #endif
     return SCPE_OK;
 }
 
 static t_stat scc0_rx_svc(UNIT *uptr)
 {
+    uint32 poll_us;
 #if defined(MIPS_MACH_MAXINE)
-    int32 ch = sim_poll_kbd();
-    if (ch >= SCPE_KFLAG) {
-        uint8 c = (uint8)(ch & 0xFF);
-        if (!ioasic_scc1_rx_dma_put(c)) {
-            SCC_CHAN *cb = &scc[0].ch[0]; /* Ch B = MAXINE serial console */
-            if (cb->rx_count < SCC_RX_FIFO_SIZE) {
-                cb->rx_fifo[cb->rx_tail] = c;
-                cb->rx_tail = (cb->rx_tail + 1) % SCC_RX_FIFO_SIZE;
-                cb->rx_count++;
-                cb->rr[0] |= 0x01;
+    int burst;
+    for (burst = 0; burst < 16; burst++) {
+        int32 ch = sim_poll_kbd();
+        if (ch == SCPE_STOP || ch == SCPE_BREAK)
+            return ch;
+        if (!(ch >= SCPE_KFLAG))
+            break;
+        {
+            uint8 c = (uint8)(ch & 0xFF);
+            scc_note_activity();
+            if (!ioasic_scc1_rx_dma_put(c)) {
+                SCC_CHAN *cb = &scc[0].ch[0]; /* Ch B = MAXINE serial console */
+                if (cb->rx_count < SCC_RX_FIFO_SIZE) {
+                    cb->rx_fifo[cb->rx_tail] = c;
+                    cb->rx_tail = (cb->rx_tail + 1) % SCC_RX_FIFO_SIZE;
+                    cb->rx_count++;
+                    cb->rr[0] |= 0x01;
+                    scc_update_irq(0);
+                }
+            }
+        }
+    }
+#elif defined(MIPS_MACH_NEWS5000) || defined(MIPS_MACH_NEWS3400)
+    int burst;
+    for (burst = 0; burst < 16; burst++) {
+        int32 ch = sim_poll_kbd();
+        if (ch == SCPE_STOP || ch == SCPE_BREAK)
+            return ch;
+        if (!(ch >= SCPE_KFLAG))
+            break;
+        {
+            uint8 c = (uint8)(ch & 0xFF);
+            SCC_CHAN *ca = &scc[0].ch[1]; /* Ch A = Sony NEWS serial console */
+            scc_note_activity();
+            if (ca->rx_count < SCC_RX_FIFO_SIZE) {
+                ca->rx_fifo[ca->rx_tail] = c;
+                ca->rx_tail = (ca->rx_tail + 1) % SCC_RX_FIFO_SIZE;
+                ca->rx_count++;
+                ca->rr[0] |= 0x01;
                 scc_update_irq(0);
             }
         }
     }
-    sim_activate(uptr, uptr->wait);
-#elif defined(MIPS_MACH_NEWS5000) || defined(MIPS_MACH_NEWS3400)
-    int32 ch = sim_poll_kbd();
-    if (ch >= SCPE_KFLAG) {
-        uint8 c = (uint8)(ch & 0xFF);
-        SCC_CHAN *ca = &scc[0].ch[1]; /* Ch A = Sony NEWS serial console */
-        if (ca->rx_count < SCC_RX_FIFO_SIZE) {
-            ca->rx_fifo[ca->rx_tail] = c;
-            ca->rx_tail = (ca->rx_tail + 1) % SCC_RX_FIFO_SIZE;
-            ca->rx_count++;
-            ca->rr[0] |= 0x01;
-            scc_update_irq(0);
-        }
-    }
-    sim_activate(uptr, uptr->wait);
 #elif defined(MIPS_MACH_IP22)
     {
-        int32 ch = sim_poll_kbd();
-        if (ch >= SCPE_KFLAG) {
-            uint8 c = (uint8)(ch & 0xFF);
-            uint32 ch_idx = (scc[0].ch[0].wr[3] & 0x01u) ? 0u : 1u; /* Ch B if IRIX du RX enabled, else Ch A */
-            scc_push_rx(0, ch_idx, c);
+        int burst;
+        for (burst = 0; burst < 16; burst++) {
+            int32 ch = sim_poll_kbd();
+            if (ch == SCPE_STOP || ch == SCPE_BREAK)
+                return ch;
+            if (!(ch >= SCPE_KFLAG))
+                break;
+            {
+                uint8 c = (uint8)(ch & 0xFF);
+                uint32 ch_idx = (scc[0].ch[0].wr[3] & 0x01u) ? 0u : 1u; /* Ch B if IRIX du RX enabled, else Ch A */
+                scc_note_activity();
+                scc_push_rx(0, ch_idx, c);
+            }
         }
         if ((scc[0].ch[0].wr[3] & 0x01u) && ip22_midi_is_attached()) {
             uint8 mb;
-            while (ip22_midi_rx_pop(&mb))
+            while (ip22_midi_rx_pop(&mb)) {
+                scc_note_activity();
                 scc_push_rx(0, 1u, mb); /* Ch A = ttyd2 MIDI */
+            }
         }
     }
-    sim_activate(uptr, uptr->wait);
 #else
-    uint8 b;
-    while (mips_lk201_mouse_pop(&b))
-        scc_push_rx(0, 1, b); /* SCC0 Ch A = VSXXX-AA mouse */
-    sim_activate(uptr, uptr->wait);
+    {
+        uint8 b;
+        while (mips_lk201_mouse_pop(&b)) {
+            scc_note_activity();
+            scc_push_rx(0, 1, b); /* SCC0 Ch A = VSXXX-AA mouse */
+        }
+    }
 #endif
+    poll_us = scc_poll_interval_us();
+    if (poll_us > 0u)
+        sim_activate_after(uptr, poll_us);
+    else
+        sim_activate(uptr, uptr->wait);
     return SCPE_OK;
 }
 
 static t_stat scc1_rx_svc(UNIT *uptr)
 {
-    int32 ch = sim_poll_kbd();
-    if (ch >= SCPE_KFLAG) {
-        uint8 c = (uint8)(ch & 0xFF);
-        if (!ioasic_scc1_rx_dma_put(c)) {
-            scc_push_rx(1, 0, c); /* SCC1 Ch B = serial console */
+    int burst;
+    uint32 poll_us;
+    for (burst = 0; burst < 16; burst++) {
+        int32 ch = sim_poll_kbd();
+        if (ch == SCPE_STOP || ch == SCPE_BREAK)
+            return ch;
+        if (!(ch >= SCPE_KFLAG))
+            break;
+        {
+            uint8 c = (uint8)(ch & 0xFF);
+            scc_note_activity();
+            if (!ioasic_scc1_rx_dma_put(c)) {
+                scc_push_rx(1, 0, c); /* SCC1 Ch B = serial console */
+            }
         }
     }
 #if !defined(MIPS_MACH_MAXINE) && !defined(MIPS_MACH_NEWS5000) && !defined(MIPS_MACH_NEWS3400) && !defined(MIPS_MACH_IP22)
     {
         uint8 b;
-        while (mips_lk201_kbd_pop(&b))
+        while (mips_lk201_kbd_pop(&b)) {
+            scc_note_activity();
             scc_push_rx(1, 1, b); /* SCC1 Ch A = LK201 keyboard */
+        }
     }
 #endif
-    sim_activate(uptr, uptr->wait);
+    poll_us = scc_poll_interval_us();
+    if (poll_us > 0u)
+        sim_activate_after(uptr, poll_us);
+    else
+        sim_activate(uptr, uptr->wait);
     return SCPE_OK;
 }
 
@@ -455,6 +545,7 @@ void mips_scc_write(uint32 chip, uint32 offset, uint32 data)
         c->rr[0] &= ~0x04;
         c->tx_pending = FALSE;
         c->tx_armed = TRUE;
+        scc_note_activity();
         sim_activate((chip == 1) ? &scc1_unit[1] : &scc0_unit[1], 200);
         scc_update_irq(chip & 1u);
     } else {

@@ -41,6 +41,8 @@
 #ifndef IP22_HAL2_H
 #define IP22_HAL2_H
 
+#include "../mips_sleep.h"
+
 #if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
 #include <SDL.h>
 #endif
@@ -114,6 +116,8 @@ typedef struct {
     SDL_AudioDeviceID sdl_dev;
     uint32 sdl_rate;
     t_bool sdl_failed;
+    t_bool sdl_paused;
+    uint32 sdl_idle_since_ms;
 #endif
 } IP22_HAL2_STATE;
 
@@ -126,7 +130,7 @@ static t_stat hal2_detach(UNIT *uptr);
 static t_stat hal2_set_audio(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat hal2_show_status(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 
-static UNIT hal2_unit = { UDATA(&hal2_svc, UNIT_ATTABLE, 0), HAL2_TICK_US };
+static UNIT hal2_unit = { UDATA(&hal2_svc, UNIT_ATTABLE | UNIT_IDLE, 0), HAL2_TICK_US };
 
 static REG hal2_reg[] = {
     { DRDATA(FRAMES, hal2.frames_played, 32) },
@@ -207,8 +211,36 @@ static void hal2_sdl_close(void)
         SDL_CloseAudioDevice(hal2.sdl_dev);
         hal2.sdl_dev = 0;
         hal2.sdl_rate = 0;
+        hal2.sdl_paused = FALSE;
+        hal2.sdl_idle_since_ms = 0u;
     }
 #endif
+}
+
+static void hal2_wake_audio(void)
+{
+#if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
+    hal2.sdl_idle_since_ms = 0u;
+    if (hal2.sdl_dev != 0 && hal2.sdl_paused) {
+        SDL_PauseAudioDevice(hal2.sdl_dev, 0);
+        hal2.sdl_paused = FALSE;
+        mips_sleep_trace("HAL2 paused -> active (unpause)");
+    }
+#endif
+}
+
+t_bool ip22_hal2_is_active(void)
+{
+    uint32 dma_en = hal2.ireg[HAL2_IREG_DMA_EN][0];
+    uint32 dac_ch = hal2.ireg[HAL2_IREG_CODECA_1][0] & 7u;
+    if ((dma_en & (1u << dac_ch)) != 0u &&
+        (hal2.pbus[dac_ch].ctrl & PBDMA_CTRL_ACTIVE) != 0u)
+        return TRUE;
+#if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
+    if (hal2.sdl_dev != 0 && !hal2.sdl_paused)
+        return TRUE;
+#endif
+    return FALSE;
 }
 
 static void hal2_sdl_queue(const int16 *pcm, uint32 frames)
@@ -240,8 +272,12 @@ static void hal2_sdl_queue(const int16 *pcm, uint32 frames)
             return;
         }
         hal2.sdl_rate = hal2.rate;
+        hal2.sdl_paused = FALSE;
+        hal2.sdl_idle_since_ms = 0u;
         SDL_PauseAudioDevice(hal2.sdl_dev, 0);
     }
+    /* [FB-029] Instant wake (~0.1 ms) before queuing first PCM buffer */
+    hal2_wake_audio();
     /* Cap queued audio at ~120 ms to prevent runaway lag */
     if (SDL_GetQueuedAudioSize(hal2.sdl_dev) < (hal2.rate * 4u * 120u) / 1000u)
         SDL_QueueAudio(hal2.sdl_dev, pcm, bytes);
@@ -297,11 +333,37 @@ static t_stat hal2_svc(UNIT *uptr)
     uint32 dma_en = hal2.ireg[HAL2_IREG_DMA_EN][0];
     uint32 dac_ch = hal2.ireg[HAL2_IREG_CODECA_1][0] & 7u;
     HAL2_PBUS_CHAN *c = &hal2.pbus[dac_ch];
+    t_bool active = ((dma_en & (1u << dac_ch)) != 0u &&
+                     (c->ctrl & PBDMA_CTRL_ACTIVE) != 0u);
+
+    if (!active) {
+        if (mips_periph_sleep_enabled()) {
+#if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
+            if (hal2.sdl_dev != 0 && !hal2.sdl_paused) {
+                if (SDL_GetQueuedAudioSize(hal2.sdl_dev) == 0u) {
+                    uint32 now_ms = sim_os_msec();
+                    if (hal2.sdl_idle_since_ms == 0u)
+                        hal2.sdl_idle_since_ms = now_ms;
+                    if (now_ms - hal2.sdl_idle_since_ms >= MIPS_SLEEP_AUDIO_IDLE_MS) {
+                        SDL_PauseAudioDevice(hal2.sdl_dev, 1);
+                        hal2.sdl_paused = TRUE;
+                        mips_sleep_trace("HAL2 active -> paused (2000ms idle)");
+                        return SCPE_OK; /* Disarm until DMA starts */
+                    }
+                } else {
+                    hal2.sdl_idle_since_ms = 0u;
+                }
+                sim_activate_after(uptr, HAL2_TICK_US);
+                return SCPE_OK;
+            }
+#endif
+            return SCPE_OK; /* [FB-029] Disarm when DMA inactive */
+        }
+        sim_activate_after(uptr, HAL2_TICK_US);
+        return SCPE_OK;
+    }
 
     sim_activate_after(uptr, HAL2_TICK_US);
-
-    if ((dma_en & (1u << dac_ch)) == 0u || (c->ctrl & PBDMA_CTRL_ACTIVE) == 0u)
-        return SCPE_OK;
 
     {
         uint32 need_frames = (hal2.rate * (uint32)HAL2_TICK_US) / 1000000u;
@@ -413,6 +475,11 @@ void ip22_hal2_write(uint32 off, uint32 val)
             hal2.ireg[idx][3] = hal2.idr[3];
             if (idx == HAL2_IREG_CODECA_1 || (idx >= HAL2_IREG_BRES1_1 && idx <= HAL2_IREG_BRES3_2))
                 hal2_recalc_rate();
+            if (idx == HAL2_IREG_DMA_EN && hal2.ireg[idx][0] != 0u) {
+                hal2_wake_audio();
+                if (!sim_is_active(&hal2_unit))
+                    sim_activate_after(&hal2_unit, HAL2_TICK_US);
+            }
         }
         break;
     }
@@ -452,8 +519,12 @@ void ip22_pbus_dma_write(uint32 off, uint32 val)
     case 0x0004u: c->dptr = val; break;
     case 0x1000u:
         c->ctrl = val;
-        if (val & PBDMA_CTRL_ACTIVE)
+        if (val & PBDMA_CTRL_ACTIVE) {
             hal2_pbus_load_desc(ch);
+            hal2_wake_audio();
+            if (!sim_is_active(&hal2_unit))
+                sim_activate_after(&hal2_unit, HAL2_TICK_US);
+        }
         break;
     case 0x1004u: c->bpld = val; break;
     default: break;
@@ -482,7 +553,10 @@ static t_stat hal2_reset(DEVICE *dptr)
         }
     }
 #endif
-    sim_activate_after(&hal2_unit, HAL2_TICK_US);
+    if (mips_periph_sleep_enabled())
+        sim_cancel(&hal2_unit);
+    else
+        sim_activate_after(&hal2_unit, HAL2_TICK_US);
     return SCPE_OK;
 }
 

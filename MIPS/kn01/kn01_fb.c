@@ -36,6 +36,7 @@
 */
 
 #include "mips_defs.h"
+#include "mips_sleep.h"
 #include "mips_macos_menu.h"
 #include "mips_async_io.h"
 #ifdef USE_SIM_VIDEO
@@ -105,7 +106,8 @@ static t_stat pm_show_stretch(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 static t_stat pm_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat pm_set_type(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
-static UNIT pm_unit = { UDATA(&pm_svc, 0, 0), 16667 };
+static UNIT pm_unit = { UDATA(&pm_svc, UNIT_IDLE, 0), 16667 };
+static MipsFbSleep pm_sleep;
 
 static REG pm_reg[] = {
     { FLDATA(COLOR, pm_color, 0) },
@@ -378,7 +380,18 @@ static t_stat pm_svc(UNIT *uptr)
                 vid_refresh();
         }
 #endif
-        sim_activate_after(uptr, uptr->wait);
+        {
+#ifdef USE_SIM_VIDEO
+            t_bool v_open = pm_vid_open;
+            t_bool active_now = (v_open && pm_cmap_dirty);
+            if (pm_fs_retry.retry_stage != 0u || pm_fs_retry.debounce_pending != 0u)
+                active_now = TRUE;
+#else
+            t_bool v_open = FALSE;
+            t_bool active_now = FALSE;
+#endif
+            sim_activate_after(uptr, mips_fb_sleep_next_us(&pm_sleep, "PMFB", v_open, active_now));
+        }
     }
     return SCPE_OK;
 }

@@ -37,6 +37,7 @@
 */
 
 #include "magnum_defs.h"
+#include "../mips_sleep.h"
 #include "../mips_nfsd.h"
 #include "sim_ether.h"
 #include <stdlib.h>
@@ -123,6 +124,16 @@ static t_stat sn_show_mac(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat sn_show_eth(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 
 static UNIT sn_unit = { UDATA(&sn_svc, UNIT_ATTABLE | UNIT_IDLE, 0), 2000 };
+static uint32 sn_poll_us = MIPS_SLEEP_NIC_MIN_US;
+
+static void sn_kick_poll(void)
+{
+    sn_poll_us = MIPS_SLEEP_NIC_MIN_US;
+    if ((sn_unit.flags & UNIT_ATT) && (sn_regs[SN_CR] & SN_CR_RXEN)) {
+        sim_cancel(&sn_unit);
+        sim_activate_after(&sn_unit, MIPS_SLEEP_NIC_MIN_US);
+    }
+}
 
 static REG sn_reg[] = {
     { HRDATA(CR,   sn_regs[SN_CR],   16) },
@@ -464,7 +475,7 @@ void magnum_sonic_write(uint32 off, uint32 val)
         if (v & SN_CR_RXEN) {
             sn_regs[SN_CR] |= SN_CR_RXEN;
             sn_regs[SN_CR] &= (uint16)~SN_CR_RXDIS;
-            sim_activate_after(&sn_unit, 2000);
+            sn_kick_poll();
         }
         if (v & SN_CR_RXDIS) {
             sn_regs[SN_CR] &= (uint16)~SN_CR_RXEN;
@@ -501,6 +512,7 @@ void magnum_sonic_write(uint32 off, uint32 val)
         }
         if (v & SN_CR_TXP) {
             sn_do_tx();
+            sn_kick_poll();
         }
         return;
     }
@@ -515,6 +527,7 @@ void magnum_sonic_write(uint32 off, uint32 val)
 static t_stat sn_svc(UNIT *uptr)
 {
     uint32 n = 0;
+    t_bool got_any = FALSE;
     if ((sn_regs[SN_CR] & SN_CR_RXEN) == 0u || (uptr->flags & UNIT_ATT) == 0)
         return SCPE_OK;
 
@@ -522,10 +535,16 @@ static t_stat sn_svc(UNIT *uptr)
         ETH_PACK pkt;
         if (eth_read(&sn_eth, &pkt, NULL) <= 0)
             break;
+        got_any = TRUE;
         if (!sn_rx_deliver(&pkt))
             break;
     }
-    sim_activate_after(uptr, 2000);
+    if (mips_periph_sleep_enabled()) {
+        sn_poll_us = got_any ? MIPS_SLEEP_NIC_MIN_US : mips_sleep_nic_backoff(sn_poll_us);
+        sim_activate_after(uptr, sn_poll_us);
+    } else {
+        sim_activate_after(uptr, 2000);
+    }
     return SCPE_OK;
 }
 
@@ -560,7 +579,7 @@ static t_stat sn_attach(UNIT *uptr, CONST char *cptr)
         strcpy(uptr->filename, cptr);
     sn_update_filter();
     if (sn_regs[SN_CR] & SN_CR_RXEN)
-        sim_activate_after(uptr, 2000);
+        sn_kick_poll();
     return SCPE_OK;
 }
 

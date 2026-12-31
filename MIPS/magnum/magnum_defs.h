@@ -203,6 +203,8 @@ void magnum_vxl_fill_write(uint32 off, uint32 val, uint8 *vram, uint32 vram_size
 /* Jazz Audio controller hooks (magnum_sound.c) */
 uint32 magnum_sound_read(uint32 off);
 void magnum_sound_write(uint32 off, uint32 val);
+t_bool magnum_sound_is_active(void);
+void magnum_sound_kick_dma(void);
 
 /* 4-port ISA 16550A expansion + 4x USR56K modems (magnum_mser.c) */
 t_bool magnum_mser_handles(uint32 port);

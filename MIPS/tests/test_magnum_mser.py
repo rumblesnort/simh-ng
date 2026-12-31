@@ -37,6 +37,7 @@ typedef uint64_t t_addr;
 #define FALSE 0
 #define CONST const
 #define DEV_DEBUG 0x100
+#define UNIT_IDLE 0x200
 #define MTAB_XTD 1
 #define MTAB_VDV 2
 #define MTAB_VUN 4
@@ -62,6 +63,7 @@ static int g_irq_count = 0;
 void magnum_irq_set(uint32 bit) { if (bit == MAGNUM_IRQ_EISA_MSER) { g_irq_asserted = 1; g_irq_count++; } }
 void magnum_irq_clr(uint32 bit) { if (bit == MAGNUM_IRQ_EISA_MSER) { g_irq_asserted = 0; } }
 void sim_debug(uint32 mask, DEVICE *dptr, const char *fmt, ...) { (void)mask; (void)dptr; (void)fmt; }
+static void sim_cancel(UNIT *u) { (void)u; }
 
 /* Stub out magnum_defs.h by defining its include guard before including magnum_mser.c */
 #define _MAGNUM_DEFS_H_ 0

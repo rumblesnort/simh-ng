@@ -39,6 +39,8 @@
 */
 
 #include "ip22_defs.h"
+#include "../mips_sleep.h"
+extern t_bool ip22_hal2_is_active(void);
 #include "mips_macos_menu.h"
 #include "mips_async_io.h"
 #ifdef USE_SIM_VIDEO
@@ -241,7 +243,8 @@ static MipsFbFsRetry ng1_fs_retry;
 #endif
 static t_stat ng1_set_snapshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
-static UNIT ng1_unit = { UDATA(&ng1_svc, 0, 0), 16667 };
+static UNIT ng1_unit = { UDATA(&ng1_svc, UNIT_IDLE, 0), 16667 };
+static MipsFbSleep ng1_sleep;
 
 static REG ng1_reg[] = {
     { FLDATA(WINDOW, ng1.window_en, 0) },
@@ -1576,12 +1579,14 @@ static void ng1_process_menu_actions(void)
 
 static t_stat ng1_svc(UNIT *uptr)
 {
-    if (!(ng1_dev.flags & DEV_DIS) &&
-        (ng1.vc2_regs[VC2_IREG_CONTROL] & VC2_CTRL_EVIRQ) != 0u) {
+    t_bool vblank_en = (!(ng1_dev.flags & DEV_DIS) &&
+                        (ng1.vc2_regs[VC2_IREG_CONTROL] & VC2_CTRL_EVIRQ) != 0u);
+    t_bool active_now = vblank_en || ip22_hal2_is_active();
+    t_bool vid_is_open = FALSE;
+    if (vblank_en) {
         ng1.status |= NPORT_STAT_VRINT;
         ip22_int_set_local1(INT2_L1_GIO2);
     }
-    sim_activate_after(uptr, uptr->wait);
 
 #ifdef USE_SIM_VIDEO
     ng1_handle_close_req();
@@ -1627,6 +1632,7 @@ static t_stat ng1_svc(UNIT *uptr)
         ng1_process_menu_actions();
         mips_fb_fs_retry_tick(&ng1_fs_retry, ng1.vid_open, &ng1.fullscreen_wanted);
         while (vid_poll_kb(&kev) == SCPE_OK) {
+            active_now = TRUE;
             if (mips_fb_hotkey_check_ex(&ng1_fs_hotkey, &kev, &ng1.fullscreen_wanted, &ng1_fs_retry))
                 continue;
             if (mips_fb_hotkey_check_paste(&ng1_fs_hotkey, &kev, &ng1_paste_q, ip22_kbc_key_event))
@@ -1644,6 +1650,7 @@ static t_stat ng1_svc(UNIT *uptr)
         {
             int32 acc_dx = 0, acc_dy = 0;
             while (vid_poll_mouse(&mev) == SCPE_OK) {
+                active_now = TRUE;
                 t_bool eff_b1, eff_b2, eff_b3;
                 if (mev.b1_state && !ng1.raw_b1 && !mev.b2_state &&
                     (ng1.mod_cmd_l || ng1.mod_cmd_r || ng1.mod_alt_l || ng1.mod_alt_r)) {
@@ -1762,10 +1769,17 @@ static t_stat ng1_svc(UNIT *uptr)
         }
         if (span > 0)
             vid_draw(0, (int32)(NG1_H - span), NG1_W, (int32)span, &ng1.scan_buf[(NG1_H - span) * NG1_W]);
-        if (any)
+        if (ng1_fs_retry.retry_stage != 0u || ng1_fs_retry.debounce_pending != 0u ||
+            ng1_paste_q.head < ng1_paste_q.len)
+            active_now = TRUE;
+        if (any) {
             vid_refresh();
+            active_now = TRUE;
+        }
+        vid_is_open = TRUE;
     }
 #endif
+    sim_activate_after(uptr, mips_fb_sleep_next_us(&ng1_sleep, "NG1", vid_is_open, active_now));
     return SCPE_OK;
 }
 

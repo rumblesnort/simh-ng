@@ -36,6 +36,7 @@
 */
 
 #include "kn05/kn05_defs.h"
+#include "mips_sleep.h"
 #include "mips_macos_menu.h"
 #include "mips_async_io.h"
 #ifdef USE_SIM_VIDEO
@@ -110,7 +111,8 @@ static t_stat xa_set_console(UNIT *uptr, int32 val, CONST char *cptr, void *desc
 static t_stat xa_show_console(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat xa_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
-static UNIT xa_unit = { UDATA(&xa_svc, 0, 0), XA_VBLANK_US };
+static UNIT xa_unit = { UDATA(&xa_svc, UNIT_IDLE, 0), XA_VBLANK_US };
+static MipsFbSleep xa_sleep;
 
 static MTAB xa_mod[] = {
     { MTAB_XTD|MTAB_VDV, 1, "WINDOW", "WINDOW", &xa_set_window, &xa_show_window, NULL, "Open SDL2 framebuffer window" },
@@ -723,8 +725,19 @@ static t_stat xa_svc(UNIT *uptr)
         mips_fb_fs_retry_reset(&xa_fs_retry);
     }
 #endif
-    if (!(xa_dev.flags & DEV_DIS) && xa_window_en)
-        sim_activate_after(uptr, XA_VBLANK_US);
+    if (!(xa_dev.flags & DEV_DIS) && xa_window_en) {
+#ifdef USE_SIM_VIDEO
+        t_bool v_open = xa_vid_open;
+        t_bool active_now = (v_open && xa_dirty);
+        if (xa_fs_retry.retry_stage != 0u || xa_fs_retry.debounce_pending != 0u ||
+            xa_paste_q.head < xa_paste_q.len)
+            active_now = TRUE;
+#else
+        t_bool v_open = FALSE;
+        t_bool active_now = FALSE;
+#endif
+        sim_activate_after(uptr, mips_fb_sleep_next_us(&xa_sleep, "XAFB", v_open, active_now));
+    }
     return SCPE_OK;
 }
 

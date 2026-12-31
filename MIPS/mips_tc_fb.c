@@ -38,6 +38,7 @@
 */
 
 #include "mips_defs.h"
+#include "mips_sleep.h"
 #include "mips_macos_menu.h"
 #include "mips_async_io.h"
 #include "kn05/kn05_defs.h"
@@ -122,7 +123,8 @@ static t_stat fb_set_stretch(UNIT *uptr, int32 val, CONST char *cptr, void *desc
 static t_stat fb_show_stretch(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat fb_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
-static UNIT fb_unit = { UDATA(&fb_svc, 0, 0), 16667 };
+static UNIT fb_unit = { UDATA(&fb_svc, UNIT_IDLE, 0), 16667 };
+static MipsFbSleep tc_fb_sleep;
 
 static REG fb_reg[] = {
     { DRDATA(TYPE, fb_type, 32) },
@@ -660,7 +662,19 @@ static t_stat fb_svc(UNIT *uptr)
             (fb_type == FB_TYPE_PMAG_AA && mfb_intr_en) ||
             (fb_type == FB_TYPE_PMAGB_BA && sfb_intr_en))
             mips_tc_irq_set(0u);
-        sim_activate_after(uptr, uptr->wait);
+        {
+            t_bool active_now = (fb_type == FB_TYPE_PMAG_BA ||
+                                 (fb_type == FB_TYPE_PMAG_AA && mfb_intr_en) ||
+                                 (fb_type == FB_TYPE_PMAGB_BA && sfb_intr_en));
+#ifdef USE_SIM_VIDEO
+            t_bool v_open = fb_vid_open;
+            if ((v_open && fb_cmap_dirty) || fb_fs_retry.retry_stage != 0u || fb_fs_retry.debounce_pending != 0u)
+                active_now = TRUE;
+#else
+            t_bool v_open = FALSE;
+#endif
+            sim_activate_after(uptr, mips_fb_sleep_next_us(&tc_fb_sleep, "TCFB", v_open, active_now));
+        }
     }
     return SCPE_OK;
 }

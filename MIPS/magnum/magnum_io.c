@@ -37,6 +37,7 @@
 */
 
 #include "magnum_defs.h"
+#include "../mips_sleep.h"
 #include "../mips_hostfs.h"
 #include "../mips_banner.h"
 #ifdef USE_SIM_VIDEO
@@ -128,7 +129,9 @@ static t_stat tmr_svc(UNIT *uptr);
 
 static UNIT rom_unit = { UDATA(NULL, 0, MAGNUM_ROM_SIZE) };
 static UNIT magnum_unit = { UDATA(&tmr_svc, 0, 0), 50000 };
-static UNIT com_unit = { UDATA(&com_svc, 0, 0), 2000 };
+static UNIT com_unit = { UDATA(&com_svc, UNIT_IDLE, 0), 2000 };
+static uint32 com_last_act_ms = 0u;
+static t_bool com_is_idle = FALSE;
 
 static const char *rom_description(DEVICE *dptr)
 {
@@ -233,18 +236,49 @@ static uint8 uart_rx_pop(MAGNUM_UART *u)
 
 static t_stat com_svc(UNIT *uptr)
 {
-    int32 c = sim_poll_kbd();
-    if (c == SCPE_STOP || c == SCPE_BREAK)
-        return c;
-    if (c & SCPE_KFLAG) {
-        uint8 ch = (uint8)(c & 0xFF);
-        if (ch == '\n')
-            ch = '\r';
-        uart_rx_push(&magnum_uart[0], ch);
-        if (magnum_uart[0].ier & 0x01u)
-            magnum_irq_set(MAGNUM_IRQ_COM1);
+    int burst;
+    t_bool got_any = FALSE;
+    for (burst = 0; burst < 16; burst++) {
+        int32 c = sim_poll_kbd();
+        if (c == SCPE_STOP || c == SCPE_BREAK)
+            return c;
+        if (!(c & SCPE_KFLAG))
+            break;
+        {
+            uint8 ch = (uint8)(c & 0xFF);
+            if (ch == '\n')
+                ch = '\r';
+            uart_rx_push(&magnum_uart[0], ch);
+            if (magnum_uart[0].ier & 0x01u)
+                magnum_irq_set(MAGNUM_IRQ_COM1);
+            got_any = TRUE;
+        }
     }
-    sim_activate(uptr, 2000);
+    if (mips_periph_sleep_enabled()) {
+        uint32 now_ms = sim_os_msec();
+        if (got_any) {
+            com_last_act_ms = now_ms;
+            if (com_is_idle) {
+                com_is_idle = FALSE;
+                mips_sleep_trace("COM idle -> active (16667us)");
+            }
+            sim_activate_after(uptr, MIPS_SLEEP_ACTIVE_US);
+        } else {
+            if (com_last_act_ms == 0u)
+                com_last_act_ms = now_ms;
+            if (now_ms - com_last_act_ms >= MIPS_SLEEP_SER_IDLE_MS) {
+                if (!com_is_idle) {
+                    com_is_idle = TRUE;
+                    mips_sleep_trace("COM active -> idle (50000us)");
+                }
+                sim_activate_after(uptr, MIPS_SLEEP_IDLE_GUI_US);
+            } else {
+                sim_activate_after(uptr, MIPS_SLEEP_ACTIVE_US);
+            }
+        }
+    } else {
+        sim_activate(uptr, 2000);
+    }
     return SCPE_OK;
 }
 
@@ -1169,7 +1203,12 @@ static t_stat magnum_reset(DEVICE *dptr)
     magnum_sonic_get_mac(magnum_nvram);
     magnum_nvram_init_env();
     magnum_kbc_reset();
-    sim_activate(&com_unit, 2000);
+    com_last_act_ms = sim_os_msec();
+    com_is_idle = FALSE;
+    if (mips_periph_sleep_enabled())
+        sim_activate_after(&com_unit, MIPS_SLEEP_ACTIVE_US);
+    else
+        sim_activate(&com_unit, 2000);
     sim_activate_after(&magnum_unit, (r4030_itimer_interval + 1u) * 1000u);
     return SCPE_OK;
 }
@@ -1212,7 +1251,12 @@ static t_uint64 r4030_read(uint32 off)
 static void r4030_write(uint32 off, uint32 val)
 {
     if (off >= R4030_DMA_BASE && off < R4030_DMA_END) {
-        r4030_dma_regs[(off - R4030_DMA_BASE) >> 2] = val;
+        uint32 dma_idx = (off - R4030_DMA_BASE) >> 2;
+        r4030_dma_regs[dma_idx] = val;
+        if (dma_idx == (R4030_DMA_CH_AUDIO * 8u + (R4030_DMA_ENABLE >> 2)) &&
+            (val & R4030_DMA_EN_ENABLE) != 0u) {
+            magnum_sound_kick_dma();
+        }
         return;
     }
     switch (off & 0xFFFu) {

@@ -34,6 +34,7 @@
 */
 
 #include "mips_defs.h"
+#include "mips_sleep.h"
 #include "mips_nfsd.h"
 #include "kn05/kn05_defs.h"
 #include "sim_ether.h"
@@ -83,7 +84,18 @@ static t_stat ln_reset(DEVICE *dptr);
 static t_stat ln_attach(UNIT *uptr, CONST char *cptr);
 static t_stat ln_detach(UNIT *uptr);
 
+extern DEVICE ln_dev;
 static UNIT ln_unit = { UDATA(&ln_svc, UNIT_ATTABLE | UNIT_IDLE, 0), 10000 };
+static uint32 ln_poll_us = MIPS_SLEEP_NIC_MIN_US;
+
+static void ln_kick_poll(void)
+{
+    ln_poll_us = MIPS_SLEEP_NIC_MIN_US;
+    if ((ln_unit.flags & UNIT_ATT) && (ln_csr[0] & LN_CSR0_RXON)) {
+        sim_cancel(&ln_unit);
+        sim_activate_after(&ln_unit, MIPS_SLEEP_NIC_MIN_US);
+    }
+}
 
 static REG ln_reg[] = {
     { HRDATA(RAP, ln_rap, 16) },
@@ -466,22 +478,35 @@ static void ln_do_tx(void)
     ln_update_irq();
 }
 
-static void ln_rx_callback(int status)
+static t_bool ln_rx_drain(void)
 {
     ETH_PACK pkt;
-    (void)status;
+    t_bool got_any = FALSE;
     if (!(ln_csr[0] & LN_CSR0_RXON) || ln_rx_len == 0)
-        return;
-    while (eth_read(&ln_eth, &pkt, NULL) > 0)
+        return FALSE;
+    while (eth_read(&ln_eth, &pkt, NULL) > 0) {
         ln_deliver_rx(pkt.msg, pkt.len);
+        got_any = TRUE;
+    }
     ln_update_irq();
+    return got_any;
 }
 
 static t_stat ln_svc(UNIT *uptr)
 {
-    if ((uptr->flags & UNIT_ATT) && (ln_csr[0] & LN_CSR0_RXON))
-        ln_rx_callback(0);
-    sim_activate(uptr, uptr->wait);
+    t_bool got_any = FALSE;
+    if (!(uptr->flags & UNIT_ATT))
+        return SCPE_OK;
+    if (mips_periph_sleep_enabled() && !(ln_csr[0] & LN_CSR0_RXON))
+        return SCPE_OK;
+    if (ln_csr[0] & LN_CSR0_RXON)
+        got_any = ln_rx_drain();
+    if (mips_periph_sleep_enabled()) {
+        ln_poll_us = got_any ? MIPS_SLEEP_NIC_MIN_US : mips_sleep_nic_backoff(ln_poll_us);
+        sim_activate_after(uptr, ln_poll_us);
+    } else {
+        sim_activate(uptr, uptr->wait);
+    }
     return SCPE_OK;
 }
 
@@ -522,9 +547,12 @@ void mips_lance_write(uint32 offset, uint32 data)
                 ln_csr[0] |= LN_CSR0_RXON;
             if (!(ln_mode & 0x0002u))
                 ln_csr[0] |= LN_CSR0_TXON;
+            ln_kick_poll();
         }
-        if (val & LN_CSR0_TDMD)
+        if (val & LN_CSR0_TDMD) {
             ln_do_tx();
+            ln_kick_poll();
+        }
         ln_update_irq();
     } else if (ln_rap < 4) {
         ln_csr[ln_rap] = val;
@@ -538,8 +566,13 @@ static t_stat ln_reset(DEVICE *dptr)
     ln_csr[0] = LN_CSR0_STOP;
     ln_csr[1] = ln_csr[2] = ln_csr[3] = 0;
     ioasic_irq_clr(IO_INR_LANCE);
-    if (ln_unit.flags & UNIT_ATT)
-        sim_activate(&ln_unit, ln_unit.wait);
+    if (ln_unit.flags & UNIT_ATT) {
+        ln_poll_us = MIPS_SLEEP_NIC_MIN_US;
+        if (mips_periph_sleep_enabled())
+            sim_cancel(&ln_unit);
+        else
+            sim_activate(&ln_unit, ln_unit.wait);
+    }
     return SCPE_OK;
 }
 
@@ -552,7 +585,13 @@ static t_stat ln_attach(UNIT *uptr, CONST char *cptr)
     eth_set_async(&ln_eth, 0);
     uptr->flags |= UNIT_ATT;
     ln_update_filter();
-    sim_activate(uptr, uptr->wait);
+    ln_poll_us = MIPS_SLEEP_NIC_MIN_US;
+    if (mips_periph_sleep_enabled()) {
+        if (ln_csr[0] & LN_CSR0_RXON)
+            sim_activate_after(uptr, ln_poll_us);
+    } else {
+        sim_activate(uptr, uptr->wait);
+    }
     return SCPE_OK;
 }
 

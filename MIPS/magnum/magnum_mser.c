@@ -159,10 +159,10 @@ static t_stat mser_show(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static const char *mser_description(DEVICE *dptr);
 
 static UNIT mser_unit[] = {
-    { UDATA(&mser_svc, 0, 0) },
-    { UDATA(&mser_svc, 0, 0) },
-    { UDATA(&mser_svc, 0, 0) },
-    { UDATA(&mser_svc, 0, 0) },
+    { UDATA(&mser_svc, UNIT_IDLE, 0) },
+    { UDATA(&mser_svc, UNIT_IDLE, 0) },
+    { UDATA(&mser_svc, UNIT_IDLE, 0) },
+    { UDATA(&mser_svc, UNIT_IDLE, 0) },
 };
 
 static MTAB mser_mod[] = {
@@ -838,6 +838,7 @@ static t_stat mser_reset(DEVICE *dptr)
         mser_modem_load_defaults(p);
         mser_update_carrier(p);
         p->msr &= 0xF0u;
+        sim_cancel(&mser_unit[i]);
     }
     magnum_irq_clr(MAGNUM_IRQ_EISA_MSER);
     return SCPE_OK;

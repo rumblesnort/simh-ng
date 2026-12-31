@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+# test_mips_sleep.py: Demand-Driven Peripheral Sleep Verification (FB-029)
+#
+# Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions are met:
+#
+# 1. Redistributions of source code must retain the above copyright notice,
+#    this list of conditions and the following disclaimer.
+# 2. Redistributions in binary form must reproduce the above copyright notice,
+#    this list of conditions and the following disclaimer in the documentation
+#    and/or other materials provided with the distribution.
+# 3. Neither the name of the copyright holder nor the names of its
+#    contributors may be used to endorse or promote products derived from
+#    this software without specific prior written permission.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+# ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+# LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+# CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+# SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+# INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+# CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+# ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+# POSSIBILITY OF SUCH DAMAGE.
+
+from __future__ import annotations
+
+import os
+import select
+import signal
+import subprocess
+import sys
+import time
+
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+MIPS_DIR = os.path.dirname(TESTS_DIR)
+REPO_ROOT = os.path.dirname(MIPS_DIR)
+EXE = ".exe" if os.name == "nt" else ""
+
+
+def _read_text(rel_path: str) -> str:
+    with open(os.path.join(MIPS_DIR, rel_path), "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def test_source_contracts() -> None:
+    print("  [1/5] Source contract checks (helper, audio, FB, NIC, serial, MSER)...", end=" ", flush=True)
+
+    sleep_h = _read_text("mips_sleep.h")
+    assert "SIMH_PERIPH_SLEEP" in sleep_h
+    assert "SIMH_SLEEP_TRACE" in sleep_h
+    assert "16667u" in sleep_h and "50000u" in sleep_h and "200000u" in sleep_h
+    assert "2000u" in sleep_h and "20000u" in sleep_h
+    assert "mips_fb_sleep_next_us" in sleep_h
+
+    for audio_rel, unit_name in (
+        ("ip22/ip22_hal2.h", "hal2_unit"),
+        ("magnum/magnum_sound.c", "snd_unit"),
+    ):
+        txt = _read_text(audio_rel)
+        assert "UNIT_IDLE" in txt, f"{audio_rel} missing UNIT_IDLE"
+        assert "SDL_PauseAudioDevice" in txt, f"{audio_rel} missing SDL_PauseAudioDevice"
+        assert "MIPS_SLEEP_AUDIO_IDLE_MS" in txt, f"{audio_rel} missing idle pause threshold"
+        assert "sim_cancel(&" + unit_name + ")" in txt, f"{audio_rel} missing reset disarm"
+
+    for fb_rel in (
+        "ip22/ip22_newport.c",
+        "magnum/magnum_g364.c",
+        "mips_tc_fb.c",
+        "kn05/maxine_io.c",
+        "kn01/kn01_fb.c",
+        "news/news5000_xa.c",
+    ):
+        txt = _read_text(fb_rel)
+        assert "UNIT_IDLE" in txt, f"{fb_rel} missing UNIT_IDLE"
+        assert "mips_fb_sleep_next_us(" in txt, f"{fb_rel} missing adaptive refresh helper"
+
+    for nic_rel in (
+        "ip22/ip22_sq.c",
+        "magnum/magnum_sonic.c",
+        "mips_lance.c",
+        "mips_tc_lance.c",
+    ):
+        txt = _read_text(nic_rel)
+        assert "UNIT_IDLE" in txt, f"{nic_rel} missing UNIT_IDLE"
+        assert "mips_sleep_nic_backoff(" in txt, f"{nic_rel} missing exponential backoff"
+        assert "MIPS_SLEEP_NIC_MIN_US" in txt, f"{nic_rel} missing instant snap-back"
+
+    mag_io = _read_text("magnum/magnum_io.c")
+    assert "UNIT_IDLE" in mag_io and "MIPS_SLEEP_SER_IDLE_MS" in mag_io
+    assert "sim_activate_after(uptr, MIPS_SLEEP_IDLE_GUI_US)" in mag_io
+
+    scc = _read_text("mips_scc.c")
+    assert "UNIT_IDLE" in scc and "MIPS_SLEEP_SER_IDLE_MS" in scc
+    assert "scc_poll_interval_us()" in scc
+
+    mser = _read_text("magnum/magnum_mser.c")
+    assert "UNIT_IDLE" in mser and "sim_cancel(&mser_unit[i])" in mser
+    print("PASS")
+
+
+def _run_pty_ram_idle(sim_name: str, setup_cmds: list[str], sleep_env: str,
+                      idle_wait_s: float = 2.6, send_key: bool = True) -> tuple[str, float]:
+    import fcntl
+    import pty
+    import termios
+
+    simh = os.path.join(REPO_ROOT, "BIN", sim_name + EXE)
+    env = os.environ.copy()
+    env["SIMH_PERIPH_SLEEP"] = sleep_env
+    env["SIMH_SLEEP_TRACE"] = "1"
+    env["SDL_VIDEODRIVER"] = "dummy"
+
+    master_fd, slave_fd = pty.openpty()
+
+    def _setup_ctty() -> None:
+        os.setsid()
+        try:
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        except OSError:
+            pass
+
+    proc = subprocess.Popen(
+        [simh],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=subprocess.PIPE,
+        env=env,
+        preexec_fn=_setup_ctty,
+    )
+    os.close(slave_fd)
+    err_fd = proc.stderr.fileno() if proc.stderr else -1
+    out_buf = bytearray()
+    err_buf = bytearray()
+    ctrl_e_dt = -1.0
+
+    def pump(dur: float) -> None:
+        end = time.monotonic() + dur
+        while time.monotonic() < end:
+            fds = [master_fd] + ([err_fd] if err_fd >= 0 else [])
+            rem = min(0.05, max(0.001, end - time.monotonic()))
+            r, _, _ = select.select(fds, [], [], rem)
+            if master_fd in r:
+                try:
+                    d = os.read(master_fd, 4096)
+                    if d:
+                        out_buf.extend(d)
+                except OSError:
+                    pass
+            if err_fd in r:
+                try:
+                    d = os.read(err_fd, 4096)
+                    if d:
+                        err_buf.extend(d)
+                except OSError:
+                    pass
+
+    def wait_prompt(timeout: float = 10.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            pump(0.05)
+            if b"sim> " in out_buf:
+                return
+        raise RuntimeError(f"{sim_name}: timed out waiting for sim> prompt: {out_buf[-300:]!r}")
+
+    try:
+        wait_prompt(10.0)
+        # Tight MIPS kernel-mode loop in KSEG0 RAM: b . ; nop
+        cmds = [
+            "set cpu idle",
+            *setup_cmds,
+            "dep 100000 1000ffff",
+            "dep 100004 00000000",
+            "dep pc 80100000",
+        ]
+        for cmd in cmds:
+            out_buf.clear()
+            os.write(master_fd, (cmd + "\r").encode("ascii"))
+            wait_prompt(10.0)
+
+        out_buf.clear()
+        os.write(master_fd, b"go\r")
+        pump(idle_wait_s)
+
+        if send_key:
+            os.write(master_fd, b".")
+            pump(0.3)
+
+        out_buf.clear()
+        t0 = time.monotonic()
+        os.write(master_fd, b"\x05")
+        wait_prompt(3.0)
+        ctrl_e_dt = time.monotonic() - t0
+
+        os.write(master_fd, b"quit\r")
+        end_q = time.monotonic() + 5.0
+        while time.monotonic() < end_q and proc.poll() is None:
+            pump(0.05)
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+        os.close(master_fd)
+        if proc.stderr:
+            try:
+                err_buf.extend(proc.stderr.read())
+            except Exception:
+                pass
+            proc.stderr.close()
+
+    return err_buf.decode("utf-8", errors="replace"), ctrl_e_dt
+
+
+def test_windows_cli_smoke() -> None:
+    print("  [2/5] CLI smoke (SIMH_PERIPH_SLEEP=0/1)...", end=" ", flush=True)
+    for sim_name in ("ds5900", "magnum", "ip22"):
+        simh = os.path.join(REPO_ROOT, "BIN", sim_name + EXE)
+        for val in ("0", "1"):
+            env = os.environ.copy()
+            env["SIMH_PERIPH_SLEEP"] = val
+            env["SIMH_SLEEP_TRACE"] = "1"
+            r = subprocess.run(
+                [simh],
+                input=b"SHOW VERSION\nQUIT\n",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=15,
+            )
+            assert r.returncode == 0, f"{sim_name} exited {r.returncode}"
+            assert b"SIMH" in r.stdout or b"simulator" in r.stdout
+    print("PASS")
+
+
+def test_ds5900_sleep_and_wake() -> None:
+    if os.name == "nt":
+        print("  [3/5] ds5900 PTY sleep/wake... SKIP (POSIX PTY)")
+        return
+    print("  [3/5] ds5900 SCC + TCFB sleep/wake + Ctrl-E...", end=" ", flush=True)
+    err_s, ce_dt = _run_pty_ram_idle("ds5900", ["set fb disable"], sleep_env="1", idle_wait_s=2.6)
+    assert "[SLEEP] SCC active -> idle (50000us)" in err_s, f"Missing SCC idle trace:\n{err_s}"
+    assert "[SLEEP] SCC idle -> active (16667us)" in err_s, f"Missing SCC wake trace:\n{err_s}"
+    assert ce_dt <= 2.0, f"Ctrl-E took too long: {ce_dt:.2f}s"
+    print(f"PASS (Ctrl-E {ce_dt*1000:.0f}ms)")
+
+
+def test_magnum_sleep_and_mser() -> None:
+    if os.name == "nt":
+        print("  [4/5] magnum PTY sleep/wake + MSER quiet... SKIP (POSIX PTY)")
+        return
+    print("  [4/5] magnum COM + G364 sleep/wake + MSER detached quiet...", end=" ", flush=True)
+    err_s, ce_dt = _run_pty_ram_idle("magnum", [], sleep_env="1", idle_wait_s=2.6)
+    assert "[SLEEP] COM active -> idle (50000us)" in err_s, f"Missing COM idle trace:\n{err_s}"
+    assert "[SLEEP] COM idle -> active (16667us)" in err_s, f"Missing COM wake trace:\n{err_s}"
+    assert "[SLEEP] G364 active -> idle-headless (200000us)" in err_s, f"Missing G364 idle trace:\n{err_s}"
+    assert "[SLEEP] MSER" not in err_s, f"Unexpected MSER trace when idle/detached:\n{err_s}"
+    assert ce_dt <= 2.0, f"Ctrl-E took too long: {ce_dt:.2f}s"
+    print(f"PASS (Ctrl-E {ce_dt*1000:.0f}ms)")
+
+
+def test_kill_switch_override() -> None:
+    if os.name == "nt":
+        print("  [5/5] SIMH_PERIPH_SLEEP=0 PTY override... SKIP (POSIX PTY)")
+        return
+    print("  [5/5] SIMH_PERIPH_SLEEP=0 legacy polling override...", end=" ", flush=True)
+    err_s, ce_dt = _run_pty_ram_idle("magnum", [], sleep_env="0", idle_wait_s=2.6)
+    assert "[SLEEP]" not in err_s, f"Unexpected sleep trace when SIMH_PERIPH_SLEEP=0:\n{err_s}"
+    assert ce_dt <= 2.0, f"Ctrl-E took too long: {ce_dt:.2f}s"
+    print(f"PASS (0 sleep transitions, Ctrl-E {ce_dt*1000:.0f}ms)")
+
+
+def main() -> int:
+    print("Testing FB-029 demand-driven peripheral sleep across MIPS boards...")
+    test_source_contracts()
+    test_windows_cli_smoke()
+    test_ds5900_sleep_and_wake()
+    test_magnum_sleep_and_mser()
+    test_kill_switch_override()
+    print("ALL 5/5 FB-029 MIPS SLEEP TESTS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

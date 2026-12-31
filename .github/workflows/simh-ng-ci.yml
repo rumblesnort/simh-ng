@@ -1,7 +1,7 @@
 # Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# simh-ng Multi-OS CI (Linux x86_64, Linux ARM64 JIT, Windows 10/11 MSYS2 UCRT64)
+# simh-ng Multi-OS CI (Linux x86_64, Linux ARM64 JIT, Windows 10/11 amd64 & arm64)
 # Additive workflow; upstream Open SIMH workflows remain untouched.
 
 name: simh-ng CI
@@ -22,6 +22,9 @@ on:
         required: false
         default: false
         type: boolean
+
+permissions:
+  contents: read
 
 concurrency:
   group: simh-ng-ci-${{ github.ref }}
@@ -56,6 +59,7 @@ jobs:
             MIPS/tests/test_magnum_mser.py \
             MIPS/tests/test_mips_clip.py \
             MIPS/tests/test_mips_jit_parity.py \
+            MIPS/tests/test_mips_sleep.py \
             MIPS/tests/test_mips_banners.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
@@ -89,6 +93,7 @@ jobs:
             MIPS/tests/test_magnum_mser.py \
             MIPS/tests/test_mips_clip.py \
             MIPS/tests/test_mips_jit_parity.py \
+            MIPS/tests/test_mips_sleep.py \
             MIPS/tests/test_mips_banners.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
@@ -98,6 +103,10 @@ jobs:
     name: Windows 10/11 amd64 (MSYS2 UCRT64 static, -Werror)
     runs-on: windows-latest
     timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     defaults:
       run:
         shell: msys2 {0}
@@ -143,7 +152,8 @@ jobs:
             MIPS/tests/test_ip22_ng1.py \
             MIPS/tests/test_magnum_mser.py \
             MIPS/tests/test_mips_clip.py \
-            MIPS/tests/test_mips_jit_parity.py; do
+            MIPS/tests/test_mips_jit_parity.py \
+            MIPS/tests/test_mips_sleep.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done
@@ -156,12 +166,101 @@ jobs:
              dist/simh-ng-mips-win-amd64/
           cp MIPS/kn05/firmware/build/*.bin dist/simh-ng-mips-win-amd64/
           cp LICENSE.txt dist/simh-ng-mips-win-amd64/
-          (cd dist && sha256sum simh-ng-mips-win-amd64/* > simh-ng-mips-win-amd64/SHA256SUMS.txt && zip -r simh-ng-mips-win-amd64.zip simh-ng-mips-win-amd64)
+          (cd dist/simh-ng-mips-win-amd64 && sha256sum *.exe *.bin LICENSE.txt > SHA256SUMS.txt)
+          (cd dist && zip -r simh-ng-mips-win-amd64.zip simh-ng-mips-win-amd64)
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'workflow_dispatch'
         with:
           name: simh-ng-mips-win-amd64
           path: dist/simh-ng-mips-win-amd64.zip
+      - uses: actions/attest-build-provenance@v2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          subject-path: dist/simh-ng-mips-win-amd64.zip
+
+  windows-arm64:
+    name: Windows 11 arm64 (MSYS2 CLANGARM64, static -Werror)
+    runs-on: windows-11-arm
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      SDL_VIDEODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANGARM64
+          update: false
+          install: >-
+            mingw-w64-clang-aarch64-clang
+            mingw-w64-clang-aarch64-llvm
+            mingw-w64-clang-aarch64-make
+            mingw-w64-clang-aarch64-SDL2
+            mingw-w64-clang-aarch64-libpng
+            mingw-w64-clang-aarch64-zlib
+            mingw-w64-clang-aarch64-python
+            zip
+      - name: Build MIPS static .exe targets and firmware (CLANGARM64, -Werror)
+        run: |
+          mkdir -p BIN
+          mingw32-make mips GCC=clang WIN32=1 SIMH_WIN32_STATIC=1 CFLAGS_G="-DMIPS_JIT_ENABLE=0 -Werror"
+          mingw32-make -C MIPS/kn05/firmware all PYTHON=python3
+          ls -la BIN/*.exe MIPS/kn05/firmware/build/*.bin
+      - name: Verify zero non-System32 DLL imports
+        run: |
+          OBJDUMP=$(command -v objdump || command -v llvm-objdump)
+          for exe in BIN/ds5900.exe BIN/pmax.exe BIN/maxine.exe BIN/3min.exe BIN/3max.exe BIN/3maxplus.exe \
+                     BIN/mipsmate.exe BIN/mipsfair.exe BIN/isis.exe BIN/news5000.exe BIN/ip22.exe BIN/magnum.exe; do
+            echo "=== DLL imports: $exe ==="
+            dlls=$("$OBJDUMP" -p "$exe" | grep "DLL Name:" | awk '{print $3}' | sort -u)
+            echo "$dlls"
+            if echo "$dlls" | grep -iE '(SDL2\.dll|libwinpthread|libgcc|libstdc\+\+|libssp|libpng|zlib|msys-|libc\+\+|libunwind)'; then
+              echo "ERROR: non-inbox DLL dependency detected in $exe" >&2
+              exit 1
+            fi
+          done
+      - name: Run Windows ARM64 CLI smoke & unit tests
+        run: |
+          for sim in ds5900 pmax maxine 3min 3max 3maxplus mipsmate mipsfair isis news5000 ip22 magnum; do
+            echo "=== SHOW VERSION: $sim ==="
+            printf "SHOW VERSION\nQUIT\n" | "./BIN/${sim}.exe" | head -n 20
+          done
+          for t in \
+            MIPS/kn05/firmware/tests/test_mips_asm.py \
+            MIPS/tests/test_ip22_ng1.py \
+            MIPS/tests/test_magnum_mser.py \
+            MIPS/tests/test_mips_clip.py \
+            MIPS/tests/test_mips_jit_parity.py \
+            MIPS/tests/test_mips_sleep.py; do
+            echo "=== $t ==="
+            timeout 180 python3 "$t"
+          done
+      - name: Package Windows arm64 static artifact
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir -p dist/simh-ng-mips-win-arm64
+          cp BIN/ds5900.exe BIN/pmax.exe BIN/maxine.exe BIN/3min.exe BIN/3max.exe BIN/3maxplus.exe \
+             BIN/mipsmate.exe BIN/mipsfair.exe BIN/isis.exe BIN/news5000.exe BIN/ip22.exe BIN/magnum.exe \
+             dist/simh-ng-mips-win-arm64/
+          cp MIPS/kn05/firmware/build/*.bin dist/simh-ng-mips-win-arm64/
+          cp LICENSE.txt dist/simh-ng-mips-win-arm64/
+          (cd dist/simh-ng-mips-win-arm64 && sha256sum *.exe *.bin LICENSE.txt > SHA256SUMS.txt)
+          (cd dist && zip -r simh-ng-mips-win-arm64.zip simh-ng-mips-win-arm64)
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: simh-ng-mips-win-arm64
+          path: dist/simh-ng-mips-win-arm64.zip
+      - uses: actions/attest-build-provenance@v2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          subject-path: dist/simh-ng-mips-win-arm64.zip
 
   linux-riscv64:
     name: Linux RISC-V 64 (self-hosted, optional)

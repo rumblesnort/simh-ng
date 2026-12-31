@@ -36,6 +36,7 @@
 */
 
 #include "magnum_defs.h"
+#include "../mips_sleep.h"
 #include "mips_macos_menu.h"
 #include "mips_async_io.h"
 #ifdef USE_SIM_VIDEO
@@ -106,7 +107,8 @@ static t_stat fb_show_mode(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat fb_set_screenshot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat fb_set_type(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
-static UNIT fb_unit = { UDATA(&fb_svc, 0, 0), G364_VBLANK_US };
+static UNIT fb_unit = { UDATA(&fb_svc, UNIT_IDLE, 0), G364_VBLANK_US };
+static MipsFbSleep g364_sleep;
 
 static MTAB fb_mod[] = {
     { MTAB_XTD|MTAB_VDV, 1, "WINDOW", "WINDOW", &fb_set_window, &fb_show_window, NULL, "Open SDL2 framebuffer window" },
@@ -621,7 +623,19 @@ static t_stat fb_svc(UNIT *uptr)
         mips_fb_fs_retry_reset(&g364_fs_retry);
     }
 #endif
-    sim_activate_after(uptr, G364_VBLANK_US);
+    {
+#ifdef USE_SIM_VIDEO
+        t_bool v_open = g364_vid_open;
+        t_bool active_now = (v_open && g364_dirty) || magnum_sound_is_active();
+        if (g364_fs_retry.retry_stage != 0u || g364_fs_retry.debounce_pending != 0u ||
+            g364_paste_q.head < g364_paste_q.len)
+            active_now = TRUE;
+#else
+        t_bool v_open = FALSE;
+        t_bool active_now = magnum_sound_is_active();
+#endif
+        sim_activate_after(uptr, mips_fb_sleep_next_us(&g364_sleep, "G364", v_open, active_now));
+    }
     return SCPE_OK;
 }
 

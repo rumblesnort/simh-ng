@@ -37,6 +37,7 @@
 */
 
 #include "ip22_defs.h"
+#include "../mips_sleep.h"
 #include "../mips_nfsd.h"
 #include "sim_ether.h"
 
@@ -89,7 +90,17 @@ static t_stat sq_reset(DEVICE *dptr);
 static t_stat sq_attach(UNIT *uptr, CONST char *cptr);
 static t_stat sq_detach(UNIT *uptr);
 
-static UNIT sq_unit = { UDATA(&sq_svc, UNIT_ATTABLE|UNIT_DISABLE, 0), 10000 };
+static UNIT sq_unit = { UDATA(&sq_svc, UNIT_ATTABLE|UNIT_DISABLE|UNIT_IDLE, 0), 10000 };
+static uint32 sq_poll_us = MIPS_SLEEP_NIC_MIN_US;
+
+static void sq_kick_poll(void)
+{
+    sq_poll_us = MIPS_SLEEP_NIC_MIN_US;
+    if (sq.attached && (sq.rx_ctrl & SQ_DMA_ACTIVE)) {
+        sim_cancel(&sq_unit);
+        sim_activate_after(&sq_unit, MIPS_SLEEP_NIC_MIN_US);
+    }
+}
 
 static const char *sq_description(DEVICE *dptr)
 {
@@ -304,19 +315,29 @@ static void sq_tx_flush(void)
     sq.tx_status = 0x08u; /* SEEQ_TSTAT_OK */
     sq.tx_irq = TRUE;
     sq_update_irq();
+    sq_kick_poll();
 }
 
 static t_stat sq_svc(UNIT *uptr)
 {
     ETH_PACK rxp;
     uint32 budget = 16u;
+    t_bool got_any = FALSE;
     if (!sq.attached)
         return SCPE_OK;
-    sim_activate(uptr, uptr->wait);
+    if (mips_periph_sleep_enabled() && !(sq.rx_ctrl & SQ_DMA_ACTIVE))
+        return SCPE_OK;
     while (budget-- > 0u && (sq.rx_ctrl & SQ_DMA_ACTIVE) && sq.rx_nbdp != 0) {
         if (eth_read(&sq.eth, &rxp, NULL) <= 0)
             break;
         sq_deliver_rx(rxp.msg, rxp.len);
+        got_any = TRUE;
+    }
+    if (mips_periph_sleep_enabled()) {
+        sq_poll_us = got_any ? MIPS_SLEEP_NIC_MIN_US : mips_sleep_nic_backoff(sq_poll_us);
+        sim_activate_after(uptr, sq_poll_us);
+    } else {
+        sim_activate(uptr, uptr->wait);
     }
     return SCPE_OK;
 }
@@ -418,6 +439,8 @@ void ip22_sq_dma_write(uint32 off, uint32 val)
             sq.rx_irq = FALSE;
             sq_update_irq();
         }
+        if ((val & SQ_DMA_ACTIVE) && sq.attached)
+            sq_kick_poll();
         break;
     case 0x1008u: sq.rx_gio = val; break;
     case 0x100Cu: sq.rx_dev = val; break;
@@ -473,8 +496,17 @@ static t_stat sq_reset(DEVICE *dptr)
     sq.dbg_cnt = 0;
     sq.rx_dbg_cnt = 0;
     sq_update_irq();
-    if (sq.attached)
-        sim_activate(&sq_unit, sq_unit.wait);
+    if (sq.attached) {
+        sq_poll_us = MIPS_SLEEP_NIC_MIN_US;
+        if (mips_periph_sleep_enabled()) {
+            if (sq.rx_ctrl & SQ_DMA_ACTIVE)
+                sim_activate_after(&sq_unit, sq_poll_us);
+            else
+                sim_cancel(&sq_unit);
+        } else {
+            sim_activate(&sq_unit, sq_unit.wait);
+        }
+    }
     return SCPE_OK;
 }
 
@@ -496,7 +528,13 @@ static t_stat sq_attach(UNIT *uptr, CONST char *cptr)
     eth_set_async(&sq.eth, 0);
     sq_update_filter();
     (void)sq_rx_callback;
-    sim_activate(&sq_unit, sq_unit.wait);
+    sq_poll_us = MIPS_SLEEP_NIC_MIN_US;
+    if (mips_periph_sleep_enabled()) {
+        if (sq.rx_ctrl & SQ_DMA_ACTIVE)
+            sim_activate_after(&sq_unit, sq_poll_us);
+    } else {
+        sim_activate(&sq_unit, sq_unit.wait);
+    }
     return SCPE_OK;
 }
 
