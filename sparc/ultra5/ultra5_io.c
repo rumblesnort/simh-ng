@@ -40,6 +40,9 @@
 #include "ultra5_defs.h"
 #include "sparc_hostfs.h"
 #include "sparc_jit.h"
+#include "simh_blkio.h"
+#include "simh_proto_ide.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -426,8 +429,17 @@ static void init_pci_cfg(void)
     {
         uint8 *c = sabre.pci_cfg[1][0];
         c[0x00] = 0x8E; c[0x01] = 0x10; c[0x02] = 0x00; c[0x03] = 0x50;
-        c[0x04] = 0x07; c[0x0A] = 0x04; c[0x0B] = 0x06; c[0x0E] = 0x01;
+        /*
+         * Keep bridge command disabled and base>limit when empty so Linux
+         * sparc64 does not decode 0x00/0x00 as [io 0x0000-0x0FFF] /
+         * [mem 0x00000000-0x000FFFFF] colliding with Simba B (0:1.1).
+         * of_probe_simba_bus() enables windows when Bus 2 has cards.
+         */
+        c[0x04] = 0x00; c[0x0A] = 0x04; c[0x0B] = 0x06; c[0x0E] = 0x01;
         c[0x18] = 0; c[0x19] = 2; c[0x1A] = 2;
+        c[0x1C] = 0xF0; c[0x1D] = 0x00;
+        c[0x20] = 0xF0; c[0x21] = 0xFF; c[0x22] = 0x00; c[0x23] = 0x00;
+        c[0x24] = 0xF0; c[0x25] = 0xFF; c[0x26] = 0x00; c[0x27] = 0x00;
         c[0xDE] = 0x00;
         c[0xDF] = 0x00;
     }
@@ -1751,6 +1763,9 @@ static struct {
     t_bool atapi_pkt[2];
     t_bool atapi_data[2];
     t_bool atapi_dma[2];
+    t_bool atapi_dma_async[2];
+    t_uint64 atapi_dma_lba[2];
+    t_bool ch_busy[2];
     uint8  sense_key[2];
     uint8  sense_asc[2];
     uint8  pkt_cmd[2][12];
@@ -1764,11 +1779,117 @@ static struct {
     uint32 bm_prdt[2];
 } ide_ch;
 
-static uint8 *ide_buf_mem[2] = { NULL, NULL };
-/* DMA buffers are allocated per-channel in ide_buf_mem[] (IDE_DATA_MAX). */
+typedef struct IDE_DMA_CTX {
+    int      ch;
+    int      unit;
+    t_bool   to_mem;
+    uint32   prdt;
+    t_bool   is_atapi;
+    uint32   total_bytes;
+} IDE_DMA_CTX;
+
+static IDE_DMA_CTX    ide_dma_ctx[2];
+static SIMH_IDE_DRIVE ide_drives[4];
+static t_bool         ide_blkio_ready = FALSE;
+static uint8         *ide_buf_mem[2] = { NULL, NULL };
+/* PIO / IDENTIFY / large-ATAPI scratch buffers allocated per-channel in ide_buf_mem[] (IDE_DATA_MAX). */
 
 static t_stat ide_reset(DEVICE *dptr);
 static t_stat ide_attach(UNIT *uptr, CONST char *cptr);
+static t_stat ide_detach(UNIT *uptr);
+
+static void ide_blkio_wake_cb(void *ctx)
+{
+    (void)ctx;
+    sparc_vcpu_wake(&sparc_cpu);
+}
+
+static void ide_ensure_blkio(void)
+{
+    if (!ide_blkio_ready) {
+        const char *env = getenv("SPARC_SYNC_DMA");
+        uint32 i;
+        (void)simh_blkio_init(SIMH_BLKIO_MAX_WORKERS);
+        if (env && env[0] && env[0] != '0')
+            simh_blkio_set_sync_mode(true);
+        simh_blkio_set_notify_cb(ide_blkio_wake_cb, NULL);
+        for (i = 0u; i < 4u; i++) {
+            if (!ide_drives[i].present)
+                ide_drives[i].blk_id = SIMH_BLKIO_INVALID_ID;
+        }
+        ide_blkio_ready = TRUE;
+    }
+}
+
+typedef struct IDE_UFILE_CTX {
+    UNIT *uptr;
+} IDE_UFILE_CTX;
+
+#if SPARC_HAS_PTHREAD
+static pthread_mutex_t ide_ufile_lock = PTHREAD_MUTEX_INITIALIZER;
+#define UFILE_LOCK()   pthread_mutex_lock(&ide_ufile_lock)
+#define UFILE_UNLOCK() pthread_mutex_unlock(&ide_ufile_lock)
+#else
+#define UFILE_LOCK()   do { } while (0)
+#define UFILE_UNLOCK() do { } while (0)
+#endif
+
+static int ufile_read(void *ctx, uint64_t offset, uint32_t len, uint8_t *buf)
+{
+    IDE_UFILE_CTX *uc = (IDE_UFILE_CTX *)ctx;
+    int rc = 0;
+    if (!uc || !uc->uptr || !uc->uptr->fileref)
+        return -EBADF;
+    UFILE_LOCK();
+    if (fseeko(uc->uptr->fileref, (off_t)offset, SEEK_SET) != 0 ||
+        fread(buf, 1u, len, uc->uptr->fileref) != len)
+        rc = -EIO;
+    UFILE_UNLOCK();
+    return rc;
+}
+
+static int ufile_write(void *ctx, uint64_t offset, uint32_t len, const uint8_t *buf)
+{
+    IDE_UFILE_CTX *uc = (IDE_UFILE_CTX *)ctx;
+    int rc = 0;
+    if (!uc || !uc->uptr || !uc->uptr->fileref)
+        return -EBADF;
+    if (uc->uptr->flags & UNIT_RO)
+        return -EROFS;
+    UFILE_LOCK();
+    if (fseeko(uc->uptr->fileref, (off_t)offset, SEEK_SET) != 0 ||
+        fwrite(buf, 1u, len, uc->uptr->fileref) != len)
+        rc = -EIO;
+    UFILE_UNLOCK();
+    return rc;
+}
+
+static int ufile_flush(void *ctx)
+{
+    IDE_UFILE_CTX *uc = (IDE_UFILE_CTX *)ctx;
+    if (!uc || !uc->uptr)
+        return -EBADF;
+    UFILE_LOCK();
+    if (uc->uptr->io_flush)
+        uc->uptr->io_flush(uc->uptr);
+    UFILE_UNLOCK();
+    return 0;
+}
+
+static uint64_t ufile_cap(void *ctx)
+{
+    IDE_UFILE_CTX *uc = (IDE_UFILE_CTX *)ctx;
+    return (uc && uc->uptr) ? ((uint64_t)uc->uptr->capac * 512ULL) : 0ULL;
+}
+
+static void ufile_close(void *ctx)
+{
+    free(ctx);
+}
+
+static const SIMH_BLKIO_OPS ide_ufile_ops = {
+    ufile_read, ufile_write, ufile_flush, ufile_cap, ufile_close
+};
 
 UNIT ide_units[4] = {
     { UDATA(NULL, UNIT_FIX | UNIT_ATTABLE | UNIT_DISABLE, 0) },
@@ -1798,30 +1919,93 @@ DEVICE ide_dev = {
     "IDE", ide_units, NULL, ide_mod,
     4, 16, 32, 1, 16, 8,
     NULL, NULL, &ide_reset,
-    &ide_boot, &ide_attach, NULL, NULL, 0, 0, NULL,
+    &ide_boot, &ide_attach, &ide_detach, NULL, 0, 0, NULL,
     NULL, NULL, NULL, NULL, NULL, &ide_description
 };
 
+static void ide_drain_channel(int ch);
+
+static void ide_bind_unit_blkio(int unit, UNIT *uptr)
+{
+    uint64_t sz_bytes = (uint64_t)uptr->capac * 512ULL;
+    uint32_t blk_id = SIMH_BLKIO_INVALID_ID;
+    t_bool ro = ((uptr->flags & UNIT_RO) != 0) || (unit == 2);
+    t_bool is_atapi = (unit == 2);
+    int fd;
+
+    ide_ensure_blkio();
+    if (ide_drives[unit].present && ide_drives[unit].blk_id != SIMH_BLKIO_INVALID_ID) {
+        simh_blkio_close(ide_drives[unit].blk_id);
+        ide_drives[unit].blk_id = SIMH_BLKIO_INVALID_ID;
+        ide_drives[unit].present = false;
+    }
+    fd = uptr->fileref ? fileno(uptr->fileref) : -1;
+    if (fd >= 0 && simh_blkio_open_raw(fd, sz_bytes, ro ? true : false, &blk_id) == 0) {
+        /* Preferred fast path: stateless dup()'d OS descriptor (pread/pwrite/fsync). */
+    } else if (uptr->fileref) {
+        IDE_UFILE_CTX *uc = (IDE_UFILE_CTX *)calloc(1u, sizeof(*uc));
+        if (uc) {
+            uc->uptr = uptr;
+            if (simh_blkio_open_custom(&ide_ufile_ops, uc, ro ? true : false, &blk_id) != 0)
+                free(uc);
+        }
+    }
+    simh_proto_ide_init_drive(&ide_drives[unit], blk_id, is_atapi ? true : false,
+                               ro ? true : false, (uint64_t)uptr->capac,
+                               is_atapi ? "SUN     CD-ROM XM-6201TA" : "SUN     SIMH ULTRA5 DISK",
+                               "SIMH0000000000000001", "1.0");
+}
+
 static t_stat ide_attach(UNIT *uptr, CONST char *cptr)
 {
+    int unit = (int)(uptr - ide_units);
     t_stat st;
-    ultra5_io_quiesce();
+    if (unit < 0 || unit >= 4)
+        return SCPE_IERR;
+    ide_drain_channel(unit / 2);
+    if (ide_drives[unit].present && ide_drives[unit].blk_id != SIMH_BLKIO_INVALID_ID) {
+        simh_blkio_close(ide_drives[unit].blk_id);
+        ide_drives[unit].blk_id = SIMH_BLKIO_INVALID_ID;
+        ide_drives[unit].present = false;
+    }
     st = attach_unit(uptr, cptr);
-    if (st == SCPE_OK && fseeko(uptr->fileref, 0, SEEK_END) == 0) {
+    if (st == SCPE_OK && uptr->fileref && fseeko(uptr->fileref, 0, SEEK_END) == 0) {
         off_t sz = ftello(uptr->fileref);
         uptr->capac = (sz > 0) ? (uint32)(sz / 512) : 0u;
-        fseeko(uptr->fileref, 0, SEEK_SET);
+        (void)fseeko(uptr->fileref, 0, SEEK_SET);
+        ide_bind_unit_blkio(unit, uptr);
         ultra5_prom_refresh_sram();
     }
     return st;
 }
 
+static t_stat ide_detach(UNIT *uptr)
+{
+    int unit = (int)(uptr - ide_units);
+    if (unit >= 0 && unit < 4) {
+        ide_drain_channel(unit / 2);
+        if (ide_drives[unit].present && ide_drives[unit].blk_id != SIMH_BLKIO_INVALID_ID) {
+            simh_blkio_close(ide_drives[unit].blk_id);
+            ide_drives[unit].blk_id = SIMH_BLKIO_INVALID_ID;
+            ide_drives[unit].present = false;
+        }
+    }
+    return detach_unit(uptr);
+}
+
 static t_stat ide_reset(DEVICE *dptr)
 {
+    int i;
     (void)dptr;
     ultra5_io_quiesce();
+    ide_ensure_blkio();
     u5_atapi_trace_cnt = 0;
     memset(&ide_ch, 0, sizeof(ide_ch));
+    memset(ide_dma_ctx, 0, sizeof(ide_dma_ctx));
+    for (i = 0; i < 4; i++) {
+        if ((ide_units[i].flags & UNIT_ATT) && ide_units[i].fileref && !ide_drives[i].present)
+            ide_bind_unit_blkio(i, &ide_units[i]);
+    }
     {
         int ch;
         for (ch = 0; ch < 2; ch++) {
@@ -1872,117 +2056,36 @@ uint32 ultra5_ide_sector_count(int unit)
 
 t_bool ultra5_ide_read_sectors(int unit, t_uint64 lba, uint32 count, uint8 *buf)
 {
-    UNIT *uptr;
-    if (unit < 0 || unit >= 4)
+    if (unit < 0 || unit >= 4 || !ide_drives[unit].present)
         return FALSE;
-    uptr = &ide_units[unit];
-    if (!(uptr->flags & UNIT_ATT) || !uptr->fileref)
-        return FALSE;
-    if (fseeko(uptr->fileref, (off_t)(lba * 512ULL), SEEK_SET) != 0)
-        return FALSE;
-    return fread(buf, 512, count, uptr->fileref) == count;
+    return simh_proto_ide_read_sync(&ide_drives[unit], (uint64_t)lba, count, buf) == 0;
 }
 
 t_bool ultra5_ide_write_sectors(int unit, t_uint64 lba, uint32 count, const uint8 *buf)
 {
-    UNIT *uptr;
-    t_uint64 cap_secs;
-    if (unit < 0 || unit >= 4 || unit == 2)
+    if (unit < 0 || unit >= 4 || unit == 2 || !ide_drives[unit].present)
         return FALSE;
-    uptr = &ide_units[unit];
-    if (!(uptr->flags & UNIT_ATT) || !uptr->fileref || (uptr->flags & UNIT_RO))
-        return FALSE;
-    cap_secs = (t_uint64)uptr->capac;
-    if (lba >= cap_secs || (t_uint64)count > cap_secs - lba)
-        return FALSE;
-    if (fseeko(uptr->fileref, (off_t)(lba * 512ULL), SEEK_SET) != 0)
-        return FALSE;
-    if (fwrite(buf, 512, count, uptr->fileref) != count)
-        return FALSE;
-    if (uptr->io_flush)
-        uptr->io_flush(uptr);
-    else if (uptr->fileref)
-        fflush(uptr->fileref);
-    return TRUE;
+    return simh_proto_ide_write_sync(&ide_drives[unit], (uint64_t)lba, count, buf) == 0;
 }
 
 static void ide_build_identify(int ch, int drv, t_bool atapi)
 {
+    int unit = ch * 2 + drv;
     uint8 *b;
-    uint32 secs = ide_units[ch * 2 + drv].capac;
+    (void)atapi;
     if (!ide_buf_mem[ch])
         ide_buf_mem[ch] = (uint8 *)calloc(1u, IDE_DATA_MAX);
     ide_ch.buf[ch] = ide_buf_mem[ch];
     b = ide_ch.buf[ch];
     if (!b)
         return;
-    memset(b, 0, 512);
-    b[0] = atapi ? 0x80 : 0x40;
-    b[1] = atapi ? 0x85 : 0x00;
-    if (!atapi) {
-        uint32 heads = 16u, spt = 63u;
-        uint32 cyls = (secs > 0u) ? (secs / (heads * spt)) : 0u;
-        uint32 cur_secs;
-        const char *ser = "SIMH0000000000000001";
-        const char *fw = "1.0     ";
-        uint32 i;
-        if (cyls > 16383u) cyls = 16383u;
-        cur_secs = cyls * heads * spt;
-        b[2] = (uint8)(cyls & 0xFFu); b[3] = (uint8)((cyls >> 8) & 0xFFu);
-        b[6] = (uint8)(heads & 0xFFu); b[7] = (uint8)((heads >> 8) & 0xFFu);
-        b[12] = (uint8)(spt & 0xFFu); b[13] = (uint8)((spt >> 8) & 0xFFu);
-        for (i = 0; i < 20u; i += 2u) {
-            b[20u + i] = (uint8)ser[i + 1u];
-            b[21u + i] = (uint8)ser[i];
-        }
-        for (i = 0; i < 8u; i += 2u) {
-            b[46u + i] = (uint8)fw[i + 1u];
-            b[47u + i] = (uint8)fw[i];
-        }
-        b[94] = 0x10; b[95] = 0x80;
-        b[98] = 0x00; b[99] = 0x03; /* LBA + DMA */
-        b[106] = 0x03; b[107] = 0x00; /* words 54-58 and 64-70 valid */
-        b[108] = (uint8)(cyls & 0xFFu); b[109] = (uint8)((cyls >> 8) & 0xFFu);
-        b[110] = (uint8)(heads & 0xFFu); b[111] = (uint8)((heads >> 8) & 0xFFu);
-        b[112] = (uint8)(spt & 0xFFu); b[113] = (uint8)((spt >> 8) & 0xFFu);
-        b[114] = (uint8)(cur_secs & 0xFFu); b[115] = (uint8)((cur_secs >> 8) & 0xFFu);
-        b[116] = (uint8)((cur_secs >> 16) & 0xFFu); b[117] = (uint8)((cur_secs >> 24) & 0xFFu);
-        b[118] = 0x10; b[119] = 0x01;
-        b[126] = 0x07; b[127] = 0x04; /* MWDMA 0..2, MWDMA2 active */
-    } else {
-        b[98] = 0x00; b[99] = 0x02; /* LBA supported */
-        b[106] = 0x02; b[107] = 0x00; /* word 53: word 64 valid */
-    }
-    {
-        const char *mdl = atapi
-            ? "SUN     CD-ROM XM-6201TA                "
-            : "SUN     SIMH ULTRA5 DISK                ";
-        uint32 i;
-        for (i = 0; i < 40u; i += 2u) {
-            b[54u + i] = (uint8)mdl[i + 1u];
-            b[55u + i] = (uint8)mdl[i];
-        }
-    }
-    b[120] = (uint8)(secs & 0xFF);
-    b[121] = (uint8)((secs >> 8) & 0xFF);
-    b[122] = (uint8)((secs >> 16) & 0xFF);
-    b[123] = (uint8)((secs >> 24) & 0xFF);
-    b[128] = 0x03; b[129] = 0x00; /* word 64: PIO modes 3 & 4 */
+    simh_proto_ide_build_identify(&ide_drives[unit], b);
     ide_ch.buf_pos[ch] = 0;
     ide_ch.buf_len[ch] = 512;
     ide_ch.status[ch] = 0x58; /* DRDY | DSC | DRQ */
 }
 
-#if SPARC_HAS_PTHREAD
-static pthread_mutex_t ide_reg_lock = PTHREAD_MUTEX_INITIALIZER;
-#define IDE_REG_LOCK()   pthread_mutex_lock(&ide_reg_lock)
-#define IDE_REG_UNLOCK() pthread_mutex_unlock(&ide_reg_lock)
-#else
-#define IDE_REG_LOCK()   do { } while (0)
-#define IDE_REG_UNLOCK() do { } while (0)
-#endif
-
-static void ide_raise_irq_locked(int ch)
+static void ide_raise_irq(int ch)
 {
     uint8 *c = sabre.pci_cfg[U5_IDE_CFG_SLOT][0];
     /*
@@ -2011,25 +2114,16 @@ static void ide_raise_irq_locked(int ch)
     }
 }
 
-static void ide_raise_irq(int ch)
-{
-    IDE_REG_LOCK();
-    ide_raise_irq_locked(ch);
-    IDE_REG_UNLOCK();
-}
-
 /* [CMD646] MRDMODE (PCI cfg 0x71 / BAR4 + 0x01): bits 2..3 W1C intr status, bits 4..5 intr block */
 static void ide_mrdmode_write(uint8 b)
 {
     uint8 *c = sabre.pci_cfg[U5_IDE_CFG_SLOT][0];
-    IDE_REG_LOCK();
     if (b & 0x04u) c[0x50] &= ~0x04u;
     if (b & 0x08u) c[0x57] &= ~0x10u;
     c[0x71] = (uint8)((c[0x71] & 0x0Cu & ~(b & 0x0Cu)) | (b & ~0x0Cu));
     if (((c[0x71] & 0x04u) == 0u || (c[0x71] & 0x10u) != 0u) &&
         ((c[0x71] & 0x08u) == 0u || (c[0x71] & 0x20u) != 0u))
         ultra5_set_irq(U5_INO_IDE, FALSE);
-    IDE_REG_UNLOCK();
 }
 
 static t_bool u5_io_trace(void)
@@ -2113,66 +2207,18 @@ static void ide_atapi_exec(int ch)
     const uint8 *pkt = ide_ch.pkt_cmd[ch];
     uint8 *b = ide_ch.buf[ch];
     uint32 resp_len = 0;
+    bool err = false;
     ide_ch.atapi_dma[ch] = FALSE;
+    ide_ch.atapi_dma_async[ch] = FALSE;
 
     if (u5_io_trace() && u5_atapi_trace_cnt < 2000u) {
         u5_atapi_trace_cnt++;
         fprintf(stderr, "[IO] ATAPI ch=%d cmd=0x%02x pkt=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
                 ch, pkt[0], pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6], pkt[7], pkt[8], pkt[9]);
     }
-    switch (pkt[0]) {
-    case 0x00: /* TEST UNIT READY */
-    case 0x1B: /* START/STOP UNIT */
-    case 0x1E: /* PREVENT/ALLOW MEDIUM REMOVAL */
-        ide_ch.status[ch] = 0x50;
-        ide_ch.nsect[ch] = 0x03; /* CoD=1, IO=1 */
-        ide_raise_irq(ch);
-        return;
-    case 0x03: /* REQUEST SENSE */
-        memset(b, 0, 18);
-        b[0] = 0x70; b[2] = ide_ch.sense_key[ch]; b[7] = 10; b[12] = ide_ch.sense_asc[ch];
-        ide_ch.sense_key[ch] = 0;
-        ide_ch.sense_asc[ch] = 0;
-        resp_len = 18;
-        break;
-    case 0x12: { /* INQUIRY */
-        uint32 alloc = pkt[4] ? (uint32)pkt[4] : 36u;
-        if (alloc > 96u) alloc = 96u;
-        /* [SPC-3] §6.4.2: Reject EVPD=1 queries cleanly with ILLEGAL REQUEST / INVALID FIELD IN CDB. */
-        if (pkt[1] & 0x01u) {
-            ide_ch.sense_key[ch] = 0x05; /* Illegal Request */
-            ide_ch.sense_asc[ch] = 0x24; /* Invalid Field in CDB */
-            ide_ch.error[ch] = 0x50;
-            ide_ch.status[ch] = 0x51;
-            ide_ch.nsect[ch] = 0x03;
-            ide_raise_irq(ch);
-            return;
-        }
-        memset(b, 0, alloc);
-        if (alloc >= 36u) {
-            b[0] = 0x05; /* CD-ROM */
-            b[1] = 0x80; /* Removable */
-            b[2] = 0x02; b[3] = 0x02; b[4] = 31;
-            memcpy(b + 8,  "SUN     ", 8);
-            memcpy(b + 16, "CD-ROM XM-6201TA", 16);
-            memcpy(b + 32, "1.0 ", 4);
-        }
-        resp_len = alloc;
-        break;
-    }
-    case 0x25: { /* READ CAPACITY(10) */
-        uint32 blks = ide_units[2].capac / 4u;
-        uint32 last = (blks > 0u) ? (blks - 1u) : 0u;
-        memset(b, 0, 8);
-        b[0] = (uint8)(last >> 24); b[1] = (uint8)(last >> 16);
-        b[2] = (uint8)(last >> 8);  b[3] = (uint8)last;
-        b[6] = 0x08; b[7] = 0x00; /* 2048 bytes/block */
-        resp_len = 8;
-        break;
-    }
-    case 0x08: /* READ(6) */
-    case 0x28: /* READ(10) */
-    case 0xA8: { /* READ(12) */
+
+    /* Fast async Layer 1 path for DMA CD-ROM READ(6/10/12) <= SIMH_BLKIO_BUF_SIZE. */
+    if ((ide_ch.feat[ch] & 0x01u) && (pkt[0] == 0x08u || pkt[0] == 0x28u || pkt[0] == 0xA8u)) {
         uint32 lba = (pkt[0] == 0x08u)
             ? (((uint32)(pkt[1] & 0x1Fu) << 16) | ((uint32)pkt[2] << 8) | pkt[3])
             : (((uint32)pkt[2] << 24) | ((uint32)pkt[3] << 16) |
@@ -2181,43 +2227,31 @@ static void ide_atapi_exec(int ch)
             ? (pkt[4] ? (uint32)pkt[4] : 256u)
             : ((pkt[0] == 0x28u)
                 ? (((uint32)pkt[7] << 8) | pkt[8])
-                : (((uint32)pkt[6] << 24) | ((uint32)pkt[7] << 16) | ((uint32)pkt[8] << 8) | pkt[9]));
-        if (cnt > IDE_DATA_MAX / 2048u) {
-            if (u5_io_trace())
-                fprintf(stderr, "[IO] ATAPI ch=%d read cnt=%u clamped to %u\n",
-                        ch, cnt, IDE_DATA_MAX / 2048u);
-            cnt = IDE_DATA_MAX / 2048u;
-        }
-        if (cnt > 0u && ultra5_ide_read_sectors(2, (t_uint64)lba * 4ULL, cnt * 4u, b)) {
-            resp_len = cnt * 2048u;
-        } else {
-            ide_ch.error[ch] = 0x50;
-            ide_ch.status[ch] = 0x51;
-            ide_ch.nsect[ch] = 0x03;
-            ide_raise_irq(ch);
+                : (((uint32)pkt[6] << 24) | ((uint32)pkt[7] << 16) |
+                   ((uint32)pkt[8] << 8) | pkt[9]));
+        if (cnt > 0u && cnt <= SIMH_BLKIO_BUF_SIZE / 2048u) {
+            ide_ch.buf_pos[ch] = 0;
+            ide_ch.buf_len[ch] = cnt * 2048u;
+            ide_ch.atapi_dma[ch] = TRUE;
+            ide_ch.atapi_dma_async[ch] = TRUE;
+            ide_ch.atapi_dma_lba[ch] = (t_uint64)lba * 4ULL;
+            if (ide_ch.bm_cmd[ch] & 0x01u)
+                ide_bmdma_exec(ch);
             return;
         }
-        break;
     }
-    case 0x43: { /* READ TOC */
-        uint32 alloc = ((uint32)pkt[7] << 8) | pkt[8];
-        if (alloc == 0u || alloc > 12u) alloc = 12u;
-        memset(b, 0, alloc);
-        if (alloc >= 4u) { b[0] = 0; b[1] = 10; b[2] = 1; b[3] = 1; }
-        if (alloc >= 7u) { b[5] = 0x14; b[6] = 1; }
-        resp_len = alloc;
-        break;
+
+    if (pkt[0] == 0x00u || pkt[0] == 0x1Bu || pkt[0] == 0x1Eu) {
+        ide_ch.status[ch] = 0x50;
+        ide_ch.nsect[ch] = 0x03; /* CoD=1, IO=1 */
+        ide_raise_irq(ch);
+        return;
     }
-    case 0x1A: /* MODE SENSE(6) */
-    case 0x5A: /* MODE SENSE(10) */
-        memset(b, 0, 8);
-        resp_len = 8;
-        break;
-    default:
-        if (u5_io_trace())
-            fprintf(stderr, "[IO] ATAPI ch=%d UNSUPPORTED cmd=0x%02x\n", ch, pkt[0]);
-        ide_ch.sense_key[ch] = 0x05; /* Illegal Request */
-        ide_ch.sense_asc[ch] = 0x20; /* Invalid Command Operation Code */
+
+    (void)simh_proto_ide_atapi_exec(&ide_drives[2], pkt, b, IDE_DATA_MAX, &resp_len, &err);
+    if (err) {
+        if (u5_io_trace() && pkt[0] != 0x12u && pkt[0] != 0x08u && pkt[0] != 0x28u && pkt[0] != 0xA8u)
+            fprintf(stderr, "[IO] ATAPI ch=%d UNSUPPORTED/ERR cmd=0x%02x\n", ch, pkt[0]);
         ide_ch.error[ch] = 0x50;
         ide_ch.status[ch] = 0x51;
         ide_ch.nsect[ch] = 0x03;
@@ -2265,213 +2299,127 @@ static t_bool u5_dma_read_prdt_le32(t_uint64 pa, uint32 *out)
     return TRUE;
 }
 
-static void ide_bmdma_run_job(int ch, int unit, t_uint64 lba, uint32 nsect, t_bool to_mem,
-                              uint32 prdt, t_bool is_atapi, uint32 atapi_len)
+/* Walk guest PRDT strictly on the simulator CPU thread (copies RAM + atomic JIT invalidation). */
+static t_bool ide_prdt_xfer(uint32 prdt, uint8 *buf, uint32 total_bytes, t_bool to_mem, uint32 *out_copied)
 {
-    uint32 prd_off = 0;
-
-
-    if (is_atapi) {
-        uint32 copied = 0;
-        t_bool err = FALSE;
-        for (;;) {
-            t_uint64 entry_pa = 0;
-            uint32 dma_addr = 0, ce = 0, len, n;
-            t_bool eot;
-            if (!ultra5_iommu_translate(prdt + prd_off, &entry_pa) ||
-                !u5_dma_read_prdt_le32(entry_pa, &dma_addr) ||
-                !u5_dma_read_prdt_le32(entry_pa + 4ULL, &ce)) {
-                err = TRUE;
-                break;
-            }
-            len = ce & 0xFFFFu;
-            if (len == 0u) len = 65536u;
-            eot = (ce & 0x80000000u) != 0u;
-            n = atapi_len - copied;
-            if (n > len) n = len;
-            if (n > 0u && !ultra5_dma_copy_to_guest(dma_addr, ide_ch.buf[ch] + copied, n)) {
-                err = TRUE;
-                break;
+    uint32 prd_off = 0u;
+    uint32 copied = 0u;
+    for (;;) {
+        t_uint64 entry_pa = 0;
+        uint32 dma_addr = 0, ce = 0, len, n;
+        t_bool eot;
+        if (!ultra5_iommu_translate(prdt + prd_off, &entry_pa) ||
+            !u5_dma_read_prdt_le32(entry_pa, &dma_addr) ||
+            !u5_dma_read_prdt_le32(entry_pa + 4ULL, &ce)) {
+            if (out_copied) *out_copied = copied;
+            return FALSE;
+        }
+        /* PCI PRDT entries are little-endian */
+        len = ce & 0xFFFFu;
+        if (len == 0u) len = 65536u;
+        eot = (ce & 0x80000000u) != 0u;
+        n = total_bytes - copied;
+        if (n > len) n = len;
+        if (n > 0u) {
+            if (to_mem) {
+                if (!ultra5_dma_copy_to_guest(dma_addr, buf + copied, n)) {
+                    if (out_copied) *out_copied = copied;
+                    return FALSE;
+                }
+            } else {
+                if (!ultra5_dma_copy_from_guest(dma_addr, buf + copied, n)) {
+                    if (out_copied) *out_copied = copied;
+                    return FALSE;
+                }
             }
             copied += n;
-            if (eot || copied >= atapi_len)
-                break;
-            prd_off += 8u;
         }
-        if (u5_io_trace() && (err || u5_atapi_trace_cnt < 2000u)) {
-            u5_atapi_trace_cnt++;
-            fprintf(stderr, "[IO] BMDMA ch=%d atapi=1 prdt=0x%08x copied=%u/%u err=%u\n",
-                    ch, prdt, copied, atapi_len, err ? 1u : 0u);
-        }
-        IDE_REG_LOCK();
-        ide_ch.atapi_dma[ch] = FALSE;
-        ide_ch.bm_cmd[ch] &= ~0x01u;
-        ide_ch.bm_stat[ch] &= ~0x01u;
-        if (err) ide_ch.bm_stat[ch] |= 0x02u;
-        ide_ch.nsect[ch] = 0x03;
-        ide_ch.status[ch] = err ? 0x51 : 0x50;
-        ide_raise_irq_locked(ch);
-        IDE_REG_UNLOCK();
-        return;
-    }
-
-    if (unit == 2)
-        return;
-
-    {
-        uint32 total_sec = nsect ? nsect : 256u;
-        uint32 total_bytes = total_sec * 512u;
-        uint32 copied = 0;
-        t_bool err = FALSE;
-
-        if (total_bytes > IDE_DATA_MAX) {
-            total_bytes = IDE_DATA_MAX;
-            total_sec = IDE_DATA_MAX / 512u;
-        }
-        if (to_mem) {
-            if (!ultra5_ide_read_sectors(unit, lba, total_sec, ide_ch.buf[ch]))
-                err = TRUE;
-        }
-        if (!err) {
-            for (;;) {
-                t_uint64 entry_pa = 0;
-                uint32 dma_addr = 0, ce = 0, len, n;
-                t_bool eot;
-                if (!ultra5_iommu_translate(prdt + prd_off, &entry_pa) ||
-                    !u5_dma_read_prdt_le32(entry_pa, &dma_addr) ||
-                    !u5_dma_read_prdt_le32(entry_pa + 4ULL, &ce)) {
-                    err = TRUE;
-                    break;
-                }
-                /* PCI PRDT entries are little-endian */
-                len = ce & 0xFFFFu;
-                if (len == 0u) len = 65536u;
-                eot = (ce & 0x80000000u) != 0u;
-                n = total_bytes - copied;
-                if (n > len) n = len;
-                if (n > 0u) {
-                    if (to_mem) {
-                        if (!ultra5_dma_copy_to_guest(dma_addr, ide_ch.buf[ch] + copied, n)) {
-                            err = TRUE;
-                            break;
-                        }
-                    } else {
-                        if (!ultra5_dma_copy_from_guest(dma_addr, ide_ch.buf[ch] + copied, n)) {
-                            err = TRUE;
-                            break;
-                        }
-                    }
-                    copied += n;
-                }
-                if (eot || copied >= total_bytes)
-                    break;
-                prd_off += 8u;
-            }
-        }
-        if (!err && !to_mem && copied > 0u) {
-            uint32 wsec = (copied + 511u) / 512u;
-            if (!ultra5_ide_write_sectors(unit, lba, wsec, ide_ch.buf[ch]))
-                err = TRUE;
-        }
-        IDE_REG_LOCK();
-        if (err)
-            ide_ch.bm_stat[ch] |= 0x02u;
-        ide_ch.bm_cmd[ch] &= ~0x01u;
-        ide_ch.bm_stat[ch] &= ~0x01u;
-        ide_ch.status[ch] = err ? 0x51 : 0x50;
-        ide_raise_irq_locked(ch);
-        IDE_REG_UNLOCK();
-    }
-}
-
-#if SPARC_HAS_PTHREAD
-typedef struct {
-    int      ch;
-    int      unit;
-    t_uint64 lba;
-    uint32   nsect;
-    t_bool   to_mem;
-    uint32   prdt;
-    t_bool   is_atapi;
-    uint32   atapi_len;
-} IDE_BMDMA_JOB;
-
-#define BMDMA_Q_SIZE 4u
-static pthread_mutex_t bmdma_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  bmdma_cond = PTHREAD_COND_INITIALIZER;
-static pthread_cond_t  bmdma_done_cond = PTHREAD_COND_INITIALIZER;
-static pthread_t       bmdma_thread;
-static t_bool          bmdma_started = FALSE;
-static t_bool          bmdma_stop = FALSE;
-static t_bool          bmdma_busy = FALSE;
-static t_bool          bmdma_atexit_reg = FALSE;
-static IDE_BMDMA_JOB   bmdma_q[BMDMA_Q_SIZE];
-static uint32          bmdma_q_head = 0u;
-static uint32          bmdma_q_tail = 0u;
-
-static void *bmdma_worker(void *arg)
-{
-    (void)arg;
-    for (;;) {
-        IDE_BMDMA_JOB job;
-        pthread_mutex_lock(&bmdma_lock);
-        while (bmdma_q_head == bmdma_q_tail && !bmdma_stop)
-            pthread_cond_wait(&bmdma_cond, &bmdma_lock);
-        if (bmdma_stop && bmdma_q_head == bmdma_q_tail) {
-            pthread_mutex_unlock(&bmdma_lock);
+        if (eot || copied >= total_bytes)
             break;
-        }
-        job = bmdma_q[bmdma_q_tail & (BMDMA_Q_SIZE - 1u)];
-        bmdma_q_tail++;
-        bmdma_busy = TRUE;
-        pthread_mutex_unlock(&bmdma_lock);
-
-        /* Execute host file I/O + bulk DMA + atomic SMC invalidation unlocked. */
-        ide_bmdma_run_job(job.ch, job.unit, job.lba, job.nsect, job.to_mem,
-                          job.prdt, job.is_atapi, job.atapi_len);
-
-        pthread_mutex_lock(&bmdma_lock);
-        bmdma_busy = FALSE;
-        pthread_cond_broadcast(&bmdma_done_cond);
-        pthread_mutex_unlock(&bmdma_lock);
+        prd_off += 8u;
     }
-    return NULL;
+    if (out_copied) *out_copied = copied;
+    return TRUE;
 }
 
-static void bmdma_flush(void)
+static void ide_finish_channel_dma(int ch, t_bool is_atapi, t_bool err)
 {
-    pthread_mutex_lock(&bmdma_lock);
-    while (bmdma_q_head != bmdma_q_tail || bmdma_busy)
-        pthread_cond_wait(&bmdma_done_cond, &bmdma_lock);
-    pthread_mutex_unlock(&bmdma_lock);
+    ide_ch.ch_busy[ch] = FALSE;
+    ide_ch.atapi_dma[ch] = FALSE;
+    ide_ch.atapi_dma_async[ch] = FALSE;
+    ide_ch.bm_cmd[ch] &= ~0x01u;
+    ide_ch.bm_stat[ch] &= ~0x01u;
+    if (err)
+        ide_ch.bm_stat[ch] |= 0x02u;
+    if (is_atapi)
+        ide_ch.nsect[ch] = 0x03;
+    ide_ch.status[ch] = err ? 0x51 : 0x50;
+    ide_raise_irq(ch);
+}
+
+static void ide_complete_dma_cpu(IDE_DMA_CTX *dctx, SIMH_BLKIO_REQ *req)
+{
+    int ch = dctx->ch;
+    t_bool err = (req->status != 0);
+    uint32 copied = 0u;
+
+    if (!err && dctx->to_mem && dctx->total_bytes > 0u) {
+        if (!ide_prdt_xfer(dctx->prdt, req->buf, dctx->total_bytes, TRUE, &copied))
+            err = TRUE;
+    }
+    if (dctx->is_atapi && u5_io_trace() && (err || u5_atapi_trace_cnt < 2000u)) {
+        u5_atapi_trace_cnt++;
+        fprintf(stderr, "[IO] BMDMA ch=%d atapi=1 prdt=0x%08x copied=%u/%u err=%u\n",
+                ch, dctx->prdt, copied, dctx->total_bytes, err ? 1u : 0u);
+    }
+    ide_finish_channel_dma(ch, dctx->is_atapi, err);
+}
+
+/*
+ * Drain Layer 1 completed requests strictly on the simulator CPU thread:
+ * guest-RAM DMA copy, atomic sparc_jit_invalidate_phys(), register updates,
+ * and IRQ assertion all execute here — NEVER on a worker thread.
+ */
+void ultra5_io_poll_done(void)
+{
+    SIMH_BLKIO_REQ *req;
+    if (!simh_blkio_has_done())
+        return;
+    while ((req = simh_blkio_poll_done()) != NULL) {
+        IDE_DMA_CTX *dctx = (IDE_DMA_CTX *)req->user_ctx;
+        if (dctx)
+            ide_complete_dma_cpu(dctx, req);
+        simh_blkio_free_req(req);
+    }
+}
+
+static void ide_drain_channel(int ch)
+{
+    int u0, u1;
+    if (ch < 0 || ch > 1)
+        return;
+    ultra5_io_poll_done();
+    if (!ide_ch.ch_busy[ch])
+        return;
+    u0 = ch * 2;
+    u1 = u0 + 1;
+    if (ide_drives[u0].present && ide_drives[u0].blk_id != SIMH_BLKIO_INVALID_ID)
+        (void)simh_blkio_drain_target(ide_drives[u0].blk_id);
+    if (ide_drives[u1].present && ide_drives[u1].blk_id != SIMH_BLKIO_INVALID_ID)
+        (void)simh_blkio_drain_target(ide_drives[u1].blk_id);
+    ultra5_io_poll_done();
 }
 
 void ultra5_io_quiesce(void)
 {
-    pthread_t th;
-    t_bool need_join = FALSE;
-    pthread_mutex_lock(&bmdma_lock);
-    while (bmdma_q_head != bmdma_q_tail || bmdma_busy)
-        pthread_cond_wait(&bmdma_done_cond, &bmdma_lock);
-    if (bmdma_started) {
-        bmdma_stop = TRUE;
-        pthread_cond_signal(&bmdma_cond);
-        th = bmdma_thread;
-        bmdma_started = FALSE;
-        need_join = TRUE;
-    }
-    pthread_mutex_unlock(&bmdma_lock);
-    if (need_join)
-        pthread_join(th, NULL);
+    (void)simh_blkio_drain_all();
+    ultra5_io_poll_done();
+    simh_blkio_quiesce();
+    ide_blkio_ready = FALSE;
 }
-#else
-static void bmdma_flush(void) {}
-void ultra5_io_quiesce(void) {}
-#endif
 
 static void ide_bmdma_exec(int ch)
 {
-    static int sync_dma = -1;
     int drv = (ide_ch.dev[ch] >> 4) & 1;
     int unit = ch * 2 + drv;
     t_uint64 lba = ((t_uint64)(ide_ch.dev[ch] & 0x0Fu) << 24) |
@@ -2481,56 +2429,104 @@ static void ide_bmdma_exec(int ch)
     t_bool to_mem = (ide_ch.bm_cmd[ch] & 0x08u) != 0u;
     uint32 prdt = ide_ch.bm_prdt[ch];
     t_bool is_atapi = ide_ch.atapi_dma[ch];
-    uint32 atapi_len = ide_ch.buf_len[ch];
+    t_bool atapi_async = ide_ch.atapi_dma_async[ch];
+    uint32 total_bytes;
+    SIMH_BLKIO_REQ *req;
 
     se_empty_poll_streak = 0u;
-    if (sync_dma < 0) {
-        const char *env = getenv("SPARC_SYNC_DMA");
-        sync_dma = (env && env[0] && env[0] != '0') ? 1 : 0;
-    }
-#if SPARC_HAS_PTHREAD
-    if (!sync_dma) {
-        bmdma_flush();
-        pthread_mutex_lock(&bmdma_lock);
-        if (!bmdma_started) {
-            bmdma_stop = FALSE;
-            if (pthread_create(&bmdma_thread, NULL, bmdma_worker, NULL) == 0) {
-                bmdma_started = TRUE;
-                if (!bmdma_atexit_reg) {
-                    atexit(ultra5_io_quiesce);
-                    bmdma_atexit_reg = TRUE;
-                }
-            }
+    ide_ensure_blkio();
+    if (ide_ch.ch_busy[ch])
+        ide_drain_channel(ch);
+
+    /* Non-async ATAPI DMA (metadata or >128 KiB pre-buffered in ide_ch.buf[ch]). */
+    if (is_atapi && !atapi_async) {
+        uint32 atapi_len = ide_ch.buf_len[ch];
+        uint32 copied = 0u;
+        t_bool err = !ide_prdt_xfer(prdt, ide_ch.buf[ch], atapi_len, TRUE, &copied);
+        if (u5_io_trace() && (err || u5_atapi_trace_cnt < 2000u)) {
+            u5_atapi_trace_cnt++;
+            fprintf(stderr, "[IO] BMDMA ch=%d atapi=1 prdt=0x%08x copied=%u/%u err=%u\n",
+                    ch, prdt, copied, atapi_len, err ? 1u : 0u);
         }
-        if (bmdma_started && (uint32)(bmdma_q_head - bmdma_q_tail) < BMDMA_Q_SIZE) {
-            IDE_BMDMA_JOB *j = &bmdma_q[bmdma_q_head & (BMDMA_Q_SIZE - 1u)];
-            j->ch = ch;
-            j->unit = unit;
-            j->lba = lba;
-            j->nsect = nsect;
-            j->to_mem = to_mem;
-            j->prdt = prdt;
-            j->is_atapi = is_atapi;
-            j->atapi_len = atapi_len;
-            IDE_REG_LOCK();
-            ide_ch.bm_stat[ch] |= 0x01u; /* active */
-            IDE_REG_UNLOCK();
-            bmdma_q_head++;
-            pthread_cond_signal(&bmdma_cond);
-            pthread_mutex_unlock(&bmdma_lock);
+        ide_finish_channel_dma(ch, TRUE, err);
+        return;
+    }
+
+    if (is_atapi) {
+        unit = 2;
+        lba = ide_ch.atapi_dma_lba[ch];
+        total_bytes = ide_ch.buf_len[ch];
+        to_mem = TRUE;
+    } else {
+        uint32 total_sec = nsect ? nsect : 256u;
+        if (unit == 2)
+            return;
+        total_bytes = total_sec * 512u;
+    }
+
+    if (total_bytes > SIMH_BLKIO_BUF_SIZE)
+        total_bytes = SIMH_BLKIO_BUF_SIZE;
+    if (!ide_drives[unit].present || ide_drives[unit].blk_id == SIMH_BLKIO_INVALID_ID) {
+        ide_finish_channel_dma(ch, is_atapi, TRUE);
+        return;
+    }
+
+    req = simh_blkio_alloc_req(total_bytes);
+    if (!req) {
+        ide_finish_channel_dma(ch, is_atapi, TRUE);
+        return;
+    }
+
+    if (!to_mem) {
+        uint32 copied = 0u;
+        uint32 wbytes;
+        if (!ide_prdt_xfer(prdt, req->buf, total_bytes, FALSE, &copied)) {
+            simh_blkio_free_req(req);
+            ide_finish_channel_dma(ch, is_atapi, TRUE);
             return;
         }
-        pthread_mutex_unlock(&bmdma_lock);
+        if (copied == 0u) {
+            simh_blkio_free_req(req);
+            ide_finish_channel_dma(ch, is_atapi, FALSE);
+            return;
+        }
+        wbytes = ((copied + 511u) / 512u) * 512u;
+        if (wbytes > copied)
+            memset(req->buf + copied, 0, wbytes - copied);
+        total_bytes = wbytes;
     }
-#endif
-    ide_bmdma_run_job(ch, unit, lba, nsect, to_mem, prdt, is_atapi, atapi_len);
+
+    ide_dma_ctx[ch].ch = ch;
+    ide_dma_ctx[ch].unit = unit;
+    ide_dma_ctx[ch].to_mem = to_mem;
+    ide_dma_ctx[ch].prdt = prdt;
+    ide_dma_ctx[ch].is_atapi = is_atapi;
+    ide_dma_ctx[ch].total_bytes = total_bytes;
+
+    req->tag = (uint32)ch;
+    req->blk_id = ide_drives[unit].blk_id;
+    req->op = to_mem ? BLKIO_OP_READ : BLKIO_OP_WRITE;
+    req->offset = (uint64_t)lba * 512ULL;
+    req->len = total_bytes;
+    req->user_ctx = &ide_dma_ctx[ch];
+
+    ide_ch.ch_busy[ch] = TRUE;
+    ide_ch.bm_stat[ch] |= 0x01u; /* active */
+
+    if (simh_blkio_submit(req) != 0) {
+        simh_blkio_free_req(req);
+        ide_finish_channel_dma(ch, is_atapi, TRUE);
+        return;
+    }
+    if (simh_blkio_has_done())
+        ultra5_io_poll_done();
 }
 
 static void ide_exec_cmd(int ch, uint8 cmd)
 {
     int drv = (ide_ch.dev[ch] >> 4) & 1;
     int unit = ch * 2 + drv;
-    bmdma_flush();
+    ide_drain_channel(ch);
     if (!ultra5_ide_is_attached(unit)) {
         /*
          * OS QUIRK (OpenBSD 8.0 wdcprobe): probes absent slave (0xB0) with
@@ -2654,9 +2650,13 @@ static void ide_exec_cmd(int ch, uint8 cmd)
         ide_ch.status[ch] = 0x50;
         ide_raise_irq(ch);
         break;
+    case 0xE7: /* FLUSH CACHE */
+        (void)simh_proto_ide_flush(&ide_drives[unit]);
+        ide_ch.status[ch] = 0x50;
+        ide_raise_irq(ch);
+        break;
     case 0x40: /* READ VERIFY */
     case 0x91: /* INITIALIZE DEVICE PARAMETERS */
-    case 0xE7: /* FLUSH CACHE */
     case 0xEF: /* SET FEATURES */
         ide_ch.status[ch] = 0x50;
         ide_raise_irq(ch);
@@ -2670,8 +2670,9 @@ static void ide_exec_cmd(int ch, uint8 cmd)
 
 static uint32 ide_io_read(int ch, uint32 reg, uint32 size)
 {
-    bmdma_flush();
+    ultra5_io_poll_done();
     if (reg == 0) {
+        ide_drain_channel(ch);
         uint32 val = 0, i;
         uint32 stop = ide_ch.atapi_data[ch] ? ide_ch.atapi_drq_end[ch] : ide_ch.buf_len[ch];
         if (stop > ide_ch.buf_len[ch])
@@ -2723,11 +2724,11 @@ static uint32 ide_io_read(int ch, uint32 reg, uint32 size)
                      * 0x00 (BSY=0, DRDY=0) so Linux libata does not wait on BSY=1.
                      */
                     res = ultra5_ide_is_attached(ch * 2) ? 0x00u : 0xFFu;
+                } else if (ide_ch.ch_busy[ch]) {
+                    res = 0xD0u; /* BSY | DRDY | DSC while Layer 1 DMA is executing */
                 } else {
-                    IDE_REG_LOCK();
                     ultra5_set_irq(U5_INO_IDE, FALSE);
                     res = ide_ch.status[ch];
-                    IDE_REG_UNLOCK();
                 }
                 break;
             default: res = 0; break;
@@ -2744,9 +2745,10 @@ static uint32 ide_io_read(int ch, uint32 reg, uint32 size)
 
 static void ide_io_write(int ch, uint32 reg, uint32 size, uint32 val)
 {
-    bmdma_flush();
+    ultra5_io_poll_done();
     if (reg == 0 && ide_ch.atapi_pkt[ch]) {
         uint32 i;
+        ide_drain_channel(ch);
         for (i = 0; i < size && ide_ch.buf_pos[ch] < 12; i++)
             ide_ch.pkt_cmd[ch][ide_ch.buf_pos[ch]++] = (uint8)(val >> ((size - 1u - i) * 8u));
         if (ide_ch.buf_pos[ch] >= 12) {
@@ -2894,11 +2896,10 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
             if (c[0] != 0 || c[1] != 0) {
                 t_uint64 v = 0;
                 uint32 i;
-                t_bool lock_ide = (bus * 32 + dev == U5_IDE_CFG_SLOT && fn == 0);
-                if (lock_ide) IDE_REG_LOCK();
+                if (bus * 32 + dev == U5_IDE_CFG_SLOT && fn == 0)
+                    ultra5_io_poll_done();
                 for (i = 0; i < size; i++)
                     v = (v << 8) | c[reg + i];
-                if (lock_ide) IDE_REG_UNLOCK();
                 res = v;
             }
         }
@@ -2920,17 +2921,21 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
             res = ide_io_read(0, port - b, size);
         } else if (pci_bar_io_base(ic, 0x14, &b) && port == b + 2u) {
             int unit = (ide_ch.dev[0] >> 4) & 1;
-            res = ultra5_ide_is_attached(unit) ? ide_ch.status[0] : (ultra5_ide_is_attached(0) ? 0x00u : 0xFFu);
+            ultra5_io_poll_done();
+            res = !ultra5_ide_is_attached(unit) ? (ultra5_ide_is_attached(0) ? 0x00u : 0xFFu)
+                : (ide_ch.ch_busy[0] ? 0xD0u : ide_ch.status[0]);
         } else if (pci_bar_io_base(ic, 0x18, &b) && port >= b && port < b + 8u) {
             res = ide_io_read(1, port - b, size);
         } else if (pci_bar_io_base(ic, 0x1C, &b) && port == b + 2u) {
             int unit = 2 + ((ide_ch.dev[1] >> 4) & 1);
-            res = ultra5_ide_is_attached(unit) ? ide_ch.status[1] : (ultra5_ide_is_attached(2) ? 0x00u : 0xFFu);
+            ultra5_io_poll_done();
+            res = !ultra5_ide_is_attached(unit) ? (ultra5_ide_is_attached(2) ? 0x00u : 0xFFu)
+                : (ide_ch.ch_busy[1] ? 0xD0u : ide_ch.status[1]);
         } else if (pci_bar_io_base(ic, 0x20, &b) && port >= b && port < b + 16u) {
             int ch = ((port - b) >= 8u) ? 1 : 0;
             uint32 r = (port - b) & 7u;
             /* [CMD646] BAR4+0x01 aliases PCI cfg 0x71 (MRDMODE); +0x03/+0x0B alias 0x73/0x7B (UDIDETCR0/1) */
-            IDE_REG_LOCK();
+            ultra5_io_poll_done();
             if (r == 0u) res = ide_ch.bm_cmd[ch];
             else if (r == 1u) res = (ch == 0) ? ic[0x71] : ic[0x79];
             else if (r == 2u) res = ide_ch.bm_stat[ch];
@@ -2939,7 +2944,6 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
                 uint32 v = ide_ch.bm_prdt[ch];
                 res = ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | ((v >> 24) & 0xFFu);
             }
-            IDE_REG_UNLOCK();
         } else if (port >= 0x3F8 && port <= 0x3FF) {
             *val = su_read_port(0u, port - 0x3F8);
             return TRUE;
@@ -3327,16 +3331,12 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                     uint32 r = reg + i;
                     if (bus == U5_IDE_BUS && dev == U5_IDE_DEV && fn == 0) {
                         if (r == 0x50) {
-                            IDE_REG_LOCK();
                             if (b & 0x04u) c[0x71] &= ~0x04u;
                             c[0x50] = (uint8)((c[0x50] & 0x04u & ~(b & 0x04u)) | (b & ~0x04u));
-                            IDE_REG_UNLOCK();
                             continue;
                         } else if (r == 0x57) {
-                            IDE_REG_LOCK();
                             if (b & 0x10u) c[0x71] &= ~0x08u;
                             c[0x57] = (uint8)((c[0x57] & 0x10u & ~(b & 0x10u)) | (b & ~0x10u));
-                            IDE_REG_UNLOCK();
                             continue;
                         } else if (r == 0x71) {
                             ide_mrdmode_write(b);
@@ -3378,8 +3378,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             uint32 b1;
             int ch = (pci_bar_io_base(ic, 0x1C, &b1) && port == b1 + 2u) ? 1 : 0;
             uint8 prev;
-            bmdma_flush();
-            IDE_REG_LOCK();
+            ide_drain_channel(ch);
             prev = ide_ch.devctl[ch];
             ide_ch.devctl[ch] = (uint8)val;
             if ((val & 4u) || ((prev & 4u) && !(val & 4u))) {
@@ -3397,7 +3396,6 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                     ide_ch.status[ch] = ultra5_ide_is_attached(ch * 2) ? 0x50u : 0x7Fu;
                 }
             }
-            IDE_REG_UNLOCK();
             return TRUE;
         }
         if (pci_bar_io_base(ic, 0x18, &b) && port >= b && port < b + 8u) { ide_io_write(1, port - b, size, (uint32)val); return TRUE; }
@@ -3405,31 +3403,22 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             int ch = ((port - b) >= 8u) ? 1 : 0;
             uint32 r = (port - b) & 7u;
             /* [CMD646] BAR4+0x01 aliases PCI cfg 0x71 (MRDMODE); +0x03/+0x0B alias 0x73/0x7B (UDIDETCR0/1) */
+            ultra5_io_poll_done();
             if (r == 0u) {
-                IDE_REG_LOCK();
+                if (!(val & 0x01u) && ide_ch.ch_busy[ch])
+                    ide_drain_channel(ch);
                 ide_ch.bm_cmd[ch] = (uint8)val;
-                IDE_REG_UNLOCK();
                 if (val & 0x01u) ide_bmdma_exec(ch);
             } else if (r == 1u) {
                 if (ch == 0) ide_mrdmode_write((uint8)val);
-                else {
-                    IDE_REG_LOCK();
-                    ic[0x79] = (uint8)val;
-                    IDE_REG_UNLOCK();
-                }
+                else ic[0x79] = (uint8)val;
             } else if (r == 2u) {
-                IDE_REG_LOCK();
                 ide_ch.bm_stat[ch] &= ~(uint8)(val & 0x06u);
-                IDE_REG_UNLOCK();
             } else if (r == 3u) {
-                IDE_REG_LOCK();
                 ic[ch ? 0x7B : 0x73] = (uint8)val;
-                IDE_REG_UNLOCK();
             } else if (r == 4u && size == 4u) {
                 uint32 v = (uint32)val;
-                IDE_REG_LOCK();
                 ide_ch.bm_prdt[ch] = ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | ((v >> 24) & 0xFFu);
-                IDE_REG_UNLOCK();
             }
             return TRUE;
         }

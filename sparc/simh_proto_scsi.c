@@ -1,0 +1,467 @@
+/* simh_proto_scsi.c: Architecture-neutral SCSI-2/3 target wrapper (Layer 2)
+
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
+   SPDX-License-Identifier: BSD-3-Clause
+
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are met:
+
+   1. Redistributions of source code must retain the above copyright notice,
+      this list of conditions and the following disclaimer.
+   2. Redistributions in binary form must reproduce the above copyright notice,
+      this list of conditions and the following disclaimer in the documentation
+      and/or other materials provided with the distribution.
+   3. Neither the name of the copyright holder nor the names of its
+      contributors may be used to endorse or promote products derived from
+      this software without specific prior written permission.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+   AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+   ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+   LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+   CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+   SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+   INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+   CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+   ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+   POSSIBILITY OF SUCH DAMAGE.
+
+   Standards cited:
+     [SPC-3]  INCITS 408-2005 SCSI Primary Commands - 3
+     [SBC-2]  INCITS 405-2005 SCSI Block Commands - 2
+     [SSC-2]  INCITS 380-2003 SCSI Stream Commands - 2
+*/
+
+#include "simh_proto_scsi.h"
+
+#include <errno.h>
+#include <string.h>
+
+typedef struct SCSI_PRESET_INFO {
+    uint8_t     dev_type;
+    bool        removable;
+    uint32_t    block_size;
+    const char *vendor;
+    const char *product;
+    const char *revision;
+} SCSI_PRESET_INFO;
+
+static const SCSI_PRESET_INFO g_presets[] = {
+    /* SIMH_SCSI_DISK_UNIPACK */
+    { 0x00u, false, 512u,  "SUN     ", "UNIPACK 9G      ", "1.0 " },
+    /* SIMH_SCSI_DISK_MULTIPACK */
+    { 0x00u, false, 512u,  "SUN     ", "MULTIPACK 18G   ", "1.0 " },
+    /* SIMH_SCSI_CDROM_SUN */
+    { 0x05u, true,  2048u, "SUN     ", "CD-ROM XM-6201TA", "1.0 " },
+    /* SIMH_SCSI_TAPE_DDS3 */
+    { 0x01u, true,  512u,  "SONY    ", "SDT-9000        ", "0602" },
+    /* SIMH_SCSI_TAPE_DDS4 */
+    { 0x01u, true,  512u,  "SONY    ", "SDT-10000       ", "0108" },
+    /* SIMH_SCSI_TAPE_EXB8505 */
+    { 0x01u, true,  512u,  "EXABYTE ", "EXB-8505        ", "0793" },
+    /* SIMH_SCSI_TAPE_DLT7000 */
+    { 0x01u, true,  512u,  "QUANTUM ", "DLT7000         ", "245F" }
+};
+
+static void copy_fixed(char *dst, size_t dst_sz, const char *src)
+{
+    size_t cap = (dst_sz > 0u) ? (dst_sz - 1u) : 0u;
+    size_t n = 0u;
+    if (src) {
+        n = strlen(src);
+        if (n > cap)
+            n = cap;
+        memcpy(dst, src, n);
+    }
+    if (n < cap)
+        memset(dst + n, ' ', cap - n);
+    if (dst_sz > 0u)
+        dst[cap] = '\0';
+}
+
+static void set_check(SIMH_SCSI_DEV *dev, SIMH_SCSI_RESP *resp,
+                      uint8_t key, uint8_t asc, uint8_t ascq)
+{
+    dev->sense_key = key;
+    dev->sense_asc = asc;
+    dev->sense_ascq = ascq;
+    resp->status = 0x02u; /* CHECK CONDITION */
+    resp->data_dir = SIMH_SCSI_DIR_NONE;
+    resp->data_len = 0u;
+}
+
+void simh_proto_scsi_init_dev(SIMH_SCSI_DEV *dev, SIMH_SCSI_PRESET preset,
+                              uint32_t blk_id, uint64_t size_bytes, bool read_only,
+                              const char *serial)
+{
+    const SCSI_PRESET_INFO *p;
+    if (!dev)
+        return;
+    memset(dev, 0, sizeof(*dev));
+    if ((uint32_t)preset >= (uint32_t)(sizeof(g_presets) / sizeof(g_presets[0])))
+        preset = SIMH_SCSI_DISK_UNIPACK;
+    p = &g_presets[preset];
+    dev->blk_id = blk_id;
+    dev->present = (blk_id != SIMH_BLKIO_INVALID_ID);
+    dev->removable = p->removable;
+    dev->read_only = read_only || (p->dev_type == 0x05u);
+    dev->dev_type = p->dev_type;
+    dev->block_size = p->block_size;
+    dev->block_count = (p->block_size > 0u) ? (size_bytes / p->block_size) : 0u;
+    copy_fixed(dev->vendor, sizeof(dev->vendor), p->vendor);
+    copy_fixed(dev->product, sizeof(dev->product), p->product);
+    copy_fixed(dev->revision, sizeof(dev->revision), p->revision);
+    copy_fixed(dev->serial, sizeof(dev->serial), serial ? serial : "SIMHSCSI00000001");
+}
+
+int simh_proto_scsi_commit_write(SIMH_SCSI_DEV *dev, uint64_t byte_offset,
+                                  uint32_t len, const uint8_t *data_buf)
+{
+    uint64_t cap;
+    int st;
+    if (!dev || !dev->present || dev->blk_id == SIMH_BLKIO_INVALID_ID)
+        return -ENODEV;
+    if (dev->read_only)
+        return -EROFS;
+    if (len == 0u)
+        return 0;
+    cap = dev->block_count * (uint64_t)dev->block_size;
+    if (cap > 0u && (byte_offset > cap || (uint64_t)len > cap - byte_offset))
+        return -ENOSPC;
+    st = simh_blkio_write_sync(dev->blk_id, byte_offset, len, data_buf);
+    if (st == 0 && dev->dev_type == 0x01u)
+        dev->tape_pos_bytes = byte_offset + len;
+    return st;
+}
+
+int simh_proto_scsi_exec_cdb(SIMH_SCSI_DEV *dev, const uint8_t *cdb, uint32_t cdb_len,
+                              uint8_t *data_buf, uint32_t data_cap,
+                              SIMH_SCSI_RESP *resp)
+{
+    uint8_t op;
+    if (!dev || !cdb || cdb_len == 0u || !resp)
+        return -EINVAL;
+    memset(resp, 0, sizeof(*resp));
+    if (!dev->present) {
+        set_check(dev, resp, 0x02u, 0x3Au, 0x00u); /* NOT READY / MEDIUM NOT PRESENT */
+        return -ENODEV;
+    }
+
+    op = cdb[0];
+    switch (op) {
+    case 0x00: /* TEST UNIT READY */
+    case 0x1B: /* START/STOP UNIT / LOAD/UNLOAD */
+    case 0x1E: /* PREVENT/ALLOW MEDIUM REMOVAL */
+        return 0;
+
+    case 0x01: /* [SSC-2] REWIND */
+        if (dev->dev_type != 0x01u) {
+            set_check(dev, resp, 0x05u, 0x20u, 0x00u);
+            return -ENOTSUP;
+        }
+        dev->tape_pos_bytes = 0u;
+        dev->tape_file_no = 0u;
+        dev->tape_eom = false;
+        return 0;
+
+    case 0x03: { /* [SPC-3] REQUEST SENSE */
+        uint32_t alloc = (cdb_len >= 5u && cdb[4]) ? (uint32_t)cdb[4] : 18u;
+        if (alloc > 18u)
+            alloc = 18u;
+        if (alloc > data_cap)
+            alloc = data_cap;
+        if (!data_buf || alloc < 14u) {
+            set_check(dev, resp, 0x05u, 0x24u, 0x00u);
+            return -EINVAL;
+        }
+        memset(data_buf, 0, alloc);
+        data_buf[0] = 0x70u;
+        data_buf[2] = dev->sense_key;
+        data_buf[7] = 10u;
+        data_buf[12] = dev->sense_asc;
+        data_buf[13] = dev->sense_ascq;
+        dev->sense_key = 0u;
+        dev->sense_asc = 0u;
+        dev->sense_ascq = 0u;
+        resp->data_dir = SIMH_SCSI_DIR_IN;
+        resp->data_len = alloc;
+        return 0;
+    }
+
+    case 0x05: { /* [SSC-2] READ BLOCK LIMITS */
+        if (dev->dev_type != 0x01u) {
+            set_check(dev, resp, 0x05u, 0x20u, 0x00u);
+            return -ENOTSUP;
+        }
+        if (!data_buf || data_cap < 6u)
+            return -EINVAL;
+        memset(data_buf, 0, 6u);
+        /* Max 128 KiB (0x020000), Min 1 byte (0x0001) */
+        data_buf[1] = 0x02u; data_buf[2] = 0x00u; data_buf[3] = 0x00u;
+        data_buf[4] = 0x00u; data_buf[5] = 0x01u;
+        resp->data_dir = SIMH_SCSI_DIR_IN;
+        resp->data_len = 6u;
+        return 0;
+    }
+
+    case 0x12: { /* [SPC-3] §6.4 INQUIRY */
+        uint32_t alloc = (cdb_len >= 5u && cdb[4]) ? (uint32_t)cdb[4] : 36u;
+        if (alloc > 96u)
+            alloc = 96u;
+        if (alloc > data_cap)
+            alloc = data_cap;
+        if (!data_buf)
+            return -EINVAL;
+        if (cdb_len >= 3u && (cdb[1] & 0x01u)) {
+            uint8_t page = cdb[2];
+            memset(data_buf, 0, alloc);
+            if (page == 0x00u && alloc >= 6u) {
+                data_buf[0] = dev->dev_type;
+                data_buf[1] = 0x00u;
+                data_buf[3] = 2u;
+                data_buf[4] = 0x00u;
+                data_buf[5] = 0x80u;
+                resp->data_dir = SIMH_SCSI_DIR_IN;
+                resp->data_len = alloc;
+                return 0;
+            }
+            if (page == 0x80u && alloc >= 20u) {
+                data_buf[0] = dev->dev_type;
+                data_buf[1] = 0x80u;
+                data_buf[3] = 16u;
+                memcpy(data_buf + 4, dev->serial, 16u);
+                resp->data_dir = SIMH_SCSI_DIR_IN;
+                resp->data_len = alloc;
+                return 0;
+            }
+            set_check(dev, resp, 0x05u, 0x24u, 0x00u);
+            return -EINVAL;
+        }
+        memset(data_buf, 0, alloc);
+        if (alloc >= 36u) {
+            data_buf[0] = dev->dev_type;
+            data_buf[1] = dev->removable ? 0x80u : 0x00u;
+            data_buf[2] = 0x02u; /* SCSI-2 */
+            data_buf[3] = 0x02u; /* Response data format 2 */
+            data_buf[4] = 31u;   /* Additional length */
+            data_buf[7] = (dev->dev_type == 0x00u) ? 0x10u : 0x00u; /* Sync */
+            memcpy(data_buf + 8,  dev->vendor, 8u);
+            memcpy(data_buf + 16, dev->product, 16u);
+            memcpy(data_buf + 32, dev->revision, 4u);
+        }
+        resp->data_dir = SIMH_SCSI_DIR_IN;
+        resp->data_len = alloc;
+        return 0;
+    }
+
+    case 0x25: { /* [SBC-2] READ CAPACITY(10) */
+        uint32_t last;
+        if (dev->dev_type == 0x01u) {
+            set_check(dev, resp, 0x05u, 0x20u, 0x00u);
+            return -ENOTSUP;
+        }
+        if (!data_buf || data_cap < 8u)
+            return -EINVAL;
+        last = (dev->block_count > 0ULL)
+            ? (uint32_t)((dev->block_count > 0xFFFFFFFFULL) ? 0xFFFFFFFFULL : (dev->block_count - 1ULL))
+            : 0u;
+        memset(data_buf, 0, 8u);
+        data_buf[0] = (uint8_t)(last >> 24);
+        data_buf[1] = (uint8_t)(last >> 16);
+        data_buf[2] = (uint8_t)(last >> 8);
+        data_buf[3] = (uint8_t)last;
+        data_buf[4] = (uint8_t)(dev->block_size >> 24);
+        data_buf[5] = (uint8_t)(dev->block_size >> 16);
+        data_buf[6] = (uint8_t)(dev->block_size >> 8);
+        data_buf[7] = (uint8_t)dev->block_size;
+        resp->data_dir = SIMH_SCSI_DIR_IN;
+        resp->data_len = 8u;
+        return 0;
+    }
+
+    case 0x08: /* READ(6) */
+    case 0x28: { /* READ(10) */
+        uint64_t off;
+        uint32_t len;
+        int st;
+        if (!data_buf)
+            return -EINVAL;
+        if (dev->dev_type == 0x01u) {
+            bool fixed = (cdb_len >= 2u) && ((cdb[1] & 0x01u) != 0u);
+            uint32_t xfer = ((uint32_t)cdb[2] << 16) | ((uint32_t)cdb[3] << 8) | cdb[4];
+            len = fixed ? (xfer * dev->block_size) : xfer;
+            off = dev->tape_pos_bytes;
+        } else {
+            uint64_t lba = (op == 0x08u)
+                ? (uint64_t)(((uint32_t)(cdb[1] & 0x1Fu) << 16) | ((uint32_t)cdb[2] << 8) | cdb[3])
+                : (uint64_t)(((uint32_t)cdb[2] << 24) | ((uint32_t)cdb[3] << 16) |
+                             ((uint32_t)cdb[4] << 8) | cdb[5]);
+            uint32_t cnt = (op == 0x08u)
+                ? (cdb[4] ? (uint32_t)cdb[4] : 256u)
+                : (((uint32_t)cdb[7] << 8) | cdb[8]);
+            if (lba >= dev->block_count || (uint64_t)cnt > dev->block_count - lba) {
+                set_check(dev, resp, 0x05u, 0x21u, 0x00u);
+                return -EIO;
+            }
+            off = lba * (uint64_t)dev->block_size;
+            len = cnt * dev->block_size;
+        }
+        if (len > data_cap) {
+            set_check(dev, resp, 0x05u, 0x24u, 0x00u);
+            return -EINVAL;
+        }
+        if (len == 0u)
+            return 0;
+        st = simh_blkio_read_sync(dev->blk_id, off, len, data_buf);
+        if (st != 0) {
+            set_check(dev, resp, 0x03u, 0x11u, 0x00u); /* MEDIUM ERROR */
+            return st;
+        }
+        if (dev->dev_type == 0x01u)
+            dev->tape_pos_bytes = off + len;
+        resp->data_dir = SIMH_SCSI_DIR_IN;
+        resp->data_len = len;
+        return 0;
+    }
+
+    case 0x0A: /* WRITE(6) */
+    case 0x2A: { /* WRITE(10) */
+        uint64_t off;
+        uint32_t len;
+        if (dev->read_only) {
+            set_check(dev, resp, 0x07u, 0x27u, 0x00u); /* DATA PROTECT / WRITE PROTECTED */
+            return -EROFS;
+        }
+        if (dev->dev_type == 0x01u) {
+            bool fixed = (cdb_len >= 2u) && ((cdb[1] & 0x01u) != 0u);
+            uint32_t xfer = ((uint32_t)cdb[2] << 16) | ((uint32_t)cdb[3] << 8) | cdb[4];
+            len = fixed ? (xfer * dev->block_size) : xfer;
+            off = dev->tape_pos_bytes;
+        } else {
+            uint64_t lba = (op == 0x0Au)
+                ? (uint64_t)(((uint32_t)(cdb[1] & 0x1Fu) << 16) | ((uint32_t)cdb[2] << 8) | cdb[3])
+                : (uint64_t)(((uint32_t)cdb[2] << 24) | ((uint32_t)cdb[3] << 16) |
+                             ((uint32_t)cdb[4] << 8) | cdb[5]);
+            uint32_t cnt = (op == 0x0Au)
+                ? (cdb[4] ? (uint32_t)cdb[4] : 256u)
+                : (((uint32_t)cdb[7] << 8) | cdb[8]);
+            if (lba >= dev->block_count || (uint64_t)cnt > dev->block_count - lba) {
+                set_check(dev, resp, 0x05u, 0x21u, 0x00u);
+                return -ENOSPC;
+            }
+            off = lba * (uint64_t)dev->block_size;
+            len = cnt * dev->block_size;
+        }
+        resp->data_dir = SIMH_SCSI_DIR_OUT;
+        resp->data_len = len;
+        resp->write_offset = off;
+        resp->write_len = len;
+        return 0;
+    }
+
+    case 0x10: { /* [SSC-2] WRITE FILEMARKS(6) */
+        uint32_t cnt;
+        if (dev->dev_type != 0x01u) {
+            set_check(dev, resp, 0x05u, 0x20u, 0x00u);
+            return -ENOTSUP;
+        }
+        if (dev->read_only) {
+            set_check(dev, resp, 0x07u, 0x27u, 0x00u);
+            return -EROFS;
+        }
+        cnt = ((uint32_t)cdb[2] << 16) | ((uint32_t)cdb[3] << 8) | cdb[4];
+        dev->tape_filemarks += cnt;
+        dev->tape_file_no += cnt;
+        return simh_blkio_flush_sync(dev->blk_id);
+    }
+
+    case 0x11: { /* [SSC-2] SPACE(6) */
+        uint8_t code;
+        int32_t cnt;
+        if (dev->dev_type != 0x01u) {
+            set_check(dev, resp, 0x05u, 0x20u, 0x00u);
+            return -ENOTSUP;
+        }
+        code = cdb[1] & 0x07u;
+        cnt = (int32_t)(((uint32_t)cdb[2] << 16) | ((uint32_t)cdb[3] << 8) | cdb[4]);
+        if (cnt & 0x00800000)
+            cnt |= (int32_t)0xFF000000u;
+        if (code == 0x00u) { /* blocks */
+            int64_t delta = (int64_t)cnt * (int64_t)dev->block_size;
+            if (delta < 0 && (uint64_t)(-delta) > dev->tape_pos_bytes)
+                dev->tape_pos_bytes = 0u;
+            else
+                dev->tape_pos_bytes = (uint64_t)((int64_t)dev->tape_pos_bytes + delta);
+        } else if (code == 0x03u) { /* EOD */
+            dev->tape_pos_bytes = dev->block_count * (uint64_t)dev->block_size;
+            dev->tape_eom = true;
+        }
+        return 0;
+    }
+
+    case 0x35: { /* [SBC-2] SYNCHRONIZE CACHE(10) */
+        int st = simh_blkio_flush_sync(dev->blk_id);
+        if (st != 0)
+            set_check(dev, resp, 0x04u, 0x00u, 0x00u);
+        return st;
+    }
+
+    case 0x15: /* MODE SELECT(6) */
+        return 0;
+
+    case 0x1A: /* MODE SENSE(6) */
+    case 0x5A: { /* MODE SENSE(10) */
+        uint32_t len = (op == 0x1Au) ? 12u : 16u;
+        if (!data_buf || data_cap < len)
+            return -EINVAL;
+        memset(data_buf, 0, len);
+        if (op == 0x1Au) {
+            data_buf[0] = (uint8_t)(len - 1u);
+            data_buf[2] = dev->read_only ? 0x80u : 0x00u;
+            data_buf[3] = 8u; /* block descriptor length */
+            data_buf[9]  = (uint8_t)(dev->block_size >> 16);
+            data_buf[10] = (uint8_t)(dev->block_size >> 8);
+            data_buf[11] = (uint8_t)dev->block_size;
+        } else {
+            data_buf[1] = (uint8_t)(len - 2u);
+            data_buf[3] = dev->read_only ? 0x80u : 0x00u;
+            data_buf[7] = 8u;
+            data_buf[13] = (uint8_t)(dev->block_size >> 16);
+            data_buf[14] = (uint8_t)(dev->block_size >> 8);
+            data_buf[15] = (uint8_t)dev->block_size;
+        }
+        resp->data_dir = SIMH_SCSI_DIR_IN;
+        resp->data_len = len;
+        return 0;
+    }
+
+    case 0x43: { /* READ TOC (CD-ROM) */
+        uint32_t alloc = (cdb_len >= 9u) ? (((uint32_t)cdb[7] << 8) | cdb[8]) : 12u;
+        if (dev->dev_type != 0x05u) {
+            set_check(dev, resp, 0x05u, 0x20u, 0x00u);
+            return -ENOTSUP;
+        }
+        if (alloc == 0u || alloc > 12u)
+            alloc = 12u;
+        if (alloc > data_cap)
+            alloc = data_cap;
+        if (!data_buf)
+            return -EINVAL;
+        memset(data_buf, 0, alloc);
+        if (alloc >= 4u) {
+            data_buf[0] = 0u; data_buf[1] = 10u; data_buf[2] = 1u; data_buf[3] = 1u;
+        }
+        if (alloc >= 7u) {
+            data_buf[5] = 0x14u; data_buf[6] = 1u;
+        }
+        resp->data_dir = SIMH_SCSI_DIR_IN;
+        resp->data_len = alloc;
+        return 0;
+    }
+
+    default:
+        set_check(dev, resp, 0x05u, 0x20u, 0x00u); /* Invalid Command Operation Code */
+        return -ENOTSUP;
+    }
+}

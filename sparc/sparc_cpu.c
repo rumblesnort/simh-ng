@@ -34,6 +34,7 @@
 
 #include "sparc_defs.h"
 #include "sparc_jit.h"
+#include "simh_blkio.h"
 #include <stdlib.h>
 #include <string.h>
 #if SPARC_HAS_PTHREAD
@@ -1385,6 +1386,7 @@ static void sparc_cpu_idle_wait(SPARC_CPU *cpu)
     pthread_mutex_lock(&sparc_idle_lock);
     if (!__atomic_load_n(&sparc_irq_dirty, __ATOMIC_ACQUIRE) &&
         !sparc_halt_req && !stop_cpu &&
+        !simh_blkio_has_done() &&
         __atomic_load_n(&cpu->smc_head, __ATOMIC_ACQUIRE) ==
         __atomic_load_n(&cpu->smc_tail, __ATOMIC_RELAXED)) {
         pthread_cond_timedwait(&sparc_idle_cond, &sparc_idle_lock, &ts);
@@ -1410,6 +1412,9 @@ t_stat sim_instr(void)
             if (reason != SCPE_OK)
                 break;
         }
+
+        if (simh_blkio_has_done())
+            ultra5_io_poll_done();
 
         if (sim_brk_summ && sim_brk_test(sparc_cpu.pc, SWMASK('E'))) {
             reason = STOP_IBKPT;

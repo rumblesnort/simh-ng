@@ -636,20 +636,24 @@ static void of_probe_simba_bus(uint32 bridge_n, uint32 pci_ph, uint32 bus,
     if (bus == 2u) {
         uint8 de = of_pci_cfg_rd8(0u, 1u, 0u, 0xDEu);
         uint8 df = of_pci_cfg_rd8(0u, 1u, 0u, 0xDFu);
+        uint8 cmd = 0u;
         uint32 ranges_a[16];
         uint32 rn = 0u;
         if (used_io) {
             de |= 0x02u; /* APB 2 MB I/O window: 0x200000..0x3FFFFF */
+            cmd |= 0x05u; /* IO + BUS_MASTER */
             ranges_a[rn++] = 0x01000000u; ranges_a[rn++] = 0u; ranges_a[rn++] = U5_SIMBA_A_IO_BASE;
             ranges_a[rn++] = 0x01000000u; ranges_a[rn++] = 0u; ranges_a[rn++] = U5_SIMBA_A_IO_BASE;
             ranges_a[rn++] = 0u;          ranges_a[rn++] = U5_SIMBA_A_IO_SIZE;
         }
         if (used_mem) {
             df |= 0x20u; /* APB 512 MB Mem window: 0xA0000000..0xBFFFFFFF */
+            cmd |= 0x06u; /* MEM + BUS_MASTER */
             ranges_a[rn++] = 0x02000000u; ranges_a[rn++] = 0u; ranges_a[rn++] = U5_SIMBA_A_MEM_BASE;
             ranges_a[rn++] = 0x02000000u; ranges_a[rn++] = 0u; ranges_a[rn++] = U5_SIMBA_A_MEM_BASE;
             ranges_a[rn++] = 0u;          ranges_a[rn++] = U5_SIMBA_A_MEM_SIZE;
         }
+        of_pci_cfg_wr8(0u, 1u, 0u, 0x04u, cmd);
         of_pci_cfg_wr8(0u, 1u, 0u, 0xDEu, de);
         of_pci_cfg_wr8(0u, 1u, 0u, 0xDFu, df);
         if (rn > 0u)
