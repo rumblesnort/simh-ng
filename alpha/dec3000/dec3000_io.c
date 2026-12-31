@@ -1938,6 +1938,7 @@ return SCPE_OK;
 static MTAB dka_mod[] = {
     { ADK_GZIP, 0,        "RAW",  "RAW",  &alpha_disk_set_fmt, &alpha_disk_show_fmt, NULL, "Raw disk image" },
     { ADK_GZIP, ADK_GZIP, "GZIP", "GZIP", &alpha_disk_set_fmt, &alpha_disk_show_fmt, NULL, "Gzip disk image" },
+    { MTAB_XTD | MTAB_VUN | MTAB_VALR, 0, "MODEL", "MODEL=<preset>", &alpha_disk_set_model, &alpha_disk_show_model, NULL, "Display/set DEC storage identity preset" },
     { 0 }
     };
 
@@ -2053,18 +2054,23 @@ switch (op) {
         break;
     case 0x12u: {                                       /* INQUIRY */
         uint32 al = a->cmd[4];
+        const char *vend = "DEC     ";
+        const char *prod = (tgt == 4u) ? "RRD46           " : "RZ28            ";
+        const char *rev  = "1.0 ";
         memset (a->data_buf, 0, 36u);
         if (lun != 0u) {
             a->data_buf[0] = 0x7Fu;
             a->data_len = (al < 36u) ? al : 36u;
             break;
             }
+        if (uptr != NULL && uptr->u4 != 0)
+            alpha_disk_get_preset (uptr, (tgt == 4u), &vend, &prod, &rev);
         a->data_buf[0] = (tgt == 4u) ? 0x05u : 0x00u;
         a->data_buf[1] = (tgt == 4u) ? 0x80u : 0x00u;
         a->data_buf[2] = 0x02u; a->data_buf[3] = 0x02u; a->data_buf[4] = 31u;
-        memcpy (a->data_buf + 8,  "DEC     ", 8u);
-        memcpy (a->data_buf + 16, (tgt == 4u) ? "RRD46           " : "RZ28            ", 16u);
-        memcpy (a->data_buf + 32, "1.0 ", 4u);
+        memcpy (a->data_buf + 8,  vend, 8u);
+        memcpy (a->data_buf + 16, prod, 16u);
+        memcpy (a->data_buf + 32, rev, 4u);
         a->data_len = (al < 36u) ? al : 36u;
         break;
         }

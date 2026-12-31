@@ -2241,7 +2241,7 @@ ALPHA_WIN32_STATIC_GCC = $(if $(findstring clang,${GCC}),,-static-libgcc)
 ALPHA_WIN32_LD     = -static ${ALPHA_WIN32_STATIC_GCC} $(filter-out -mwindows -lSDL2main,$(shell sdl2-config --static-libs)) -lpng -lz -lpthread -lws2_32 -lwinmm -liphlpapi -luser32 -lgdi32 -limm32 -lole32 -loleaut32 -lversion -luuid -ladvapi32 -lsetupapi -lshell32
 else
 ALPHA_WIN32_CCDEFS =
-ALPHA_WIN32_LD     = -lpthread -lws2_32 -lwinmm -liphlpapi
+ALPHA_WIN32_LD     = -lz -lpthread -lws2_32 -lwinmm -liphlpapi
 endif
 endif
 ALPHA_CORE = ${ALPHAD}/alpha_cpu.c ${ALPHAD}/alpha_fpi.c ${ALPHAD}/alpha_fpv.c \
@@ -2250,7 +2250,7 @@ ALPHA_CORE = ${ALPHAD}/alpha_cpu.c ${ALPHAD}/alpha_fpi.c ${ALPHAD}/alpha_fpv.c \
 ALPHA_EV5 = ${ALPHAD}/alpha_ev5_cons.c ${ALPHAD}/alpha_ev5_pal.c \
     ${ALPHAD}/alpha_ev5_tlb.c
 ALPHA_DEV = ${ALPHAD}/alpha_tulip.c ${ALPHAD}/alpha_periph.c \
-    ${ALPHAD}/alpha_storage.c ${ALPHAD}/alpha_isp1020.c ${ALPHAD}/alpha_isa.c \
+    ${ALPHAD}/alpha_storage.c ${ALPHAD}/simh_blkio.c ${ALPHAD}/simh_zblk.c ${ALPHAD}/alpha_isp1020.c ${ALPHAD}/alpha_isa.c \
     ${ALPHAD}/alpha_cia.c ${ALPHAD}/alpha_hostfs.c ${ALPHAD}/alpha_nfsd.c ${ALPHAD}/alpha_clip.c ${ALPHAD}/alpha_banner.c ${ALPHAD}/alpha_digi.c ${ALPHAD}/alpha_mser.c \
     ${ALPHA_MACOS_MENU}
 

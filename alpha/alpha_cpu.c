@@ -125,6 +125,7 @@
 #include "alpha_defs.h"
 #include "alpha_banner.h"
 #include "sim_timer.h"
+#include "simh_blkio.h"
 #if ALPHA_HAS_NEON
 #include <arm_neon.h>
 #endif
@@ -517,7 +518,8 @@ return h;
 static SIM_INLINE t_bool alpha_idle_eligible (void)
 {
 return (sim_idle_enab && !pal_mode && (itlb_cm == MODE_K) &&
-        (ev5_ipl == 0u) && !intr_summ && !alpha_irq_dirty && !trap_summ);
+        (ev5_ipl == 0u) && !intr_summ && !alpha_irq_dirty && !trap_summ &&
+        (simh_blkio_pending_count () == 0u) && !simh_blkio_has_done ());
 }
 
 static void alpha_idle_warm_record (ALPHA_VCPU *vcpu, t_uint64 pc_val, t_uint64 h)
@@ -562,12 +564,21 @@ if (sim_interval <= 0 || cpu_astop ||
     atomic_load_explicit (&vcpu->cpu_astop, memory_order_relaxed))
     return;
 
-/* Adaptive [1 ms .. 8 ms] sleep bounded by the next scheduled SIMH event. */
-if (sim_clock_queue != NULL && sim_clock_queue != QUEUE_LIST_END) {
-    double next_ev_us = sim_activate_time_usecs (sim_clock_queue);
-    if (next_ev_us > 0.0 && next_ev_us < (double) sleep_us)
-        sleep_us = (uint32) next_ev_us;
-    }
+/* Adaptive [1 ms .. 8 ms] sleep bounded by the next non-idle SIMH event.
+   Skip UNIT_IDLE clock units (e.g. 1024 Hz rtc_unit) so routine periodic
+   timer ticks do not clamp host idle sleep to ~1 ms. */
+{
+    UNIT *qu;
+    for (qu = sim_clock_queue; qu != NULL && qu != QUEUE_LIST_END; qu = qu->next) {
+        double next_ev_us;
+        if (qu->flags & UNIT_IDLE)
+            continue;
+        next_ev_us = sim_activate_time_usecs (qu);
+        if (next_ev_us > 0.0 && next_ev_us < (double) sleep_us)
+            sleep_us = (uint32) next_ev_us;
+        break;
+        }
+}
 if (sleep_us < 1000u)
     sleep_us = 1000u;
 else if (sleep_us > 8000u)
@@ -593,7 +604,7 @@ uint32 cur_seq, i, pc_seen = 0u;
 static uint32 trace_cnt = 0u;
 
 if (!alpha_idle_eligible ()) {
-    if (alpha_idle_trace_on () && trace_cnt < 40u) {
+    if (alpha_idle_trace_on () && !pal_mode && (itlb_cm == MODE_K) && trace_cnt < 40u) {
         trace_cnt++;
         fprintf (stderr, "[IDLE] INELIG pc=%016llx pal=%u cm=%u ipl=%u intr=%u dirty=%u trap=%u\n",
                  (unsigned long long) PC, (unsigned) pal_mode, (unsigned) itlb_cm,
@@ -844,8 +855,11 @@ while (reason == 0) {
         }
 
     if (intr_summ && !pal_mode) {                       /* interrupt pending? */
-        atomic_fetch_add_explicit (&alpha_idle_mmio_seq, 1u, memory_order_relaxed);
-        alpha_idle_reset (cur_vcpu);
+        /* Do not invalidate idle orbit on routine RTC clock ticks (EV5/EV6 level 22). */
+        if (intr_summ != 22u) {
+            atomic_fetch_add_explicit (&alpha_idle_mmio_seq, 1u, memory_order_relaxed);
+            alpha_idle_reset (cur_vcpu);
+            }
         reason = pal_proc_intr (intr_summ);             /* pal processing */
         intr_summ = pal_eval_intr (1);                  /* eval interrupts */
         alpha_irq_dirty = 0u;

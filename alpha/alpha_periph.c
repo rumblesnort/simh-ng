@@ -65,28 +65,28 @@ typedef struct {
     } TZ_MODEL_INFO;
 
 static const TZ_MODEL_INFO tz_models[] = {
-    { "TZ30",    "DEC     ", "TZ30     (C) DEC", "0200", 0x0Fu, FALSE,    95u, "DEC TZ30 CompacTape I/II (95MB native SCSI)" },
-    { "TK50Z",   "DEC     ", "TK50Z-GA (C) DEC", "0100", 0x0Fu, FALSE,   296u, "DEC TK50Z-GA CompacTape I/II SCSI bridge (95-296MB)" },
-    { "TZ85",    "DEC     ", "TZ85     (C) DEC", "0510", 0x17u, FALSE,  2600u, "DEC TZ85 DLTtape III (2.6GB)" },
-    { "TZ86",    "DEC     ", "TZ86     (C) DEC", "0610", 0x18u, TRUE,   6000u, "DEC TZ86 DLTtape III (6GB)" },
-    { "TZ87",    "DEC     ", "TZ87     (C) DEC", "0710", 0x19u, TRUE,  10000u, "DEC TZ87 / DLT2000 DLTtape IIIXT (10GB)" },
-    { "TZ88",    "DEC     ", "TZ88     (C) DEC", "CD50", 0x1Au, TRUE,  20000u, "DEC TZ88 / DLT4000 DLTtape IV (20GB)" },
-    { "TZ89",    "DEC     ", "TZ89     (C) DEC", "2250", 0x1Bu, TRUE,  35000u, "DEC TZ89 / DLT7000 DLTtape IV (35GB)" },
+    { "TZ30",    "DEC     ", "TZ30            ", "0200", 0x0Fu, FALSE,    95u, "DEC TZ30 CompacTape I/II (95MB native SCSI)" },
+    { "TK50Z",   "DEC     ", "TK50Z-GA        ", "0100", 0x0Fu, FALSE,   296u, "DEC TK50Z-GA CompacTape I/II SCSI bridge (95-296MB)" },
+    { "TZ85",    "DEC     ", "TZ85            ", "0510", 0x17u, FALSE,  2600u, "DEC TZ85 DLTtape III (2.6GB)" },
+    { "TZ86",    "DEC     ", "TZ86            ", "0610", 0x18u, TRUE,   6000u, "DEC TZ86 DLTtape III (6GB)" },
+    { "TZ87",    "DEC     ", "TZ87            ", "0710", 0x19u, TRUE,  10000u, "DEC TZ87 / DLT2000 DLTtape IIIXT (10GB)" },
+    { "TZ88",    "DEC     ", "TZ88            ", "CD50", 0x1Au, TRUE,  20000u, "DEC TZ88 / DLT4000 DLTtape IV (20GB)" },
+    { "TZ89",    "DEC     ", "TZ89            ", "2250", 0x1Bu, TRUE,  35000u, "DEC TZ89 / DLT7000 DLTtape IV (35GB)" },
     { "DLT8000", "QUANTUM ", "DLT8000         ", "0250", 0x41u, TRUE,  40000u, "Quantum DLT8000 DLTtape IV (40GB)" },
     { "SDLT220", "QUANTUM ", "SuperDLT1       ", "2929", 0x48u, TRUE, 110000u, "Quantum SuperDLT 220 (110GB)" },
     { "SDLT320", "QUANTUM ", "SDLT320         ", "4D4D", 0x49u, TRUE, 160000u, "Quantum SuperDLT 320 (160GB)" },
-    { "TLZ04",   "DEC     ", "TLZ04    (C) DEC", "0417", 0x13u, FALSE,  1200u, "DEC TLZ04 DDS-1 DAT (1.2GB)" },
-    { "TLZ06",   "DEC     ", "TLZ06    (C) DEC", "044B", 0x13u, TRUE,   2000u, "DEC TLZ06 DDS-1 DCLZ DAT (2.0GB)" },
-    { "TLZ07",   "DEC     ", "TLZ07    (C) DEC", "044C", 0x24u, TRUE,   4000u, "DEC TLZ07 DDS-2 DAT (4.0GB)" },
-    { "TLZ09",   "DEC     ", "TLZ09    (C) DEC", "0175", 0x24u, TRUE,   4000u, "DEC TLZ09 DDS-2 DAT (4.0GB)" },
-    { "TLZ10",   "DEC     ", "TLZ10    (C) DEC", "01CD", 0x25u, TRUE,  12000u, "DEC TLZ10 DDS-3 DAT (12GB)" },
+    { "TLZ04",   "DEC     ", "TLZ04           ", "0417", 0x13u, FALSE,  1200u, "DEC TLZ04 DDS-1 DAT (1.2GB)" },
+    { "TLZ06",   "DEC     ", "TLZ06           ", "044B", 0x13u, TRUE,   2000u, "DEC TLZ06 DDS-1 DCLZ DAT (2.0GB)" },
+    { "TLZ07",   "DEC     ", "TLZ07           ", "044C", 0x24u, TRUE,   4000u, "DEC TLZ07 DDS-2 DAT (4.0GB)" },
+    { "TLZ09",   "DEC     ", "TLZ09           ", "0175", 0x24u, TRUE,   4000u, "DEC TLZ09 DDS-2 DAT (4.0GB)" },
+    { "TLZ10",   "DEC     ", "TLZ10           ", "01CD", 0x25u, TRUE,  12000u, "DEC TLZ10 DDS-3 DAT (12GB)" },
     { "DAT40",   "HP      ", "C5683A          ", "C109", 0x26u, TRUE,  20000u, "HP DAT40 / DDS-4 (20GB)" },
     { "DAT72",   "HP      ", "C7438A          ", "ZP5A", 0x47u, TRUE,  36000u, "HP DAT72 (36GB)" },
     { "LTO1",    "HP      ", "Ultrium 1-SCSI  ", "E31R", 0x40u, TRUE, 100000u, "LTO Ultrium 1 (100GB)" },
     { "LTO2",    "HP      ", "Ultrium 2-SCSI  ", "F63W", 0x42u, TRUE, 200000u, "LTO Ultrium 2 (200GB)" },
     { "LTO3",    "HP      ", "Ultrium 3-SCSI  ", "G54Z", 0x44u, TRUE, 400000u, "LTO Ultrium 3 (400GB)" },
     { "LTO4",    "HP      ", "Ultrium 4-SCSI  ", "H56W", 0x46u, TRUE, 800000u, "LTO Ultrium 4 (800GB)" },
-    { "TSZ07",   "DEC     ", "TSZ07    (C) DEC", "0300", 0x03u, FALSE,   140u, "DEC TSZ07 Kennedy/Cipher 9-track SCSI bridge (1600/6250 bpi)" }
+    { "TSZ07",   "DEC     ", "TSZ07           ", "0300", 0x03u, FALSE,   140u, "DEC TSZ07 Kennedy/Cipher 9-track SCSI bridge (1600/6250 bpi)" }
     };
 
 #define TZ_MODEL_DEFAULT        5                       /* TZ88 */

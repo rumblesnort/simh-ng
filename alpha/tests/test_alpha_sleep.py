@@ -306,6 +306,12 @@ def test_source_contracts() -> None:
             txt = f.read()
         assert "alpha_periph_sleep_enabled" in txt, f"Missing alpha_periph_sleep_enabled in {rel}"
         assert "sim_activate_after" in txt, f"Missing sim_activate_after in {rel}"
+
+    with open(os.path.join(ALPHA_DIR, "alpha_cpu.c"), "r", encoding="utf-8") as f:
+        cpu = f.read()
+    for tok in ("simh_blkio_pending_count () == 0u", "!simh_blkio_has_done ()",
+                "intr_summ != 22u", "qu->flags & UNIT_IDLE"):
+        assert tok in cpu, f"Missing FB-029b/[QA-042-S1] guard {tok!r} in alpha_cpu.c"
     print("PASS")
 
 

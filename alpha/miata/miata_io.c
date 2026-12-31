@@ -3014,28 +3014,6 @@ fprintf (st, "bootflags=%s", alpha_boot_flags[0] ? alpha_boot_flags : "(empty)")
 return SCPE_OK;
 }
 
-static t_stat dka_show_unit_info (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
-{
-static const struct {
-    const char *model;
-    const char *serial;
-    } dka_info[6] = {
-    { "DEC RRD46 CD-ROM", "DEC460004" },
-    { "DEC RZ28 Disk",    "DEC280000" },
-    { "DEC RZ29 Disk",    "DEC290001" },
-    { "DEC RZ29 Disk",    "DEC290002" },
-    { "DEC RRD47 CD-ROM", "DEC470003" },
-    { "DEC RZ1DF Disk",   "DEC1F0005" }
-    };
-int idx = (int) (uptr - dka_units);
-(void) val; (void) desc;
-if (idx < 0 || idx >= 6)
-    return SCPE_IERR;
-fprintf (st, "%s (target %u, S/N=%s)", dka_info[idx].model,
-    dka_scsi_target[idx], dka_info[idx].serial);
-return SCPE_OK;
-}
-
 static const char *dka_description (DEVICE *dptr)
 {
 (void) dptr;
@@ -3047,8 +3025,8 @@ static MTAB dka_mod[] = {
       NULL, NULL, NULL, "Display SCSI host adapter model" },
     { MTAB_XTD|MTAB_VDV, 0, "PCI1 slot 8, S/N=QL10200800", NULL,
       NULL, NULL, NULL, "Display PCI location and controller serial" },
-    { MTAB_XTD|MTAB_VUN, 0, "MODEL", NULL,
-      NULL, &dka_show_unit_info, NULL, "Display SCSI drive model, target, and serial" },
+    { MTAB_XTD|MTAB_VUN|MTAB_VALR, 0, "MODEL", "MODEL=<preset>",
+      &alpha_disk_set_model, &alpha_disk_show_model, NULL, "Display/set DEC SCSI drive identity preset" },
     { MTAB_XTD|MTAB_VUN|MTAB_VALR, 0, "FORMAT", "FORMAT={AUTO|SIMH|VHD|RAW|GZIP}",
       &alpha_disk_set_fmt, &alpha_disk_show_fmt, NULL, "Set/Display disk format" },
     { MTAB_XTD|MTAB_VUN|MTAB_VALR, 0, "CAPAC", "CAPAC=MB",

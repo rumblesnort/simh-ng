@@ -259,6 +259,14 @@ void hsz_exec_scsi (const uint8 *iocb, uint32 handle, uint8 lun, const uint8 *cd
 
 t_stat alpha_disk_set_fmt (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 t_stat alpha_disk_show_fmt (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+t_stat alpha_disk_set_model (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+t_stat alpha_disk_show_model (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+void   alpha_disk_get_preset (const UNIT *uptr, t_bool is_cd,
+                              const char **vendor_out,
+                              const char **product_out,
+                              const char **rev_out);
+void   alpha_disk_preset_serial (const UNIT *uptr, t_bool is_cd, uint32 bus_id,
+                                 uint32 unit_id, char out_serial[16]);
 t_stat alpha_disk_attach (UNIT *uptr, CONST char *cptr, uint32 sector_size);
 t_stat alpha_disk_detach (UNIT *uptr);
 t_offset alpha_disk_size (UNIT *uptr);

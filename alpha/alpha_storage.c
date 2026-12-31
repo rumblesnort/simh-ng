@@ -32,6 +32,15 @@
 #include "alpha_defs.h"
 #include "alpha_sys_defs.h"
 #include "sim_disk.h"
+#include "simh_blkio.h"
+#include "simh_zblk.h"
+#if defined (_WIN32)
+#include <io.h>
+#include <fcntl.h>
+#elif !ALPHA_HAS_PTHREAD
+#include <unistd.h>
+#include <fcntl.h>
+#endif
 #if defined (HAVE_ZLIB)
 #include <zlib.h>
 #endif
@@ -1088,9 +1097,105 @@ switch (cdb[0]) {
 typedef struct {
     uint32 saved_flags;
     t_bool dirty;
+    t_bool is_zblk;
+    uint32 blk_id;
     char   *gz_filename;
     char   *tmp_path;
 } ALPHA_GZ_STATE;
+
+/* ======================================================================
+   FB-030: Authentic DEC Storage Identity Presets
+   Per PERIPHERAL_IDENTITY_CATALOG.md §2.1:
+     - Clean space-padded ASCII strings (NO copyright markers).
+     - Functional equivalence across all presets in a class.
+     - Synthetic deterministic serial numbers (SNG-...) only.
+   ====================================================================== */
+
+typedef struct {
+    const char *preset_id;
+    const char *cli_name;
+    const char *vendor;                                 /* 8 bytes */
+    const char *product;                                /* 16 bytes */
+    const char *rev;                                    /* 4 bytes */
+    t_bool      is_cdrom;
+    t_bool      is_tape;
+} ALPHA_STORAGE_PRESET;
+
+static const ALPHA_STORAGE_PRESET alpha_storage_presets[] = {
+    { "dec_rz25l", "RZ25L", "DEC     ", "RZ25L           ", "0006", FALSE, FALSE },
+    { "dec_rz26l", "RZ26L", "DEC     ", "RZ26L           ", "0440", FALSE, FALSE },
+    { "dec_rz28m", "RZ28M", "DEC     ", "RZ28M           ", "0568", FALSE, FALSE },
+    { "dec_rz29b", "RZ29B", "DEC     ", "RZ29B           ", "0016", FALSE, FALSE },
+    { "dec_rz1db", "RZ1DB", "DEC     ", "RZ1DB-CS        ", "0372", FALSE, FALSE },
+    { "dec_rz1fb", "RZ1FB", "DEC     ", "RZ1FB-CA        ", "0372", FALSE, FALSE },
+    { "dec_bd036", "BD036", "COMPAQ  ", "BD0366349B      ", "3B05", FALSE, FALSE },
+    { "dec_rrd46", "RRD46", "DEC     ", "RRD46           ", "0557", TRUE,  FALSE },
+    { "dec_tlz06", "TLZ06", "DEC     ", "TLZ06           ", "04B1", FALSE, TRUE  },
+    { "dec_tz88",  "TZ88",  "DEC     ", "TZ88            ", "0016", FALSE, TRUE  }
+    };
+
+#define ALPHA_NUM_STORAGE_PRESETS ((uint32) (sizeof (alpha_storage_presets) / sizeof (alpha_storage_presets[0])))
+#define ALPHA_PRESET_DEFAULT_DISK 2u                    /* RZ28M */
+#define ALPHA_PRESET_DEFAULT_CD   7u                    /* RRD46 */
+
+static uint32 alpha_disk_preset_index (const UNIT *uptr, t_bool is_cd)
+{
+if (uptr != NULL && uptr->u4 != 0 && (uint32) (uptr->u4 - 1) < ALPHA_NUM_STORAGE_PRESETS)
+    return (uint32) (uptr->u4 - 1);
+return is_cd ? ALPHA_PRESET_DEFAULT_CD : ALPHA_PRESET_DEFAULT_DISK;
+}
+
+void alpha_disk_get_preset (const UNIT *uptr, t_bool is_cd,
+                            const char **vendor_out,
+                            const char **product_out,
+                            const char **rev_out)
+{
+const ALPHA_STORAGE_PRESET *p = &alpha_storage_presets[alpha_disk_preset_index (uptr, is_cd)];
+if (vendor_out)  *vendor_out  = p->vendor;
+if (product_out) *product_out = p->product;
+if (rev_out)     *rev_out     = p->rev;
+}
+
+void alpha_disk_preset_serial (const UNIT *uptr, t_bool is_cd, uint32 bus_id,
+                               uint32 unit_id, char out_serial[16])
+{
+uint32 pidx = alpha_disk_preset_index (uptr, is_cd);
+uint32 hash = (0xA1F0u ^ (bus_id * 0x131u) ^ (unit_id * 0x47u) ^ (pidx * 0x9Du)) & 0xFFFFu;
+snprintf (out_serial, 16, "SNG-%02X%02X-%04X", bus_id & 0xFFu, unit_id & 0xFFu, hash);
+}
+
+t_stat alpha_disk_set_model (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+uint32 i;
+(void) val; (void) desc;
+if (uptr == NULL || cptr == NULL || *cptr == '\0')
+    return SCPE_ARG;
+for (i = 0; i < ALPHA_NUM_STORAGE_PRESETS; i++) {
+    if (MATCH_CMD (cptr, alpha_storage_presets[i].cli_name) == 0 ||
+        MATCH_CMD (cptr, alpha_storage_presets[i].preset_id) == 0) {
+        uptr->u4 = (int32) (i + 1u);
+        return SCPE_OK;
+        }
+    }
+return sim_messagef (SCPE_ARG, "%s: Unknown DEC storage preset '%s'\n", sim_uname (uptr), cptr);
+}
+
+t_stat alpha_disk_show_model (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+t_bool is_cd = (uptr != NULL && uptr->u3 != 0);
+const ALPHA_STORAGE_PRESET *p = &alpha_storage_presets[alpha_disk_preset_index (uptr, is_cd)];
+char serial[16];
+uint32 unit_id = 0;
+(void) val; (void) desc;
+if (uptr != NULL) {
+    DEVICE *dptr = find_dev_from_unit (uptr);
+    if (dptr != NULL && dptr->units != NULL)
+        unit_id = (uint32) (uptr - dptr->units);
+    }
+alpha_disk_preset_serial (uptr, is_cd, 0u, unit_id, serial);
+fprintf (st, "%.8s %.16s rev %.4s S/N=%s", p->vendor, p->product, p->rev, serial);
+return SCPE_OK;
+}
 
 static t_bool alpha_disk_ends_with (const char *s, const char *ext)
 {
@@ -2374,8 +2479,14 @@ return r;
 
 t_stat alpha_disk_show_fmt (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
+ALPHA_GZ_STATE *gs;
 if (uptr == NULL)
     return SCPE_IERR;
+gs = (ALPHA_GZ_STATE *) uptr->up7;
+if (gs != NULL && gs->is_zblk) {
+    fprintf (st, "SIMH-ZBLK format");
+    return SCPE_OK;
+    }
 if (uptr->flags & ADK_GZIP) {
     if (uptr->flags & UNIT_ATT) {
         uint32 inner = DK_GET_FMT (uptr);
@@ -2422,6 +2533,61 @@ if (sim_switches & SWMASK ('F')) {
     }
 
 ro_only = ((sim_switches & SWMASK ('R')) != 0) || ((uptr->flags & UNIT_RO) != 0);
+
+/* Auto-detect SMHZBLK1 (SIMH-ZBLK v1) growable+compressed container via Layer 1 simh_blkio. */
+if (!(sim_switches & (SWMASK ('C') | SWMASK ('D') | SWMASK ('M') | SWMASK ('N'))) &&
+    !(uptr->flags & ADK_GZIP) &&
+    simh_zblk_is_zblk_path (path)) {
+    int fd;
+    uint32 blk_id = SIMH_BLKIO_INVALID_ID;
+    bool is_zblk = false;
+    int zrc;
+#if defined (_WIN32)
+    fd = _open (path, (ro_only ? _O_RDONLY : _O_RDWR) | _O_BINARY);
+#else
+    fd = open (path, ro_only ? O_RDONLY : O_RDWR);
+#endif
+    if (fd >= 0) {
+        zrc = simh_zblk_open_auto_fd (fd, 0ULL, false, (bool) ro_only, &blk_id, &is_zblk);
+#if defined (_WIN32)
+        _close (fd);
+#else
+        close (fd);
+#endif
+        if (zrc != 0) {
+            uptr->flags = (uptr->flags & ~(DKUF_FMT | ADK_GZIP)) | saved_flags;
+            uptr->capac = (t_addr) saved_capac;
+            return sim_messagef (SCPE_OPENERR, "%s: Failed to open SIMH-ZBLK '%s' (err=%d)\n",
+                                 sim_uname (uptr), path, zrc);
+            }
+        if (is_zblk) {
+            ALPHA_GZ_STATE *gs = (ALPHA_GZ_STATE *) calloc (1, sizeof (ALPHA_GZ_STATE));
+            uint64_t vsz = simh_blkio_get_capacity (blk_id);
+            DEVICE *dptr = find_dev_from_unit (uptr);
+            if (gs == NULL) {
+                simh_blkio_close (blk_id);
+                return SCPE_MEM;
+                }
+            gs->saved_flags = saved_flags;
+            gs->is_zblk = TRUE;
+            gs->blk_id = blk_id;
+            uptr->up7 = gs;
+            uptr->filename = (char *) malloc (strlen (path) + 1u);
+            if (uptr->filename != NULL)
+                strcpy (uptr->filename, path);
+            uptr->flags |= UNIT_ATT;
+            if (ro_only)
+                uptr->flags |= UNIT_RO;
+            else
+                uptr->flags &= ~UNIT_RO;
+            uptr->capac = (t_addr) ((dptr != NULL && (dptr->flags & DEV_SECTORS)) ? (vsz / sector_size) : vsz);
+            sim_messagef (SCPE_OK, "%s: '%s' Contains SIMH-ZBLK v1 container (%llu bytes)\n",
+                          sim_uname (uptr), path, (unsigned long long) vsz);
+            return SCPE_OK;
+            }
+        simh_blkio_close (blk_id);
+        }
+    }
 
 if (uptr->flags & ADK_GZIP)
     is_gzip = TRUE;
@@ -2629,6 +2795,17 @@ t_stat dr;
 t_bool ro_on_detach = ((uptr->flags & UNIT_RO) != 0);
 
 uptr->up7 = NULL;
+if (gs != NULL && gs->is_zblk) {
+    simh_blkio_close (gs->blk_id);
+    if (uptr->filename != NULL) {
+        free (uptr->filename);
+        uptr->filename = NULL;
+        }
+    uptr->flags = (uptr->flags & ~(UNIT_ATT | UNIT_RO | DKUF_FMT | ADK_GZIP)) | gs->saved_flags;
+    uptr->capac = 0;
+    free (gs);
+    return SCPE_OK;
+    }
 dr = sim_disk_detach (uptr);
 if (gs != NULL) {
 #if defined (HAVE_ZLIB)
@@ -2648,9 +2825,13 @@ return (cr != SCPE_OK) ? cr : dr;
 
 t_offset alpha_disk_size (UNIT *uptr)
 {
+ALPHA_GZ_STATE *gs;
 t_offset sz;
 if (uptr == NULL || !(uptr->flags & UNIT_ATT))
     return 0;
+gs = (ALPHA_GZ_STATE *) uptr->up7;
+if (gs != NULL && gs->is_zblk)
+    return (t_offset) simh_blkio_get_capacity (gs->blk_id);
 sz = sim_disk_size (uptr);
 if (sz == (t_offset) -1)
     return 0;
@@ -2659,14 +2840,23 @@ return sz;
 
 void alpha_disk_flush (UNIT *uptr)
 {
+ALPHA_GZ_STATE *gs;
+if (uptr == NULL || !(uptr->flags & UNIT_ATT))
+    return;
+gs = (ALPHA_GZ_STATE *) uptr->up7;
+if (gs != NULL && gs->is_zblk) {
+    (void) simh_blkio_flush_sync (gs->blk_id);
+    return;
+    }
 /* Dispatch guest cache-flush commands strictly through sim_disk's io_flush
    hook; never call raw fflush(u->fileref) / fsync(fileno(u->fileref)). */
-if (uptr != NULL && (uptr->flags & UNIT_ATT) && uptr->io_flush != NULL)
+if (uptr->io_flush != NULL)
     uptr->io_flush (uptr);
 }
 
 t_stat alpha_disk_read_bytes (UNIT *uptr, t_offset offset, uint8 *buf, uint32 len, uint32 *bytes_read)
 {
+ALPHA_GZ_STATE *gs;
 uint32 sec_sz = 512u;
 t_lba start_lba;
 uint32 head_off;
@@ -2675,10 +2865,31 @@ t_stat r;
 
 if (bytes_read)
     *bytes_read = 0;
-if (uptr == NULL || !(uptr->flags & UNIT_ATT) || uptr->up8 == NULL)
+if (uptr == NULL || !(uptr->flags & UNIT_ATT))
     return SCPE_UNATT;
 if (len == 0)
     return SCPE_OK;
+gs = (ALPHA_GZ_STATE *) uptr->up7;
+if (gs != NULL && gs->is_zblk) {
+    uint64_t cap = simh_blkio_get_capacity (gs->blk_id);
+    uint32 to_rd;
+    int zrc;
+    if (offset < 0 || (uint64_t) offset >= cap) {
+        memset (buf, 0, len);
+        return SCPE_OK;
+        }
+    to_rd = (uint32) (((uint64_t) len > cap - (uint64_t) offset) ? (cap - (uint64_t) offset) : (uint64_t) len);
+    zrc = simh_blkio_read_sync (gs->blk_id, (uint64_t) offset, to_rd, buf);
+    if (zrc != 0)
+        return SCPE_IOERR;
+    if (to_rd < len)
+        memset (buf + to_rd, 0, len - to_rd);
+    if (bytes_read)
+        *bytes_read = to_rd;
+    return SCPE_OK;
+    }
+if (uptr->up8 == NULL)
+    return SCPE_UNATT;
 head_off = (uint32) (offset % sec_sz);
 start_lba = (t_lba) (offset / sec_sz);
 if (head_off == 0 && (len % sec_sz) == 0) {
@@ -2718,6 +2929,7 @@ if (head_off == 0 && (len % sec_sz) == 0) {
 
 t_stat alpha_disk_write_bytes (UNIT *uptr, t_offset offset, const uint8 *buf, uint32 len, uint32 *bytes_written)
 {
+ALPHA_GZ_STATE *gs;
 uint32 sec_sz = 512u;
 t_lba start_lba;
 uint32 head_off;
@@ -2726,12 +2938,29 @@ t_stat r;
 
 if (bytes_written)
     *bytes_written = 0;
-if (uptr == NULL || !(uptr->flags & UNIT_ATT) || uptr->up8 == NULL)
+if (uptr == NULL || !(uptr->flags & UNIT_ATT))
     return SCPE_UNATT;
 if (uptr->flags & UNIT_RO)
     return SCPE_RO;
 if (len == 0)
     return SCPE_OK;
+gs = (ALPHA_GZ_STATE *) uptr->up7;
+if (gs != NULL && gs->is_zblk) {
+    uint64_t cap = simh_blkio_get_capacity (gs->blk_id);
+    uint32 to_wr;
+    int zrc;
+    if (offset < 0 || (uint64_t) offset >= cap)
+        return SCPE_OK;
+    to_wr = (uint32) (((uint64_t) len > cap - (uint64_t) offset) ? (cap - (uint64_t) offset) : (uint64_t) len);
+    zrc = simh_blkio_write_sync (gs->blk_id, (uint64_t) offset, to_wr, buf);
+    if (zrc != 0)
+        return SCPE_IOERR;
+    if (bytes_written)
+        *bytes_written = to_wr;
+    return SCPE_OK;
+    }
+if (uptr->up8 == NULL)
+    return SCPE_UNATT;
 head_off = (uint32) (offset % sec_sz);
 start_lba = (t_lba) (offset / sec_sz);
 if (head_off == 0 && (len % sec_sz) == 0) {

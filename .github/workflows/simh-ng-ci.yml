@@ -60,7 +60,8 @@ jobs:
             alpha/tests/test_mser.py \
             alpha/tests/test_alpha_clip.py \
             alpha/tests/test_alpha_banner.py \
-            alpha/tests/test_alpha_sleep.py; do
+            alpha/tests/test_alpha_sleep.py \
+            alpha/tests/test_alpha_zblk.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done
@@ -94,7 +95,8 @@ jobs:
             alpha/tests/test_mser.py \
             alpha/tests/test_alpha_clip.py \
             alpha/tests/test_alpha_banner.py \
-            alpha/tests/test_alpha_sleep.py; do
+            alpha/tests/test_alpha_sleep.py \
+            alpha/tests/test_alpha_zblk.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done
@@ -154,7 +156,8 @@ jobs:
             alpha/tests/test_alpha_fp.py \
             alpha/miata/firmware/tests/test_pal_nt.py \
             alpha/tests/test_alpha_banner.py \
-            alpha/tests/test_alpha_sleep.py; do
+            alpha/tests/test_alpha_sleep.py \
+            alpha/tests/test_alpha_zblk.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done
@@ -233,7 +236,8 @@ jobs:
             alpha/tests/test_alpha_fp.py \
             alpha/miata/firmware/tests/test_pal_nt.py \
             alpha/tests/test_alpha_banner.py \
-            alpha/tests/test_alpha_sleep.py; do
+            alpha/tests/test_alpha_sleep.py \
+            alpha/tests/test_alpha_zblk.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done

@@ -26,6 +26,12 @@ extern t_uint64 alpha_disk_size (UNIT *uptr);
 extern void     alpha_disk_flush (UNIT *uptr);
 extern t_stat   alpha_disk_read_bytes (UNIT *uptr, t_offset offset, uint8 *buf, uint32 len, uint32 *bytes_read);
 extern t_stat   alpha_disk_write_bytes (UNIT *uptr, t_offset offset, const uint8 *buf, uint32 len, uint32 *bytes_written);
+extern void     alpha_disk_get_preset (const UNIT *uptr, t_bool is_cd,
+                                       const char **vendor_out,
+                                       const char **product_out,
+                                       const char **rev_out);
+extern void     alpha_disk_preset_serial (const UNIT *uptr, t_bool is_cd, uint32 bus_id,
+                                          uint32 unit_id, char out_serial[16]);
 
 /* Active context pointer solely for legacy board SCSI hooks (tz/hsz) whose
    existing callback signatures take (iocb, buf, len, to_host) without userdata.
@@ -316,13 +322,20 @@ switch (cdb[0]) {
         {
         uint8 inq[36];
         uint32 alen = cdb[4];
+        const char *vend = "DEC     ";
+        const char *prod = is_cd ? "RRD46           " : "RZ28            ";
+        const char *rev  = "1.0 ";
+        /* Preserve legacy RZ28/RRD46 rev 1.0 when MODEL is unset (u4 == 0) so
+           existing Tru64 dsfmgr/LSM disk labels do not re-enumerate as clones. */
+        if (u != NULL && u->u4 != 0)
+            alpha_disk_get_preset (u, is_cd, &vend, &prod, &rev);
         memset (inq, 0, sizeof (inq));
         inq[0] = is_cd ? 0x05u : 0x00u;
         inq[1] = is_cd ? 0x80u : 0x00u;
         inq[2] = 0x02u; inq[3] = 0x02u; inq[4] = 31u;
-        memcpy (inq + 8,  "DEC     ", 8);
-        memcpy (inq + 16, is_cd ? "RRD46           " : "RZ28            ", 16);
-        memcpy (inq + 32, "1.0 ", 4);
+        memcpy (inq + 8,  vend, 8);
+        memcpy (inq + 16, prod, 16);
+        memcpy (inq + 32, rev, 4);
         if (alen > 36u) alen = 36u;
         if (alen > 0u) isp_dma_xfer_ctx (ctx, iocb, inq, alen, TRUE);
         isp_push_rsp (ctx, handle, 0, 0, 0x0F00u, 0);
