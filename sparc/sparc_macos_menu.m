@@ -13,6 +13,7 @@
 #if defined(__APPLE__) && defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
 
 #import <AppKit/AppKit.h>
+#include "sparc_icon_32bit.h"
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -479,6 +480,18 @@ static void install_on_main_thread (SparcMenuConfig cfg)
         [machMenu release];
         [mainMenu addItem:machTop];
         [machTop release];
+
+        NSData *iconData = [[NSData alloc] initWithBytesNoCopy:(void *)sparc_icon_32bit_png
+                                                        length:sparc_icon_32bit_png_len
+                                                  freeWhenDone:NO];
+        if (iconData) {
+            NSImage *iconImg = [[NSImage alloc] initWithData:iconData];
+            if (iconImg) {
+                [app setApplicationIconImage:iconImg];
+                [iconImg release];
+            }
+            [iconData release];
+        }
 
         g_menu_installed = YES;
         atomic_store_explicit (&g_menu_ready, 1, memory_order_release);

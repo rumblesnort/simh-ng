@@ -681,6 +681,14 @@ static SIM_INLINE void emit32(JIT_CTX *j, uint32 insn)
         j->overflow = TRUE;
 }
 
+static SIM_INLINE void patch_or(JIT_CTX *j, uint32 idx, uint32 bits)
+{
+    if (idx < j->cap)
+        j->buf[idx] |= bits;
+    else
+        j->overflow = TRUE;
+}
+
 static void emit_mov_imm64(JIT_CTX *j, uint32 rd, t_uint64 val)
 {
     emit32(j, 0xD2800000u | ((uint32)(val & 0xFFFFu) << 5) | rd);
@@ -1090,10 +1098,10 @@ static void emit_shared_stubs(struct SPARC_JIT_STATE *st)
         uint32 have_ppage_patch = j.len;
         emit32(&j, 0x14000000u); /* b .have_ppage */
         /* .vpage_ok: */
-        j.buf[vpage_ok_patch] |= ((uint32)(j.len - vpage_ok_patch) & 0x7FFFFu) << 5;
+        patch_or(&j, vpage_ok_patch, ((uint32)(j.len - vpage_ok_patch) & 0x7FFFFu) << 5);
         emit_ldr64_sp(&j, A64_X11, JIT_OFF_PPAGE);
         /* .have_ppage: */
-        j.buf[have_ppage_patch] |= ((uint32)(j.len - have_ppage_patch) & 0x03FFFFFFu);
+        patch_or(&j, have_ppage_patch, ((uint32)(j.len - have_ppage_patch) & 0x03FFFFFFu));
     }
 
     /* Probe 2-way cache bucket using packed 64-bit tag ((gen<<32)|(win_key<<16)|mode_key) */
@@ -1137,7 +1145,7 @@ static void emit_shared_stubs(struct SPARC_JIT_STATE *st)
         {
             uint32 k;
             for (k = 0u; k < m; k++)
-                j.buf[miss_patches[k]] |= ((uint32)(j.len - miss_patches[k]) & 0x7FFFFu) << 5;
+                patch_or(&j, miss_patches[k], ((uint32)(j.len - miss_patches[k]) & 0x7FFFFu) << 5);
         }
         if (way + 1u < SPARC_JIT_CACHE_WAYS)
             emit_add_imm(&j, A64_X13, A64_X13, (uint32)sizeof(SPARC_JIT_SLOT));
@@ -1745,7 +1753,7 @@ static void emit_alu_or_sethi(JIT_CTX *j, uint32 insn, t_bool write_ccr)
                 emit32(j, 0xAA0003E0u | (xb << 16) | xd); /* mov xd, xb */
                 guest_commit(j, rd, xd);
             }
-            j->buf[patch_skip] |= ((j->len - patch_skip) & 0x7FFFFu) << 5;
+            patch_or(j, patch_skip, ((j->len - patch_skip) & 0x7FFFFu) << 5);
             break;
         }
         case 0x2F: { /* MOVr */
@@ -1768,7 +1776,7 @@ static void emit_alu_or_sethi(JIT_CTX *j, uint32 insn, t_bool write_ccr)
                 emit32(j, 0xAA0003E0u | (xb << 16) | xd); /* mov xd, xb */
                 guest_commit(j, rd, xd);
             }
-            j->buf[patch_skip] |= ((j->len - patch_skip) & 0x7FFFFu) << 5;
+            patch_or(j, patch_skip, ((j->len - patch_skip) & 0x7FFFFu) << 5);
             break;
         }
         default:
@@ -2655,7 +2663,7 @@ static void emit_branch_or_call(JIT_CTX *j, uint16 ctx_key, uint32 insn,
             }
             emit_delay_insn(j, ctx_key, delay_insn, pc + 4ULL, 0ULL, total_executed - 1u, TRUE);
             if (annul)
-                j->buf[skip_delay_patch] |= ((uint32)(j->len - skip_delay_patch) & 0x7FFFFu) << 5;
+                patch_or(j, skip_delay_patch, ((uint32)(j->len - skip_delay_patch) & 0x7FFFFu) << 5);
         }
 
         emit32(j, 0xB94063ECu); /* ldr w12, [sp, #96] */
@@ -2883,6 +2891,8 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
         t_bool is_store = FALSE, is_signed = FALSE, is_dbl = FALSE, is_64 = FALSE;
         uint32 width = 0, asi_kind = JIT_ASI_DEFAULT;
 
+        if (j.overflow)
+            break;
         if (is_br[i]) {
             t_bool has_delay = (i + 1u < n);
             emit_branch_or_call(&j, ctx_key, insn, has_delay ? insns[i + 1u] : 0u,
@@ -2955,19 +2965,23 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
     {
         uint32 last_stub_idx = 0u;
         for (i = 0; i < j.bail_count; i++) {
-            uint32 patch_idx = j.bail_patches[i];
-            t_bool reuse = (i > 0u &&
-                            j.bail_pcs[i] == j.bail_pcs[i - 1u] &&
-                            j.bail_npcs[i] == j.bail_npcs[i - 1u] &&
-                            j.bail_insns[i] == j.bail_insns[i - 1u] &&
-                            j.bail_keep_npc[i] == j.bail_keep_npc[i - 1u]);
+            uint32 patch_idx;
+            t_bool reuse;
+            if (j.overflow)
+                break;
+            patch_idx = j.bail_patches[i];
+            reuse = (i > 0u &&
+                     j.bail_pcs[i] == j.bail_pcs[i - 1u] &&
+                     j.bail_npcs[i] == j.bail_npcs[i - 1u] &&
+                     j.bail_insns[i] == j.bail_insns[i - 1u] &&
+                     j.bail_keep_npc[i] == j.bail_keep_npc[i - 1u]);
             if (reuse) {
                 int32 rel = (int32)(last_stub_idx - patch_idx);
-                j.buf[patch_idx] |= ((uint32)rel & 0x7FFFFu) << 5;
+                patch_or(&j, patch_idx, ((uint32)rel & 0x7FFFFu) << 5);
             } else {
                 int32 rel = (int32)(j.len - patch_idx);
                 last_stub_idx = j.len;
-                j.buf[patch_idx] |= ((uint32)rel & 0x7FFFFu) << 5;
+                patch_or(&j, patch_idx, ((uint32)rel & 0x7FFFFu) << 5);
                 emit_mov_imm64(&j, A64_X9, j.bail_pcs[i]);
                 emit_str64_off(&j, A64_X9, A64_X19, (uint32)offsetof(SPARC_CPU, pc));
                 if (!j.bail_keep_npc[i]) {

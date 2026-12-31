@@ -72,6 +72,8 @@
     .equ BAN_SAVE_BUS,       0xFB28
     .equ BAN_SAVE_DEV,       0xFB30
     .equ BAN_SAVE_FN,        0xFB38
+    .equ BAN_IDE_MODELS,     0xFB40
+    .equ BAN_IDE_MDL_STRIDE, 48
 
 ! ==================== Pure-ASM POR Startup Banner (FB-021 Dynamic Probe) ====================
 ! ban_put_dec(%o1 = uint64): prints unsigned decimal to UART.
@@ -116,6 +118,54 @@ ban_put_dec:
 9:
     setx    BOOT_SRAM_PA, %g1, %o5
     set     BAN_SAVE_O7_2, %g1
+    ldxa    [%o5 + %g1] 0x14, %o7
+    retl
+    nop
+
+! ban_put_hex16(%o1 = uint16): prints 4 lowercase hex digits (no leading zeros stripped).
+ban_put_hex16:
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_O7_3, %g1
+    stxa    %o7, [%o5 + %g1] 0x14
+    set     BAN_SAVE_TMP0, %g1
+    stxa    %o1, [%o5 + %g1] 0x14
+    srlx    %o1, 8, %o1
+    call    ban_put_hex_byte
+    mov     1, %o2
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_TMP0, %g1
+    ldxa    [%o5 + %g1] 0x14, %o1
+    call    ban_put_hex_byte
+    mov     1, %o2
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_O7_3, %g1
+    ldxa    [%o5 + %g1] 0x14, %o7
+    retl
+    nop
+
+! ban_put_pci_prefix(%g5 = board_id, %g2 = bus): prints "  /pci@1f,0[/pci@1,{0|1}]/"
+ban_put_pci_prefix:
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_O7_3, %g1
+    stxa    %o7, [%o5 + %g1] 0x14
+    cmp     %g5, 3
+    be      %xcc, 1f
+    nop
+    cmp     %g2, 2
+    be      %xcc, 2f
+    nop
+    set     s_ban_pfx_simba_b - boot_pc_ref, %o1
+    ba,a    3f
+2:
+    set     s_ban_pfx_simba_a - boot_pc_ref, %o1
+    ba,a    3f
+1:
+    set     s_ban_pfx_hb - boot_pc_ref, %o1
+3:
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_O7_3, %g1
     ldxa    [%o5 + %g1] 0x14, %o7
     retl
     nop
@@ -278,6 +328,16 @@ ban_put_ide_list:
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
     setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_IDE_MODELS, %g1
+    add     %o5, %g1, %o5
+    mov     BAN_IDE_MDL_STRIDE, %g1
+    mulx    %g2, %g1, %g1
+    call    ofw_uart_puts_pa
+    add     %o5, %g1, %o1
+    set     s_ban_sp2 - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    setx    BOOT_SRAM_PA, %g1, %o5
     add     %o5, 0x40, %o5
     sllx    %g2, 3, %g1
     ldxa    [%o5 + %g1] 0x14, %o1           ! sector count
@@ -294,6 +354,16 @@ ban_put_ide_list:
     call    ofw_uart_putc
     add     %g2, 0x30, %o1                  ! '0'
     set     s_ban_ide_c1 - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_IDE_MODELS, %g1
+    add     %o5, %g1, %o5
+    mov     BAN_IDE_MDL_STRIDE, %g1
+    mulx    %g2, %g1, %g1
+    call    ofw_uart_puts_pa
+    add     %o5, %g1, %o1
+    set     s_ban_ide_c2 - boot_pc_ref, %o1
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
 8:
@@ -472,10 +542,10 @@ boot_pc_ref:
 42:
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
-    ! Walk live PCI config space (0x1FE01000000ULL): bus 0..1, dev 0..31, fn 0..7
+    ! Walk live PCI config space (0x1FE01000000ULL): bus 0..2, dev 0..31, fn 0..7
     mov     0, %g2                          ! bus
 5:
-    cmp     %g2, 2
+    cmp     %g2, 3
     bgeu    %xcc, ban_after_probe
     nop
     mov     0, %g3                          ! dev
@@ -497,6 +567,25 @@ boot_pc_ref:
     or      %o5, %g1, %o5
     lduwa   [%o5 + %g0] 0x14, %o3           ! raw PCI VID/DID bytes (BE-packed)
     set     0xFFFFFFFF, %g1
+    cmp     %o3, %g1
+    be      %xcc, 57f
+    nop
+    brz     %o3, 57f
+    nop
+    ! Skip host/PCI/ISA bridges: 108e:a000, 108e:a001, 108e:5000, 10b9:1533
+    set     0x8E1000A0, %g1
+    cmp     %o3, %g1
+    be      %xcc, 57f
+    nop
+    set     0x8E1001A0, %g1
+    cmp     %o3, %g1
+    be      %xcc, 57f
+    nop
+    set     0x8E100050, %g1
+    cmp     %o3, %g1
+    be      %xcc, 57f
+    nop
+    set     0xB9103315, %g1
     cmp     %o3, %g1
     be      %xcc, 57f
     nop
@@ -564,11 +653,57 @@ boot_pc_ref:
     ! Check Oxford OX16PCI954 MSER (1415:9501 -> 0x15140195)
     set     0x15140195, %g1
     cmp     %o3, %g1
-    bne     %xcc, 57f
+    bne     %xcc, 565f
     nop
-    set     s_ban_mser - boot_pc_ref, %o1
+    call    ban_put_pci_prefix
+    nop
+    set     s_ban_mser_name - boot_pc_ref, %o1
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
+    mov     %g3, %o1
+    call    ban_put_hex_byte
+    mov     0, %o2
+    set     s_ban_mser_desc - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    ba,a    57f
+565:
+    ! Generic fallback: "<prefix>pci<vid>,<did>@<dev>\n" for any future PCI expansion card
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_TMP1, %g1
+    stxa    %o3, [%o5 + %g1] 0x14           ! save raw VID:DID
+    call    ban_put_pci_prefix
+    nop
+    set     s_ban_pci_gen - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_TMP1, %g1
+    ldxa    [%o5 + %g1] 0x14, %o3
+    srlx    %o3, 24, %o1                    ! VID_lo
+    srlx    %o3, 16, %g1
+    and     %g1, 0xFF, %g1                  ! VID_hi
+    sllx    %g1, 8, %g1
+    call    ban_put_hex16
+    or      %o1, %g1, %o1                   ! VID
+    call    ofw_uart_putc
+    mov     0x2C, %o1                       ! ','
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_TMP1, %g1
+    ldxa    [%o5 + %g1] 0x14, %o3
+    srlx    %o3, 8, %o1
+    and     %o1, 0xFF, %o1                  ! DID_lo
+    and     %o3, 0xFF, %g1                  ! DID_hi
+    sllx    %g1, 8, %g1
+    call    ban_put_hex16
+    or      %o1, %g1, %o1                   ! DID
+    call    ofw_uart_putc
+    mov     0x40, %o1                       ! '@'
+    mov     %g3, %o1                        ! dev
+    call    ban_put_hex_byte
+    mov     0, %o2
+    call    ofw_uart_putc
+    mov     0x0A, %o1                       ! '\n'
 57:
     ba      52b
     add     %g4, 1, %g4
@@ -1602,12 +1737,12 @@ s_por_mac_pre:  .asciz "Ethernet address "
 s_por_hostid:   .asciz ", Host ID: "
 s_por_dot_nl2:  .asciz ".\n\n"
 s_por_box:
-    .ascii "*******************************************************************************\n"
-    .ascii "*  simh-ng Clean-Room Open Firmware V1.0 (Sun Ultra 5 / sun4u)                *\n"
-    .ascii "*  (C) 2026 rumblesnort (github.com/rumblesnort/simh-ng)                      *\n"
-    .ascii "*  Licensed under the BSD 3-Clause License (SPDX-License-Identifier:          *\n"
-    .ascii "*  BSD-3-Clause). Upstream SIMH components MIT licensed.                      *\n"
-    .asciz "*******************************************************************************\n\n"
+    .ascii "     ______     simh-ng Clean-Room Open Firmware V1.0 (Sun Ultra 5 / sun4u)\n"
+    .ascii "   /###/\\###\\   (C) 2026 rumblesnort (github.com/rumblesnort/simh-ng)\n"
+    .ascii "  |###|\\_ \\##|  Licensed under the BSD 3-Clause License\n"
+    .ascii "  |###\\ _\\/##|  SPDX-License-Identifier: BSD-3-Clause\n"
+    .ascii "   \\###\\/###/   Upstream SIMH components MIT licensed.\n"
+    .asciz "     ------     Console: ttya (9600 8N1, VT100) / m64B\n\n"
 s_por_mem_hdr:  .asciz "Probing memory...\n"
 s_por_bank0:    .asciz "  Bank 0: "
 s_por_bank_ok0: .asciz " MB (DIMM 0/1)  OK\n"
@@ -1625,12 +1760,19 @@ s_ban_ebus:
 s_ban_hme:      .asciz "  /pci@1f,0/pci@1,1/network@1,1      (hme0 - Happy Meal 10/100 Ethernet)\n"
 s_ban_ide:      .asciz "  /pci@1f,0/pci@1,1/ide@3            (CMD646 PCI-EIDE Controller)\n"
 s_ban_ide_d0:   .asciz "    /disk@"
-s_ban_ide_d1:   .asciz ",0                        SIMH-NG VIRTUAL DISK   "
+s_ban_ide_d1:   .asciz ",0                        "
+s_ban_sp2:      .asciz "  "
 s_ban_ide_c0:   .asciz "    /cdrom@"
-s_ban_ide_c1:   .asciz ",0                       SIMH-NG VIRTUAL CDROM  CD-ROM\n"
+s_ban_ide_c1:   .asciz ",0                       "
+s_ban_ide_c2:   .asciz "  CD-ROM\n"
 s_ban_m64_a:    .asciz "  /pci@1f,0/pci@1,1/SUNW,m64B@2      (ATI Rage II+ / Mach64, "
 s_ban_m64_b:    .asciz ")\n"
-s_ban_mser:     .asciz "  /pci@1f,0/pci@1,1/serial@4         (pci1415,9501 - OX16PCI954 Quad 16550A)\n"
+s_ban_pfx_simba_b: .asciz "  /pci@1f,0/pci@1,1/"
+s_ban_pfx_simba_a: .asciz "  /pci@1f,0/pci@1,0/"
+s_ban_pfx_hb:      .asciz "  /pci@1f,0/"
+s_ban_mser_name: .asciz "serial@"
+s_ban_mser_desc: .asciz "         (pci1415,9501 - OX16PCI954 Quad 16550A)\n"
+s_ban_pci_gen:   .asciz "pci"
 s_ban_fas:      .asciz "  /sbus@1f,0/SUNW,fas                (Fast-Wide SCSI)\n"
 s_ban_esp:      .asciz "  /sbus@1f,0/esp                     (SCSI-2)\n"
 s_ban_sbus_hme: .asciz "  /sbus@1f,0/SUNW,hme                (Happy Meal 10/100 Ethernet)\n"

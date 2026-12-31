@@ -147,6 +147,9 @@ typedef struct {
 
 static MSER_PORT mser_ports[MSER_NUM_PORTS];
 static t_bool mser_enabled = TRUE;
+static uint32 mser_bus = 1u;
+static uint32 mser_pci_dev = 4u;
+static uint32 mser_ino = U5_INO_MSER;
 static uint32 mser_bar0 = U5_MSER_BAR0_BASE;
 static uint32 mser_bar1 = U5_MSER_BAR1_BASE;
 static t_bool mser_irq_asserted = FALSE;
@@ -167,12 +170,16 @@ static t_stat mser_reset(DEVICE *dptr);
 static t_stat mser_attach(UNIT *uptr, CONST char *cptr);
 static t_stat mser_detach(UNIT *uptr);
 static t_stat mser_show(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+static t_stat mser_show_slot(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+static t_stat mser_set_slot(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat mser_set_mode(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat mser_set_en(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 
 static MTAB mser_mod[] = {
     { MTAB_XTD | MTAB_VDV, 1, NULL, "ENABLE",  &mser_set_en, NULL, NULL, "Enable 4-port PCI serial card" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "DISABLE", &mser_set_en, NULL, NULL, "Disable 4-port PCI serial card" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, "SLOT", "SLOT", &mser_set_slot, &mser_show_slot, NULL,
+      "Set PCI expansion slot (<bus>:<dev>: 1:4, 1:5, 2:1..2:4)" },
     { MTAB_XTD | MTAB_VUN, 1, NULL, "MODEM",   &mser_set_mode, NULL, NULL, "Attach clean-room USR 56K modem" },
     { MTAB_XTD | MTAB_VUN, 0, NULL, "DIRECT",  &mser_set_mode, NULL, NULL, "Direct TMXR serial passthrough" },
     { MTAB_XTD | MTAB_VDV, 0, "STATE", NULL, NULL, &mser_show, NULL, "Show MSER port status" },
@@ -235,9 +242,9 @@ static void mser_update_irq(void)
     t_bool want = (mser_gis() != 0u);
     if (want != mser_irq_asserted) {
         mser_irq_asserted = want;
-        sim_debug(MSER_DBG_IRQ, &mser_dev, "IRQ -> %d (GIS=0x%x)\n",
-                  want ? 1 : 0, mser_gis());
-        ultra5_set_irq(U5_INO_MSER, want);
+        sim_debug(MSER_DBG_IRQ, &mser_dev, "IRQ -> %d (INO=0x%02x GIS=0x%x)\n",
+                  want ? 1 : 0, mser_ino, mser_gis());
+        ultra5_set_irq(mser_ino, want);
     }
 }
 
@@ -665,6 +672,23 @@ void ultra5_mser_set_bars(uint32 bar0, uint32 bar1)
     mser_bar1 = bar1 & 0xFFFFFFE0u;
 }
 
+void ultra5_mser_get_bars(uint32 *bar0_out, uint32 *bar1_out)
+{
+    if (bar0_out) *bar0_out = mser_bar0;
+    if (bar1_out) *bar1_out = mser_bar1;
+}
+
+void ultra5_mser_get_slot(uint32 *bus_out, uint32 *dev_out)
+{
+    if (bus_out) *bus_out = mser_bus;
+    if (dev_out) *dev_out = mser_pci_dev;
+}
+
+uint32 ultra5_mser_get_ino(void)
+{
+    return ultra5_pci_route_ino(mser_bus, mser_pci_dev, 1u);
+}
+
 t_bool ultra5_mser_is_enabled(void)
 {
     return mser_enabled;
@@ -835,9 +859,13 @@ static t_stat mser_svc(UNIT *uptr)
 static t_stat mser_reset(DEVICE *dptr)
 {
     uint32 i;
-    mser_bar0 = U5_MSER_BAR0_BASE;
-    mser_bar1 = U5_MSER_BAR1_BASE;
-    mser_irq_asserted = FALSE;
+    if (mser_irq_asserted) {
+        ultra5_set_irq(mser_ino, FALSE);
+        mser_irq_asserted = FALSE;
+    }
+    mser_ino = ultra5_pci_route_ino(mser_bus, mser_pci_dev, 1u);
+    mser_bar0 = (mser_bus == 2u) ? U5_MSER_A_BAR0_BASE : U5_MSER_BAR0_BASE;
+    mser_bar1 = (mser_bus == 2u) ? U5_MSER_A_BAR1_BASE : U5_MSER_BAR1_BASE;
     for (i = 0u; i < MSER_NUM_PORTS; i++) {
         t_bool keep_mode = mser_ports[i].modem_mode;
         memset(&mser_ports[i], 0, sizeof(mser_ports[i]));
@@ -878,7 +906,46 @@ static t_stat mser_set_en(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
     mser_enabled = (val != 0);
     if (!mser_enabled)
         mser_update_irq();
-    ultra5_prom_refresh_sram();
+    ultra5_pci_reinit_cfg();
+    ultra5_prom_init_tree();
+    return SCPE_OK;
+}
+
+static t_stat mser_set_slot(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    unsigned int bus = 0u, dev = 0u;
+    char extra = 0;
+    (void)uptr; (void)val; (void)desc;
+    if (!cptr || *cptr == '\0')
+        return SCPE_ARG;
+    if (sscanf(cptr, "%u:%u%c", &bus, &dev, &extra) != 2) {
+        sim_printf("MSER: invalid SLOT '%s' (expected <bus>:<dev>, e.g. 1:4, 1:5, 2:1..2:4)\n", cptr);
+        return SCPE_ARG;
+    }
+    if (!((bus == 1u && (dev == 4u || dev == 5u)) ||
+          (bus == 2u && dev >= 1u && dev <= 4u))) {
+        sim_printf("MSER: unsupported expansion slot %u:%u (valid: Simba B 1:4..1:5, Simba A 2:1..2:4)\n",
+                   bus, dev);
+        return SCPE_ARG;
+    }
+    if (mser_irq_asserted) {
+        ultra5_set_irq(mser_ino, FALSE);
+        mser_irq_asserted = FALSE;
+    }
+    mser_bus = bus;
+    mser_pci_dev = dev;
+    mser_ino = ultra5_pci_route_ino(mser_bus, mser_pci_dev, 1u);
+    mser_bar0 = (mser_bus == 2u) ? U5_MSER_A_BAR0_BASE : U5_MSER_BAR0_BASE;
+    mser_bar1 = (mser_bus == 2u) ? U5_MSER_A_BAR1_BASE : U5_MSER_BAR1_BASE;
+    ultra5_pci_reinit_cfg();
+    ultra5_prom_init_tree();
+    return SCPE_OK;
+}
+
+static t_stat mser_show_slot(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr; (void)val; (void)desc;
+    fprintf(st, "slot=%u:%u.0", mser_bus, mser_pci_dev);
     return SCPE_OK;
 }
 
@@ -897,8 +964,9 @@ static t_stat mser_show(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
     uint32 i;
     (void)uptr; (void)val; (void)desc;
-    fprintf(st, "MSER (%s): Oxford OX16PCI954 1415:9501 BAR0=0x%04x BAR1=0x%04x INO=0x%02x GIS=0x%x\n",
-            mser_enabled ? "enabled" : "disabled", mser_bar0, mser_bar1, U5_INO_MSER, mser_gis());
+    fprintf(st, "MSER (%s): Oxford OX16PCI954 1415:9501 slot=%u:%u.0 BAR0=0x%04x BAR1=0x%04x INO=0x%02x GIS=0x%x\n",
+            mser_enabled ? "enabled" : "disabled", mser_bus, mser_pci_dev,
+            mser_bar0, mser_bar1, mser_ino, mser_gis());
     for (i = 0u; i < MSER_NUM_PORTS; i++) {
         const MSER_PORT *p = &mser_ports[i];
         fprintf(st, "  MSER%u: %s baud=%u state=%s peer=%d DTR=%d RTS=%d CTS=%d DCD=%d TX=%u RX=%u\n",

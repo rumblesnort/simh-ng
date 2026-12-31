@@ -162,8 +162,8 @@ static MTAB m64_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, NULL,         "NOFULLSCREEN", &m64_set_fullscreen, NULL, NULL, "Disable fullscreen display (windowed)" },
     { MTAB_XTD | MTAB_VDV, 1, "STRETCH", "STRETCH", &m64_set_stretch, &m64_show_stretch, NULL, "Stretch video output to fill screen (ignore aspect ratio)" },
     { MTAB_XTD | MTAB_VDV, 0, NULL,      "NOSTRETCH", &m64_set_stretch, NULL, NULL, "Preserve aspect ratio (disable stretch)" },
-    { MTAB_XTD | MTAB_VDV, 1, "CONSOLE", "SCREENCONS", &m64_set_console, &m64_show_console, NULL, "Set OpenBoot output-device=screen" },
-    { MTAB_XTD | MTAB_VDV, 0, NULL,      "SERIALCONS", &m64_set_console, NULL, NULL, "Set OpenBoot output-device=ttya" },
+    { MTAB_XTD | MTAB_VDV, 1, "CONSOLE", "SCREENCONS", &m64_set_console, &m64_show_console, NULL, "Set Clean-Room Open Firmware output-device=screen" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL,      "SERIALCONS", &m64_set_console, NULL, NULL, "Set Clean-Room Open Firmware output-device=ttya" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, NULL, "SNAPSHOT", &m64_set_snapshot, NULL, NULL, "Write PPM framebuffer snapshot" },
     { 0 }
 };
@@ -238,6 +238,7 @@ static void m64_draw_boot_splash(void)
     uint32 bank1 = mem_mb - bank0;
     uint32 mhz = (uint32)(SPARC_MACH_CLOCK_HZ / 1000000u);
     uint32 hostid = ultra5_get_hostid();
+    uint32 mbus = 1u, mdev = 4u;
     uint8 mac[6];
     char buf[160];
 
@@ -246,13 +247,13 @@ static void m64_draw_boot_splash(void)
         return;
     memset(m64.vram, 0, M64_VRAM_SIZE);
 
-    /* [STYLE_GUIDE] Dark console palette + official Sun Violet / Cyan accents */
+    /* [STYLE_GUIDE] §1.2 / §2.0 / Fig. 1: Black text on Paper White (#FFFFFF) + Sun Violet (#534292) */
     memset(m64.palette, 0, sizeof(m64.palette));
-    m64.palette[0][0] = 0x0Bu; m64.palette[0][1] = 0x0Fu; m64.palette[0][2] = 0x19u; /* #0B0F19 bg */
-    m64.palette[1][0] = 0xE5u; m64.palette[1][1] = 0xE7u; m64.palette[1][2] = 0xEBu; /* #E5E7EB fg */
-    m64.palette[2][0] = 0x94u; m64.palette[2][1] = 0xA3u; m64.palette[2][2] = 0xB8u; /* #94A3B8 muted */
+    m64.palette[0][0] = 0xFFu; m64.palette[0][1] = 0xFFu; m64.palette[0][2] = 0xFFu; /* #FFFFFF Paper White */
+    m64.palette[1][0] = 0x00u; m64.palette[1][1] = 0x00u; m64.palette[1][2] = 0x00u; /* #000000 Black fg */
+    m64.palette[2][0] = 0x47u; m64.palette[2][1] = 0x55u; m64.palette[2][2] = 0x69u; /* #475569 Slate muted */
     m64.palette[3][0] = 0x53u; m64.palette[3][1] = 0x42u; m64.palette[3][2] = 0x92u; /* #534292 Sun Violet */
-    m64.palette[4][0] = 0x08u; m64.palette[4][1] = 0x91u; m64.palette[4][2] = 0xB2u; /* #0891B2 Cyan */
+    m64.palette[4][0] = 0x53u; m64.palette[4][1] = 0x42u; m64.palette[4][2] = 0x92u; /* #534292 Sun Violet accent */
     for (i = 0; i < U5_LOGO_PAL_COUNT; i++) {
         uint32 slot = U5_LOGO_PAL_BASE + i;
         if (slot < 256u) {
@@ -262,7 +263,7 @@ static void m64_draw_boot_splash(void)
         }
     }
 
-    /* Draw official downscaled simh-ng 8-bit emblem top-left */
+    /* Draw official downscaled simh-ng 8-bit emblem top-left (composited on #FFFFFF) */
     for (y = 0; y < U5_LOGO_H; y++) {
         for (x = 0; x < U5_LOGO_W; x++) {
             uint8 px = u5_logo_px[y * U5_LOGO_W + x];
@@ -277,12 +278,12 @@ static void m64_draw_boot_splash(void)
     m64_splash_draw_str(124u, 32u, buf, 1u, 2u);
     snprintf(buf, sizeof(buf), "Clean-Room Open Firmware 3.x (OBP-compatible) -- %u MHz, %u MB RAM",
              mhz, mem_mb);
-    m64_splash_draw_str(124u, 54u, buf, 4u, 2u);
+    m64_splash_draw_str(124u, 54u, buf, 3u, 2u);
     snprintf(buf, sizeof(buf), "Ethernet %x:%x:%x:%x:%x:%x  |  Host ID: %08x  |  BSD-3-Clause",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], hostid);
     m64_splash_draw_str(124u, 76u, buf, 2u, 2u);
 
-    /* Accent divider rule */
+    /* Sun Violet accent divider rule */
     for (x = 28u; x + 28u < m64.width; x++) {
         m64_splash_put_px(x, 114u, 3u);
         m64_splash_put_px(x, 115u, 3u);
@@ -294,7 +295,7 @@ static void m64_draw_boot_splash(void)
     m64_splash_draw_str(28u, line_y, "(C) 2026 rumblesnort (github.com/rumblesnort/simh-ng) | SPDX-License-Identifier: BSD-3-Clause", 2u, 2u);
     line_y += 28u;
 
-    m64_splash_draw_str(28u, line_y, "Probing memory...", 4u, 2u);
+    m64_splash_draw_str(28u, line_y, "Probing memory...", 3u, 2u);
     line_y += 20u;
     snprintf(buf, sizeof(buf), "  Bank 0: %u MB (DIMM 0/1)  OK", bank0);
     m64_splash_draw_str(28u, line_y, buf, 1u, 2u);
@@ -306,39 +307,45 @@ static void m64_draw_boot_splash(void)
     }
     line_y += 10u;
 
-    m64_splash_draw_str(28u, line_y, "Probing /pci@1f,0 (Sabre / Simba PCI Host Bridge)...", 4u, 2u);
+    m64_splash_draw_str(28u, line_y, "Probing /pci@1f,0 (Sabre / Simba PCI Host Bridge)...", 3u, 2u);
     line_y += 20u;
-    m64_splash_draw_str(28u, line_y, "  ebus@1      Cheerio EBus / se / su / fdthree / SUNW,CS4231", 1u, 2u);
+    m64_splash_draw_str(28u, line_y, "  /pci@1f,0/pci@1,1/ebus@1      Cheerio EBus / se / su / fdthree / SUNW,CS4231", 1u, 2u);
     line_y += 20u;
-    m64_splash_draw_str(28u, line_y, "  network@1,1 hme0 (Happy Meal 10/100 Ethernet)", 1u, 2u);
+    m64_splash_draw_str(28u, line_y, "  /pci@1f,0/pci@1,1/network@1,1 hme0 (Happy Meal 10/100 Ethernet)", 1u, 2u);
     line_y += 20u;
-    m64_splash_draw_str(28u, line_y, "  ide@3       CMD646 PCI-EIDE Controller", 1u, 2u);
+    m64_splash_draw_str(28u, line_y, "  /pci@1f,0/pci@1,1/ide@3       CMD646 PCI-EIDE Controller", 1u, 2u);
     line_y += 20u;
     for (i = 0; i < 4u; i++) {
-        if (!ultra5_ide_is_attached((int)i))
+        t_bool pres = FALSE, atapi = FALSE;
+        uint32 sects = 0u;
+        char model[48];
+        model[0] = '\0';
+        ultra5_prom_get_ide_info((int)i, &pres, &atapi, &sects, model, (uint32)sizeof(model));
+        if (!pres)
             continue;
-        if (ultra5_ide_is_cdrom((int)i)) {
-            snprintf(buf, sizeof(buf), "    /cdrom@%u,0  SIMH-NG VIRTUAL CDROM  CD-ROM", i);
+        if (atapi) {
+            snprintf(buf, sizeof(buf), "    /cdrom@%u,0  %s  CD-ROM",
+                     i, model[0] ? model : "ATAPI CD-ROM");
+        } else if (sects >= 2097152u) {
+            uint32 tenths = (uint32)(((uint64_t)sects * 10u) >> 21);
+            snprintf(buf, sizeof(buf), "    /disk@%u,0   %s  %u.%u GB",
+                     i, model[0] ? model : "ATA DISK", tenths / 10u, tenths % 10u);
         } else {
-            uint32 sects = ultra5_ide_sector_count((int)i);
-            if (sects >= 2097152u) {
-                uint32 tenths = (uint32)(((uint64_t)sects * 10u) >> 21);
-                snprintf(buf, sizeof(buf), "    /disk@%u,0   SIMH-NG VIRTUAL DISK   %u.%u GB",
-                         i, tenths / 10u, tenths % 10u);
-            } else {
-                uint32 mb = sects >> 11;
-                snprintf(buf, sizeof(buf), "    /disk@%u,0   SIMH-NG VIRTUAL DISK   %u MB",
-                         i, mb ? mb : 1u);
-            }
+            uint32 mb = sects >> 11;
+            snprintf(buf, sizeof(buf), "    /disk@%u,0   %s  %u MB",
+                     i, model[0] ? model : "ATA DISK", mb ? mb : 1u);
         }
         m64_splash_draw_str(28u, line_y, buf, 1u, 2u);
         line_y += 20u;
     }
-    snprintf(buf, sizeof(buf), "  SUNW,m64B@2 ATI Rage II+ / Mach64 (%ux%u)", m64.width, m64.height);
+    snprintf(buf, sizeof(buf), "  /pci@1f,0/pci@1,1/SUNW,m64B@2 ATI Rage II+ / Mach64 (%ux%u)", m64.width, m64.height);
     m64_splash_draw_str(28u, line_y, buf, 1u, 2u);
     line_y += 20u;
     if (ultra5_mser_is_enabled()) {
-        m64_splash_draw_str(28u, line_y, "  serial@4    pci1415,9501 (OX16PCI954 Quad 16550A)", 1u, 2u);
+        ultra5_mser_get_slot(&mbus, &mdev);
+        snprintf(buf, sizeof(buf), "  /pci@1f,0/pci@1,%u/serial@%x    pci1415,9501 (OX16PCI954 Quad 16550A)",
+                 (mbus == 2u) ? 0u : 1u, mdev);
+        m64_splash_draw_str(28u, line_y, buf, 1u, 2u);
         line_y += 20u;
     }
     line_y += 10u;
@@ -351,7 +358,12 @@ static void m64_draw_boot_splash(void)
              ultra5_m64_screen_console() ? "screen" : "ttya");
     m64_splash_draw_str(28u, line_y, buf, 2u, 2u);
     line_y += 26u;
-    m64_splash_draw_str(28u, line_y, "ok ", 4u, 2u);
+    m64_splash_draw_str(28u, line_y, "ok ", 1u, 2u);
+    /* Solid black block cursor right after "ok " (STYLE_GUIDE §2.1 / Figure 1) */
+    for (y = 0; y < 14u; y++) {
+        for (x = 0; x < 10u; x++)
+            m64_splash_put_px(28u + 3u * 12u + x, line_y + y, 1u);
+    }
     m64.dirty = TRUE;
 }
 
@@ -1138,13 +1150,13 @@ void ultra5_m64_handle_close(void)
 
 #ifdef USE_SIM_VIDEO
 #if SPARC_MACH_ID == SPARC_MACH_ID_BLADE100
-#define M64_WIN_TITLE   "Sun Blade 100 Mach64 (m64B)"
+#define M64_WIN_TITLE   "simh-ng: Sun Blade 100 (Open Firmware / m64B)"
 #define M64_PNG_DEFAULT "blade100-screenshot.png"
 #elif SPARC_MACH_ID == SPARC_MACH_ID_BLADE150
-#define M64_WIN_TITLE   "Sun Blade 150 Mach64 (m64B)"
+#define M64_WIN_TITLE   "simh-ng: Sun Blade 150 (Open Firmware / m64B)"
 #define M64_PNG_DEFAULT "blade150-screenshot.png"
 #else
-#define M64_WIN_TITLE   "Sun Ultra 5 Mach64 (m64B)"
+#define M64_WIN_TITLE   "simh-ng: Sun Ultra 5 (Open Firmware / m64B)"
 #define M64_PNG_DEFAULT "ultra5-screenshot.png"
 #endif
 

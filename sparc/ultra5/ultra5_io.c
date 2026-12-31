@@ -91,11 +91,11 @@ static t_stat rom_attach(UNIT *uptr, CONST char *cptr);
 static const char *rom_description(DEVICE *dptr)
 {
     (void)dptr;
-    return "Sun OpenBoot Clean-Room Flash PROM (512 KB, PA 0x1FFF0000000, " SPARC_MACH_BOARD_PN ", " SPARC_MACH_SERIAL ")";
+    return "OBP-compatible Clean-Room Flash PROM (512 KB, PA 0x1FFF0000000, " SPARC_MACH_BOARD_PN ", " SPARC_MACH_SERIAL ")";
 }
 
 static MTAB rom_mod[] = {
-    { MTAB_XTD | MTAB_VDV, 0, "Sun OpenBoot Clean-Room Flash PROM (512 KB, PA 0x1FFF0000000, " SPARC_MACH_BOARD_PN ", " SPARC_MACH_SERIAL ")", NULL, NULL, NULL, NULL, "Display PROM configuration" },
+    { MTAB_XTD | MTAB_VDV, 0, "OBP-compatible Clean-Room Flash PROM (512 KB, PA 0x1FFF0000000, " SPARC_MACH_BOARD_PN ", " SPARC_MACH_SERIAL ")", NULL, NULL, NULL, NULL, "Display PROM configuration" },
     { 0 }
 };
 
@@ -319,6 +319,99 @@ static void ultra5_iommu_tlb_flush(void)
     IOMMU_UNLOCK();
 }
 
+/*
+ * Dynamic Sabre/Simba PCI INTA..INTD -> INO routing table ([US2I] §11 / [SIMBA]).
+ * PCI INOs 0x08..0x1F live in Sabre slot groups 2..7 so both slot-grouped IMAP
+ * addressing (0x0C00 + (ino >> 2)*8) and direct IMAP addressing (0x0C00 + ino*8)
+ * resolve unambiguously to sabre.imr[ino].
+ */
+uint32 ultra5_pci_route_ino(uint32 bus, uint32 dev, uint32 pin)
+{
+    uint32 p = (pin >= 1u && pin <= 4u) ? (pin - 1u) : 0u;
+#if SPARC_MACH_BUS == SPARC_BUS_SABRE
+    if (bus == 1u) {
+        if (dev == 1u) return U5_INO_HME;                  /* 1:1.1 onboard HME -> 0x21 */
+        if (dev == 2u) return U5_INO_M64;                  /* 1:2.0 onboard Mach64 -> 0x22 */
+        if (dev == 3u) return U5_INO_IDE;                  /* 1:3.0 onboard CMD646 -> 0x1C */
+        if (dev == 4u) return 0x1Cu + ((p + 1u) & 3u);     /* 1:4 INTA -> 0x1D (default MSER) */
+        if (dev == 5u) return 0x08u + (p & 3u);            /* 1:5 group 2 -> 0x08..0x0B */
+        return 0x08u + ((dev + p) & 3u);
+    }
+    if (bus == 2u) {
+        if (dev >= 1u && dev <= 4u) {
+            uint32 grp = 0x0Cu + (dev - 1u) * 4u;          /* 2:1..2:4 groups 3..6 -> 0x0C..0x1B */
+            return grp + ((p + (dev - 1u)) & 3u);
+        }
+        return 0x0Cu + ((dev + p) & 0x0Fu);
+    }
+#elif SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
+    if (bus == 0u) {
+        if (dev == 12u) return U5_INO_HME;
+        if (dev == 2u)  return U5_INO_M64;
+        if (dev == 13u) return U5_INO_IDE;
+    }
+#endif
+    return U5_INO_MSER;
+}
+
+static uint32 pci_cfg_rd32_le(const uint8 *c, uint32 reg)
+{
+    return (uint32)c[reg + 0] |
+           ((uint32)c[reg + 1] << 8) |
+           ((uint32)c[reg + 2] << 16) |
+           ((uint32)c[reg + 3] << 24);
+}
+
+static uint32 pci_bar_size_mask(const uint8 *c, uint32 reg)
+{
+    uint32 vid = (uint32)c[0x00] | ((uint32)c[0x01] << 8);
+    uint32 did = (uint32)c[0x02] | ((uint32)c[0x03] << 8);
+    if (vid == U5_PCI_VID_SUN && did == U5_PCI_DID_EBUS2) {
+        if (reg == 0x10 || reg == 0x14) return 0xFF000000u; /* 16 MB MEM */
+    } else if (vid == U5_PCI_VID_SUN && did == U5_PCI_DID_HME) {
+        if (reg == 0x10) return 0xFFFF8000u;                /* 32 KB MEM */
+    } else if (vid == U5_PCI_VID_ATI && did == U5_PCI_DID_M64) {
+        if (reg == 0x10) return 0xFF000000u;                /* 16 MB MEM */
+    } else if (vid == U5_PCI_VID_CMD && did == U5_PCI_DID_CMD646) {
+        if (reg == 0x10 || reg == 0x18) return 0xFFFFFFF9u; /* 8 B I/O */
+        if (reg == 0x14 || reg == 0x1C) return 0xFFFFFFFDu; /* 4 B I/O */
+        if (reg == 0x20) return 0xFFFFFFF1u;                /* 16 B I/O */
+    } else if (vid == U5_PCI_VID_OXFORD && did == U5_PCI_DID_OX954) {
+        if (reg == 0x10 || reg == 0x14) return 0xFFFFFFE1u; /* 32 B I/O */
+    }
+    return 0u;
+}
+
+static t_bool pci_bar_mem_base(const uint8 *c, uint32 reg, uint32 *base_out)
+{
+    uint32 raw, mask;
+    if ((c[0x04] & 0x02u) == 0u) /* PCI_COMMAND_MEM */
+        return FALSE;
+    raw = pci_cfg_rd32_le(c, reg);
+    if (raw == 0u || (raw & 1u) != 0u)
+        return FALSE;
+    mask = pci_bar_size_mask(c, reg);
+    if (mask != 0u && raw == mask)
+        return FALSE;
+    *base_out = raw & ~0xFu;
+    return TRUE;
+}
+
+static t_bool pci_bar_io_base(const uint8 *c, uint32 reg, uint32 *base_out)
+{
+    uint32 raw, mask;
+    if ((c[0x04] & 0x01u) == 0u) /* PCI_COMMAND_IO */
+        return FALSE;
+    raw = pci_cfg_rd32_le(c, reg);
+    if ((raw & 1u) == 0u)
+        return FALSE;
+    mask = pci_bar_size_mask(c, reg);
+    if (mask != 0u && raw == mask)
+        return FALSE;
+    *base_out = raw & ~0x3u;
+    return TRUE;
+}
+
 static void init_pci_cfg(void)
 {
     memset(sabre.pci_cfg, 0, sizeof(sabre.pci_cfg));
@@ -358,6 +451,7 @@ static void init_pci_cfg(void)
         uint8 *c = sabre.pci_cfg[32 + 1][0];
         c[0x00] = 0x8E; c[0x01] = 0x10; c[0x02] = 0x00; c[0x03] = 0x10;
         c[0x04] = 0x07; c[0x0A] = 0x80; c[0x0B] = 0x06;
+        c[0x0E] = 0x80; /* multi-function header */
         c[0x10] = 0x00; c[0x11] = 0x00; c[0x12] = 0x00; c[0x13] = 0xF0; /* BAR0 */
         c[0x14] = 0x00; c[0x15] = 0x00; c[0x16] = 0x00; c[0x17] = 0xF1; /* BAR1 */
     }
@@ -367,6 +461,7 @@ static void init_pci_cfg(void)
         c[0x00] = 0x8E; c[0x01] = 0x10; c[0x02] = 0x01; c[0x03] = 0x10;
         c[0x04] = 0x06; c[0x08] = 0x01; c[0x0A] = 0x00; c[0x0B] = 0x02;
         c[0x10] = 0x00; c[0x11] = 0x00; c[0x12] = 0x00; c[0x13] = 0xF2; /* BAR0 */
+        c[0x3C] = (uint8)ultra5_pci_route_ino(1u, 1u, 1u);
         c[0x3D] = 0x01;
     }
     /* 1:2.0 ATI Mach64 / 3D Rage II+ (1002:4754) */
@@ -375,6 +470,7 @@ static void init_pci_cfg(void)
         c[0x00] = 0x02; c[0x01] = 0x10; c[0x02] = 0x54; c[0x03] = 0x47;
         c[0x04] = 0x02; c[0x08] = 0x9A; c[0x0A] = 0x00; c[0x0B] = 0x03;
         c[0x10] = 0x00; c[0x11] = 0x00; c[0x12] = 0x00; c[0x13] = 0xE0; /* BAR0 */
+        c[0x3C] = (uint8)ultra5_pci_route_ino(1u, 2u, 1u);
         c[0x3D] = 0x01;
     }
     /* 1:3.0 CMD646 IDE (1095:0646) */
@@ -387,6 +483,7 @@ static void init_pci_cfg(void)
         c[0x18] = 0x71; c[0x19] = 0x01; /* BAR2: 0x170 */
         c[0x1C] = 0x75; c[0x1D] = 0x03; /* BAR3: 0x374 */
         c[0x20] = 0x01; c[0x21] = 0xC0; /* BAR4: 0xC000 BMDMA */
+        c[0x3C] = (uint8)ultra5_pci_route_ino(1u, 3u, 1u);
         c[0x3D] = 0x01;
         /*
          * CMD646 CNTRL (0x51): bit 2 (0x04) = primary channel enable (CNTRL_CH0),
@@ -396,17 +493,28 @@ static void init_pci_cfg(void)
          */
         c[0x51] = 0x4C; /* CNTRL: primary + secondary channels enabled */
     }
-    /* 1:4.0 Oxford OX16PCI954 Quad 16550A (1415:9501) */
+    /* Oxford OX16PCI954 Quad 16550A (1415:9501) at configurable expansion slot */
     if (ultra5_mser_is_enabled()) {
-        uint8 *c = sabre.pci_cfg[U5_MSER_CFG_SLOT][0];
+        uint32 mbus = 1u, mdev = 4u, b0, b1;
+        uint8 *c;
+        ultra5_mser_get_slot(&mbus, &mdev);
+        b0 = (mbus == 2u) ? U5_MSER_A_BAR0_BASE : U5_MSER_BAR0_BASE;
+        b1 = (mbus == 2u) ? U5_MSER_A_BAR1_BASE : U5_MSER_BAR1_BASE;
+        c = sabre.pci_cfg[mbus * 32u + mdev][0];
         c[0x00] = 0x15; c[0x01] = 0x14; c[0x02] = 0x01; c[0x03] = 0x95;
         c[0x04] = 0x01; /* I/O space enable */
         c[0x08] = 0x01; /* rev 1 */
         c[0x09] = 0x02; c[0x0A] = 0x00; c[0x0B] = 0x07; /* Serial 16550A */
-        c[0x10] = (uint8)(U5_MSER_BAR0_BASE | 1u); c[0x11] = (uint8)(U5_MSER_BAR0_BASE >> 8);
-        c[0x14] = (uint8)(U5_MSER_BAR1_BASE | 1u); c[0x15] = (uint8)(U5_MSER_BAR1_BASE >> 8);
+        c[0x10] = (uint8)((b0 | 1u) & 0xFFu); c[0x11] = (uint8)(b0 >> 8);
+        c[0x12] = (uint8)(b0 >> 16);          c[0x13] = (uint8)(b0 >> 24);
+        c[0x14] = (uint8)((b1 | 1u) & 0xFFu); c[0x15] = (uint8)(b1 >> 8);
+        c[0x16] = (uint8)(b1 >> 16);          c[0x17] = (uint8)(b1 >> 24);
         c[0x2C] = 0x15; c[0x2D] = 0x14; c[0x2E] = 0x00; c[0x2F] = 0x00; /* Subsys 1415:0000 */
+        c[0x3C] = (uint8)ultra5_pci_route_ino(mbus, mdev, 1u);
         c[0x3D] = 0x01; /* INTA# */
+        if (mbus == 2u)
+            sabre.pci_cfg[1][0][0xDE] |= 0x02u; /* Simba A I/O window 0x200000..0x3FFFFF */
+        ultra5_mser_set_bars(b0, b1);
     }
 #elif SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
     /* 0:0.0 Hummingbird (108e:a001) */
@@ -471,6 +579,11 @@ static void init_pci_cfg(void)
         c[0x3D] = 0x01; /* INTA# */
     }
 #endif
+}
+
+void ultra5_pci_reinit_cfg(void)
+{
+    init_pci_cfg();
 }
 
 static t_stat sabre_reset(DEVICE *dptr)
@@ -1795,8 +1908,14 @@ t_bool ultra5_ide_write_sectors(int unit, t_uint64 lba, uint32 count, const uint
 
 static void ide_build_identify(int ch, int drv, t_bool atapi)
 {
-    uint8 *b = ide_ch.buf[ch];
+    uint8 *b;
     uint32 secs = ide_units[ch * 2 + drv].capac;
+    if (!ide_buf_mem[ch])
+        ide_buf_mem[ch] = (uint8 *)calloc(1u, IDE_DATA_MAX);
+    ide_ch.buf[ch] = ide_buf_mem[ch];
+    b = ide_ch.buf[ch];
+    if (!b)
+        return;
     memset(b, 0, 512);
     b[0] = atapi ? 0x80 : 0x40;
     b[1] = atapi ? 0x85 : 0x00;
@@ -2772,9 +2891,7 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
         t_uint64 res = ~0ULL;
         if (bus < 8 && reg + size <= 256) {
             const uint8 *c = sabre.pci_cfg[bus * 32 + dev][fn];
-            if ((bus * 32 + dev == U5_MSER_CFG_SLOT) && fn == 0 && !ultra5_mser_is_enabled()) {
-                res = ~0ULL;
-            } else if (c[0] != 0 || c[1] != 0) {
+            if (c[0] != 0 || c[1] != 0) {
                 t_uint64 v = 0;
                 uint32 i;
                 t_bool lock_ide = (bus * 32 + dev == U5_IDE_CFG_SLOT && fn == 0);
@@ -2797,26 +2914,27 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
     if (pa >= U5_PHYS_PCI_IO && pa <= U5_PHYS_PCI_IO_END) {
         uint32 port = (uint32)(pa - U5_PHYS_PCI_IO);
         t_uint64 res = 0;
-        if (port >= 0x1F0 && port <= 0x1F7) { res = ide_io_read(0, port - 0x1F0, size); }
-        else if (port == 0x3F6) {
+        const uint8 *ic = sabre.pci_cfg[U5_IDE_CFG_SLOT][0];
+        uint32 b;
+        if (pci_bar_io_base(ic, 0x10, &b) && port >= b && port < b + 8u) {
+            res = ide_io_read(0, port - b, size);
+        } else if (pci_bar_io_base(ic, 0x14, &b) && port == b + 2u) {
             int unit = (ide_ch.dev[0] >> 4) & 1;
             res = ultra5_ide_is_attached(unit) ? ide_ch.status[0] : (ultra5_ide_is_attached(0) ? 0x00u : 0xFFu);
-        }
-        else if (port >= 0x170 && port <= 0x177) { res = ide_io_read(1, port - 0x170, size); }
-        else if (port == 0x376) {
+        } else if (pci_bar_io_base(ic, 0x18, &b) && port >= b && port < b + 8u) {
+            res = ide_io_read(1, port - b, size);
+        } else if (pci_bar_io_base(ic, 0x1C, &b) && port == b + 2u) {
             int unit = 2 + ((ide_ch.dev[1] >> 4) & 1);
             res = ultra5_ide_is_attached(unit) ? ide_ch.status[1] : (ultra5_ide_is_attached(2) ? 0x00u : 0xFFu);
-        }
-        else if (port >= 0xC000 && port <= 0xC00F) {
-            int ch = (port >= 0xC008) ? 1 : 0;
-            uint32 r = port & 7u;
-            const uint8 *c = sabre.pci_cfg[U5_IDE_CFG_SLOT][0];
+        } else if (pci_bar_io_base(ic, 0x20, &b) && port >= b && port < b + 16u) {
+            int ch = ((port - b) >= 8u) ? 1 : 0;
+            uint32 r = (port - b) & 7u;
             /* [CMD646] BAR4+0x01 aliases PCI cfg 0x71 (MRDMODE); +0x03/+0x0B alias 0x73/0x7B (UDIDETCR0/1) */
             IDE_REG_LOCK();
             if (r == 0u) res = ide_ch.bm_cmd[ch];
-            else if (r == 1u) res = (ch == 0) ? c[0x71] : c[0x79];
+            else if (r == 1u) res = (ch == 0) ? ic[0x71] : ic[0x79];
             else if (r == 2u) res = ide_ch.bm_stat[ch];
-            else if (r == 3u) res = c[ch ? 0x7B : 0x73];
+            else if (r == 3u) res = ic[ch ? 0x7B : 0x73];
             else if (r == 4u && size == 4u) {
                 uint32 v = ide_ch.bm_prdt[ch];
                 res = ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | ((v >> 24) & 0xFFu);
@@ -2838,8 +2956,12 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
             *val = sio_read(port - 0x398);
             return TRUE;
 #if SPARC_MACH_BUS == SPARC_BUS_SABRE
-        } else if (ultra5_mser_io_read(port, size, val)) {
-            return TRUE;
+        } else if (ultra5_mser_is_enabled()) {
+            uint32 mbus = 1u, mdev = 4u;
+            ultra5_mser_get_slot(&mbus, &mdev);
+            if ((sabre.pci_cfg[mbus * 32u + mdev][0][0x04] & 0x01u) &&
+                ultra5_mser_io_read(port, size, val))
+                return TRUE;
 #endif
         }
         *val = res;
@@ -2934,85 +3056,92 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
             return TRUE;
         }
 #else
-        if (addr >= U5_EBUS_BAR0_BASE && addr < U5_EBUS_BAR0_BASE + 0x01000000u) {
-            uint32 eoff = addr - U5_EBUS_BAR0_BASE;
-            if (eoff >= 0x700000u && eoff < 0x708000u) {
-                *val = ebus_dma_read(eoff - 0x700000u);
+        {
+            uint32 eb_b0 = U5_EBUS_BAR0_BASE, eb_b1 = U5_EBUS_BAR1_BASE, hme_b0 = U5_HME_BAR0_BASE, m64_b0 = U5_M64_BAR0_BASE;
+            t_bool eb0_en = pci_bar_mem_base(sabre.pci_cfg[U5_EBUS_BUS * 32u + U5_EBUS_DEV][0], 0x10, &eb_b0);
+            t_bool eb1_en = pci_bar_mem_base(sabre.pci_cfg[U5_EBUS_BUS * 32u + U5_EBUS_DEV][0], 0x14, &eb_b1);
+            t_bool hme_en = pci_bar_mem_base(sabre.pci_cfg[U5_HME_BUS * 32u + U5_HME_DEV][1], 0x10, &hme_b0);
+            t_bool m64_en = pci_bar_mem_base(sabre.pci_cfg[U5_M64_BUS * 32u + U5_M64_DEV][0], 0x10, &m64_b0);
+            if (eb0_en && addr >= eb_b0 && addr < eb_b0 + 0x01000000u) {
+                uint32 eoff = addr - eb_b0;
+                if (eoff >= 0x700000u && eoff < 0x708000u) {
+                    *val = ebus_dma_read(eoff - 0x700000u);
+                    return TRUE;
+                }
+            }
+            if (eb1_en && addr >= eb_b1 && addr < eb_b1 + 0x01000000u) {
+                uint32 eoff = addr - eb_b1;
+                if (eoff >= 0x200000u && eoff < 0x200010u) {
+                    *val = cs4231_read(eoff - 0x200000u);
+                    return TRUE;
+                }
+                if (eoff >= 0x700000u && eoff < 0x708000u) {
+                    *val = ebus_dma_read(eoff - 0x700000u);
+                    return TRUE;
+                }
+                if (eoff >= 0x722000u && eoff < 0x722004u) {
+                    if (cs4231_trace_enabled())
+                        fprintf(stderr, "[AUD] auxio2_rd -> 0x%08x\n", cs4231.auxio2);
+                    *val = cs4231.auxio2;
+                    return TRUE;
+                }
+                if (eoff < 0x2000u) {
+                    t_uint64 v = 0;
+                    uint32 i;
+                    for (i = 0; i < size; i++)
+                        v = (v << 8) | rtc_read(eoff + i);
+                    *val = v;
+                    return TRUE;
+                }
+                if (eoff >= 0x400000u && eoff < 0x400100u) {
+                    t_uint64 v = 0;
+                    uint32 i;
+                    for (i = 0; i < size; i++)
+                        v = (v << 8) | se_read((eoff - 0x400000u) + i);
+                    *val = v;
+                    return TRUE;
+                }
+                if (eoff >= 0x3083F8u && eoff <= 0x3083FFu) {
+                    *val = su_dev_read(&su_kbd, eoff & 7u, U5_INO_SU_KBD);
+                    return TRUE;
+                }
+                if (eoff >= 0x3062F8u && eoff <= 0x3062FFu) {
+                    *val = su_dev_read(&su_mse, eoff & 7u, U5_INO_SU_MSE);
+                    return TRUE;
+                }
+                if (eoff >= 0x3003F8u && eoff <= 0x3003FFu) {
+                    *val = su_read_port(0u, eoff & 7u);
+                    return TRUE;
+                }
+                if (eoff >= 0x3002F8u && eoff <= 0x3002FFu) {
+                    *val = su_read_port(1u, eoff & 7u);
+                    return TRUE;
+                }
+                if ((eoff >= 0x3043BCu && eoff <= 0x3043C3u) || (eoff >= 0x300378u && eoff <= 0x30037Fu)) {
+                    *val = ecpp_read(eoff & 7u);
+                    return TRUE;
+                }
+                if ((eoff >= 0x3023F0u && eoff <= 0x3023F7u) || (eoff >= 0x3003F0u && eoff <= 0x3003F7u)) {
+                    *val = fd_read(eoff & 7u);
+                    return TRUE;
+                }
+                if (eoff == 0x300398u || eoff == 0x300399u) {
+                    *val = sio_read(eoff & 1u);
+                    return TRUE;
+                }
+                if (eoff >= SPARC_HOSTFS_EBUS_OFF && eoff < SPARC_HOSTFS_EBUS_OFF + SPARC_HOSTFS_SIZE) {
+                    *val = sparc_hostfs_read(eoff - SPARC_HOSTFS_EBUS_OFF, size);
+                    return TRUE;
+                }
+            }
+            if (hme_en && addr >= hme_b0 && addr < hme_b0 + 0x8000u) {
+                *val = ultra5_hme_read(addr - hme_b0, size);
                 return TRUE;
             }
-        }
-        if (addr >= U5_EBUS_BAR1_BASE && addr < U5_EBUS_BAR1_BASE + 0x01000000u) {
-            uint32 eoff = addr - U5_EBUS_BAR1_BASE;
-            if (eoff >= 0x200000u && eoff < 0x200010u) {
-                *val = cs4231_read(eoff - 0x200000u);
+            if (m64_en && addr >= m64_b0 && addr < m64_b0 + U5_M64_BAR0_SIZE) {
+                *val = ultra5_m64_read(addr - m64_b0, size);
                 return TRUE;
             }
-            if (eoff >= 0x700000u && eoff < 0x708000u) {
-                *val = ebus_dma_read(eoff - 0x700000u);
-                return TRUE;
-            }
-            if (eoff >= 0x722000u && eoff < 0x722004u) {
-                if (cs4231_trace_enabled())
-                    fprintf(stderr, "[AUD] auxio2_rd -> 0x%08x\n", cs4231.auxio2);
-                *val = cs4231.auxio2;
-                return TRUE;
-            }
-            if (eoff < 0x2000u) {
-                t_uint64 v = 0;
-                uint32 i;
-                for (i = 0; i < size; i++)
-                    v = (v << 8) | rtc_read(eoff + i);
-                *val = v;
-                return TRUE;
-            }
-            if (eoff >= 0x400000u && eoff < 0x400100u) {
-                t_uint64 v = 0;
-                uint32 i;
-                for (i = 0; i < size; i++)
-                    v = (v << 8) | se_read((eoff - 0x400000u) + i);
-                *val = v;
-                return TRUE;
-            }
-            if (eoff >= 0x3083F8u && eoff <= 0x3083FFu) {
-                *val = su_dev_read(&su_kbd, eoff & 7u, U5_INO_SU_KBD);
-                return TRUE;
-            }
-            if (eoff >= 0x3062F8u && eoff <= 0x3062FFu) {
-                *val = su_dev_read(&su_mse, eoff & 7u, U5_INO_SU_MSE);
-                return TRUE;
-            }
-            if (eoff >= 0x3003F8u && eoff <= 0x3003FFu) {
-                *val = su_read_port(0u, eoff & 7u);
-                return TRUE;
-            }
-            if (eoff >= 0x3002F8u && eoff <= 0x3002FFu) {
-                *val = su_read_port(1u, eoff & 7u);
-                return TRUE;
-            }
-            if ((eoff >= 0x3043BCu && eoff <= 0x3043C3u) || (eoff >= 0x300378u && eoff <= 0x30037Fu)) {
-                *val = ecpp_read(eoff & 7u);
-                return TRUE;
-            }
-            if ((eoff >= 0x3023F0u && eoff <= 0x3023F7u) || (eoff >= 0x3003F0u && eoff <= 0x3003F7u)) {
-                *val = fd_read(eoff & 7u);
-                return TRUE;
-            }
-            if (eoff == 0x300398u || eoff == 0x300399u) {
-                *val = sio_read(eoff & 1u);
-                return TRUE;
-            }
-            if (eoff >= SPARC_HOSTFS_EBUS_OFF && eoff < SPARC_HOSTFS_EBUS_OFF + SPARC_HOSTFS_SIZE) {
-                *val = sparc_hostfs_read(eoff - SPARC_HOSTFS_EBUS_OFF, size);
-                return TRUE;
-            }
-        }
-        if (addr >= U5_HME_BAR0_BASE && addr < U5_HME_BAR0_BASE + 0x8000u) {
-            *val = ultra5_hme_read(addr - U5_HME_BAR0_BASE, size);
-            return TRUE;
-        }
-        if (addr >= U5_M64_BAR0_BASE && addr < U5_M64_BAR0_BASE + U5_M64_BAR0_SIZE) {
-            *val = ultra5_m64_read(addr - U5_M64_BAR0_BASE, size);
-            return TRUE;
         }
 #endif
         *val = 0;
@@ -3183,20 +3312,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                 uint32 le = ((v >> 24) & 0xFFu) | ((v >> 8) & 0xFF00u) |
                             ((v & 0xFF00u) << 8) | ((v & 0xFFu) << 24);
                 if ((le | 0xFu) == 0xFFFFFFFFu) {
-                    uint32 mask = 0;
-                    if (bus == U5_EBUS_BUS && dev == U5_EBUS_DEV && fn == 0 && (reg == 0x10 || reg == 0x14)) mask = 0xFF000000u; /* EBus2 16M */
-                    else if (bus == U5_HME_BUS && dev == U5_HME_DEV && fn == 1 && reg == 0x10) mask = 0xFFFF8000u; /* HME 32K */
-                    else if (bus == U5_M64_BUS && dev == U5_M64_DEV && fn == 0 && reg == 0x10) mask = 0xFF000000u; /* M64 16M */
-                    else if (bus == U5_IDE_BUS && dev == U5_IDE_DEV && fn == 0) {
-                        if (reg == 0x10 || reg == 0x18) mask = 0xFFFFFFF9u; /* 8B I/O */
-                        else if (reg == 0x14 || reg == 0x1C) mask = 0xFFFFFFFDu; /* 4B I/O */
-                        else if (reg == 0x20) mask = 0xFFFFFFF1u; /* 16B I/O */
-                    }
-#if SPARC_MACH_BUS == SPARC_BUS_SABRE
-                    else if (bus == 1u && dev == 4u && fn == 0u && (reg == 0x10 || reg == 0x14)) {
-                        mask = 0xFFFFFFE1u; /* OX16PCI954 32B I/O BAR0/BAR1 */
-                    }
-#endif
+                    uint32 mask = pci_bar_size_mask(c, reg);
                     if (mask != 0u) {
                         c[reg+0] = (uint8)mask; c[reg+1] = (uint8)(mask >> 8);
                         c[reg+2] = (uint8)(mask >> 16); c[reg+3] = (uint8)(mask >> 24);
@@ -3230,12 +3346,14 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                     c[r] = b;
                 }
 #if SPARC_MACH_BUS == SPARC_BUS_SABRE
-                if (bus == 1u && dev == 4u && fn == 0u) {
-                    uint32 b0 = (uint32)c[0x10] | ((uint32)c[0x11] << 8) |
-                                ((uint32)c[0x12] << 16) | ((uint32)c[0x13] << 24);
-                    uint32 b1 = (uint32)c[0x14] | ((uint32)c[0x15] << 8) |
-                                ((uint32)c[0x16] << 16) | ((uint32)c[0x17] << 24);
-                    ultra5_mser_set_bars(b0, b1);
+                {
+                    uint32 vid = (uint32)c[0x00] | ((uint32)c[0x01] << 8);
+                    uint32 did = (uint32)c[0x02] | ((uint32)c[0x03] << 8);
+                    if (vid == U5_PCI_VID_OXFORD && did == U5_PCI_DID_OX954) {
+                        uint32 b0 = pci_cfg_rd32_le(c, 0x10);
+                        uint32 b1 = pci_cfg_rd32_le(c, 0x14);
+                        ultra5_mser_set_bars(b0, b1);
+                    }
                 }
 #endif
             }
@@ -3245,6 +3363,8 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
 
     if (pa >= U5_PHYS_PCI_IO && pa <= U5_PHYS_PCI_IO_END) {
         uint32 port = (uint32)(pa - U5_PHYS_PCI_IO);
+        uint8 *ic = sabre.pci_cfg[U5_IDE_CFG_SLOT][0];
+        uint32 b;
         u5_last_rd_port = ~0u;
         if (u5_io_trace() && u5_io_trace_cnt < 2000u &&
             !(port >= 0x3F8 && port <= 0x3FF) && port != 0x1F0u && port != 0x170u) {
@@ -3252,9 +3372,11 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             fprintf(stderr, "[IO] WR PCI_IO port=0x%04x sz=%u val=0x%llx\n",
                     port, size, (unsigned long long)val);
         }
-        if (port >= 0x1F0 && port <= 0x1F7) { ide_io_write(0, port - 0x1F0, size, (uint32)val); return TRUE; }
-        if (port == 0x3F6 || port == 0x376) {
-            int ch = (port == 0x376) ? 1 : 0;
+        if (pci_bar_io_base(ic, 0x10, &b) && port >= b && port < b + 8u) { ide_io_write(0, port - b, size, (uint32)val); return TRUE; }
+        if ((pci_bar_io_base(ic, 0x14, &b) && port == b + 2u) ||
+            (pci_bar_io_base(ic, 0x1C, &b) && port == b + 2u)) {
+            uint32 b1;
+            int ch = (pci_bar_io_base(ic, 0x1C, &b1) && port == b1 + 2u) ? 1 : 0;
             uint8 prev;
             bmdma_flush();
             IDE_REG_LOCK();
@@ -3278,11 +3400,10 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             IDE_REG_UNLOCK();
             return TRUE;
         }
-        if (port >= 0x170 && port <= 0x177) { ide_io_write(1, port - 0x170, size, (uint32)val); return TRUE; }
-        if (port >= 0xC000 && port <= 0xC00F) {
-            int ch = (port >= 0xC008) ? 1 : 0;
-            uint32 r = port & 7u;
-            uint8 *c = sabre.pci_cfg[U5_IDE_CFG_SLOT][0];
+        if (pci_bar_io_base(ic, 0x18, &b) && port >= b && port < b + 8u) { ide_io_write(1, port - b, size, (uint32)val); return TRUE; }
+        if (pci_bar_io_base(ic, 0x20, &b) && port >= b && port < b + 16u) {
+            int ch = ((port - b) >= 8u) ? 1 : 0;
+            uint32 r = (port - b) & 7u;
             /* [CMD646] BAR4+0x01 aliases PCI cfg 0x71 (MRDMODE); +0x03/+0x0B alias 0x73/0x7B (UDIDETCR0/1) */
             if (r == 0u) {
                 IDE_REG_LOCK();
@@ -3293,7 +3414,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                 if (ch == 0) ide_mrdmode_write((uint8)val);
                 else {
                     IDE_REG_LOCK();
-                    c[0x79] = (uint8)val;
+                    ic[0x79] = (uint8)val;
                     IDE_REG_UNLOCK();
                 }
             } else if (r == 2u) {
@@ -3302,7 +3423,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                 IDE_REG_UNLOCK();
             } else if (r == 3u) {
                 IDE_REG_LOCK();
-                c[ch ? 0x7B : 0x73] = (uint8)val;
+                ic[ch ? 0x7B : 0x73] = (uint8)val;
                 IDE_REG_UNLOCK();
             } else if (r == 4u && size == 4u) {
                 uint32 v = (uint32)val;
@@ -3318,7 +3439,13 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
         if (port >= 0x3F0 && port <= 0x3F7 && port != 0x3F6) { fd_write(port - 0x3F0, (uint8)val); return TRUE; }
         if (port == 0x398 || port == 0x399) { sio_write(port - 0x398, (uint8)val); return TRUE; }
 #if SPARC_MACH_BUS == SPARC_BUS_SABRE
-        if (ultra5_mser_io_write(port, size, val)) return TRUE;
+        if (ultra5_mser_is_enabled()) {
+            uint32 mbus = 1u, mdev = 4u;
+            ultra5_mser_get_slot(&mbus, &mdev);
+            if ((sabre.pci_cfg[mbus * 32u + mdev][0][0x04] & 0x01u) &&
+                ultra5_mser_io_write(port, size, val))
+                return TRUE;
+        }
 #endif
         return TRUE;
     }
@@ -3399,83 +3526,90 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             return TRUE;
         }
 #else
-        if (addr >= U5_EBUS_BAR0_BASE && addr < U5_EBUS_BAR0_BASE + 0x01000000u) {
-            uint32 eoff = addr - U5_EBUS_BAR0_BASE;
-            if (eoff >= 0x700000u && eoff < 0x708000u) {
-                ebus_dma_write(eoff - 0x700000u, (uint32)val);
-                return TRUE;
-            }
-        }
-        if (addr >= U5_EBUS_BAR1_BASE && addr < U5_EBUS_BAR1_BASE + 0x01000000u) {
-            uint32 eoff = addr - U5_EBUS_BAR1_BASE;
-            if (eoff >= 0x200000u && eoff < 0x200010u) {
-                cs4231_write(eoff - 0x200000u, (uint8)val);
-                return TRUE;
-            }
-            if (eoff >= 0x700000u && eoff < 0x708000u) {
-                ebus_dma_write(eoff - 0x700000u, (uint32)val);
-                return TRUE;
-            }
-            if (eoff >= 0x722000u && eoff < 0x722004u) {
-                if (cs4231_trace_enabled())
-                    fprintf(stderr, "[AUD] auxio2_wr <- 0x%08x\n", (uint32)val);
-                cs4231.auxio2 = (uint32)val;
-                return TRUE;
-            }
-            if (eoff < 0x2000u) {
-                uint32 i;
-                for (i = 0; i < size; i++) {
-                    if (eoff + i < 0x2000u)
-                        rtc_write(eoff + i, (uint8)(val >> ((size - 1u - i) * 8u)));
+        {
+            uint32 eb_b0 = U5_EBUS_BAR0_BASE, eb_b1 = U5_EBUS_BAR1_BASE, hme_b0 = U5_HME_BAR0_BASE, m64_b0 = U5_M64_BAR0_BASE;
+            t_bool eb0_en = pci_bar_mem_base(sabre.pci_cfg[U5_EBUS_BUS * 32u + U5_EBUS_DEV][0], 0x10, &eb_b0);
+            t_bool eb1_en = pci_bar_mem_base(sabre.pci_cfg[U5_EBUS_BUS * 32u + U5_EBUS_DEV][0], 0x14, &eb_b1);
+            t_bool hme_en = pci_bar_mem_base(sabre.pci_cfg[U5_HME_BUS * 32u + U5_HME_DEV][1], 0x10, &hme_b0);
+            t_bool m64_en = pci_bar_mem_base(sabre.pci_cfg[U5_M64_BUS * 32u + U5_M64_DEV][0], 0x10, &m64_b0);
+            if (eb0_en && addr >= eb_b0 && addr < eb_b0 + 0x01000000u) {
+                uint32 eoff = addr - eb_b0;
+                if (eoff >= 0x700000u && eoff < 0x708000u) {
+                    ebus_dma_write(eoff - 0x700000u, (uint32)val);
+                    return TRUE;
                 }
+            }
+            if (eb1_en && addr >= eb_b1 && addr < eb_b1 + 0x01000000u) {
+                uint32 eoff = addr - eb_b1;
+                if (eoff >= 0x200000u && eoff < 0x200010u) {
+                    cs4231_write(eoff - 0x200000u, (uint8)val);
+                    return TRUE;
+                }
+                if (eoff >= 0x700000u && eoff < 0x708000u) {
+                    ebus_dma_write(eoff - 0x700000u, (uint32)val);
+                    return TRUE;
+                }
+                if (eoff >= 0x722000u && eoff < 0x722004u) {
+                    if (cs4231_trace_enabled())
+                        fprintf(stderr, "[AUD] auxio2_wr <- 0x%08x\n", (uint32)val);
+                    cs4231.auxio2 = (uint32)val;
+                    return TRUE;
+                }
+                if (eoff < 0x2000u) {
+                    uint32 i;
+                    for (i = 0; i < size; i++) {
+                        if (eoff + i < 0x2000u)
+                            rtc_write(eoff + i, (uint8)(val >> ((size - 1u - i) * 8u)));
+                    }
+                    return TRUE;
+                }
+                if (eoff >= 0x400000u && eoff < 0x400100u) {
+                    uint32 i;
+                    for (i = 0; i < size; i++)
+                        se_write((eoff - 0x400000u) + i, (uint8)(val >> ((size - 1u - i) * 8u)));
+                    return TRUE;
+                }
+                if (eoff >= 0x3083F8u && eoff <= 0x3083FFu) {
+                    su_dev_write(&su_kbd, eoff & 7u, (uint8)val, TRUE, U5_INO_SU_KBD);
+                    return TRUE;
+                }
+                if (eoff >= 0x3062F8u && eoff <= 0x3062FFu) {
+                    su_dev_write(&su_mse, eoff & 7u, (uint8)val, FALSE, U5_INO_SU_MSE);
+                    return TRUE;
+                }
+                if (eoff >= 0x3003F8u && eoff <= 0x3003FFu) {
+                    su_write_port(0u, eoff & 7u, (uint8)val);
+                    return TRUE;
+                }
+                if (eoff >= 0x3002F8u && eoff <= 0x3002FFu) {
+                    su_write_port(1u, eoff & 7u, (uint8)val);
+                    return TRUE;
+                }
+                if ((eoff >= 0x3043BCu && eoff <= 0x3043C3u) || (eoff >= 0x300378u && eoff <= 0x30037Fu)) {
+                    ecpp_write(eoff & 7u, (uint8)val);
+                    return TRUE;
+                }
+                if ((eoff >= 0x3023F0u && eoff <= 0x3023F7u) || (eoff >= 0x3003F0u && eoff <= 0x3003F7u)) {
+                    fd_write(eoff & 7u, (uint8)val);
+                    return TRUE;
+                }
+                if (eoff == 0x300398u || eoff == 0x300399u) {
+                    sio_write(eoff & 1u, (uint8)val);
+                    return TRUE;
+                }
+                if (eoff >= SPARC_HOSTFS_EBUS_OFF && eoff < SPARC_HOSTFS_EBUS_OFF + SPARC_HOSTFS_SIZE) {
+                    sparc_hostfs_write(eoff - SPARC_HOSTFS_EBUS_OFF, size, val);
+                    return TRUE;
+                }
+            }
+            if (hme_en && addr >= hme_b0 && addr < hme_b0 + 0x8000u) {
+                ultra5_hme_write(addr - hme_b0, size, val);
                 return TRUE;
             }
-            if (eoff >= 0x400000u && eoff < 0x400100u) {
-                uint32 i;
-                for (i = 0; i < size; i++)
-                    se_write((eoff - 0x400000u) + i, (uint8)(val >> ((size - 1u - i) * 8u)));
+            if (m64_en && addr >= m64_b0 && addr < m64_b0 + U5_M64_BAR0_SIZE) {
+                ultra5_m64_write(addr - m64_b0, size, val);
                 return TRUE;
             }
-            if (eoff >= 0x3083F8u && eoff <= 0x3083FFu) {
-                su_dev_write(&su_kbd, eoff & 7u, (uint8)val, TRUE, U5_INO_SU_KBD);
-                return TRUE;
-            }
-            if (eoff >= 0x3062F8u && eoff <= 0x3062FFu) {
-                su_dev_write(&su_mse, eoff & 7u, (uint8)val, FALSE, U5_INO_SU_MSE);
-                return TRUE;
-            }
-            if (eoff >= 0x3003F8u && eoff <= 0x3003FFu) {
-                su_write_port(0u, eoff & 7u, (uint8)val);
-                return TRUE;
-            }
-            if (eoff >= 0x3002F8u && eoff <= 0x3002FFu) {
-                su_write_port(1u, eoff & 7u, (uint8)val);
-                return TRUE;
-            }
-            if ((eoff >= 0x3043BCu && eoff <= 0x3043C3u) || (eoff >= 0x300378u && eoff <= 0x30037Fu)) {
-                ecpp_write(eoff & 7u, (uint8)val);
-                return TRUE;
-            }
-            if ((eoff >= 0x3023F0u && eoff <= 0x3023F7u) || (eoff >= 0x3003F0u && eoff <= 0x3003F7u)) {
-                fd_write(eoff & 7u, (uint8)val);
-                return TRUE;
-            }
-            if (eoff == 0x300398u || eoff == 0x300399u) {
-                sio_write(eoff & 1u, (uint8)val);
-                return TRUE;
-            }
-            if (eoff >= SPARC_HOSTFS_EBUS_OFF && eoff < SPARC_HOSTFS_EBUS_OFF + SPARC_HOSTFS_SIZE) {
-                sparc_hostfs_write(eoff - SPARC_HOSTFS_EBUS_OFF, size, val);
-                return TRUE;
-            }
-        }
-        if (addr >= U5_HME_BAR0_BASE && addr < U5_HME_BAR0_BASE + 0x8000u) {
-            ultra5_hme_write(addr - U5_HME_BAR0_BASE, size, val);
-            return TRUE;
-        }
-        if (addr >= U5_M64_BAR0_BASE && addr < U5_M64_BAR0_BASE + U5_M64_BAR0_SIZE) {
-            ultra5_m64_write(addr - U5_M64_BAR0_BASE, size, val);
-            return TRUE;
         }
 #endif
         return TRUE;

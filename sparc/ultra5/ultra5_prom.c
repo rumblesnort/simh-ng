@@ -83,6 +83,14 @@ static uint32  of_rd_ph = 0;
 static t_bool  of_want_rd_node = FALSE;
 #define OFW_TREE_MAGIC 0x4F465754u /* "OFWT" */
 
+typedef struct {
+    t_bool present;
+    t_bool atapi;
+    uint32 sectors;
+    char   model[48];
+} OF_IDE_PROBE_INFO;
+static OF_IDE_PROBE_INFO of_ide_info[4];
+
 /*
  * OBP runtime state workspace in PROM scratch SRAM (0x1FFF0070000..0x1FFF007FFFF),
  * single source of truth shared directly between C and SPARC v9 ASM firmware
@@ -133,6 +141,37 @@ static t_bool  of_want_rd_node = FALSE;
 #define OF_SRAM_M64_W       (U5_PROM_SCRATCH_OFF + 0x610u)
 #define OF_SRAM_M64_H       (U5_PROM_SCRATCH_OFF + 0x614u)
 #define OF_SRAM_BOARD_FL2   (U5_PROM_SCRATCH_OFF + 0x618u)
+/* 4 x 48 B probed ATA/ATAPI IDENTIFY model strings (0xFB40..0xFBFF, free in ofw_boot.S/ofw_cif.S) */
+#define OF_SRAM_IDE_MODELS  (U5_PROM_SCRATCH_OFF + 0xFB40u)
+#define OF_SRAM_IDE_MDL_STRIDE 48u
+
+void ultra5_prom_get_ide_info(int unit, t_bool *present_out, t_bool *atapi_out,
+                              uint32 *sectors_out, char *model_out, uint32 model_sz)
+{
+    if (unit < 0 || unit >= 4) {
+        if (present_out) *present_out = FALSE;
+        if (atapi_out)   *atapi_out = FALSE;
+        if (sectors_out) *sectors_out = 0u;
+        if (model_out && model_sz > 0u) model_out[0] = '\0';
+        return;
+    }
+    if (of_ide_info[unit].present || ultra5_ide_is_attached(unit)) {
+        if (present_out) *present_out = ultra5_ide_is_attached(unit);
+        if (atapi_out)   *atapi_out = of_ide_info[unit].present ? of_ide_info[unit].atapi : ultra5_ide_is_cdrom(unit);
+        if (sectors_out) *sectors_out = of_ide_info[unit].present ? of_ide_info[unit].sectors : ultra5_ide_sector_count(unit);
+        if (model_out && model_sz > 0u) {
+            const char *src = of_ide_info[unit].model;
+            if (!src[0])
+                src = ultra5_ide_is_cdrom(unit) ? "ATAPI CD-ROM" : "ATA DISK";
+            snprintf(model_out, model_sz, "%s", src);
+        }
+    } else {
+        if (present_out) *present_out = FALSE;
+        if (atapi_out)   *atapi_out = FALSE;
+        if (sectors_out) *sectors_out = 0u;
+        if (model_out && model_sz > 0u) model_out[0] = '\0';
+    }
+}
 
 static void of_sram_refresh_board_header(void)
 {
@@ -167,13 +206,18 @@ static void of_sram_refresh_board_header(void)
     ultra5_prom_patch_u32(OF_SRAM_RD_PH,       of_rd_ph);
     ultra5_prom_patch_u32(OF_SRAM_CHOSEN_PH,   (of_chosen_id < of_nnodes) ? of_nodes[of_chosen_id].phandle : 0u);
     for (u = 0; u < 4u; u++) {
-        if (ultra5_ide_is_attached((int)u)) {
+        t_bool pres = FALSE, atapi = FALSE;
+        uint32 sects = 0u;
+        char mdl[OF_SRAM_IDE_MDL_STRIDE];
+        memset(mdl, 0, sizeof(mdl));
+        ultra5_prom_get_ide_info((int)u, &pres, &atapi, &sects, mdl, (uint32)sizeof(mdl));
+        if (pres) {
             ide_types |= (1u << u);
-            if (ultra5_ide_is_cdrom((int)u))
+            if (atapi)
                 ide_types |= (1u << (u + 4u));
         }
-        ultra5_prom_patch_u64(OF_SRAM_IDE_SECTS + u * 8u,
-                              (t_uint64)ultra5_ide_sector_count((int)u));
+        ultra5_prom_patch_u64(OF_SRAM_IDE_SECTS + u * 8u, (t_uint64)sects);
+        ultra5_prom_write_bytes(OF_SRAM_IDE_MODELS + u * OF_SRAM_IDE_MDL_STRIDE, mdl, (uint32)sizeof(mdl));
     }
     ultra5_prom_patch_u32(OF_SRAM_IDE_TYPES,   ide_types);
 }
@@ -270,6 +314,354 @@ static void of_set_u32_arr(uint32 node_id, const char *name, const uint32 *vals,
     }
     of_set_prop(node_id, name, b, count * 4u);
 }
+
+static uint32 of_pci_bswap32(uint32 v)
+{
+    return ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) |
+           ((v >> 8) & 0xFF00u) | ((v >> 24) & 0xFFu);
+}
+
+static t_uint64 of_pci_cfg_pa(uint32 bus, uint32 dev, uint32 fn, uint32 reg)
+{
+    return U5_PHYS_PCI_CFG + ((t_uint64)bus << 16) + ((t_uint64)dev << 11) +
+           ((t_uint64)fn << 8) + (t_uint64)reg;
+}
+
+static uint32 of_pci_cfg_rd32_le(uint32 bus, uint32 dev, uint32 fn, uint32 reg)
+{
+    t_uint64 v = 0;
+    if (!sparc_phys_read(of_pci_cfg_pa(bus, dev, fn, reg), 4u, &v))
+        return 0xFFFFFFFFu;
+    return of_pci_bswap32((uint32)v);
+}
+
+static void of_pci_cfg_wr32_le(uint32 bus, uint32 dev, uint32 fn, uint32 reg, uint32 val)
+{
+    (void)sparc_phys_write(of_pci_cfg_pa(bus, dev, fn, reg), 4u, (t_uint64)of_pci_bswap32(val));
+}
+
+static uint8 of_pci_cfg_rd8(uint32 bus, uint32 dev, uint32 fn, uint32 reg)
+{
+    t_uint64 v = 0;
+    if (!sparc_phys_read(of_pci_cfg_pa(bus, dev, fn, reg), 1u, &v))
+        return 0xFFu;
+    return (uint8)(v & 0xFFu);
+}
+
+static void of_pci_cfg_wr8(uint32 bus, uint32 dev, uint32 fn, uint32 reg, uint8 val)
+{
+    (void)sparc_phys_write(of_pci_cfg_pa(bus, dev, fn, reg), 1u, (t_uint64)val);
+}
+
+static uint16 of_pci_cfg_rd16_le(uint32 bus, uint32 dev, uint32 fn, uint32 reg)
+{
+    uint32 lo = of_pci_cfg_rd8(bus, dev, fn, reg);
+    uint32 hi = of_pci_cfg_rd8(bus, dev, fn, reg + 1u);
+    return (uint16)(lo | (hi << 8));
+}
+
+static void of_pci_cfg_wr16_le(uint32 bus, uint32 dev, uint32 fn, uint32 reg, uint16 val)
+{
+    of_pci_cfg_wr8(bus, dev, fn, reg, (uint8)(val & 0xFFu));
+    of_pci_cfg_wr8(bus, dev, fn, reg + 1u, (uint8)((val >> 8) & 0xFFu));
+}
+
+/*
+ * Probe CMD646 Primary/Secondary Master & Slave via real ATA IDENTIFY DEVICE (0xEC)
+ * / ATAPI IDENTIFY PACKET DEVICE (0xA1) through live PCI IDE BARs.
+ * Results feed both OFW metadata and the scratch SRAM banner/splash tables.
+ */
+static void of_probe_cmd646_ide(uint32 bus, uint32 dev, uint32 fn)
+{
+    uint32 bar0 = of_pci_cfg_rd32_le(bus, dev, fn, 0x10u);
+    uint32 bar2 = of_pci_cfg_rd32_le(bus, dev, fn, 0x18u);
+    uint32 bar4 = of_pci_cfg_rd32_le(bus, dev, fn, 0x20u);
+    uint32 cmd_bases[2];
+    int unit;
+
+    memset(of_ide_info, 0, sizeof(of_ide_info));
+    if ((bar0 & 1u) == 0u || (bar2 & 1u) == 0u)
+        return;
+    cmd_bases[0] = bar0 & ~0x3u;
+    cmd_bases[1] = bar2 & ~0x3u;
+
+    for (unit = 0; unit < 4; unit++) {
+        int ch = unit >> 1;
+        int drv = unit & 1;
+        uint32 base = cmd_bases[ch];
+        t_uint64 st = 0, lba1 = 0, lba2 = 0;
+        t_bool is_atapi = FALSE;
+        uint16 idw[256];
+        uint32 i;
+        char mdl[41];
+        int end;
+
+        (void)sparc_phys_write(U5_PHYS_PCI_IO + base + 6u, 1u, (t_uint64)(0xA0u | ((uint32)drv << 4)));
+        (void)sparc_phys_read(U5_PHYS_PCI_IO + base + 7u, 1u, &st);
+        if (st == 0xFFu || st == 0x00u)
+            continue;
+        (void)sparc_phys_read(U5_PHYS_PCI_IO + base + 4u, 1u, &lba1);
+        (void)sparc_phys_read(U5_PHYS_PCI_IO + base + 5u, 1u, &lba2);
+        if (lba1 == 0x14u && lba2 == 0xEBu) {
+            is_atapi = TRUE;
+            (void)sparc_phys_write(U5_PHYS_PCI_IO + base + 7u, 1u, 0xA1u);
+        } else {
+            (void)sparc_phys_write(U5_PHYS_PCI_IO + base + 7u, 1u, 0xECu);
+            (void)sparc_phys_read(U5_PHYS_PCI_IO + base + 7u, 1u, &st);
+            if (st & 0x01u) {
+                (void)sparc_phys_read(U5_PHYS_PCI_IO + base + 4u, 1u, &lba1);
+                (void)sparc_phys_read(U5_PHYS_PCI_IO + base + 5u, 1u, &lba2);
+                if (lba1 == 0x14u && lba2 == 0xEBu) {
+                    is_atapi = TRUE;
+                    (void)sparc_phys_write(U5_PHYS_PCI_IO + base + 7u, 1u, 0xA1u);
+                }
+            }
+        }
+        (void)sparc_phys_read(U5_PHYS_PCI_IO + base + 7u, 1u, &st);
+        if ((st & 0x08u) == 0u) /* DRQ must be asserted */
+            continue;
+        for (i = 0; i < 256u; i++) {
+            t_uint64 w = 0;
+            (void)sparc_phys_read(U5_PHYS_PCI_IO + base, 2u, &w);
+            idw[i] = (uint16)(w & 0xFFFFu);
+        }
+        /* Clear latched CMD646 interrupt status cleanly */
+        (void)sparc_phys_read(U5_PHYS_PCI_IO + base + 7u, 1u, &st);
+        if (bar4 & 1u)
+            (void)sparc_phys_write(U5_PHYS_PCI_IO + (bar4 & ~0x3u) + 1u, 1u, 0x0Cu);
+
+        for (i = 0; i < 20u; i++) {
+            uint16 w = idw[27u + i];
+            mdl[i * 2u + 0u] = (char)(w & 0xFFu);
+            mdl[i * 2u + 1u] = (char)((w >> 8) & 0xFFu);
+        }
+        mdl[40] = '\0';
+        for (end = 39; end >= 0 && (mdl[end] == ' ' || mdl[end] == '\0'); end--)
+            mdl[end] = '\0';
+
+        {
+            uint32 w60 = (((uint32)idw[60] & 0xFFu) << 8) | (((uint32)idw[60] >> 8) & 0xFFu);
+            uint32 w61 = (((uint32)idw[61] & 0xFFu) << 8) | (((uint32)idw[61] >> 8) & 0xFFu);
+            of_ide_info[unit].present = TRUE;
+            of_ide_info[unit].atapi = is_atapi;
+            of_ide_info[unit].sectors = w60 | (w61 << 16);
+            snprintf(of_ide_info[unit].model, sizeof(of_ide_info[unit].model), "%s", mdl);
+        }
+    }
+    /* Reselect master on both channels cleanly after probing */
+    (void)sparc_phys_write(U5_PHYS_PCI_IO + cmd_bases[0] + 6u, 1u, 0xA0u);
+    (void)sparc_phys_write(U5_PHYS_PCI_IO + cmd_bases[1] + 6u, 1u, 0xA0u);
+}
+
+#if SPARC_MACH_BUS == SPARC_BUS_SABRE
+/*
+ * Generic Sabre/Simba PCI bus probe & IEEE 1275 OFW node synthesizer.
+ * Walks (dev 0..31, fn 0..7) via live PCI config space, probes BAR sizes
+ * with 0xFFFFFFFF write/readback, allocates naturally aligned BARs inside
+ * the bridge's window, routes INTA..INTD -> INO dynamically, and populates
+ * child OFW nodes + bridge interrupt-map entries with zero hardcoded slots.
+ */
+static void of_probe_simba_bus(uint32 bridge_n, uint32 pci_ph, uint32 bus,
+                               const char *bridge_path, t_bool skip_onboard)
+{
+    uint32 io_cur  = (bus == 2u) ? U5_SIMBA_A_IO_BASE : 0xC400u;
+    uint32 io_lim  = (bus == 2u) ? (U5_SIMBA_A_IO_BASE + U5_SIMBA_A_IO_SIZE) : 0x10000u;
+    uint32 mem_cur = (bus == 2u) ? U5_SIMBA_A_MEM_BASE : 0xF3000000u;
+    uint32 mem_lim = (bus == 2u) ? (U5_SIMBA_A_MEM_BASE + U5_SIMBA_A_MEM_SIZE) : 0xFE000000u;
+    t_bool used_io = FALSE, used_mem = FALSE;
+    uint32 imap[6 * 16];
+    uint32 imap_cnt = 0u;
+    static const uint32 imap_mask[4] = { 0x0000FF00u, 0u, 0u, 0x00000007u };
+    uint32 dev, fn;
+
+    if (skip_onboard) {
+        /* Fixed soldered Simba B onboard devices (1:1.1 HME, 1:2.0 m64B, 1:3.0 IDE);
+         * match imap_mask[0] = 0x0000FF00 (dev:fn only, bus bits masked off per [IEEE1275]). */
+        imap[imap_cnt * 6u + 0u] = (3u << 11); imap[imap_cnt * 6u + 1u] = 0u; imap[imap_cnt * 6u + 2u] = 0u;
+        imap[imap_cnt * 6u + 3u] = 1u; imap[imap_cnt * 6u + 4u] = pci_ph; imap[imap_cnt * 6u + 5u] = ultra5_pci_route_ino(bus, 3u, 1u);
+        imap_cnt++;
+        imap[imap_cnt * 6u + 0u] = (1u << 11) | (1u << 8); imap[imap_cnt * 6u + 1u] = 0u; imap[imap_cnt * 6u + 2u] = 0u;
+        imap[imap_cnt * 6u + 3u] = 1u; imap[imap_cnt * 6u + 4u] = pci_ph; imap[imap_cnt * 6u + 5u] = ultra5_pci_route_ino(bus, 1u, 1u);
+        imap_cnt++;
+        imap[imap_cnt * 6u + 0u] = (2u << 11); imap[imap_cnt * 6u + 1u] = 0u; imap[imap_cnt * 6u + 2u] = 0u;
+        imap[imap_cnt * 6u + 3u] = 1u; imap[imap_cnt * 6u + 4u] = pci_ph; imap[imap_cnt * 6u + 5u] = ultra5_pci_route_ino(bus, 2u, 1u);
+        imap_cnt++;
+    }
+
+    for (dev = 0u; dev < 32u; dev++) {
+        uint8 hdr_type;
+        uint32 max_fn = 1u;
+        for (fn = 0u; fn < max_fn; fn++) {
+            uint32 viddid = of_pci_cfg_rd32_le(bus, dev, fn, 0x00u);
+            uint32 vid, did, rev_class, class_code, rev_id;
+            uint32 sub_viddid, sub_vid, sub_id, int_pin, ino;
+            uint32 reg_arr[35], aa_arr[30];
+            uint32 reg_n = 0u, aa_n = 0u, bi;
+            uint16 pcmd;
+            uint32 phys_hi_cfg = (bus << 16) | (dev << 11) | (fn << 8);
+            const char *name_str = NULL;
+            const char *dtype_str = NULL;
+            char name_buf[32], path_buf[128], compat_buf[64];
+            uint32 compat_len, node_n;
+
+            if (viddid == 0xFFFFFFFFu || viddid == 0u)
+                continue;
+            if (fn == 0u) {
+                hdr_type = of_pci_cfg_rd8(bus, dev, fn, 0x0Eu);
+                if (hdr_type & 0x80u)
+                    max_fn = 8u;
+            }
+            if (skip_onboard && ((dev == 1u && (fn == 0u || fn == 1u)) ||
+                                 (dev == 2u && fn == 0u) ||
+                                 (dev == 3u && fn == 0u)))
+                continue;
+
+            vid = viddid & 0xFFFFu;
+            did = (viddid >> 16) & 0xFFFFu;
+            rev_class = of_pci_cfg_rd32_le(bus, dev, fn, 0x08u);
+            rev_id = rev_class & 0xFFu;
+            class_code = (rev_class >> 8) & 0xFFFFFFu;
+            sub_viddid = of_pci_cfg_rd32_le(bus, dev, fn, 0x2Cu);
+            sub_vid = sub_viddid & 0xFFFFu;
+            sub_id = (sub_viddid >> 16) & 0xFFFFu;
+            int_pin = of_pci_cfg_rd8(bus, dev, fn, 0x3Du);
+            if (int_pin == 0u || int_pin > 4u)
+                int_pin = 1u;
+            ino = ultra5_pci_route_ino(bus, dev, int_pin);
+            of_pci_cfg_wr8(bus, dev, fn, 0x3Cu, (uint8)ino);
+
+            /* First reg tuple: config space */
+            reg_arr[reg_n++] = phys_hi_cfg;
+            reg_arr[reg_n++] = 0u; reg_arr[reg_n++] = 0u; reg_arr[reg_n++] = 0u; reg_arr[reg_n++] = 0u;
+
+            pcmd = of_pci_cfg_rd16_le(bus, dev, fn, 0x04u);
+            for (bi = 0u; bi < 6u; bi++) {
+                uint32 bar_off = 0x10u + bi * 4u;
+                uint32 mask, is_io, size_mask, bar_sz, base;
+                of_pci_cfg_wr32_le(bus, dev, fn, bar_off, 0xFFFFFFFFu);
+                mask = of_pci_cfg_rd32_le(bus, dev, fn, bar_off);
+                if (mask == 0u || mask == 0xFFFFFFFFu) {
+                    of_pci_cfg_wr32_le(bus, dev, fn, bar_off, 0u);
+                    continue;
+                }
+                is_io = (mask & 1u);
+                size_mask = is_io ? (mask & ~0x3u) : (mask & ~0xFu);
+                if (size_mask == 0u) {
+                    of_pci_cfg_wr32_le(bus, dev, fn, bar_off, 0u);
+                    continue;
+                }
+                bar_sz = (~size_mask) + 1u;
+                if (is_io) {
+                    base = (io_cur + bar_sz - 1u) & ~(bar_sz - 1u);
+                    if (base + bar_sz > io_lim)
+                        continue;
+                    io_cur = base + bar_sz;
+                    of_pci_cfg_wr32_le(bus, dev, fn, bar_off, base | 1u);
+                    pcmd |= 0x0001u; /* PCI_COMMAND_IO */
+                    used_io = TRUE;
+                } else {
+                    base = (mem_cur + bar_sz - 1u) & ~(bar_sz - 1u);
+                    if (base + bar_sz > mem_lim)
+                        continue;
+                    mem_cur = base + bar_sz;
+                    of_pci_cfg_wr32_le(bus, dev, fn, bar_off, base);
+                    pcmd |= 0x0002u; /* PCI_COMMAND_MEM */
+                    used_mem = TRUE;
+                }
+                reg_arr[reg_n++] = (is_io ? 0x01000000u : 0x02000000u) | phys_hi_cfg | bar_off;
+                reg_arr[reg_n++] = 0u; reg_arr[reg_n++] = 0u;
+                reg_arr[reg_n++] = 0u; reg_arr[reg_n++] = bar_sz;
+
+                aa_arr[aa_n++] = (is_io ? 0x81000000u : 0x82000000u) | phys_hi_cfg | bar_off;
+                aa_arr[aa_n++] = 0u; aa_arr[aa_n++] = base;
+                aa_arr[aa_n++] = 0u; aa_arr[aa_n++] = bar_sz;
+            }
+            of_pci_cfg_wr16_le(bus, dev, fn, 0x04u, pcmd);
+
+            if ((class_code >> 8) == 0x0700u)      { name_str = "serial";  dtype_str = "serial"; }
+            else if ((class_code >> 8) == 0x0100u) { name_str = "scsi";    dtype_str = "scsi"; }
+            else if ((class_code >> 8) == 0x0101u) { name_str = "ide";     dtype_str = "ide"; }
+            else if ((class_code >> 8) == 0x0200u) { name_str = "network"; dtype_str = "network"; }
+            else if ((class_code >> 8) == 0x0300u) { name_str = "display"; dtype_str = "display"; }
+            else {
+                snprintf(name_buf, sizeof(name_buf), "pci%x,%x", vid, did);
+                name_str = name_buf;
+            }
+
+            if (fn == 0u)
+                snprintf(path_buf, sizeof(path_buf), "%s/%s@%x", bridge_path, name_str, dev);
+            else
+                snprintf(path_buf, sizeof(path_buf), "%s/%s@%x,%x", bridge_path, name_str, dev, fn);
+
+            {
+                int l1 = snprintf(compat_buf, sizeof(compat_buf), "pci%x,%x", vid, did);
+                int l2 = 0;
+                if (l1 > 0 && (size_t)l1 + 1u < sizeof(compat_buf)) {
+                    l2 = snprintf(compat_buf + l1 + 1, sizeof(compat_buf) - (size_t)l1 - 1u,
+                                  "pciclass,%06x", class_code);
+                    compat_len = (uint32)(l1 + 1 + ((l2 > 0) ? (l2 + 1) : 0));
+                } else {
+                    compat_len = (l1 > 0) ? (uint32)(l1 + 1) : 1u;
+                }
+            }
+
+            node_n = of_add_node(bridge_n, name_str, path_buf);
+            of_set_str(node_n, "name", name_str);
+            if (dtype_str)
+                of_set_str(node_n, "device_type", dtype_str);
+            of_set_prop(node_n, "compatible", compat_buf, compat_len);
+            of_set_u32(node_n, "vendor-id", vid);
+            of_set_u32(node_n, "device-id", did);
+            of_set_u32(node_n, "subsystem-vendor-id", sub_vid);
+            of_set_u32(node_n, "subsystem-id", sub_id);
+            of_set_u32(node_n, "revision-id", rev_id);
+            of_set_u32(node_n, "class-code", class_code);
+            of_set_u32(node_n, "interrupts", int_pin);
+            of_set_u32_arr(node_n, "reg", reg_arr, reg_n);
+            if (aa_n > 0u)
+                of_set_u32_arr(node_n, "assigned-addresses", aa_arr, aa_n);
+
+            if (imap_cnt < 16u) {
+                imap[imap_cnt * 6u + 0u] = phys_hi_cfg & 0x0000FF00u;
+                imap[imap_cnt * 6u + 1u] = 0u;
+                imap[imap_cnt * 6u + 2u] = 0u;
+                imap[imap_cnt * 6u + 3u] = int_pin;
+                imap[imap_cnt * 6u + 4u] = pci_ph;
+                imap[imap_cnt * 6u + 5u] = ino;
+                imap_cnt++;
+            }
+        }
+    }
+
+    if (bus == 2u) {
+        uint8 de = of_pci_cfg_rd8(0u, 1u, 0u, 0xDEu);
+        uint8 df = of_pci_cfg_rd8(0u, 1u, 0u, 0xDFu);
+        uint32 ranges_a[16];
+        uint32 rn = 0u;
+        if (used_io) {
+            de |= 0x02u; /* APB 2 MB I/O window: 0x200000..0x3FFFFF */
+            ranges_a[rn++] = 0x01000000u; ranges_a[rn++] = 0u; ranges_a[rn++] = U5_SIMBA_A_IO_BASE;
+            ranges_a[rn++] = 0x01000000u; ranges_a[rn++] = 0u; ranges_a[rn++] = U5_SIMBA_A_IO_BASE;
+            ranges_a[rn++] = 0u;          ranges_a[rn++] = U5_SIMBA_A_IO_SIZE;
+        }
+        if (used_mem) {
+            df |= 0x20u; /* APB 512 MB Mem window: 0xA0000000..0xBFFFFFFF */
+            ranges_a[rn++] = 0x02000000u; ranges_a[rn++] = 0u; ranges_a[rn++] = U5_SIMBA_A_MEM_BASE;
+            ranges_a[rn++] = 0x02000000u; ranges_a[rn++] = 0u; ranges_a[rn++] = U5_SIMBA_A_MEM_BASE;
+            ranges_a[rn++] = 0u;          ranges_a[rn++] = U5_SIMBA_A_MEM_SIZE;
+        }
+        of_pci_cfg_wr8(0u, 1u, 0u, 0xDEu, de);
+        of_pci_cfg_wr8(0u, 1u, 0u, 0xDFu, df);
+        if (rn > 0u)
+            of_set_u32_arr(bridge_n, "ranges", ranges_a, rn);
+    }
+
+    if (imap_cnt > 0u) {
+        of_set_u32_arr(bridge_n, "interrupt-map-mask", imap_mask, 4u);
+        of_set_u32_arr(bridge_n, "interrupt-map", imap, imap_cnt * 6u);
+    }
+}
+#endif
 
 static void of_build_tree(void)
 {
@@ -937,7 +1329,7 @@ static void of_build_tree(void)
     }
 #else /* SPARC_BUS_SABRE (Ultra 5) */
     {
-        uint32 pci_n, simba_b, ebus_n, eeprom_n, se_n, su_n, ide_n, disk_n, cd_n, net_n, m64_n;
+        uint32 pci_n, simba_a, simba_b, ebus_n, eeprom_n, se_n, su_n, ide_n, disk_n, cd_n, net_n, m64_n;
         uint32 pci_ph;
         uint8 mac[6] = { 0x08, 0x00, 0x20, 0xAA, 0x55, SPARC_MACH_IDPROM_MAC5 };
         pci_n = of_add_node(root, "pci", "/pci@1f,0");
@@ -985,6 +1377,27 @@ static void of_build_tree(void)
             of_set_u32_arr(pci_n, "interrupts", sabre_ints, 4);
         }
 
+        /* Simba A (0:1.0, Bus 2 — expansion PCI slots) */
+        simba_a = of_add_node(pci_n, "pci", "/pci@1f,0/pci@1,0");
+        of_set_str(simba_a, "name", "pci");
+        of_set_str(simba_a, "device_type", "pci");
+        of_set_str(simba_a, "compatible", "pci108e,5000");
+        of_set_u32(simba_a, "vendor-id", U5_PCI_VID_SUN);
+        of_set_u32(simba_a, "device-id", U5_PCI_DID_SIMBA);
+        of_set_u32(simba_a, "revision-id", 0x13u);
+        of_set_u32(simba_a, "class-code", 0x060400u);
+        of_set_u32(simba_a, "#address-cells", 3);
+        of_set_u32(simba_a, "#size-cells", 2);
+        of_set_u32(simba_a, "#interrupt-cells", 1);
+        {
+            static const uint32 simba_a_reg[5] = { 0x00000800u, 0u, 0u, 0u, 0u };
+            static const uint32 simba_a_bus[2] = { 2u, 2u };
+            of_set_u32_arr(simba_a, "reg", simba_a_reg, 5);
+            of_set_u32_arr(simba_a, "bus-range", simba_a_bus, 2);
+        }
+        of_probe_simba_bus(simba_a, pci_ph, 2u, "/pci@1f,0/pci@1,0", FALSE);
+
+        /* Simba B (0:1.1, Bus 1 — onboard I/O + expansion slots 4..5) */
         simba_b = of_add_node(pci_n, "pci", "/pci@1f,0/pci@1,1");
         of_set_str(simba_b, "name", "pci");
         of_set_str(simba_b, "device_type", "pci");
@@ -1000,29 +1413,19 @@ static void of_build_tree(void)
             static const uint32 simba_reg[5] = { 0x00000900u, 0u, 0u, 0u, 0u };
             static const uint32 simba_bus[2] = { 1u, 1u };
             /*
-             * Keep Simba B memory window at 0xE0000000..0xFFFFFFFF (512 MB),
-             * disjoint from Sabre DVMA IOMMU (0xC0000000..0xDFFFFFFF). Covers
-             * Mach64 (0xE0000000), EBus2 (0xF0000000/0xF1000000), HME (0xF2000000).
+             * Keep Simba B I/O window at 0x000000..0x1FFFFF (2 MB, APB 0xDE=0x01),
+             * strictly disjoint from Simba A (0x200000..0x3FFFFF, APB 0xDE=0x02),
+             * and memory window at 0xE0000000..0xFFFFFFFF (512 MB), disjoint from
+             * Sabre DVMA IOMMU (0xC0000000..0xDFFFFFFF). Covers Mach64 (0xE0000000),
+             * EBus2 (0xF0000000/0xF1000000), HME (0xF2000000).
              */
             static const uint32 simba_ranges[16] = {
-                0x01000000u, 0u, 0u,          0x01000000u, 0u, 0u,          0u, 0x01000000u,
+                0x01000000u, 0u, 0u,          0x01000000u, 0u, 0u,          0u, 0x00200000u,
                 0x02000000u, 0u, 0xE0000000u, 0x02000000u, 0u, 0xE0000000u, 0u, 0x20000000u
             };
-            static const uint32 simba_imap_mask[4] = { 0x0000FF00u, 0u, 0u, 0x00000007u };
-            uint32 simba_imap[24];
-            simba_imap[0] = 0x00001800u; simba_imap[1] = 0u; simba_imap[2] = 0u;
-            simba_imap[3] = 1u; simba_imap[4] = pci_ph; simba_imap[5] = U5_INO_IDE;
-            simba_imap[6] = 0x00000900u; simba_imap[7] = 0u; simba_imap[8] = 0u;
-            simba_imap[9] = 1u; simba_imap[10] = pci_ph; simba_imap[11] = U5_INO_HME;
-            simba_imap[12] = 0x00001000u; simba_imap[13] = 0u; simba_imap[14] = 0u;
-            simba_imap[15] = 1u; simba_imap[16] = pci_ph; simba_imap[17] = 0x22u;
-            simba_imap[18] = 0x00002000u; simba_imap[19] = 0u; simba_imap[20] = 0u;
-            simba_imap[21] = 1u; simba_imap[22] = pci_ph; simba_imap[23] = U5_INO_MSER;
             of_set_u32_arr(simba_b, "reg", simba_reg, 5);
             of_set_u32_arr(simba_b, "bus-range", simba_bus, 2);
             of_set_u32_arr(simba_b, "ranges", simba_ranges, 16);
-            of_set_u32_arr(simba_b, "interrupt-map-mask", simba_imap_mask, 4);
-            of_set_u32_arr(simba_b, "interrupt-map", simba_imap, 24);
         }
 
         ebus_n = of_add_node(simba_b, "ebus", "/pci@1f,0/pci@1,1/ebus@1");
@@ -1220,31 +1623,11 @@ static void of_build_tree(void)
             of_set_u32_arr(m64_n, "assigned-addresses", m64_aa, 5);
         }
 
-        if (ultra5_mser_is_enabled()) {
-            uint32 mser_n = of_add_node(simba_b, "serial", "/pci@1f,0/pci@1,1/serial@4");
-            static const uint32 mser_reg[15] = {
-                0x00012000u, 0u, 0u, 0u, 0u,
-                0x01012010u, 0u, 0u, 0u, 0x20u,
-                0x01012014u, 0u, 0u, 0u, 0x20u
-            };
-            static const uint32 mser_aa[10] = {
-                0x81012010u, 0u, U5_MSER_BAR0_BASE, 0u, 0x20u,
-                0x81012014u, 0u, U5_MSER_BAR1_BASE, 0u, 0x20u
-            };
-            static const char mser_compat[] = "pci1415,9501\0pciclass,070002\0";
-            of_set_str(mser_n, "name", "serial");
-            of_set_str(mser_n, "device_type", "serial");
-            of_set_prop(mser_n, "compatible", mser_compat, (uint32)sizeof(mser_compat));
-            of_set_u32(mser_n, "vendor-id", U5_PCI_VID_OXFORD);
-            of_set_u32(mser_n, "device-id", U5_PCI_DID_OX954);
-            of_set_u32(mser_n, "subsystem-vendor-id", U5_PCI_VID_OXFORD);
-            of_set_u32(mser_n, "subsystem-id", 0x0000u);
-            of_set_u32(mser_n, "revision-id", 0x01u);
-            of_set_u32(mser_n, "class-code", 0x070002u);
-            of_set_u32(mser_n, "interrupts", 1u);
-            of_set_u32_arr(mser_n, "reg", mser_reg, 15);
-            of_set_u32_arr(mser_n, "assigned-addresses", mser_aa, 10);
-        }
+        /* Probe attached CMD646 drives via real ATA/ATAPI IDENTIFY through live BARs */
+        of_probe_cmd646_ide(1u, 3u, 0u);
+
+        /* Dynamically probe Simba B expansion slots (1:4..1:5, or any future PCI card) */
+        of_probe_simba_bus(simba_b, pci_ph, 1u, "/pci@1f,0/pci@1,1", TRUE);
 
         of_set_str(chosen_n, "bootpath", "/pci@1f,0/pci@1,1/ide@3/cdrom@2,0:f");
         of_set_str(aliases_n, "disk", "/pci@1f,0/pci@1,1/ide@3/disk@0,0");

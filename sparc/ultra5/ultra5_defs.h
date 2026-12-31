@@ -76,6 +76,12 @@
 #define U5_M64_BAR0_SIZE    0x01000000u
 #define U5_MSER_BAR0_BASE   0xC400u
 #define U5_MSER_BAR1_BASE   0xC420u
+#define U5_MSER_A_BAR0_BASE 0x200000u
+#define U5_MSER_A_BAR1_BASE 0x200020u
+#define U5_SIMBA_A_IO_BASE  0x200000u
+#define U5_SIMBA_A_IO_SIZE  0x200000u
+#define U5_SIMBA_A_MEM_BASE 0xA0000000u
+#define U5_SIMBA_A_MEM_SIZE 0x20000000u
 #define U5_MSER_CFG_SLOT    (32u + 4u)
 #define U5_PCI_VID_OXFORD   0x1415u
 #define U5_PCI_DID_OX954    0x9501u
@@ -105,7 +111,12 @@ extern DEVICE mser_dev;
 
 /* Board helpers */
 void ultra5_set_irq(uint32 ino, t_bool level);
+uint32 ultra5_pci_route_ino(uint32 bus, uint32 dev, uint32 pin);
+void ultra5_pci_reinit_cfg(void);
 void ultra5_mser_set_bars(uint32 bar0, uint32 bar1);
+void ultra5_mser_get_bars(uint32 *bar0_out, uint32 *bar1_out);
+void ultra5_mser_get_slot(uint32 *bus_out, uint32 *dev_out);
+uint32 ultra5_mser_get_ino(void);
 t_bool ultra5_mser_is_enabled(void);
 t_bool ultra5_mser_io_read(uint32 port, uint32 size, t_uint64 *val);
 t_bool ultra5_mser_io_write(uint32 port, uint32 size, t_uint64 val);
@@ -142,6 +153,8 @@ t_bool ultra5_ide_is_cdrom(int unit);
 uint32 ultra5_ide_sector_count(int unit);
 void ultra5_prom_init_tree(void);
 void ultra5_prom_refresh_sram(void);
+void ultra5_prom_get_ide_info(int unit, t_bool *present_out, t_bool *atapi_out,
+                              uint32 *sectors_out, char *model_out, uint32 model_sz);
 void ultra5_prom_patch_u32(uint32 off, uint32 val);
 void ultra5_prom_patch_u64(uint32 off, t_uint64 val);
 uint32 ultra5_prom_read_u32(uint32 off);
