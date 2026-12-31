@@ -97,9 +97,10 @@ def main():
     print("[PASS] sabre_pci_bar_and_sab82532_vstr")
 
     # 2. CMD646 IDE PIO WRITE SECTORS (0x30) + READ SECTORS (0x20)
-    with tempfile.NamedTemporaryFile(suffix=".dsk") as dsk:
-        dsk.write(b"\x00" * (64 * 512))
-        dsk.flush()
+    with tempfile.TemporaryDirectory() as td:
+        dsk_path = os.path.join(td, "ide0.dsk").replace("\\", "/")
+        with open(dsk_path, "wb") as dsk:
+            dsk.write(b"\x00" * (64 * 512))
         ide_src = """
     .org 0x1FFF0000020
     wrpr    %g0, 0x14, %pstate
@@ -143,14 +144,15 @@ wlp:
     lduwa   [%g5] 0x1C, %g1
     hcall   2
 """
-        out = run_asm(args.simh, ide_src, [f"attach ide0 {dsk.name}"])
+        out = run_asm(args.simh, ide_src, [f"attach ide0 {dsk_path}"])
         assert parse_reg(out, "G1") == 0xDEADBEEF, f"G1={parse_reg(out, 'G1'):#x}"
         print("[PASS] cmd646_ide_pio_write_read")
 
     # 3. CMD646 ATAPI INQUIRY (0x12) + READ CAPACITY(10) (0x25) on ide2
-    with tempfile.NamedTemporaryFile(suffix=".iso") as iso:
-        iso.write(b"\x00" * (16 * 2048))
-        iso.flush()
+    with tempfile.TemporaryDirectory() as td:
+        iso_path = os.path.join(td, "ide2.iso").replace("\\", "/")
+        with open(iso_path, "wb") as iso:
+            iso.write(b"\x00" * (16 * 2048))
         atapi_src = """
     .org 0x1FFF0000020
     wrpr    %g0, 0x14, %pstate
@@ -174,7 +176,7 @@ wlp:
     lduwa   [%g5] 0x1C, %g1
     hcall   2
 """
-        out = run_asm(args.simh, atapi_src, [f"attach ide2 {iso.name}"])
+        out = run_asm(args.simh, atapi_src, [f"attach ide2 {iso_path}"])
         assert (parse_reg(out, "G1") & 0xFF) == 0x05, f"G1={parse_reg(out, 'G1'):#x}"
         print("[PASS] cmd646_atapi_inquiry")
 
@@ -210,9 +212,10 @@ wlp:
     print("[PASS] m64_and_hme_pci_mmio")
 
     # 5. CMD646 MRDMODE (BAR4+0x01 <-> PCI cfg 0x71) aliasing, INT_BLOCK_CH0, W1C clear
-    with tempfile.NamedTemporaryFile(suffix=".dsk") as dsk:
-        dsk.write(b"\x00" * (16 * 512))
-        dsk.flush()
+    with tempfile.TemporaryDirectory() as td:
+        dsk_path = os.path.join(td, "mrdmode.dsk").replace("\\", "/")
+        with open(dsk_path, "wb") as dsk:
+            dsk.write(b"\x00" * (16 * 512))
         mrdmode_src = """
     .org 0x1FFF0000020
     wrpr    %g0, 0x14, %pstate
@@ -263,7 +266,7 @@ wlp:
     lduba   [%l2 + %l4] 0x14, %g4   ! expect 0x00
     hcall   2
 """
-        out = run_asm(args.simh, mrdmode_src, [f"attach ide0 {dsk.name}"])
+        out = run_asm(args.simh, mrdmode_src, [f"attach ide0 {dsk_path}"])
         assert parse_reg(out, "G1") == 0x10, f"G1={parse_reg(out, 'G1'):#x}"
         assert (parse_reg(out, "G2") & 0x04) == 0x04, f"G2={parse_reg(out, 'G2'):#x}"
         assert (parse_reg(out, "G3") & 0x03) == 0x00, f"G3={parse_reg(out, 'G3'):#x}"
