@@ -428,7 +428,7 @@ static void rz_cmd(uint32 cmd)
             rz_txc = 0;
             rz_stat |= STS_TC;
         }
-        scsi_write(&rz_bus, rz_buf, i);
+        mips_scsi_write_cmd(&rz_bus, rz_buf, i);
         if (scsi_state(&rz_bus, tgt) == SCSI_DISC) {
             rz_seq = 3;
             rz_int |= INT_DIS;
@@ -494,14 +494,14 @@ static void rz_cmd(uint32 cmd)
         case SCSI_CMD:
             if (cmd & 0x80u) {
                 ioasic_scsi_dma_from_mem(rz_buf, rz_txc);
-                txc = scsi_write(&rz_bus, rz_buf, rz_txc);
+                txc = mips_scsi_write_cmd(&rz_bus, rz_buf, rz_txc);
                 rz_txc -= txc;
                 if (rz_txc == 0)
                     rz_stat |= STS_TC;
             } else {
                 for (txc = 0; rz_fifo_c > 0; txc++)
                     rz_buf[txc] = rz_fifo_rd();
-                scsi_write(&rz_bus, rz_buf, txc);
+                mips_scsi_write_cmd(&rz_bus, rz_buf, txc);
             }
             break;
 

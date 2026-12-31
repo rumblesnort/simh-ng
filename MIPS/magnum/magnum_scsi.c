@@ -359,7 +359,7 @@ static void rz_cmd(uint32 cmd)
                 cdb[cdb_len++] = rz_fifo_get();
         }
         if (cdb_len > 0u)
-            scsi_write(&rz_bus, cdb, cdb_len);
+            mips_scsi_write_cmd(&rz_bus, cdb, cdb_len);
         rz_seq = 4;
         rz_set_irq(INT_BUSSV | INT_FC);
         break;
@@ -392,7 +392,7 @@ static void rz_cmd(uint32 cmd)
                     cdb[len++] = rz_fifo_get();
             }
             if (len > 0u)
-                scsi_write(&rz_bus, cdb, len);
+                mips_scsi_write_cmd(&rz_bus, cdb, len);
         } else if (ph == SCSI_STS) {
             uint8 st = 0;
             if (scsi_read(&rz_bus, &st, 1) > 0u)

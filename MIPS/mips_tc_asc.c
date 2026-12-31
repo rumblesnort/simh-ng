@@ -431,7 +431,7 @@ static void rzb_cmd(uint32 cmd)
                 cdb[len++] = rzb_fifo_rd();
         }
         if (len > 0 && rzb_bus.phase == SCSI_CMD)
-            scsi_write(&rzb_bus, cdb, len);
+            mips_scsi_write_cmd(&rzb_bus, cdb, len);
         rzb_seq = 4;
         rzb_set_int(INT_FC | INT_BUSSV);
         break;
@@ -490,7 +490,7 @@ static void rzb_cmd(uint32 cmd)
                     cdb[len++] = rzb_fifo_rd();
             }
             if (len > 0)
-                scsi_write(&rzb_bus, cdb, len);
+                mips_scsi_write_cmd(&rzb_bus, cdb, len);
             rzb_set_int(INT_BUSSV);
         } else if (rzb_bus.phase == SCSI_MSGO) {
             uint8 tmp[16];

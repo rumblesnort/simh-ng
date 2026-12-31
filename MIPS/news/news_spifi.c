@@ -471,7 +471,7 @@ void news5000_spifi_write(uint32 off, uint32 val)
             if (len > 16u) len = 16u;
             for (i = 0; i < len; i++)
                 cdb[i] = (uint8)(spifi_cmbuf[host_id][i] & 0xFFu);
-            scsi_write(&spifi_bus, cdb, len);
+            mips_scsi_write_cmd(&spifi_bus, cdb, len);
             spifi_intr_reg |= 0x01u;
             sim_activate(&rz_unit[8], 20);
         } else if (cmd == 0x01u || cmd == 0x00u) { /* DATA IN / DATA OUT via DMAC3 */

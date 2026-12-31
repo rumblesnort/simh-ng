@@ -305,7 +305,7 @@ static void wdsc_exec_select(uint32 bus)
     }
     scsi_release_atn(&wdsc_scsi_bus);
 
-    scsi_write(&wdsc_scsi_bus, cdb, cdb_len);
+    mips_scsi_write_cmd(&wdsc_scsi_bus, cdb, cdb_len);
 
 data_phase:
     if (wdsc_scsi_bus.phase == SCSI_DATI) {
@@ -557,7 +557,7 @@ void ip22_wdsc_pio_write(uint32 bus, uint32 off, uint32 val)
                 if (w->buf_pos >= w->buf_len) {
                     w->pio_dir = 0u;
                     w->asr &= ~WD_ASR_DBR;
-                    scsi_write(&wdsc_scsi_bus, wdsc_xfer_buf, w->buf_len);
+                    mips_scsi_write_cmd(&wdsc_scsi_bus, wdsc_xfer_buf, w->buf_len);
                     if (w->pio_phase == SCSI_MSGO)
                         scsi_release_atn(&wdsc_scsi_bus);
                     wdsc_raise_irq(bus, (uint8)(0x18u | (wdsc_scsi_bus.phase & 7u)));

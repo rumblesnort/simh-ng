@@ -615,7 +615,7 @@ void mips_sii_write(uint32 offset, uint32 data)
                         sii_buf[i] = sii_sram_read_byte((addr + i) & 0x1FFFFu);
                     if (cur == SCSI_MSGO && !(val & SII_COMM_ATN))
                         scsi_release_atn(&sii_bus);
-                    txc = scsi_write(&sii_bus, sii_buf, len);
+                    txc = mips_scsi_write_cmd(&sii_bus, sii_buf, len);
                     addr = (addr + txc) & 0x1FFFFu;
                     rem = len - txc;
                 } else {
@@ -674,7 +674,7 @@ void mips_sii_write(uint32 offset, uint32 data)
                          */
                         if (sii_pio_cmd_len < sizeof(sii_pio_cmd))
                             sii_pio_cmd[sii_pio_cmd_len++] = b;
-                        if (scsi_write(&sii_bus, sii_pio_cmd, sii_pio_cmd_len) > 0 ||
+                        if (mips_scsi_write_cmd(&sii_bus, sii_pio_cmd, sii_pio_cmd_len) > 0 ||
                             sii_pio_cmd_len >= sizeof(sii_pio_cmd))
                             sii_pio_cmd_len = 0;
                     } else {

@@ -104,4 +104,46 @@ static SCSI_DEV rzdev_tab[] = {
     { SCSI_DISK,  0, 2, FALSE, 512, 17773524,"SEAGATE", "ST19171N",     "0024", "ST19171N", 0 }
 };
 
+/*
+ * [SBC-3] §5.21 SYNCHRONIZE CACHE (10) (opcode 0x35).
+ * Upstream sim_scsi.c does not implement opcode 0x35 and returns
+ * CHECK CONDITION / ILLEGAL REQUEST, stalling NetBSD 11.1 WAPBL (,log)
+ * journal flushes (e.g. "SCSI: unknown disk command 35" on sgimips/ip22).
+ * Intercept complete 10-byte CDBs strictly inside MIPS/, flush the attached
+ * disk via io_flush(), and complete with SCSI GOOD (0x00) status.
+ */
+static SIM_INLINE t_bool mips_scsi_try_sync_cache(SCSI_BUS *bus, const uint8 *data, uint32 len)
+{
+    if (bus->phase == SCSI_CMD && len >= 10u && data[0] == 0x35u &&
+        bus->target >= 0 && bus->target < 8) {
+        UNIT *uptr = bus->dev[bus->target];
+        if (uptr != NULL && (uptr->flags & UNIT_ATT) && uptr->up7 != NULL) {
+            SCSI_DEV *dev = (SCSI_DEV *)uptr->up7;
+            if (dev->devtype == SCSI_DISK) {
+                if (uptr->io_flush != NULL)
+                    uptr->io_flush(uptr);
+                bus->status = 0u;
+                bus->sense_key = 0u;
+                bus->sense_code = 0u;
+                bus->sense_qual = 0u;
+                bus->sense_info = 0u;
+                bus->buf[0] = 0u; /* GOOD */
+                bus->buf_b = 1u;
+                bus->buf_t = 0u;
+                bus->phase = SCSI_STS;
+                bus->req = TRUE;
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+static SIM_INLINE uint32 mips_scsi_write_cmd(SCSI_BUS *bus, uint8 *data, uint32 len)
+{
+    if (mips_scsi_try_sync_cache(bus, data, len))
+        return 10u;
+    return scsi_write(bus, data, len);
+}
+
 #endif /* _MIPS_RZDEV_H_ */
