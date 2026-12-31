@@ -123,20 +123,70 @@ alpha_irq_dirty = 1u;
 
 /* OS QUIRK (Linux clipper_map_irq): PCI0 slots 1..6 map to IRQs 24..47
    (DRIR bits 8..31); slot 10 fell outside 1..6 leaving dev->irq=0 (-ENOSPC
-   in 8250_pci). Place MSER in unused PCI0 slot 1 (default SRM/BSD DRIR bit 22;
-   Linux programs cfg[0x3C]=24 -> DRIR bit 8 via pyxis_resolve_pci_irq). */
+   in 8250_pci). Default MSER to unused PCI0 slot 1 (default SRM/BSD DRIR bit 22;
+   Linux programs cfg[0x3C]=24 -> DRIR bit 8 via pyxis_resolve_pci_irq).
+   Dynamic slot relocation (FB-025) supports SET MSER SLOT=0:<dev>. */
+uint32 clipper_pci_route_drir (uint32 bus, uint32 slot, uint32 pin)
+{
+uint32 p = (pin >= 1u && pin <= 4u) ? (pin - 1u) : 0u;
+if (bus == 0u) {
+    if (slot == 1u) return 22u;
+    if (slot >= 2u && slot <= 6u) return ((slot - 1u) * 4u) + p;
+    if (slot >= 8u && slot <= 14u) return 24u + ((slot - 8u) * 4u) + p;
+    return 24u + ((slot & 6u) * 4u) + p;
+    }
+return 36u + ((slot & 3u) * 4u) + p;
+}
+
 static uint32 clipper_mser_asserted = 64u;
 static void clipper_mser_irq_cb (t_bool asserted)
 {
-uint8 cfg3c = (uint8) (alpha_mser_cfg_rd (0x3Cu, L_BYTE) & 0xFFu);
-pyxis_set_pci_irq (cfg3c, 22u, &clipper_mser_asserted, asserted);
+uint32 mb = 0u, md = 1u;
+uint8 cfg3c;
+alpha_mser_get_slot (&mb, &md);
+cfg3c = (uint8) (alpha_mser_cfg_rd (0x3Cu, L_BYTE) & 0xFFu);
+pyxis_set_pci_irq (cfg3c, clipper_pci_route_drir (mb, md, 1u), &clipper_mser_asserted, asserted);
+}
+
+static t_bool clipper_mser_slot_valid (uint32 bus, uint32 dev)
+{
+uint32 sb = 0u, sd = 0u;
+if (bus != 0u || dev == 0u || dev >= 32u)
+    return FALSE;
+if (dev >= 2u && dev <= 7u)                             /* ISP, TU, VGA, KZ, IDE, ISA */
+    return FALSE;
+if (sym_is_enabled ()) {
+    sym_get_slot (&sb, &sd);
+    if (bus == sb && dev == sd)
+        return FALSE;
+    }
+return TRUE;
+}
+
+static void clipper_mser_slot_changed (uint32 bus, uint32 dev)
+{
+uint32 irq_bit = clipper_pci_route_drir (bus, dev, 1u);
+if (clipper_mser_asserted < 64u) {
+    cchip_drir &= ~(1ULL << clipper_mser_asserted);
+    clipper_mser_asserted = 64u;
+    tsunami_eval_irq ();
+    }
+alpha_mser_init_pci (0x8800u, 0x8820u, (uint8) irq_bit);
 }
 
 static t_stat tsunami_reset (DEVICE *dptr)
 {
+uint32 mb = 0u, md = 1u;
 (void) dptr;
 alpha_mser_set_irq_cb (clipper_mser_irq_cb);
-alpha_mser_init_pci (0x8800u, 0x8820u, 22u);
+alpha_mser_set_slot_validator (clipper_mser_slot_valid);
+alpha_mser_set_slot_changed_cb (clipper_mser_slot_changed);
+alpha_mser_get_slot (&mb, &md);
+if (mb == 0u && md == 0u) {
+    mb = 0u; md = 1u;
+    alpha_mser_set_slot_default (mb, md);
+    }
+alpha_mser_init_pci (0x8800u, 0x8820u, (uint8) clipper_pci_route_drir (mb, md, 1u));
 clipper_mser_asserted = 64u;
 cchip_csc = alpha_cpu_tab[(cpu_model < ALPHA_MOD_MAX) ? cpu_model : 0u].dual_pchip ? 0x0000000000004000ULL : 0ULL;
 cchip_drir = 0;
@@ -195,6 +245,7 @@ t_uint64 pyxis_int_mask = 0;
    bit 28 (CMD646 IDE IRQ #44) when qla1280 re-probes after missing firmware. */
 uint32 pyxis_resolve_pci_irq (uint8 cfg3c, uint32 default_bit)
 {
+if (cfg3c == default_bit && default_bit < 64u) return default_bit;
 if (cfg3c >= 24u && cfg3c < 64u) return (uint32) cfg3c - 16u;
 if (cfg3c > 0u && cfg3c < 24u) return (uint32) cfg3c;
 return default_bit;
@@ -619,13 +670,23 @@ if (bus == 0 && slot == 2 && func == 0) {
     if (lnt >= L_LONG) v |= (((uint32) isp_cfg[(r + 2u) & 0xFFu]) << 16) | (((uint32) isp_cfg[(r + 3u) & 0xFFu]) << 24);
     return v;
     }
-if (bus == 0 && slot == 1 && func == 0 && alpha_mser_is_enabled ())
-    return alpha_mser_cfg_rd (reg, lnt);
+if (alpha_mser_is_enabled ()) {
+    uint32 mb = 0u, md = 1u;
+    alpha_mser_get_slot (&mb, &md);
+    if (bus == mb && slot == md && func == 0)
+        return alpha_mser_cfg_rd (reg, lnt);
+    }
 v = tu_pci_cfg_rd (bus, slot, func, reg, lnt, &hit); if (hit) return v;
 v = ide_pci_cfg_rd (bus, slot, func, reg, lnt, &hit); if (hit) return v;
 v = vga_pci_cfg_rd (bus, slot, func, reg, lnt, &hit); if (hit) return v;
 v = kz_pci_cfg_rd (bus, slot, func, reg, lnt, &hit); if (hit) return v;
+v = sym_pci_cfg_rd (bus, slot, func, reg, lnt, &hit); if (hit) return v;
 return 0xFFFFFFFFu;
+}
+
+uint32 clipper_pci_cfg_probe (uint32 bus, uint32 slot, uint32 func, uint32 reg, uint32 lnt)
+{
+return pci_cfg_rd (bus, slot, func, reg, lnt);
 }
 
 static void pci_cfg_wr (uint32 bus, uint32 slot, uint32 func, uint32 reg, uint32 val, uint32 lnt)
@@ -653,14 +714,19 @@ if (bus == 0 && slot == 2 && func == 0) {
     if (r == 0x3Cu) isp_eval_irq ();
     return;
     }
-if (bus == 0 && slot == 1 && func == 0 && alpha_mser_is_enabled ()) {
-    alpha_mser_cfg_wr (reg, val, lnt);
-    return;
+if (alpha_mser_is_enabled ()) {
+    uint32 mb = 0u, md = 1u;
+    alpha_mser_get_slot (&mb, &md);
+    if (bus == mb && slot == md && func == 0) {
+        alpha_mser_cfg_wr (reg, val, lnt);
+        return;
+        }
     }
 tu_pci_cfg_wr (bus, slot, func, reg, val, lnt, &hit); if (hit) return;
 ide_pci_cfg_wr (bus, slot, func, reg, val, lnt, &hit); if (hit) return;
 vga_pci_cfg_wr (bus, slot, func, reg, val, lnt, &hit); if (hit) return;
-kz_pci_cfg_wr (bus, slot, func, reg, val, lnt, &hit);
+kz_pci_cfg_wr (bus, slot, func, reg, val, lnt, &hit); if (hit) return;
+sym_pci_cfg_wr (bus, slot, func, reg, val, lnt, &hit);
 }
 
 static uint32 pci_io_rd (uint32 port, uint32 lnt)
@@ -705,6 +771,7 @@ tv = sb_io_rd (p, lnt, &hit); if (hit) return tv;
 tv = kbd_io_rd (p, lnt, &hit); if (hit) return tv;
 tv = vga_pci_io_rd (p, lnt, &hit); if (hit) return tv;
 tv = alpha_mser_io_rd (p, lnt, &hit); if (hit) return tv;
+tv = sym_pci_io_rd (p, lnt, &hit); if (hit) return tv;
 sim_debug (TSUNAMI_DBG_PCI, &tsunami_dev, "unclaimed pci0_io_rd port=0x%04X lnt=%u pc=0x%llX\n",
            p, lnt, (unsigned long long) PC);
 return 0xFFFFFFFFu;
@@ -742,7 +809,8 @@ ide_pci_io_wr (p, val, lnt, &hit); if (hit) return;
 sb_io_wr (p, val, lnt, &hit); if (hit) return;
 kbd_io_wr (p, val, lnt, &hit); if (hit) return;
 vga_pci_io_wr (p, val, lnt, &hit); if (hit) return;
-alpha_mser_io_wr (p, val, lnt, &hit);
+alpha_mser_io_wr (p, val, lnt, &hit); if (hit) return;
+sym_pci_io_wr (p, val, lnt, &hit);
 if (!hit)
     sim_debug (TSUNAMI_DBG_PCI, &tsunami_dev, "unclaimed pci0_io_wr port=0x%04X val=0x%08X lnt=%u pc=0x%llX\n",
                p, val, lnt, (unsigned long long) PC);
@@ -756,6 +824,7 @@ if ((isp_cfg[0x04] & 2u) && ((addr & ~0xFFFu) == isp_bar1 ())) return isp_reg_rd
 tv = tu_pci_mem_rd (addr, lnt, &hit); if (hit) return tv;
 tv = kz_pci_mem_rd (addr, lnt, &hit); if (hit) return tv;
 tv = vga_pci_mem_rd (addr, lnt, &hit); if (hit) return tv;
+tv = sym_pci_mem_rd (addr, lnt, &hit); if (hit) return tv;
 sim_debug (TSUNAMI_DBG_PCI, &tsunami_dev, "unclaimed pci0_mem_rd addr=0x%08X lnt=%u pc=0x%llX\n",
            addr, lnt, (unsigned long long) PC);
 return 0xFFFFFFFFu;
@@ -767,7 +836,8 @@ t_bool hit = FALSE;
 if ((isp_cfg[0x04] & 2u) && ((addr & ~0xFFFu) == isp_bar1 ())) { isp_reg_wr (addr & 0xFFu, val, lnt); return; }
 tu_pci_mem_wr (addr, val, lnt, &hit); if (hit) return;
 kz_pci_mem_wr (addr, val, lnt, &hit); if (hit) return;
-vga_pci_mem_wr (addr, val, lnt, &hit);
+vga_pci_mem_wr (addr, val, lnt, &hit); if (hit) return;
+sym_pci_mem_wr (addr, val, lnt, &hit);
 if (!hit)
     sim_debug (TSUNAMI_DBG_PCI, &tsunami_dev, "unclaimed pci0_mem_wr addr=0x%08X val=0x%08X lnt=%u pc=0x%llX\n",
                addr, val, lnt, (unsigned long long) PC);

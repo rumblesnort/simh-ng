@@ -33,6 +33,12 @@ void   alpha_mser_set_irq_cb (void (*cb)(t_bool asserted));
 void   alpha_mser_init_pci (uint32 bar0_default, uint32 bar1_default, uint8 int_line);
 t_bool alpha_mser_is_enabled (void);
 
+/* Dynamic PCI slot relocation (FB-025) */
+void   alpha_mser_set_slot_default (uint32 bus, uint32 dev);
+void   alpha_mser_get_slot (uint32 *bus_out, uint32 *dev_out);
+void   alpha_mser_set_slot_validator (t_bool (*cb)(uint32 bus, uint32 dev));
+void   alpha_mser_set_slot_changed_cb (void (*cb)(uint32 bus, uint32 dev));
+
 /* PCI configuration space (256 bytes, Function 0) */
 uint32 alpha_mser_cfg_rd (uint32 reg, uint32 lnt);
 void   alpha_mser_cfg_wr (uint32 reg, uint32 val, uint32 lnt);

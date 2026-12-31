@@ -2250,7 +2250,7 @@ ALPHA_CORE = ${ALPHAD}/alpha_cpu.c ${ALPHAD}/alpha_fpi.c ${ALPHAD}/alpha_fpv.c \
 ALPHA_EV5 = ${ALPHAD}/alpha_ev5_cons.c ${ALPHAD}/alpha_ev5_pal.c \
     ${ALPHAD}/alpha_ev5_tlb.c
 ALPHA_DEV = ${ALPHAD}/alpha_tulip.c ${ALPHAD}/alpha_periph.c \
-    ${ALPHAD}/alpha_storage.c ${ALPHAD}/simh_blkio.c ${ALPHAD}/simh_zblk.c ${ALPHAD}/alpha_isp1020.c ${ALPHAD}/alpha_isa.c \
+    ${ALPHAD}/alpha_storage.c ${ALPHAD}/simh_blkio.c ${ALPHAD}/simh_zblk.c ${ALPHAD}/simh_proto_scsi.c ${ALPHAD}/simh_hba_53c8xx.c ${ALPHAD}/alpha_isp1020.c ${ALPHAD}/alpha_isa.c \
     ${ALPHAD}/alpha_cia.c ${ALPHAD}/alpha_hostfs.c ${ALPHAD}/alpha_nfsd.c ${ALPHAD}/alpha_clip.c ${ALPHAD}/alpha_banner.c ${ALPHAD}/alpha_digi.c ${ALPHAD}/alpha_mser.c \
     ${ALPHA_MACOS_MENU}
 
@@ -2262,7 +2262,7 @@ MIATA_OPT = -I ${MIATAD} -I ${ALPHAD} -DUSE_ADDR64 -DUSE_INT64 ${NETWORK_OPT} ${
 ALPHA_EV6 = ${ALPHAD}/alpha_ev6_cons.c ${ALPHAD}/alpha_ev6_pal.c \
     ${ALPHAD}/alpha_ev6_tlb.c
 CLIPPERD = ${ALPHAD}/clipper
-CLIPPER = ${CLIPPERD}/clipper_syslist.c ${CLIPPERD}/clipper_io.c \
+CLIPPER = ${CLIPPERD}/clipper_syslist.c ${CLIPPERD}/clipper_io.c ${CLIPPERD}/clipper_sym.c \
     ${ALPHA_CORE} ${ALPHA_EV6} ${ALPHA_DEV}
 CLIPPER_OPT = -I ${CLIPPERD} -I ${ALPHAD} -DALPHA_EV6 -DALPHA_CLIPPER -DUSE_ADDR64 -DUSE_INT64 ${NETWORK_OPT} ${VIDEO_CCDEFS} ${ALPHA_WIN32_CCDEFS} ${VIDEO_LDFLAGS} ${ALPHA_MACOS_LD} ${ALPHA_WIN32_LD} ${AIO_CCDEFS} $(if $(ALPHA_JIT_ENABLE),-DALPHA_JIT_ENABLE=$(ALPHA_JIT_ENABLE),)
 

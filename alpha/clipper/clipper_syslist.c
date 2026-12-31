@@ -27,6 +27,8 @@ extern DEVICE kz_dev;
 extern DEVICE hsz_dev;
 extern DEVICE hostfs_dev;
 extern DEVICE mser_dev;
+extern DEVICE sym_dev;
+extern DEVICE symt_dev;
 
 char sim_name[] = "Clipper";
 
@@ -52,5 +54,7 @@ DEVICE *sim_devices[] = {
     &hsz_dev,
     &hostfs_dev,
     &mser_dev,
+    &sym_dev,
+    &symt_dev,
     NULL
     };

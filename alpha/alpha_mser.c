@@ -123,7 +123,11 @@ static uint8 mser_cfg[256];
 static uint32 mser_bar0_def = 0x8400u;
 static uint32 mser_bar1_def = 0x8420u;
 static uint8 mser_int_line = 0u;
+static uint32 mser_pci_bus = 0u;
+static uint32 mser_pci_dev = 1u;
 static void (*mser_irq_cb)(t_bool asserted) = NULL;
+static t_bool (*mser_slot_valid_cb)(uint32 bus, uint32 dev) = NULL;
+static void (*mser_slot_changed_cb)(uint32 bus, uint32 dev) = NULL;
 static t_bool mser_irq_asserted = FALSE;
 
 static TMLN mser_ldsc[MSER_NUM_PORTS] = { { 0 } };
@@ -145,6 +149,8 @@ static t_stat mser_detach (UNIT *uptr);
 static t_stat mser_svc (UNIT *uptr);
 static t_stat mser_show_state (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static t_stat mser_set_mode (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat mser_set_slot (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+static t_stat mser_show_slot (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 static const char *mser_description (DEVICE *dptr);
 
 static UNIT mser_unit[MSER_NUM_PORTS] = {
@@ -157,6 +163,7 @@ static UNIT mser_unit[MSER_NUM_PORTS] = {
 static MTAB mser_mod[] = {
     { MTAB_XTD|MTAB_VUN, 1, NULL, "MODEM",  &mser_set_mode, NULL, NULL, "Attach clean-room USR56K modem (default)" },
     { MTAB_XTD|MTAB_VUN, 0, NULL, "DIRECT", &mser_set_mode, NULL, NULL, "Direct TMXR serial passthrough" },
+    { MTAB_XTD|MTAB_VDV|MTAB_VALR|MTAB_NC, 0, "SLOT", "SLOT=<hose>:<dev>", &mser_set_slot, &mser_show_slot, NULL, "Set PCI slot <hose>:<dev>" },
     { MTAB_XTD|MTAB_VDV, 0, "STATE", NULL, NULL, &mser_show_state, NULL, "Show OX16PCI954 and USR56K port state" },
     { 0 }
     };
@@ -179,6 +186,28 @@ return "OX16PCI954 4-port 16550A PCI serial card (1415:9501) with USR56K virtual
 void alpha_mser_set_irq_cb (void (*cb)(t_bool asserted))
 {
 mser_irq_cb = cb;
+}
+
+void alpha_mser_set_slot_default (uint32 bus, uint32 dev)
+{
+mser_pci_bus = bus;
+mser_pci_dev = dev;
+}
+
+void alpha_mser_get_slot (uint32 *bus_out, uint32 *dev_out)
+{
+if (bus_out) *bus_out = mser_pci_bus;
+if (dev_out) *dev_out = mser_pci_dev;
+}
+
+void alpha_mser_set_slot_validator (t_bool (*cb)(uint32 bus, uint32 dev))
+{
+mser_slot_valid_cb = cb;
+}
+
+void alpha_mser_set_slot_changed_cb (void (*cb)(uint32 bus, uint32 dev))
+{
+mser_slot_changed_cb = cb;
 }
 
 t_bool alpha_mser_is_enabled (void)
@@ -1049,12 +1078,37 @@ mser_ports[idx].modem_mode = (val != 0);
 return SCPE_OK;
 }
 
+static t_stat mser_set_slot (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+unsigned int bus = 0u, dev = 0u;
+(void) uptr; (void) val; (void) desc;
+if (!cptr || sscanf (cptr, "%u:%u", &bus, &dev) != 2)
+    return SCPE_ARG;
+if (bus > 1u || dev == 0u || dev >= 32u)
+    return SCPE_ARG;
+if (mser_slot_valid_cb != NULL && !mser_slot_valid_cb ((uint32) bus, (uint32) dev))
+    return SCPE_ARG;
+mser_pci_bus = (uint32) bus;
+mser_pci_dev = (uint32) dev;
+if (mser_slot_changed_cb != NULL)
+    mser_slot_changed_cb (mser_pci_bus, mser_pci_dev);
+return SCPE_OK;
+}
+
+static t_stat mser_show_slot (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+(void) uptr; (void) val; (void) desc;
+fprintf (st, "slot=%u:%u (BAR0=0x%04X BAR1=0x%04X IRQ=%u)",
+         mser_pci_bus, mser_pci_dev, mser_bar0 (), mser_bar1 (), mser_cfg[0x3C]);
+return SCPE_OK;
+}
+
 static t_stat mser_show_state (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
 uint32 i;
 (void) uptr; (void) val; (void) desc;
-fprintf (st, "OX16PCI954 (1415:9501) BAR0=0x%04X BAR1=0x%04X IRQ=%u GIS=0x%02X\n",
-         mser_bar0 (), mser_bar1 (), mser_cfg[0x3C], alpha_mser_gis ());
+fprintf (st, "OX16PCI954 (1415:9501) slot=%u:%u BAR0=0x%04X BAR1=0x%04X IRQ=%u GIS=0x%02X\n",
+         mser_pci_bus, mser_pci_dev, mser_bar0 (), mser_bar1 (), mser_cfg[0x3C], alpha_mser_gis ());
 for (i = 0; i < MSER_NUM_PORTS; i++) {
     const MSER_PORT *pt = &mser_ports[i];
     fprintf (st, "  MSER%u: mode=%s state=%d peer=%d DTR=%u RTS=%u CTS=%u DCD=%u tx=%u rx=%u\n",

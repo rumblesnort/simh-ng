@@ -64,8 +64,20 @@ t_bool cia_dma_rd (uint32 pci_addr, uint8 *buf, uint32 len);
 t_bool cia_dma_wr (uint32 pci_addr, const uint8 *buf, uint32 len);
 extern t_uint64 pyxis_int_mask;
 uint32 pyxis_resolve_pci_irq (uint8 cfg3c, uint32 default_bit);
+uint32 clipper_pci_route_drir (uint32 bus, uint32 slot, uint32 pin);
+uint32 clipper_pci_cfg_probe (uint32 bus, uint32 slot, uint32 func, uint32 reg, uint32 lnt);
 void pyxis_set_irq (uint32 irq, t_bool active);
 void pyxis_set_pci_irq (uint8 cfg3c, uint32 default_bit, uint32 *asserted_bit, t_bool active);
+
+/* Optional Symbios 53C875 PCI UltraSCSI HBA (clipper_sym.c, disabled by default) */
+t_bool sym_is_enabled (void);
+void   sym_get_slot (uint32 *bus_out, uint32 *dev_out);
+uint32 sym_pci_cfg_rd (uint32 bus, uint32 slot, uint32 func, uint32 reg, uint32 lnt, t_bool *hit);
+void   sym_pci_cfg_wr (uint32 bus, uint32 slot, uint32 func, uint32 reg, uint32 val, uint32 lnt, t_bool *hit);
+uint32 sym_pci_io_rd (uint32 port, uint32 lnt, t_bool *hit);
+void   sym_pci_io_wr (uint32 port, uint32 val, uint32 lnt, t_bool *hit);
+uint32 sym_pci_mem_rd (uint32 addr, uint32 lnt, t_bool *hit);
+void   sym_pci_mem_wr (uint32 addr, uint32 val, uint32 lnt, t_bool *hit);
 t_stat alpha_disk_read_bytes (UNIT *uptr, t_offset byte_off, uint8 *buf, uint32 len, uint32 *bytes_read);
 t_stat alpha_disk_write_bytes (UNIT *uptr, t_offset byte_off, const uint8 *buf, uint32 len, uint32 *bytes_written);
 t_stat alpha_disk_attach (UNIT *uptr, CONST char *cptr, uint32 sector_size);

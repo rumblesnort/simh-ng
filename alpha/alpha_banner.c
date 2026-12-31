@@ -166,11 +166,13 @@ for (i = 0; i < dptr->numunits; i++) {
             snprintf (dev_id, sizeof (dev_id), "%s0.0.%s", srm_prefix, bus_suffix);
         snprintf (short_id, sizeof (short_id), "%s%u00",
                   (strcmp (srm_prefix, "dqa") == 0) ? "DQA" :
-                  ((strcmp (srm_prefix, "mka") == 0) ? "MKA" : "DKA"), i);
+                  ((strcmp (srm_prefix, "mka") == 0) ? "MKA" :
+                   ((strcmp (srm_prefix, "mkt") == 0) ? "MKT" : "DKA")), i);
         if (i == 0)
             snprintf (short_id, sizeof (short_id), "%s0",
                       (strcmp (srm_prefix, "dqa") == 0) ? "DQA" :
-                      ((strcmp (srm_prefix, "mka") == 0) ? "MKA" : "DKA"));
+                      ((strcmp (srm_prefix, "mka") == 0) ? "MKA" :
+                       ((strcmp (srm_prefix, "mkt") == 0) ? "MKT" : "DKA")));
         sim_printf ("  %-18s %-7s %s  %s\r\n", dev_id, short_id, kind, cap);
         }
     any = TRUE;
@@ -260,6 +262,52 @@ if (pal_type == PAL_NT)
 return "UNIX";
 }
 
+#ifdef ALPHA_CLIPPER
+#include "alpha_sys_defs.h"
+static void clipper_banner_probe_hose (uint32 bus, t_bool *gfx_out, t_bool *any_out)
+{
+uint32 slot;
+t_bool any = FALSE;
+for (slot = 0u; slot < 32u; slot++) {
+    uint32 id = clipper_pci_cfg_probe (bus, slot, 0u, 0x00u, L_LONG);
+    uint32 vid = id & 0xFFFFu;
+    uint32 did = (id >> 16) & 0xFFFFu;
+    if (id == 0xFFFFFFFFu || id == 0x00000000u || vid == 0xFFFFu)
+        continue;
+    if (!any) {
+        sim_printf ("\r\nprobing Hose %u, PCI\r\n", bus);
+        any = TRUE;
+        }
+    if (vid == 0x1080u && did == 0xC693u)
+        sim_printf ("  bus %u, slot %u - Cypress CY82C693 PCI-ISA Bridge\r\n", bus, slot);
+    else if (vid == 0x1095u && did == 0x0646u)
+        sim_printf ("  bus %u, slot %u - CMD646 PCI-IDE Controller (pqa0.0.0.%u.%u)\r\n", bus, slot, slot, bus);
+    else if (vid == 0x1077u && did == 0x1020u)
+        sim_printf ("  bus %u, slot %u - QLogic ISP1020 Fast-Wide SCSI (pka0.7.0.%u.%u)\r\n", bus, slot, slot, bus);
+    else if (vid == 0x1011u && (did == 0x0019u || did == 0x0009u || did == 0x0002u))
+        sim_printf ("  bus %u, slot %u - DECchip 21143 Ethernet (ewa0.0.0.%u.%u)\r\n", bus, slot, slot, bus);
+    else if (vid == 0x1415u && did == 0x9501u)
+        sim_printf ("  bus %u, slot %u - Oxford OX16PCI954 4-Port Serial (mser0)\r\n", bus, slot);
+    else if (vid == 0x1000u && did == 0x000Fu)
+        sim_printf ("  bus %u, slot %u - Symbios 53C875 UltraSCSI (sym0)\r\n", bus, slot);
+    else if (vid == 0x1069u && (did == 0x0001u || did == 0x0002u))
+        sim_printf ("  bus %u, slot %u - Mylex DAC960 RAID Controller (kz0)\r\n", bus, slot);
+    else {
+        uint32 cls = clipper_pci_cfg_probe (bus, slot, 0u, 0x08u, L_LONG);
+        if (((cls >> 24) & 0xFFu) == 0x03u) {
+            sim_printf ("  bus %u, slot %u - %s (vga0.0.0.%u.%u)\r\n",
+                        bus, slot, alpha_vga_model_desc (), slot, bus);
+            if (gfx_out != NULL) *gfx_out = alpha_vga_is_graphics_console ();
+            }
+        else {
+            sim_printf ("  bus %u, slot %u - PCI Device %04X:%04X\r\n", bus, slot, vid, did);
+            }
+        }
+    }
+if (any_out != NULL) *any_out = any;
+}
+#endif
+
 static void print_palcode_summary (void)
 {
 sim_printf ("Loading clean-room PALcode...\r\n");
@@ -305,45 +353,42 @@ print_palcode_summary ();
 snprintf (title, sizeof (title), "simh-ng OpenSRM Console V1.0 (%s / Clipper HLE)", m->name);
 print_bsd_box (title, FALSE);
 
-sim_printf ("probing Hose 0, PCI\r\n");
-sim_printf ("  bus 0, slot 1 - Acer Labs M1543C PCI-ISA Bridge\r\n");
-if (dev_is_enabled ("IDE"))
-    sim_printf ("  bus 0, slot 2 - CMD646 PCI-IDE Controller (pqa0.0.0.2.0)\r\n");
-sim_printf ("  bus 0, slot 3 - QLogic ISP1020 Fast-Wide SCSI (pka0.7.0.3.0)\r\n");
-if (dev_is_enabled ("TU"))
-    sim_printf ("  bus 0, slot 4 - DECchip 21143 Ethernet (ewa0.0.0.4.0)\r\n");
-if (dev_is_enabled ("MSER"))
-    sim_printf ("  bus 0, slot 5 - Oxford OX16PCI954 4-Port Serial (mser0)\r\n");
-if (dev_is_enabled ("VGA")) {
-    sim_printf ("  bus 0, slot 6 - %s (vga0.0.0.6.0)\r\n", alpha_vga_model_desc ());
-    gfx = alpha_vga_is_graphics_console ();
+{
+t_bool any_h1 = FALSE;
+clipper_banner_probe_hose (0u, &gfx, NULL);
+clipper_banner_probe_hose (1u, &gfx, &any_h1);
+if (dev_is_enabled ("HSZ")) {
+    if (!any_h1)
+        sim_printf ("\r\nprobing Hose 1, PCI\r\n");
+    sim_printf ("  bus 0, slot 3 - Digital RAID Controller (hsz0)\r\n");
     }
-if (dev_is_enabled ("DIGI"))
-    sim_printf ("  bus 0, slot 7 - DigiBoard FEP5 8-Port Serial (digi0)\r\n");
-if (dev_is_enabled ("KZ") || dev_is_enabled ("HSZ")) {
-    sim_printf ("\r\nprobing Hose 1, PCI\r\n");
-    if (dev_is_enabled ("KZ"))
-        sim_printf ("  bus 0, slot 2 - Symbios/QLogic Secondary Storage (kz0)\r\n");
-    if (dev_is_enabled ("HSZ"))
-        sim_printf ("  bus 0, slot 3 - Digital RAID Controller (hsz0)\r\n");
-    }
-sim_printf ("\r\nprobing pka0.7.0.3.0 (SCSI bus 0)\r\n");
-if (!print_attached_units ("DKA", "dka", "0.3.0", FALSE, NULL))
+}
+sim_printf ("\r\nprobing pka0.7.0.2.0 (SCSI bus 0)\r\n");
+if (!print_attached_units ("DKA", "dka", "0.2.0", FALSE, NULL))
     sim_printf ("  (no SCSI devices attached)\r\n");
 if (dev_is_enabled ("TZ"))
-    (void) print_attached_units ("TZ", "mka", "0.3.0", TRUE, NULL);
+    (void) print_attached_units ("TZ", "mka", "0.2.0", TRUE, NULL);
 if (dev_is_enabled ("IDE")) {
-    sim_printf ("\r\nprobing pqa0.0.0.2.0 (IDE bus 0)\r\n");
-    if (!print_attached_units ("IDE", "dqa", "0.2.0", FALSE, NULL))
+    sim_printf ("\r\nprobing pqa0.0.0.6.0 (IDE bus 0)\r\n");
+    if (!print_attached_units ("IDE", "dqa", "0.6.0", FALSE, NULL))
         sim_printf ("  (no IDE devices attached)\r\n");
     }
 if (dev_is_enabled ("KZ"))
-    (void) print_h1_attached_units ("KZ", "kz", "KZ", "0.2.1");
+    (void) print_h1_attached_units ("KZ", "kz", "KZ", "0.5.0");
 if (dev_is_enabled ("HSZ"))
     (void) print_h1_attached_units ("HSZ", "hsz", "HSZ", "0.3.1");
+if (dev_is_enabled ("SYM")) {
+    uint32 sb = 0u, sd = 9u;
+    char sbuf[32];
+    sym_get_slot (&sb, &sd);
+    snprintf (sbuf, sizeof (sbuf), "0.%u.%u", sd, sb);
+    (void) print_h1_attached_units ("SYM", "sym", "SYM", sbuf);
+    if (dev_is_enabled ("SYMT"))
+        (void) print_attached_units ("SYMT", "mkt", sbuf, TRUE, NULL);
+    }
 if (dev_is_enabled ("TU")) {
     has_mac = alpha_tulip_get_mac (mac);
-    sim_printf ("\r\nprobing ewa0.0.0.4.0 (DEC 21143)\r\n");
+    sim_printf ("\r\nprobing ewa0.0.0.3.0 (DEC 21143)\r\n");
     if (has_mac)
         sim_printf ("  MAC address: %02X-%02X-%02X-%02X-%02X-%02X  |  Mode: Auto-Negotiate (100BaseTX-FD)\r\n",
                     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
@@ -352,9 +397,9 @@ if (dev_is_enabled ("TU")) {
     }
 sim_printf ("\r\n");
 print_smp_bringup ();
-bootdev = first_attached_bootdev ("DKA", "dka", "0.3.0");
+bootdev = first_attached_bootdev ("DKA", "dka", "0.2.0");
 if (bootdev == NULL)
-    bootdev = first_attached_bootdev ("IDE", "dqa", "0.2.0");
+    bootdev = first_attached_bootdev ("IDE", "dqa", "0.6.0");
 print_srm_env (bootdev, gfx ? "graphics" : "serial", srm_os_type ());
 
 #elif defined(ALPHA_ALCOR)
