@@ -37,6 +37,25 @@
 extern "C" {
 #endif
 
+typedef enum SIMH_IDE_PRESET {
+    SIMH_IDE_SUN_ATA_4G     = 0,
+    SIMH_IDE_SUN_ATA_8G     = 1,
+    SIMH_IDE_SUN_ATA_9G     = 2,
+    SIMH_IDE_SUN_ATA_15G    = 3,
+    SIMH_IDE_SUN_ATA_20G    = 4,
+    SIMH_IDE_SUN_ATAPI_32X  = 5,
+    SIMH_IDE_SUN_ATAPI_48X  = 6,
+    SIMH_IDE_SUN_ATAPI_DVD  = 7
+} SIMH_IDE_PRESET;
+
+typedef struct SIMH_IDE_PRESET_INFO {
+    SIMH_IDE_PRESET id;
+    const char     *preset_id;
+    const char     *model;
+    const char     *firmware;
+    bool            is_atapi;
+} SIMH_IDE_PRESET_INFO;
+
 typedef struct SIMH_IDE_DRIVE {
     uint32_t blk_id;
     bool     present;
@@ -51,6 +70,11 @@ typedef struct SIMH_IDE_DRIVE {
     uint8_t  sense_ascq;
 } SIMH_IDE_DRIVE;
 
+bool simh_proto_ide_preset_by_name(const char *name, SIMH_IDE_PRESET *out);
+const SIMH_IDE_PRESET_INFO *simh_proto_ide_preset_info(SIMH_IDE_PRESET preset);
+void simh_proto_ide_format_serial(char *dst, uint32_t dst_sz,
+                                  const char *arch_code, uint32_t bus_id,
+                                  uint32_t unit_id, uint32_t preset_id);
 void simh_proto_ide_init_drive(SIMH_IDE_DRIVE *drv, uint32_t blk_id, bool is_atapi,
                                bool read_only, uint64_t sectors_512,
                                const char *model, const char *serial, const char *fw);

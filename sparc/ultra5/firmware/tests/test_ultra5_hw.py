@@ -273,6 +273,181 @@ wlp:
         assert parse_reg(out, "G4") == 0x00, f"G4={parse_reg(out, 'G4'):#x}"
         print("[PASS] cmd646_mrdmode_int_block")
 
+    # 6. FB-030 SET IDE0/IDE2 MODEL=<preset> updates SHOW IDE0/IDE2 and ATA/ATAPI IDENTIFY strings
+    with tempfile.TemporaryDirectory() as td:
+        dsk_path = os.path.join(td, "ide0_m.dsk").replace("\\", "/")
+        iso_path = os.path.join(td, "ide2_m.iso").replace("\\", "/")
+        with open(dsk_path, "wb") as dsk:
+            dsk.write(b"\x00" * (64 * 512))
+        with open(iso_path, "wb") as iso:
+            iso.write(b"\x00" * (16 * 2048))
+        cmds = [
+            f"attach ide0 {dsk_path}",
+            f"attach ide2 {iso_path}",
+            "set ide0 model=ST320413A",
+            "set ide2 model=SD-M1212",
+            "show ide0",
+            "show ide2",
+            "quit",
+        ]
+        proc = subprocess.run([args.simh], input="\n".join(cmds) + "\n",
+                              text=True, capture_output=True, timeout=15)
+        assert proc.returncode == 0, f"rc={proc.returncode} err={proc.stderr}"
+        assert "model=ST320413A" in proc.stdout, f"SHOW IDE0 missing ST320413A:\n{proc.stdout}"
+        assert "model=SD-M1212" in proc.stdout, f"SHOW IDE2 missing SD-M1212:\n{proc.stdout}"
+        # Verify live ATA IDENTIFY DEVICE (0xEC) returns ST320413A model bytes (word 27..28 = byte 54..57)
+        id_src = """
+    .org 0x1FFF0000020
+    wrpr    %g0, 0x14, %pstate
+    sethi   %hi(0x1FE02000), %g5
+    sllx    %g5, 12, %g5
+    add     %g5, 0x1F0, %g5
+    mov     6, %o1
+    mov     0xA0, %g6
+    stba    %g6, [%g5 + %o1] 0x14
+    mov     7, %o1
+    mov     0xEC, %g6               ! IDENTIFY DEVICE
+    stba    %g6, [%g5 + %o1] 0x14
+    ! Skip first 27 words (54 bytes = 13 uint32 + 1 uint16)
+    mov     13, %g4
+slp:
+    lduwa   [%g5] 0x1C, %g0
+    subcc   %g4, 1, %g4
+    bne     slp
+    nop
+    lduha   [%g5] 0x1C, %g0
+    ! Read model words 27..28 (ATA byte-swapped pairs: "ST", "32")
+    lduwa   [%g5] 0x1C, %g1
+    lduwa   [%g5] 0x1C, %g2
+    hcall   2
+"""
+        id_out = run_asm(args.simh, id_src, [f"attach ide0 {dsk_path}", "set ide0 model=ST320413A"])
+        g1 = parse_reg(id_out, "G1")
+        g2 = parse_reg(id_out, "G2")
+        # "ST320413A": word 27..28 = "ST", "32"; word 29..30 = "04", "13"
+        assert g1 == 0x33325354 or g1 == 0x54533233, f"IDENTIFY model word27-28 mismatch: {g1:#x}"
+        assert g2 == 0x31333034 or g2 == 0x30343133, f"IDENTIFY model word29-30 mismatch: {g2:#x}"
+        # Verify preset ID alias (sun_ata_4g / sun_atapi_48x) too
+        cmds2 = [
+            "set ide0 model=sun_ata_4g",
+            "set ide2 model=sun_atapi_48x",
+            "show ide0",
+            "show ide2",
+            "quit",
+        ]
+        proc2 = subprocess.run([args.simh], input="\n".join(cmds2) + "\n",
+                               text=True, capture_output=True, timeout=15)
+        assert proc2.returncode == 0, f"rc={proc2.returncode} err={proc2.stderr}"
+        assert "model=ST34342A" in proc2.stdout, f"SHOW IDE0 missing ST34342A:\n{proc2.stdout}"
+        assert "model=CRD-8480B" in proc2.stdout, f"SHOW IDE2 missing CRD-8480B:\n{proc2.stdout}"
+        print("[PASS] cmd646_fb030_ide_model_presets")
+
+    # 7. QA-042-S1 CMD646 shared INO 0x1C: reading IDE0 status must not drop IDE2 pending IRQ
+    with tempfile.TemporaryDirectory() as td:
+        dsk_path = os.path.join(td, "ide0_s.dsk").replace("\\", "/")
+        iso_path = os.path.join(td, "ide2_s.iso").replace("\\", "/")
+        with open(dsk_path, "wb") as dsk:
+            dsk.write(b"\x00" * (64 * 512))
+        with open(iso_path, "wb") as iso:
+            iso.write(b"\x00" * (16 * 2048))
+        shared_src = """
+    .org 0x1FFF0000020
+    wrpr    %g0, 0x14, %pstate
+    ! Set %tba = 0x1FFF0000000 so TT_INT_VEC (0x60) lands at 0x1FFF0000C00
+    sethi   %hi(0x1FFF0000), %l7
+    sllx    %l7, 12, %l7
+    wrpr    %l7, 0, %tba
+    clr     %o4
+    ! Sabre PBM base = 0x1FE00000000
+    sethi   %hi(0x1FE00000), %l3
+    sllx    %l3, 12, %l3
+    ! Enable IMR[0x1C] = valid | IGN=0x1F<<6 | INO=0x1C (slot 7 at 0x1FE00000C38)
+    set     0x0C38, %l6
+    set     0x800007DC, %l5
+    srl     %l5, 0, %l5
+    stxa    %l5, [%l3 + %l6] 0x14
+    ! Clear ICR[0x1C] at 0x14E0
+    set     0x14E0, %l6
+    stxa    %g0, [%l3 + %l6] 0x14
+    ! PCI cfg base for CMD646 (bus1 dev3 fn0) = 0x1FE01011800
+    sethi   %hi(0x1FE01000), %l0
+    sllx    %l0, 12, %l0
+    set     0x00011800, %l1
+    add     %l0, %l1, %l0
+    ! Unmask MRDMODE (0x71)
+    mov     0x71, %l6
+    stba    %g0, [%l0 + %l6] 0x14
+    ! PCI IO base = 0x1FE02000000
+    sethi   %hi(0x1FE02000), %l1
+    sllx    %l1, 12, %l1
+    add     %l1, 0x1F0, %l2         ! ch0 (IDE0)
+    add     %l1, 0x170, %l4         ! ch1 (IDE2)
+    ! Enable interrupts (devctl = 0) on both channels
+    add     %l1, 0x3F6, %l6
+    stba    %g0, [%l6] 0x14
+    add     %l1, 0x376, %l6
+    stba    %g0, [%l6] 0x14
+    ! Issue SET FEATURES (0xEF) on ch0 (raises ch0 IRQ)
+    mov     6, %o1
+    mov     0xE0, %l5
+    stba    %l5, [%l2 + %o1] 0x14
+    mov     7, %o1
+    mov     0xEF, %l5
+    stba    %l5, [%l2 + %o1] 0x14
+    ! Issue IDENTIFY PACKET DEVICE (0xA1) on ch1 (raises ch1 IRQ)
+    mov     6, %o1
+    mov     0xA0, %l5
+    stba    %l5, [%l4 + %o1] 0x14
+    mov     7, %o1
+    mov     0xA1, %l5
+    stba    %l5, [%l4 + %o1] 0x14
+    ! Check MRDMODE (0x71) has BOTH bits 2 & 3 set (0x0C)
+    mov     0x71, %l6
+    lduba   [%l0 + %l6] 0x14, %g1   ! expect 0x0C
+    ! Read ch0 Status (0x1F7): clears ch0 irq_line, MUST keep shared INO 0x1C asserted for ch1
+    mov     7, %o1
+    lduba   [%l2 + %o1] 0x14, %g0
+    ! Enable IE=1 briefly -> TT_INT_VEC MUST fire for ch1 (%g4 == 1)
+    wrpr    %g0, 0x16, %pstate
+    mov     20, %o0
+sh_lp1:
+    subcc   %o0, 1, %o0
+    bne     sh_lp1
+    nop
+    wrpr    %g0, 0x14, %pstate
+    mov     %o4, %g2                ! expect 1
+    ! Now read ch1 Status (0x177): clears ch1 irq_line -> INO 0x1C MUST drop
+    mov     7, %o1
+    lduba   [%l4 + %o1] 0x14, %g0
+    ! Enable IE=1 again -> TT_INT_VEC MUST NOT fire (%o4 stays 1)
+    wrpr    %g0, 0x16, %pstate
+    mov     20, %o0
+sh_lp2:
+    subcc   %o0, 1, %o0
+    bne     sh_lp2
+    nop
+    wrpr    %g0, 0x14, %pstate
+    mov     %o4, %g3                ! expect 1
+    hcall   2
+
+    .org 0x1FFF0000C00
+    add     %o4, 1, %o4
+    stxa    %g0, [%g0] 0x49
+    set     0x14E0, %l6
+    stxa    %g0, [%l3 + %l6] 0x14
+    set     0x1400, %l6             ! TSTATE.PSTATE = PEF|PRIV (IE=0)
+    wrpr    %l6, 0, %tstate
+    retry
+"""
+        sh_out = run_asm(args.simh, shared_src, [f"attach ide0 {dsk_path}", f"attach ide2 {iso_path}"])
+        g1 = parse_reg(sh_out, "G1")
+        g2 = parse_reg(sh_out, "G2")
+        g3 = parse_reg(sh_out, "G3")
+        assert (g1 & 0x0C) == 0x0C, f"MRDMODE expected both ch0/ch1 bits (0x0C), got {g1:#x}"
+        assert g2 == 1, f"INO 0x1C dropped prematurely after ch0 status read (irq_cnt={g2})"
+        assert g3 == 1, f"INO 0x1C fired again after both channels read (irq_cnt={g3})"
+        print("[PASS] cmd646_shared_ino_dual_channel")
+
     print("All Ultra 5 hardware tests PASSED.")
 
 

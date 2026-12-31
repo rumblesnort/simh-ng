@@ -115,6 +115,7 @@ static void drain_expect(uint32_t expected, int *seen_mask)
         simh_blkio_free_req(r);
         got++;
     }
+    assert(simh_blkio_pending_count() == 0u);
 }
 
 /* Custom backend verifying strict per-target FIFO ordering under artificial delay. */

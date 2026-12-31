@@ -552,6 +552,7 @@ void sparc_check_irqs(SPARC_CPU *cpu);
 void sparc_vcpu_wake(SPARC_CPU *cpu);
 void sparc_xcall_send(SPARC_CPU *target, t_uint64 d0, t_uint64 d1, t_uint64 d2);
 void ultra5_io_poll_done(void);
+t_bool ultra5_io_has_active_cmd(void);
 void ultra5_io_quiesce(void);
 void ultra5_hme_quiesce(void);
 

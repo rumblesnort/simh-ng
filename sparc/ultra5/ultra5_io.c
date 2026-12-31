@@ -1910,6 +1910,7 @@ static struct {
     uint8  bm_cmd[2];
     uint8  bm_stat[2];
     uint32 bm_prdt[2];
+    t_bool irq_line[2];
 } ide_ch;
 
 typedef struct IDE_DMA_CTX {
@@ -1923,6 +1924,11 @@ typedef struct IDE_DMA_CTX {
 
 static IDE_DMA_CTX    ide_dma_ctx[2];
 static SIMH_IDE_DRIVE ide_drives[4];
+static SIMH_IDE_PRESET ide_presets[4] = {
+    SIMH_IDE_SUN_ATA_8G, SIMH_IDE_SUN_ATA_8G,
+    SIMH_IDE_SUN_ATAPI_32X, SIMH_IDE_SUN_ATA_8G
+};
+static t_bool         ide_preset_set[4] = { FALSE, FALSE, FALSE, FALSE };
 static t_bool         ide_blkio_ready = FALSE;
 static uint8         *ide_buf_mem[2] = { NULL, NULL };
 /* PIO / IDENTIFY / large-ATAPI scratch buffers allocated per-channel in ide_buf_mem[] (IDE_DATA_MAX). */
@@ -2043,8 +2049,69 @@ static t_stat ide_boot(int32 unitno, DEVICE *dptr)
     return ultra5_prom_boot_device(unitno);
 }
 
+static void ide_apply_drive_identity(int unit, uint32_t blk_id, UNIT *uptr)
+{
+    t_bool ro = ((uptr->flags & UNIT_RO) != 0) || (unit == 2);
+    t_bool is_atapi = (unit == 2);
+    if (ide_preset_set[unit]) {
+        const SIMH_IDE_PRESET_INFO *info = simh_proto_ide_preset_info(ide_presets[unit]);
+        if (info) {
+            char serial[21];
+            simh_proto_ide_format_serial(serial, sizeof(serial), "SP",
+                                         (uint32_t)(unit / 2), (uint32_t)(unit % 2),
+                                         (uint32_t)ide_presets[unit]);
+            simh_proto_ide_init_drive(&ide_drives[unit], blk_id, is_atapi ? true : false,
+                                      ro ? true : false, (uint64_t)uptr->capac,
+                                      info->model, serial, info->firmware);
+            return;
+        }
+    }
+    simh_proto_ide_init_drive(&ide_drives[unit], blk_id, is_atapi ? true : false,
+                              ro ? true : false, (uint64_t)uptr->capac,
+                              is_atapi ? "SUN     CD-ROM XM-6201TA" : "SUN     SIMH ULTRA5 DISK",
+                              "SIMH0000000000000001", "1.0");
+}
+
+static t_stat ide_set_model(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    int unit = (int)(uptr - ide_units);
+    SIMH_IDE_PRESET preset;
+    const SIMH_IDE_PRESET_INFO *info;
+    (void)val; (void)desc;
+    if (unit < 0 || unit >= 4 || !cptr || !simh_proto_ide_preset_by_name(cptr, &preset))
+        return SCPE_ARG;
+    info = simh_proto_ide_preset_info(preset);
+    if (!info || (info->is_atapi ? 1 : 0) != ((unit == 2) ? 1 : 0))
+        return SCPE_ARG;
+    ide_presets[unit] = preset;
+    ide_preset_set[unit] = TRUE;
+    if (ide_drives[unit].present) {
+        ide_apply_drive_identity(unit, ide_drives[unit].blk_id, uptr);
+        ultra5_prom_refresh_sram();
+    }
+    return SCPE_OK;
+}
+
+static t_stat ide_show_model(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    int unit = (int)(uptr - ide_units);
+    (void)val; (void)desc;
+    if (unit < 0 || unit >= 4)
+        return SCPE_ARG;
+    if (ide_preset_set[unit]) {
+        const SIMH_IDE_PRESET_INFO *info = simh_proto_ide_preset_info(ide_presets[unit]);
+        if (info) {
+            fprintf(st, "model=%s", info->model);
+            return SCPE_OK;
+        }
+    }
+    fprintf(st, "model=%s (default)", (unit == 2) ? "CD-ROM XM-6201TA" : "SIMH ULTRA5 DISK");
+    return SCPE_OK;
+}
+
 static MTAB ide_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, SPARC_MACH_STOR_DESC, NULL, NULL, NULL, NULL, "Display storage controller configuration" },
+    { MTAB_XTD | MTAB_VUN | MTAB_VALR | MTAB_NC, 0, "MODEL", "MODEL", &ide_set_model, &ide_show_model, NULL, "Set EIDE/ATAPI identity preset (FB-030)" },
     { 0 }
 };
 
@@ -2088,10 +2155,7 @@ static void ide_bind_unit_blkio(int unit, UNIT *uptr)
                 free(uc);
         }
     }
-    simh_proto_ide_init_drive(&ide_drives[unit], blk_id, is_atapi ? true : false,
-                               ro ? true : false, (uint64_t)uptr->capac,
-                               is_atapi ? "SUN     CD-ROM XM-6201TA" : "SUN     SIMH ULTRA5 DISK",
-                               "SIMH0000000000000001", "1.0");
+    ide_apply_drive_identity(unit, blk_id, uptr);
 }
 
 static t_stat ide_attach(UNIT *uptr, CONST char *cptr)
@@ -2223,6 +2287,18 @@ static void ide_build_identify(int ch, int drv, t_bool atapi)
     ide_ch.status[ch] = 0x58; /* DRDY | DSC | DRQ */
 }
 
+static void ide_update_irq(void)
+{
+    uint8 *c = sabre.pci_cfg[U5_IDE_CFG_SLOT][0];
+    t_bool ch0 = ide_ch.irq_line[0] &&
+                 !(ide_ch.devctl[0] & 0x02u) &&
+                 !(c[0x71] & 0x10u);
+    t_bool ch1 = ide_ch.irq_line[1] &&
+                 !(ide_ch.devctl[1] & 0x02u) &&
+                 !(c[0x71] & 0x20u);
+    ultra5_set_irq(U5_INO_IDE, (ch0 || ch1) ? TRUE : FALSE);
+}
+
 static void ide_raise_irq(int ch)
 {
     uint8 *c = sabre.pci_cfg[U5_IDE_CFG_SLOT][0];
@@ -2233,12 +2309,11 @@ static void ide_raise_irq(int ch)
      * (0x57), and MRDMODE (0x71). Solaris 10 uata sets INT_BLOCK_CH0/CH1 before
      * polling CFR/ARTTIM23 for SET FEATURES completion.
      */
-    uint8 blk_mask = (ch == 0) ? 0x10u : 0x20u;
     c[0x50] |= (ch == 0) ? 0x04u : 0x00u;
     c[0x57] |= (ch == 1) ? 0x10u : 0x00u;
     c[0x71] |= (ch == 0) ? 0x04u : 0x08u;
-    if (!(ide_ch.devctl[ch] & 0x02u) && !(c[0x71] & blk_mask))
-        ultra5_set_irq(U5_INO_IDE, TRUE);
+    ide_ch.irq_line[ch] = TRUE;
+    ide_update_irq();
     ide_ch.bm_stat[ch] |= 0x04u; /* Interrupt bit */
     if (u5_tr_ide) {
         fprintf(stderr, "[IDE-IRQ ch=%d] devctl=0x%02x c71=0x%02x imr=0x%llx icr=0x%llx pstate=0x%x pil=%u tl=%u irx=0x%llx pend=%08x:%08x\n",
@@ -2256,12 +2331,16 @@ static void ide_raise_irq(int ch)
 static void ide_mrdmode_write(uint8 b)
 {
     uint8 *c = sabre.pci_cfg[U5_IDE_CFG_SLOT][0];
-    if (b & 0x04u) c[0x50] &= ~0x04u;
-    if (b & 0x08u) c[0x57] &= ~0x10u;
+    if (b & 0x04u) {
+        c[0x50] &= ~0x04u;
+        ide_ch.irq_line[0] = FALSE;
+    }
+    if (b & 0x08u) {
+        c[0x57] &= ~0x10u;
+        ide_ch.irq_line[1] = FALSE;
+    }
     c[0x71] = (uint8)((c[0x71] & 0x0Cu & ~(b & 0x0Cu)) | (b & ~0x0Cu));
-    if (((c[0x71] & 0x04u) == 0u || (c[0x71] & 0x10u) != 0u) &&
-        ((c[0x71] & 0x08u) == 0u || (c[0x71] & 0x20u) != 0u))
-        ultra5_set_irq(U5_INO_IDE, FALSE);
+    ide_update_irq();
 }
 
 static t_bool u5_io_trace(void)
@@ -2530,6 +2609,22 @@ void ultra5_io_poll_done(void)
             ide_complete_dma_cpu(dctx, req);
         simh_blkio_free_req(req);
     }
+}
+
+t_bool ultra5_io_has_active_cmd(void)
+{
+    int ch;
+    if (simh_blkio_pending_count() > 0u)
+        return TRUE;
+    for (ch = 0; ch < 2; ch++) {
+        if (ide_ch.ch_busy[ch] ||
+            ide_ch.atapi_dma[ch] ||
+            (ide_ch.status[ch] & 0x88u) != 0u ||
+            (ide_ch.bm_stat[ch] & 0x01u) != 0u) {
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 static void ide_drain_channel(int ch)
@@ -2867,7 +2962,13 @@ static uint32 ide_io_read(int ch, uint32 reg, uint32 size)
                 } else if (ide_ch.ch_busy[ch]) {
                     res = 0xD0u; /* BSY | DRDY | DSC while Layer 1 DMA is executing */
                 } else {
-                    ultra5_set_irq(U5_INO_IDE, FALSE);
+                    /*
+                     * [CMD646] Shared PCI INTA# (INO 0x1C): clearing channel ch's
+                     * INTRQ must NOT drop the shared line while the other channel
+                     * still has an unacknowledged, unmasked interrupt pending.
+                     */
+                    ide_ch.irq_line[ch] = FALSE;
+                    ide_update_irq();
                     res = ide_ch.status[ch];
                 }
                 break;
@@ -3485,12 +3586,20 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                     uint32 r = reg + i;
                     if (bus == U5_IDE_BUS && dev == U5_IDE_DEV && fn == 0) {
                         if (r == 0x50) {
-                            if (b & 0x04u) c[0x71] &= ~0x04u;
+                            if (b & 0x04u) {
+                                c[0x71] &= ~0x04u;
+                                ide_ch.irq_line[0] = FALSE;
+                            }
                             c[0x50] = (uint8)((c[0x50] & 0x04u & ~(b & 0x04u)) | (b & ~0x04u));
+                            ide_update_irq();
                             continue;
                         } else if (r == 0x57) {
-                            if (b & 0x10u) c[0x71] &= ~0x08u;
+                            if (b & 0x10u) {
+                                c[0x71] &= ~0x08u;
+                                ide_ch.irq_line[1] = FALSE;
+                            }
                             c[0x57] = (uint8)((c[0x57] & 0x10u & ~(b & 0x10u)) | (b & ~0x10u));
+                            ide_update_irq();
                             continue;
                         } else if (r == 0x71) {
                             ide_mrdmode_write(b);
@@ -3545,6 +3654,12 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                 ide_ch.nsect[ch] = 0x01;
                 ide_ch.lba0[ch] = 0x01;
                 ide_ch.error[ch] = ultra5_ide_is_attached(ch * 2 + 1) ? 0x01u : 0x81u;
+                ide_ch.irq_line[ch] = FALSE;
+                ide_ch.atapi_pkt[ch] = FALSE;
+                ide_ch.atapi_data[ch] = FALSE;
+                ide_ch.atapi_dma[ch] = FALSE;
+                ide_ch.atapi_dma_async[ch] = FALSE;
+                ide_ch.pio_write[ch] = FALSE;
                 if (ch == 1 && ultra5_ide_is_attached(2)) {
                     ide_ch.lba1[1] = 0x14;
                     ide_ch.lba2[1] = 0xEB;
@@ -3555,6 +3670,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                     ide_ch.status[ch] = ultra5_ide_is_attached(ch * 2) ? 0x50u : 0x7Fu;
                 }
             }
+            ide_update_irq();
             return TRUE;
         }
         if (pci_bar_io_base(ic, 0x18, &b) && port >= b && port < b + 8u) { ide_io_write(1, port - b, size, (uint32)val); return TRUE; }

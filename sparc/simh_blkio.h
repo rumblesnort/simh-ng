@@ -128,6 +128,7 @@ int      simh_blkio_set_capacity(uint32_t blk_id, uint64_t size_bytes);
 
 /* Hot path (called strictly on simulator CPU thread) */
 bool            simh_blkio_has_done(void); /* lock-free single atomic load */
+uint32_t        simh_blkio_pending_count(void); /* lock-free in-flight + undrained count */
 SIMH_BLKIO_REQ *simh_blkio_alloc_req(uint32_t len);
 int             simh_blkio_submit(SIMH_BLKIO_REQ *req);
 SIMH_BLKIO_REQ *simh_blkio_poll_done(void);

@@ -1430,6 +1430,8 @@ static SIM_INLINE t_bool sparc_idle_eligible(const SPARC_CPU *cpu)
             (cpu->intr_rx_reg & (1ULL << 5)) == 0ULL &&
             !__atomic_load_n(&sparc_irq_dirty, __ATOMIC_RELAXED) &&
             !simh_blkio_has_done() &&
+            simh_blkio_pending_count() == 0u &&
+            !ultra5_io_has_active_cmd() &&
             !(cpu->tick_cmpr & (1ULL << 63)));
 }
 
@@ -1521,6 +1523,8 @@ static void sparc_cpu_idle_wait(SPARC_CPU *cpu, t_bool from_uart_poll)
         if (!__atomic_load_n(&sparc_irq_dirty, __ATOMIC_ACQUIRE) &&
             !sparc_halt_req && !stop_cpu &&
             !simh_blkio_has_done() &&
+            simh_blkio_pending_count() == 0u &&
+            !ultra5_io_has_active_cmd() &&
             __atomic_load_n(&cpu->smc_head, __ATOMIC_ACQUIRE) ==
             __atomic_load_n(&cpu->smc_tail, __ATOMIC_RELAXED)) {
             pthread_cond_timedwait(&sparc_idle_cond, &sparc_idle_lock, &ts_dead);

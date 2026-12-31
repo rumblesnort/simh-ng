@@ -34,8 +34,73 @@
 
 #include "simh_proto_ide.h"
 
+#include <ctype.h>
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
+
+/* Era-appropriate Sun Ultra 5 EIDE presets (FB-030, PERIPHERAL_IDENTITY_CATALOG.md §2.2). */
+static const SIMH_IDE_PRESET_INFO g_ide_presets[] = {
+    { SIMH_IDE_SUN_ATA_4G,    "sun_ata_4g",    "ST34342A",  "3.05", false },
+    { SIMH_IDE_SUN_ATA_8G,    "sun_ata_8g",    "ST38420A",  "3.05", false },
+    { SIMH_IDE_SUN_ATA_9G,    "sun_ata_9g",    "ST39140A",  "3.05", false },
+    { SIMH_IDE_SUN_ATA_15G,   "sun_ata_15g",   "51536U3",   "DA62", false },
+    { SIMH_IDE_SUN_ATA_20G,   "sun_ata_20g",   "ST320413A", "3.39", false },
+    { SIMH_IDE_SUN_ATAPI_32X, "sun_atapi_32x", "CRD-8322B", "1.05", true  },
+    { SIMH_IDE_SUN_ATAPI_48X, "sun_atapi_48x", "CRD-8480B", "1.03", true  },
+    { SIMH_IDE_SUN_ATAPI_DVD, "sun_atapi_dvd", "SD-M1212",  "1004", true  },
+};
+
+static bool ide_str_eq_ci(const char *a, const char *b)
+{
+    if (!a || !b)
+        return false;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b))
+            return false;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+bool simh_proto_ide_preset_by_name(const char *name, SIMH_IDE_PRESET *out)
+{
+    size_t i;
+    if (!name || !name[0] || !out)
+        return false;
+    for (i = 0u; i < sizeof(g_ide_presets) / sizeof(g_ide_presets[0]); i++) {
+        if (ide_str_eq_ci(name, g_ide_presets[i].model) ||
+            ide_str_eq_ci(name, g_ide_presets[i].preset_id)) {
+            *out = g_ide_presets[i].id;
+            return true;
+        }
+    }
+    return false;
+}
+
+const SIMH_IDE_PRESET_INFO *simh_proto_ide_preset_info(SIMH_IDE_PRESET preset)
+{
+    size_t i;
+    for (i = 0u; i < sizeof(g_ide_presets) / sizeof(g_ide_presets[0]); i++) {
+        if (g_ide_presets[i].id == preset)
+            return &g_ide_presets[i];
+    }
+    return NULL;
+}
+
+void simh_proto_ide_format_serial(char *dst, uint32_t dst_sz,
+                                  const char *arch_code, uint32_t bus_id,
+                                  uint32_t unit_id, uint32_t preset_id)
+{
+    uint32_t h;
+    if (!dst || dst_sz == 0u)
+        return;
+    h = ((bus_id & 0xFFu) << 16) ^ ((unit_id & 0xFFu) << 8) ^ (preset_id & 0xFFu) ^ 0xA4F2u;
+    snprintf(dst, dst_sz, "SNG%.2s-%02u%02u-%04X",
+             (arch_code && arch_code[0]) ? arch_code : "XX",
+             bus_id & 0xFFu, unit_id & 0xFFu, h & 0xFFFFu);
+}
 
 static void copy_padded(char *dst, size_t dst_sz, const char *src)
 {
@@ -244,14 +309,26 @@ int simh_proto_ide_atapi_exec(SIMH_IDE_DRIVE *drv, const uint8_t cdb[12],
         }
         memset(buf, 0, alloc);
         if (alloc >= 36u) {
+            const char *prod = drv->model;
+            size_t plen, flen;
+            if (strncmp(prod, "SUN     ", 8u) == 0)
+                prod += 8u;
             buf[0] = 0x05u; /* CD-ROM */
             buf[1] = 0x80u; /* Removable */
             buf[2] = 0x02u;
             buf[3] = 0x02u;
             buf[4] = 31u;
-            memcpy(buf + 8,  "SUN     ", 8u);
-            memcpy(buf + 16, "CD-ROM XM-6201TA", 16u);
-            memcpy(buf + 32, "1.0 ", 4u);
+            memcpy(buf + 8, "SUN     ", 8u);
+            memset(buf + 16, ' ', 16u);
+            plen = strlen(prod);
+            if (plen > 16u)
+                plen = 16u;
+            memcpy(buf + 16, prod, plen);
+            memset(buf + 32, ' ', 4u);
+            flen = strlen(drv->firmware);
+            if (flen > 4u)
+                flen = 4u;
+            memcpy(buf + 32, drv->firmware, flen);
         }
         resp_len = alloc;
         break;

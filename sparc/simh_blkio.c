@@ -47,14 +47,20 @@
 #define BLKIO_ATOMIC_U32 _Atomic uint32_t
 #define BLKIO_LOAD_ACQ(p)   atomic_load_explicit((p), memory_order_acquire)
 #define BLKIO_STORE_REL(p, v) atomic_store_explicit((p), (v), memory_order_release)
+#define BLKIO_ADD_REL(p, v) atomic_fetch_add_explicit((p), (v), memory_order_release)
+#define BLKIO_SUB_REL(p, v) atomic_fetch_sub_explicit((p), (v), memory_order_release)
 #elif defined(__GNUC__) || defined(__clang__)
 #define BLKIO_ATOMIC_U32 volatile uint32_t
 #define BLKIO_LOAD_ACQ(p)   __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define BLKIO_STORE_REL(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define BLKIO_ADD_REL(p, v) __atomic_fetch_add((p), (v), __ATOMIC_RELEASE)
+#define BLKIO_SUB_REL(p, v) __atomic_fetch_sub((p), (v), __ATOMIC_RELEASE)
 #else
 #define BLKIO_ATOMIC_U32 volatile uint32_t
 #define BLKIO_LOAD_ACQ(p)   (*(p))
 #define BLKIO_STORE_REL(p, v) (*(p) = (v))
+#define BLKIO_ADD_REL(p, v) (*(p) += (v))
+#define BLKIO_SUB_REL(p, v) (*(p) -= (v))
 #endif
 
 #if !defined(_WIN32)
@@ -111,6 +117,7 @@ static SIMH_BLKIO_REQ      *g_done_ring[SIMH_BLKIO_DONE_RING_SIZE];
 static uint32_t             g_done_head = 0u;
 static uint32_t             g_done_tail = 0u;
 static BLKIO_ATOMIC_U32     g_done_count = 0u;
+static BLKIO_ATOMIC_U32     g_pending_count = 0u; /* incremented on submit, decremented on poll_done */
 
 static bool                 g_inited = false;
 static bool                 g_sync_mode = false;
@@ -624,6 +631,7 @@ void simh_blkio_shutdown(void)
     g_done_head = 0u;
     g_done_tail = 0u;
     BLKIO_STORE_REL(&g_done_count, 0u);
+    BLKIO_STORE_REL(&g_pending_count, 0u);
     DONE_UNLOCK();
     POOL_LOCK();
     if (g_slab) {
@@ -830,6 +838,11 @@ bool simh_blkio_has_done(void)
     return BLKIO_LOAD_ACQ(&g_done_count) != 0u;
 }
 
+uint32_t simh_blkio_pending_count(void)
+{
+    return BLKIO_LOAD_ACQ(&g_pending_count);
+}
+
 SIMH_BLKIO_REQ *simh_blkio_alloc_req(uint32_t len)
 {
     uint32_t i;
@@ -903,13 +916,18 @@ int simh_blkio_submit(SIMH_BLKIO_REQ *req)
     }
     run_sync = g_sync_mode || (g_worker_cnt == 0u);
     if (run_sync) {
+        int rc;
         ops = g_targets[tid].ops;
         ctx = g_targets[tid].ctx;
         read_only = g_targets[tid].read_only;
         POOL_UNLOCK();
 
+        BLKIO_ADD_REL(&g_pending_count, 1u);
         req->status = exec_req_unlocked(&ops, ctx, read_only, req);
-        return done_push(req);
+        rc = done_push(req);
+        if (rc != 0)
+            BLKIO_SUB_REL(&g_pending_count, 1u);
+        return rc;
     }
     req->_next = NULL;
     if (g_targets[tid].q_tail)
@@ -919,6 +937,7 @@ int simh_blkio_submit(SIMH_BLKIO_REQ *req)
     g_targets[tid].q_tail = req;
     g_targets[tid].pending_cnt++;
     g_total_pending++;
+    BLKIO_ADD_REL(&g_pending_count, 1u);
 #if SIMH_BLKIO_HAVE_PTHREAD
     if (!g_targets[tid].in_flight && !g_targets[tid].in_ready_q) {
         ready_push_locked(tid);
@@ -944,6 +963,8 @@ SIMH_BLKIO_REQ *simh_blkio_poll_done(void)
         g_done_tail++;
         next_cnt = (uint32_t)(g_done_head - g_done_tail);
         BLKIO_STORE_REL(&g_done_count, next_cnt);
+        if (BLKIO_LOAD_ACQ(&g_pending_count) > 0u)
+            BLKIO_SUB_REL(&g_pending_count, 1u);
     }
     DONE_UNLOCK();
     return req;
