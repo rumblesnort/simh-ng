@@ -50,7 +50,7 @@ jobs:
           make -C x86/BIOS
           mkdir -p BIN
           make x86 CFLAGS_G="-Werror"
-      - name: Run x86 unit & smoke tests (7/7)
+      - name: Run x86 unit & smoke tests (9/9)
         run: |
           for t in \
             x86/tests/smoke_test.py \
@@ -59,7 +59,9 @@ jobs:
             x86/tests/test_x86_clip.py \
             x86/tests/test_mser.py \
             x86/tests/test_mk_vxd.py \
-            x86/tests/test_mk_sys.py; do
+            x86/tests/test_mk_sys.py \
+            x86/tests/test_x86_sleep.py \
+            x86/tests/test_x86_zblk.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done
@@ -83,7 +85,7 @@ jobs:
           make -C x86/BIOS
           mkdir -p BIN
           make x86 CFLAGS_G="-fPIC -Werror"
-      - name: Run x86 unit & smoke tests (ARM64 JIT, 7/7)
+      - name: Run x86 unit & smoke tests (ARM64 JIT, 9/9)
         run: |
           for t in \
             x86/tests/smoke_test.py \
@@ -92,7 +94,9 @@ jobs:
             x86/tests/test_x86_clip.py \
             x86/tests/test_mser.py \
             x86/tests/test_mk_vxd.py \
-            x86/tests/test_mk_sys.py; do
+            x86/tests/test_mk_sys.py \
+            x86/tests/test_x86_sleep.py \
+            x86/tests/test_x86_zblk.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done
@@ -147,7 +151,9 @@ jobs:
             x86/tests/test_vga_s3.py \
             x86/tests/test_x86_clip.py \
             x86/tests/test_mk_vxd.py \
-            x86/tests/test_mk_sys.py; do
+            x86/tests/test_mk_sys.py \
+            x86/tests/test_x86_sleep.py \
+            x86/tests/test_x86_zblk.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done
@@ -219,7 +225,9 @@ jobs:
             x86/tests/test_vga_s3.py \
             x86/tests/test_x86_clip.py \
             x86/tests/test_mk_vxd.py \
-            x86/tests/test_mk_sys.py; do
+            x86/tests/test_mk_sys.py \
+            x86/tests/test_x86_sleep.py \
+            x86/tests/test_x86_zblk.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done

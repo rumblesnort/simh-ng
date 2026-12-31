@@ -20,6 +20,7 @@
  */
 
 #include "x86_defs.h"
+#include "simh_blkio.h"
 #include <pthread.h>
 #include <setjmp.h>
 #include <string.h>
@@ -53,6 +54,9 @@ static void x86_cpu_wait_hlt (X86_CPU_CTX *ctx, t_uint64 max_wait_ns)
 {
     uint32 cpu = ctx->apic_id;
     uint32 seq = atomic_load_explicit (&x86_wake[cpu].seq, memory_order_acquire);
+    /* [QA-042-S1] Suppress CPU HLT host sleep while async storage I/O is pending. */
+    if (simh_blkio_pending_count () > 0u || simh_blkio_has_done ())
+        return;
     if (x86_pic_has_irq (ctx) ||
         x86_io_poll_stop_reason () != SCPE_OK ||
         atomic_load_explicit (&x86_smp_stop, memory_order_acquire))

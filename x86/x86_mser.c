@@ -15,6 +15,7 @@
  */
 
 #include "x86_defs.h"
+#include "x86_sleep.h"
 #include "sim_tmxr.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -928,22 +929,46 @@ static t_bool mser_io_wr (uint16 port, uint32 val, uint32 size)
     return FALSE;
 }
 
+static t_uint64 mser_next_poll_ns = 0ull;
+static uint32   mser_last_act_ms = 0u;
+
 void x86_mser_poll (void)
 {
-    if (!mser.enabled || mser_desc_tmxr.master == 0)
+    if (!mser.enabled || mser_desc_tmxr.master == 0) {
+        mser_next_poll_ns = 0ull;
         return;
+    }
+    t_bool sleep_on = x86_periph_sleep_enabled ();
+    t_uint64 now_ns = x86_monotonic_ns ();
+    if (sleep_on && mser_next_poll_ns != 0ull && now_ns < mser_next_poll_ns)
+        return;
+    uint32 now_ms = sim_os_msec ();
+    t_bool active = FALSE;
     int32 ln = tmxr_poll_conn (&mser_desc_tmxr);
-    if (ln >= 0 && ln < (int32)MSER_NUM_PORTS)
+    if (ln >= 0 && ln < (int32)MSER_NUM_PORTS) {
         mser_ldsc[ln].rcve = 1;
+        active = TRUE;
+    }
     tmxr_poll_rx (&mser_desc_tmxr);
     for (int i = 0; i < (int)MSER_NUM_PORTS; i++) {
         if (mser_ldsc[i].conn) {
+            active = TRUE;
             int32 ch = tmxr_getc_ln (&mser_ldsc[i]);
             if (ch & TMXR_VALID)
                 mser_rx_push (&mser.port[i], (uint8)(ch & 0xFF));
         }
     }
     mser_update_irq ();
+    if (active)
+        mser_last_act_ms = now_ms;
+    if (sleep_on) {
+        uint32 delay_us = (active || (now_ms - mser_last_act_ms) < X86_SLEEP_SER_ACTIVE_MS)
+            ? X86_SLEEP_MSER_ACTIVE_US
+            : X86_SLEEP_MSER_IDLE_US;
+        mser_next_poll_ns = now_ns + (t_uint64)delay_us * 1000ull;
+    } else {
+        mser_next_poll_ns = 0ull;
+    }
 }
 
 static const X86_PERIPH_OPS mser_ops = {
@@ -973,6 +998,7 @@ static t_stat mser_dev_reset (DEVICE *dptr)
 
 static t_stat mser_attach (UNIT *uptr, CONST char *cptr)
 {
+    mser_next_poll_ns = 0ull;
     return tmxr_attach (&mser_desc_tmxr, uptr, cptr);
 }
 

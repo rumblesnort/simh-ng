@@ -96,6 +96,9 @@ All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_ji
     - PCI Special Interest Group (PCI-SIG), August 26, 1994
     - Used for: Clean-room real-mode PCI BIOS 2.1 `INT 1Ah AH=B1h` Mechanism #1 services (`AL=01h` Installation Check, `AL=02h` Find PCI Device, `AL=03h` Find PCI Class Code, `AL=08h`–`0Dh` Configuration Space Byte/Word/Dword Read/Write via `0xCF8`/`0xCFC`) in `x86/BIOS/isr/int1a_rtc.asm`.
 
+24. **`[RFC1950]`, `[RFC1951]`, & `[SSC-2]` — _ZLIB v3.3_, _DEFLATE v1.3_, & _INCITS 380-2003 SCSI Stream Commands - 2_**
+    - Used for: Layer 1 `simh_blkio.{h,c}` threaded block/tape I/O core and `simh_zblk.{h,c}` `SMHZBLK1` v1 sparse 64 KiB compressed disk + variable-record framed tape containers (`MENUCONFIG_DIST_SPEC.md` §3.6), `DEMAND_DRIVEN_PERIPHERAL_SLEEP_SPEC.md` (`FB-029`, `x86/x86_sleep.h`), and authentic 1996–2000 PC IDE/ATAPI identity presets (`PERIPHERAL_IDENTITY_CATALOG.md` §2.4, `FB-030`, `SET IDE0..3 MODEL=<preset>`).
+
 ## 2. Vendored Permissive BIOS (`x86/BIOS/`, MIT License)
 
 - **Origin**: Vendored from MIT-licensed `b-dmitry1/BIOS` (`Copyright (c) 2025 b-dmitry1`, license preserved verbatim in `x86/BIOS/LICENSE`). Unused upstream FPGA hardware drivers (`chipselect`, `spi`, `pll`, `cache`, `compact_fpga_*`, `usb`, `sdcard`, `hdd_hyper`) and `_make.bat` were pruned in favor of a clean-room BSD-3-Clause `x86/BIOS/Makefile` (`NASM -f bin -Werror`, exact 65,536-byte assertion).

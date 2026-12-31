@@ -368,6 +368,7 @@ extern void   x86_mser_pci_wr (uint32 reg, uint32 val);
 extern void   x86_io_port_tabs_clear (void);
 extern void   x86_sb16_register (void);
 extern void   x86_sb16_poll (void);
+extern t_bool x86_sb16_audio_is_active (void);
 extern void   x86_hostfs_register (void);
 extern t_uint64 x86_monotonic_ns (void);
 extern t_bool x86_dma_ch_enabled (int ch);

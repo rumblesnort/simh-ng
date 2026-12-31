@@ -17,6 +17,7 @@
 
 #include "x86_defs.h"
 #include "x86_clip.h"
+#include "x86_sleep.h"
 #include "sim_ether.h"
 #include <string.h>
 
@@ -89,6 +90,8 @@ typedef struct {
 static RTL8139_STATE rl;
 static ETH_DEV rl_eth;
 static t_bool  rl_eth_attached = FALSE;
+static uint32  rl_poll_us = X86_SLEEP_NIC_ACTIVE_US;
+static t_uint64 rl_next_poll_ns = 0ull;
 
 static uint32 rl_crc32 (const uint8 *data, uint32 len)
 {
@@ -327,19 +330,44 @@ static void rl_tx_send (int idx)
 
     rl.tsd[idx] = (tsd & 0xFFFF1FFFu) | 0x0000A000u; /* OWN (13) | TOK (15) */
     rl.isr |= RL_INT_TOK;
+    rl_poll_us = X86_SLEEP_NIC_ACTIVE_US;
+    rl_next_poll_ns = 0ull;
     rl_update_irq ();
 }
 
 void x86_rtl8139_poll (void)
 {
-    if (!rl_eth_attached || !(rl.cr & RL_CR_RE))
+    if (!rl_eth_attached || !(rl.cr & RL_CR_RE)) {
+        rl_poll_us = X86_SLEEP_NIC_ACTIVE_US;
+        rl_next_poll_ns = 0ull;
+        return;
+    }
+    t_bool sleep_on = x86_periph_sleep_enabled ();
+    t_uint64 now_ns = x86_monotonic_ns ();
+    if (sleep_on && rl_next_poll_ns != 0ull && now_ns < rl_next_poll_ns)
         return;
     ETH_PACK pkt;
+    int got = 0;
     for (int n = 0; n < 8; n++) {
         if (eth_read (&rl_eth, &pkt, NULL) <= 0)
             break;
-        if (pkt.len > 0)
+        if (pkt.len > 0) {
             rl_rx_deliver (pkt.msg, (uint32)pkt.len);
+            got++;
+        }
+    }
+    if (got > 0) {
+        rl_poll_us = X86_SLEEP_NIC_ACTIVE_US;
+        rl_next_poll_ns = sleep_on ? (now_ns + (t_uint64)rl_poll_us * 1000ull) : 0ull;
+    } else if (sleep_on) {
+        uint32 prev = rl_poll_us;
+        rl_poll_us = x86_sleep_nic_backoff (rl_poll_us);
+        if (rl_poll_us != prev)
+            X86_SLEEP_TRACE ("RTL8139 idle backoff %u -> %u us", prev, rl_poll_us);
+        rl_next_poll_ns = now_ns + (t_uint64)rl_poll_us * 1000ull;
+    } else {
+        rl_poll_us = X86_SLEEP_NIC_ACTIVE_US;
+        rl_next_poll_ns = 0ull;
     }
 }
 
@@ -587,6 +615,8 @@ static t_stat rl_attach (UNIT *uptr, CONST char *cptr)
     if (r != SCPE_OK)
         return r;
     rl_eth_attached = TRUE;
+    rl_poll_us = X86_SLEEP_NIC_ACTIVE_US;
+    rl_next_poll_ns = 0ull;
     x86_io_port_tabs_clear ();
     eth_setcrc (&rl_eth, 0);
     uptr->filename = (char *)calloc (CBUFSIZE, sizeof (char));

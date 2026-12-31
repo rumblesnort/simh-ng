@@ -14,6 +14,7 @@
  */
 
 #include "x86_defs.h"
+#include "x86_sleep.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -88,8 +89,21 @@ static struct {
 #if X86_HAS_SDL_AUDIO
     SDL_AudioDeviceID sdl_dev;
     t_bool sdl_failed;
+    t_bool audio_paused;
+    uint32 audio_idle_since_ms;
+    uint32 audio_last_check_ms;
 #endif
 } sb16;
+
+t_bool x86_sb16_audio_is_active (void)
+{
+#if X86_HAS_SDL_AUDIO
+    return sb16.dma_active || (sb16.sdl_dev != 0 && !sb16.audio_paused &&
+                               SDL_GetQueuedAudioSize (sb16.sdl_dev) > 0u);
+#else
+    return sb16.dma_active;
+#endif
+}
 
 /* =========================================================================
  * Helper: Configured IRQ / DMA Channels from CT1745 Mixer 0x80 / 0x81
@@ -174,6 +188,18 @@ static void sb16_sdl_close (void)
     if (sb16.sdl_dev != 0) {
         SDL_CloseAudioDevice (sb16.sdl_dev);
         sb16.sdl_dev = 0;
+        sb16.audio_paused = FALSE;
+        sb16.audio_idle_since_ms = 0u;
+    }
+}
+
+static void sb16_sdl_unpause (void)
+{
+    if (sb16.sdl_dev != 0 && sb16.audio_paused) {
+        SDL_PauseAudioDevice (sb16.sdl_dev, 0);
+        sb16.audio_paused = FALSE;
+        sb16.audio_idle_since_ms = 0u;
+        X86_SLEEP_TRACE ("SB16 audio unpaused (instant wake)");
     }
 }
 
@@ -199,6 +225,8 @@ static void sb16_sdl_ensure_open (void)
         return;
     }
     SDL_PauseAudioDevice (sb16.sdl_dev, 0);
+    sb16.audio_paused = FALSE;
+    sb16.audio_idle_since_ms = 0u;
 }
 #endif
 
@@ -248,6 +276,7 @@ static void sb16_emit_stereo (const int16 *pcm, uint32 frames)
     if (sb16.audio_enabled) {
         sb16_sdl_ensure_open ();
         if (sb16.sdl_dev != 0) {
+            sb16_sdl_unpause ();
             /* Cap SDL audio queue to ~160 ms to keep latency low */
             uint32 max_q = (SB16_OUT_RATE * 4u * 160u) / 1000u;
             if (SDL_GetQueuedAudioSize (sb16.sdl_dev) < max_q)
@@ -688,8 +717,33 @@ static t_bool sb16_io_wr (uint16 port, uint32 val, uint32 size)
  * ========================================================================= */
 void x86_sb16_poll (void)
 {
-    if (!sb16.dma_active || sb16.dma_paused)
+    if (!sb16.dma_active || sb16.dma_paused) {
+#if X86_HAS_SDL_AUDIO
+        if (x86_periph_sleep_enabled () && sb16.sdl_dev != 0 && !sb16.audio_paused) {
+            uint32 now_ms = sim_os_msec ();
+            if ((now_ms - sb16.audio_last_check_ms) >= (X86_SLEEP_AUDIO_CHECK_US / 1000u)) {
+                sb16.audio_last_check_ms = now_ms;
+                if (SDL_GetQueuedAudioSize (sb16.sdl_dev) == 0u) {
+                    if (sb16.audio_idle_since_ms == 0u)
+                        sb16.audio_idle_since_ms = now_ms;
+                    else if ((now_ms - sb16.audio_idle_since_ms) >= X86_SLEEP_AUDIO_PAUSE_MS) {
+                        SDL_PauseAudioDevice (sb16.sdl_dev, 1);
+                        sb16.audio_paused = TRUE;
+                        X86_SLEEP_TRACE ("SB16 audio paused after %u ms silence", X86_SLEEP_AUDIO_PAUSE_MS);
+                    }
+                } else {
+                    sb16.audio_idle_since_ms = 0u;
+                }
+            }
+        }
+#endif
         return;
+    }
+#if X86_HAS_SDL_AUDIO
+    sb16.audio_idle_since_ms = 0u;
+    if (sb16.audio_paused)
+        sb16_sdl_unpause ();
+#endif
 
     uint32 now = sim_os_msec ();
     uint32 dt_ms = now - sb16.last_poll_ms;

@@ -12,6 +12,7 @@
 
 #include "x86_defs.h"
 #include "x86_clip.h"
+#include "x86_sleep.h"
 #include "sim_ether.h"
 #include <string.h>
 
@@ -38,6 +39,8 @@ typedef struct {
 static NE2000_STATE ne;
 static ETH_DEV ne_eth;
 static t_bool  ne_eth_attached = FALSE;
+static uint32  ne_poll_us = X86_SLEEP_NIC_ACTIVE_US;
+static t_uint64 ne_next_poll_ns = 0ull;
 
 static void ne_update_irq (void)
 {
@@ -172,16 +175,37 @@ static void ne_tx_send (void)
     }
     ne.cr &= (uint8)~0x04u;
     ne.isr |= 0x02u; /* PTX */
+    ne_poll_us = X86_SLEEP_NIC_ACTIVE_US;
+    ne_next_poll_ns = 0ull;
     ne_update_irq ();
 }
 
 void x86_ne2000_poll (void)
 {
-    if (!ne_eth_attached || (ne.cr & 0x01u))
+    if (!ne_eth_attached || (ne.cr & 0x01u)) {
+        ne_poll_us = X86_SLEEP_NIC_ACTIVE_US;
+        ne_next_poll_ns = 0ull;
+        return;
+    }
+    t_bool sleep_on = x86_periph_sleep_enabled ();
+    t_uint64 now_ns = x86_monotonic_ns ();
+    if (sleep_on && ne_next_poll_ns != 0ull && now_ns < ne_next_poll_ns)
         return;
     ETH_PACK pkt;
-    if (eth_read (&ne_eth, &pkt, NULL) > 0)
+    if (eth_read (&ne_eth, &pkt, NULL) > 0) {
         ne_rx_deliver (pkt.msg, pkt.len);
+        ne_poll_us = X86_SLEEP_NIC_ACTIVE_US;
+        ne_next_poll_ns = sleep_on ? (now_ns + (t_uint64)ne_poll_us * 1000ull) : 0ull;
+    } else if (sleep_on) {
+        uint32 prev = ne_poll_us;
+        ne_poll_us = x86_sleep_nic_backoff (ne_poll_us);
+        if (ne_poll_us != prev)
+            X86_SLEEP_TRACE ("NE2000 idle backoff %u -> %u us", prev, ne_poll_us);
+        ne_next_poll_ns = now_ns + (t_uint64)ne_poll_us * 1000ull;
+    } else {
+        ne_poll_us = X86_SLEEP_NIC_ACTIVE_US;
+        ne_next_poll_ns = 0ull;
+    }
 }
 
 static t_bool ne_io_rd (uint16 port, uint32 size, uint32 *val)
@@ -346,6 +370,8 @@ static t_stat ne_attach (UNIT *uptr, CONST char *cptr)
     if (r != SCPE_OK)
         return r;
     ne_eth_attached = TRUE;
+    ne_poll_us = X86_SLEEP_NIC_ACTIVE_US;
+    ne_next_poll_ns = 0ull;
     eth_setcrc (&ne_eth, 0);
     uptr->filename = (char *)calloc (CBUFSIZE, sizeof (char));
     if (uptr->filename)

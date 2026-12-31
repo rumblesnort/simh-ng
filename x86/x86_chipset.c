@@ -12,16 +12,23 @@
  */
 
 #include "x86_defs.h"
+#include "simh_zblk.h"
 #if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
 #include "sim_video.h"
 #endif
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#else
+#include <io.h>
+#endif
 
 /* Strict lock ordering: x86_io_lock -> x86_apic_lock (never reverse).
  * x86_io_lock is recursive so internal device->PIC/DMA callbacks never deadlock.
@@ -1005,6 +1012,130 @@ static UNIT ide_units[4] = {
     { UDATA (NULL, UNIT_ATTABLE + UNIT_DISABLE + UNIT_ROABLE, 0) }
 };
 
+/* Layer 1 SIMH-ZBLK container tracking per IDE unit (raw .img/.iso pass through). */
+static uint32 ide_zblk_id[4] = {
+    SIMH_BLKIO_INVALID_ID, SIMH_BLKIO_INVALID_ID,
+    SIMH_BLKIO_INVALID_ID, SIMH_BLKIO_INVALID_ID
+};
+static t_bool ide_is_zblk[4] = { FALSE, FALSE, FALSE, FALSE };
+
+/* FB-030: Authentic 1996-2000 PC IDE/ATAPI identity presets (PERIPHERAL_IDENTITY_CATALOG.md §2.4).
+ * When unset (model_idx == -1), exact legacy default IDENTIFY strings are preserved. */
+typedef struct {
+    const char *preset;
+    const char *model;
+    const char *serial;
+    const char *fw;
+    t_bool      is_atapi;
+} X86_IDE_PRESET;
+
+static const X86_IDE_PRESET ide_presets[] = {
+    { "pc_ata_2g",    "WDC AC22100H",             "SNPC-2G00001", "12.01A12", FALSE },
+    { "pc_ata_3g",    "QUANTUM FIREBALL_TM3200A", "SNPC-3G00001", "A6B.2400", FALSE },
+    { "pc_ata_4g",    "WDC AC34000L",             "SNPC-4G00001", "21.01N21", FALSE },
+    { "pc_ata_8g",    "MAXTOR 90845D4",           "SNPC-8G00001", "GAS54112", FALSE },
+    { "pc_ata_10g",   "IBM-DTTA-351010",          "SNPC-10G0001", "T56OA7A3", FALSE },
+    { "pc_atapi_32x", "NEC CDR-2800A",            "SNPC-CD32001", "1.04",     TRUE  },
+};
+
+static int ide_model_preset[4] = { -1, -1, -1, -1 };
+
+static int ide_unit_idx (const UNIT *uptr)
+{
+    int idx = (int)(uptr - ide_units);
+    return (idx >= 0 && idx < 4) ? idx : -1;
+}
+
+static t_stat ide_blk_rdsect (UNIT *u, t_lba lba, uint8 *buf, uint32 *out_done, uint32 nsect)
+{
+    int idx = ide_unit_idx (u);
+    if (idx >= 0 && ide_is_zblk[idx] && ide_zblk_id[idx] != SIMH_BLKIO_INVALID_ID) {
+        uint32 bytes = nsect * 512u;
+        int rc = simh_blkio_read_sync (ide_zblk_id[idx], (uint64_t)lba * 512ull, bytes, buf);
+        if (rc != 0) {
+            if (out_done) *out_done = 0u;
+            return SCPE_IOERR;
+        }
+        if (out_done) *out_done = nsect;
+        return SCPE_OK;
+    }
+    return sim_disk_rdsect (u, lba, buf, out_done, nsect);
+}
+
+static t_stat ide_blk_wrsect (UNIT *u, t_lba lba, const uint8 *buf, uint32 *out_done, uint32 nsect)
+{
+    int idx = ide_unit_idx (u);
+    if (idx >= 0 && ide_is_zblk[idx] && ide_zblk_id[idx] != SIMH_BLKIO_INVALID_ID) {
+        uint32 bytes = nsect * 512u;
+        int rc = simh_blkio_write_sync (ide_zblk_id[idx], (uint64_t)lba * 512ull, bytes, buf);
+        if (rc != 0) {
+            if (out_done) *out_done = 0u;
+            return SCPE_IOERR;
+        }
+        if (out_done) *out_done = nsect;
+        return SCPE_OK;
+    }
+    return sim_disk_wrsect (u, lba, (uint8 *)(uintptr_t)buf, out_done, nsect);
+}
+
+static void ide_blk_flush (UNIT *u)
+{
+    int idx = ide_unit_idx (u);
+    if (idx >= 0 && ide_is_zblk[idx] && ide_zblk_id[idx] != SIMH_BLKIO_INVALID_ID) {
+        (void)simh_blkio_flush_sync (ide_zblk_id[idx]);
+        return;
+    }
+    if (u->io_flush)
+        u->io_flush (u);
+}
+
+static t_stat ide_set_model (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)val;
+    (void)desc;
+    int idx = ide_unit_idx (uptr);
+    if (idx < 0 || !cptr || !*cptr)
+        return SCPE_ARG;
+    if (strcmp (cptr, "default") == 0 || strcmp (cptr, "DEFAULT") == 0) {
+        ide_model_preset[idx] = -1;
+        return SCPE_OK;
+    }
+    for (size_t i = 0; i < sizeof (ide_presets) / sizeof (ide_presets[0]); i++) {
+#ifdef _WIN32
+        if (_stricmp (cptr, ide_presets[i].preset) == 0) {
+#else
+        if (strcasecmp (cptr, ide_presets[i].preset) == 0) {
+#endif
+            ide_model_preset[idx] = (int)i;
+            return SCPE_OK;
+        }
+    }
+    return SCPE_ARG;
+}
+
+static t_stat ide_show_model (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)val;
+    (void)desc;
+    int idx = ide_unit_idx (uptr);
+    if (idx < 0)
+        return SCPE_ARG;
+    int p = ide_model_preset[idx];
+    if (p >= 0)
+        fprintf (st, "MODEL=%s (%s)%s", ide_presets[p].preset, ide_presets[p].model,
+                 ide_is_zblk[idx] ? " [SMHZBLK1]" : "");
+    else
+        fprintf (st, "MODEL=default%s", ide_is_zblk[idx] ? " [SMHZBLK1]" : "");
+    return SCPE_OK;
+}
+
+static MTAB ide_mod[] = {
+    { MTAB_XTD | MTAB_VUN | MTAB_VALR | MTAB_NC, 0, "MODEL", "MODEL",
+      &ide_set_model, &ide_show_model, NULL,
+      "Set IDE/ATAPI identity preset (pc_ata_2g/3g/4g/8g/10g, pc_atapi_32x, default)" },
+    { 0 }
+};
+
 static inline uint32 ide_irq_num (int ch)
 {
     return (ch == 0) ? 14u : 15u;
@@ -1082,6 +1213,52 @@ static inline t_bool ide_is_atapi (int ch, int dev)
 
 static t_stat ide_attach (UNIT *uptr, CONST char *cptr)
 {
+    int idx = ide_unit_idx (uptr);
+    if (idx >= 0 && simh_zblk_is_zblk_path (cptr)) {
+        t_bool ro = ((uptr->flags & UNIT_RO) != 0) || ((sim_switches & SWMASK ('R')) != 0);
+        int flags = ro ? O_RDONLY : O_RDWR;
+#ifdef _WIN32
+        flags |= _O_BINARY;
+#endif
+        int fd = open (cptr, flags);
+        if (fd < 0 && !ro) {
+            ro = TRUE;
+            flags = O_RDONLY;
+#ifdef _WIN32
+            flags |= _O_BINARY;
+#endif
+            fd = open (cptr, flags);
+        }
+        if (fd < 0)
+            return SCPE_OPENERR;
+        uint32 blk_id = SIMH_BLKIO_INVALID_ID;
+        bool is_zblk = false;
+        uint64_t raw_sz = 0u;
+        int rc = simh_zblk_open_auto_fd (fd, raw_sz, false, ro, &blk_id, &is_zblk);
+        close (fd);
+        if (rc != 0 || !is_zblk)
+            return SCPE_OPENERR;
+        if (ide_zblk_id[idx] != SIMH_BLKIO_INVALID_ID)
+            simh_blkio_close (ide_zblk_id[idx]);
+        ide_zblk_id[idx] = blk_id;
+        ide_is_zblk[idx] = TRUE;
+        uptr->capac = (t_addr)simh_blkio_get_capacity (blk_id);
+        uptr->filename = (char *)calloc (CBUFSIZE, sizeof (char));
+        if (uptr->filename)
+            strncpy (uptr->filename, cptr, CBUFSIZE - 1);
+        uptr->flags |= UNIT_ATT;
+        if (ro)
+            uptr->flags |= UNIT_RO;
+        else
+            uptr->flags &= ~UNIT_RO;
+        return SCPE_OK;
+    }
+    if (idx >= 0 && ide_is_zblk[idx]) {
+        if (ide_zblk_id[idx] != SIMH_BLKIO_INVALID_ID)
+            simh_blkio_close (ide_zblk_id[idx]);
+        ide_zblk_id[idx] = SIMH_BLKIO_INVALID_ID;
+        ide_is_zblk[idx] = FALSE;
+    }
     /* Pre-size capacity so sim_disk_attach accepts arbitrary ISO/disk images */
     FILE *tf = sim_fopen (cptr, "rb");
     if (tf) {
@@ -1093,6 +1270,17 @@ static t_stat ide_attach (UNIT *uptr, CONST char *cptr)
 
 static t_stat ide_detach (UNIT *uptr)
 {
+    int idx = ide_unit_idx (uptr);
+    if (idx >= 0 && ide_is_zblk[idx]) {
+        if (ide_zblk_id[idx] != SIMH_BLKIO_INVALID_ID)
+            simh_blkio_close (ide_zblk_id[idx]);
+        ide_zblk_id[idx] = SIMH_BLKIO_INVALID_ID;
+        ide_is_zblk[idx] = FALSE;
+        free (uptr->filename);
+        uptr->filename = NULL;
+        uptr->flags &= ~(UNIT_ATT | UNIT_RO);
+        return SCPE_OK;
+    }
     return sim_disk_detach (uptr);
 }
 
@@ -1209,7 +1397,7 @@ static void ide_read_atapi_sector (int ch, UNIT *u)
     }
     uint32 sect_read = 0;
     memset (ide->buf, 0, 2048);
-    t_stat rc = sim_disk_rdsect (u, (t_lba)lba_512, ide->buf, &sect_read, 4);
+    t_stat rc = ide_blk_rdsect (u, (t_lba)lba_512, ide->buf, &sect_read, 4);
     if (rc != SCPE_OK || sect_read < 4) {
         ide->sense_key = 0x03u; /* MEDIUM ERROR */
         ide->sense_asc = 0x11u; /* UNRECOVERED READ ERROR */
@@ -1426,7 +1614,7 @@ static void ide_read_next_sector (int ch, UNIT *u)
     }
     uint32 sect_read = 0;
     memset (ide->buf, 0, sizeof (ide->buf));
-    t_stat rc = sim_disk_rdsect (u, (t_lba)ide->cur_lba, ide->buf, &sect_read, 1);
+    t_stat rc = ide_blk_rdsect (u, (t_lba)ide->cur_lba, ide->buf, &sect_read, 1);
     if (rc != SCPE_OK || sect_read < 1) {
         ide->error = 0x40u;     /* UNC: uncorrectable data error */
         ide->sec_rem = 0;
@@ -1481,9 +1669,16 @@ static void ide_cmd (int ch, uint8 cmd)
         id[1]  = (uint16)cyl;
         id[3]  = 16u;
         id[6]  = 63u;
-        ide_put_str (id, 10, 10, "WD-WM3241987601");
-        ide_put_str (id, 23, 4,  "12.01A12");
-        ide_put_str (id, 27, 20, "WDC AC2540H");
+        int pidx = ide_model_preset[ch * 2 + dev];
+        if (pidx >= 0 && !ide_presets[pidx].is_atapi) {
+            ide_put_str (id, 10, 10, ide_presets[pidx].serial);
+            ide_put_str (id, 23, 4,  ide_presets[pidx].fw);
+            ide_put_str (id, 27, 20, ide_presets[pidx].model);
+        } else {
+            ide_put_str (id, 10, 10, "WD-WM3241987601");
+            ide_put_str (id, 23, 4,  "12.01A12");
+            ide_put_str (id, 27, 20, "WDC AC2540H");
+        }
         id[47] = 0x8001u;
         id[49] = 0x0200u;       /* LBA supported */
         id[53] = 0x0001u;
@@ -1582,9 +1777,16 @@ static void ide_cmd (int ch, uint8 cmd)
         uint16 id[256];
         memset (id, 0, sizeof (id));
         id[0] = 0x8580u;        /* ATAPI CD-ROM, removable */
-        ide_put_str (id, 10, 10, "X6120948152");
-        ide_put_str (id, 23, 4,  "3476");
-        ide_put_str (id, 27, 20, "TOSHIBA CD-ROM XM-5702B");
+        int pidx = ide_model_preset[ch * 2 + dev];
+        if (pidx >= 0 && ide_presets[pidx].is_atapi) {
+            ide_put_str (id, 10, 10, ide_presets[pidx].serial);
+            ide_put_str (id, 23, 4,  ide_presets[pidx].fw);
+            ide_put_str (id, 27, 20, ide_presets[pidx].model);
+        } else {
+            ide_put_str (id, 10, 10, "X6120948152");
+            ide_put_str (id, 23, 4,  "3476");
+            ide_put_str (id, 27, 20, "TOSHIBA CD-ROM XM-5702B");
+        }
         memcpy (ide->buf, id, 512);
         ide->buf_pos = 0;
         ide->buf_len = 512;
@@ -1610,8 +1812,8 @@ static void ide_cmd (int ch, uint8 cmd)
         break;
     case 0xE7u:                 /* [ATA2] FLUSH CACHE */
     case 0xEAu:                 /* [ATA6] FLUSH CACHE EXT */
-        if ((u->flags & UNIT_ATT) && !(u->flags & UNIT_RO) && u->io_flush)
-            u->io_flush (u);
+        if ((u->flags & UNIT_ATT) && !(u->flags & UNIT_RO))
+            ide_blk_flush (u);
         ide->status = IDE_SR_DRDY | IDE_SR_DSC;
         ide_raise_irq (ch);
         break;
@@ -1683,7 +1885,7 @@ static void ide_data_wr16 (int ch, uint16 v)
             return;
         }
         uint32 sect_wr = 0;
-        t_stat rc = sim_disk_wrsect (u, (t_lba)ide->cur_lba, ide->buf, &sect_wr, 1);
+        t_stat rc = ide_blk_wrsect (u, (t_lba)ide->cur_lba, ide->buf, &sect_wr, 1);
         if (rc != SCPE_OK || sect_wr < 1) {
             ide->error = 0x04u; /* ABRT */
             ide->sec_rem = 0;
@@ -1792,7 +1994,7 @@ uint32 x86_ide_pio_wr_batch (int ch, const uint8 *src, uint32 max_bytes, uint32 
                 ide_raise_irq (ch);
             } else {
                 uint32 sect_wr = 0;
-                t_stat rc = sim_disk_wrsect (u, (t_lba)ide->cur_lba, ide->buf, &sect_wr, 1);
+                t_stat rc = ide_blk_wrsect (u, (t_lba)ide->cur_lba, ide->buf, &sect_wr, 1);
                 if (rc != SCPE_OK || sect_wr < 1) {
                     ide->error = 0x04u; /* ABRT */
                     ide->sec_rem = 0;
@@ -1826,7 +2028,7 @@ static const char *ide_desc (DEVICE *dptr)
 }
 
 DEVICE ide_dev = {
-    "IDE", ide_units, NULL, NULL,
+    "IDE", ide_units, NULL, ide_mod,
     4, 16, 32, 1, 16, 8,
     NULL, NULL, &ide_reset,
     NULL, &ide_attach, &ide_detach,

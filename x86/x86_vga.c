@@ -21,6 +21,9 @@
  */
 
 #include "x86_defs.h"
+#include "x86_sleep.h"
+
+static uint32 vga_last_act_ms = 0u;
 #include "x86_clip.h"
 #include "x86_fb_hotkey.h"
 #include "x86_macos_menu.h"
@@ -2653,10 +2656,19 @@ void x86_vga_refresh (void)
 {
     if (vga_check_close_request ())
         return;
-    if (!vga_vid_open)
-        return;
-
     uint32 now = sim_os_msec ();
+    t_bool sleep_on = x86_periph_sleep_enabled ();
+    if (!vga_vid_open) {
+        /* Headless: drop idle refresh check to ~5 Hz when clean and quiet. */
+        if (sleep_on && !atomic_load_explicit (&vga.dirty, memory_order_acquire) &&
+            !x86_sb16_audio_is_active () &&
+            (now - vga_last_act_ms) >= X86_SLEEP_FB_ACTIVE_MS &&
+            (now - vga.last_refresh_ms) < (X86_SLEEP_FB_IDLE_HEADLESS_US / 1000u)) {
+            return;
+        }
+        vga.last_refresh_ms = now;
+        return;
+    }
 
     /* Post-animation macOS Spaces fullscreen retry (+500 ms and +1000 ms).
      * Explicit exits (View menu, Ctrl+Alt+F, SET VGA NOFULLSCREEN) clear
@@ -2704,8 +2716,14 @@ void x86_vga_refresh (void)
             vga_pending_h = 0u;
             vga_pending_since_ms = 0u;
             uint32 dt = now - vga.last_refresh_ms;
-            if (atomic_load_explicit (&vga.dirty, memory_order_acquire) && dt >= 33u &&
-                (!vga.s3_xfer_active || dt >= 100u)) {
+            t_bool is_dirty = atomic_load_explicit (&vga.dirty, memory_order_acquire) != 0;
+            t_bool is_active = is_dirty || x86_sb16_audio_is_active () ||
+                               (kbd.paste_head != kbd.paste_tail) || (vga_fs_retry_stage != 0u) ||
+                               ((now - vga_last_act_ms) < X86_SLEEP_FB_ACTIVE_MS);
+            if (is_dirty)
+                vga_last_act_ms = now;
+            uint32 min_dt = (!sleep_on || is_active) ? 33u : (X86_SLEEP_FB_IDLE_GUI_US / 1000u);
+            if (is_dirty && dt >= min_dt && (!vga.s3_xfer_active || dt >= 100u)) {
                 vga.last_refresh_ms = now;
                 atomic_store_explicit (&vga.dirty, 0, memory_order_release);
                 do_render = vga_capture_snap (&vga_snap);
@@ -2846,6 +2864,7 @@ t_stat x86_vga_poll (void)
         return SCPE_STOP;
     if (c >= SCPE_KFLAG) {
         uint8 ch = (uint8)(c & 0x7Fu);
+        vga_last_act_ms = sim_os_msec ();
         x86_kbd_inject_ascii (ch);
     }
     vga_paste_drain_one ();
