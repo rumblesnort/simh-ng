@@ -41,7 +41,8 @@ PROMPT_MAP = {
 
 
 def run_banner(sim_name, extra_cmds, timeout_s=12.0):
-    sim_path = os.path.join(BIN_DIR, sim_name)
+    exe_ext = ".exe" if os.name == "nt" else ""
+    sim_path = os.path.join(BIN_DIR, f"{sim_name}{exe_ext}")
     rom_path = os.path.join(FW_DIR, ROM_MAP[sim_name])
     prompt = PROMPT_MAP.get(sim_name, b">> ")
     if not os.path.isfile(sim_path):

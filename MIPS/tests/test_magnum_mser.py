@@ -10,7 +10,8 @@ import sys
 import tempfile
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-SIMH = os.path.join(REPO_ROOT, "BIN", "magnum")
+EXE_EXT = ".exe" if os.name == "nt" else ""
+SIMH = os.path.join(REPO_ROOT, "BIN", f"magnum{EXE_EXT}")
 MSER_C = os.path.join(REPO_ROOT, "MIPS", "magnum", "magnum_mser.c")
 
 C_HARNESS = r"""

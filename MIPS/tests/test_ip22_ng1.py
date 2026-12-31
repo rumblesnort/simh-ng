@@ -14,7 +14,8 @@ import sys
 import tempfile
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-IP22_BIN = os.path.join(REPO_ROOT, "BIN", "ip22")
+EXE_EXT = ".exe" if os.name == "nt" else ""
+IP22_BIN = os.path.join(REPO_ROOT, "BIN", f"ip22{EXE_EXT}")
 
 # MIPS-III encoders
 def I(op, rs, rt, imm):

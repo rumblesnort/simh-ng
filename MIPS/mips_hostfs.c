@@ -32,6 +32,85 @@
 #define PATH_MAX 4096
 #endif
 
+#if defined(_WIN32)
+#include <direct.h>
+#include <io.h>
+#include <windows.h>
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
+#ifndef O_BINARY
+#define O_BINARY _O_BINARY
+#endif
+#ifndef S_ISLNK
+#define S_ISLNK(m) 0
+#endif
+#define lstat(p, st) stat((p), (st))
+static char *mips_hfs_win32_realpath(const char *path, char *out)
+{
+    char *p;
+    struct stat st;
+    if (_fullpath(out, path, PATH_MAX) == NULL)
+        return NULL;
+    for (p = out; *p != '\0'; p++) {
+        if (*p == '\\')
+            *p = '/';
+    }
+    if (stat(out, &st) != 0)
+        return NULL;
+    return out;
+}
+#define realpath(p, out) mips_hfs_win32_realpath((p), (out))
+static ssize_t mips_hfs_win32_pread(int fd, void *buf, size_t count, off_t off)
+{
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    OVERLAPPED ov;
+    DWORD nread = 0;
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD)((t_uint64)off & 0xFFFFFFFFu);
+    ov.OffsetHigh = (DWORD)(((t_uint64)off >> 32) & 0xFFFFFFFFu);
+    if (!ReadFile(h, buf, (DWORD)count, &nread, &ov)) {
+        if (GetLastError() == ERROR_HANDLE_EOF)
+            return 0;
+        errno = EIO;
+        return -1;
+    }
+    return (ssize_t)nread;
+}
+static ssize_t mips_hfs_win32_pwrite(int fd, const void *buf, size_t count, off_t off)
+{
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    OVERLAPPED ov;
+    DWORD nwritten = 0;
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD)((t_uint64)off & 0xFFFFFFFFu);
+    ov.OffsetHigh = (DWORD)(((t_uint64)off >> 32) & 0xFFFFFFFFu);
+    if (!WriteFile(h, buf, (DWORD)count, &nwritten, &ov)) {
+        errno = EIO;
+        return -1;
+    }
+    return (ssize_t)nwritten;
+}
+#define pread(fd, buf, len, off)  mips_hfs_win32_pread((fd), (buf), (len), (off))
+#define pwrite(fd, buf, len, off) mips_hfs_win32_pwrite((fd), (buf), (len), (off))
+#define fsync(fd) _commit((fd))
+#else
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+#endif
+
 typedef struct {
     t_bool in_use;
     int    host_fd;
@@ -591,7 +670,7 @@ static void hostfs_exec_request(void)
             oflags |= O_CREAT;
         if (flags & HOSTFS_O_TRUNC)
             oflags |= O_TRUNC;
-        oflags |= O_NOFOLLOW | O_NONBLOCK;
+        oflags |= O_NOFOLLOW | O_NONBLOCK | O_BINARY;
 
         host_fd = open(host_path, oflags, 0644);
         if (host_fd < 0) {

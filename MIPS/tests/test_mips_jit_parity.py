@@ -345,7 +345,8 @@ def run_sim(bin_path, code_pa, data_pa, insns, jit_cmd):
 
 
 def verify_board(name, bin_name, code_pa, data_pa):
-    bin_path = os.path.join(BIN_DIR, bin_name)
+    exe_ext = ".exe" if os.name == "nt" else ""
+    bin_path = os.path.join(BIN_DIR, f"{bin_name}{exe_ext}")
     if not os.path.exists(bin_path):
         raise RuntimeError(f"Missing binary: {bin_path}")
     insns, _, _ = build_stress_program(code_pa, data_pa)

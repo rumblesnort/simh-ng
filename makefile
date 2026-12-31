@@ -2264,6 +2264,16 @@ ifeq (Darwin,$(OSTYPE))
 MIPS_MACOS_MENU = ${MIPSD}/mips_macos_menu.m
 MIPS_MACOS_LD   = -framework AppKit
 endif
+ifneq (${WIN32},)
+ifeq (1,${SIMH_WIN32_STATIC})
+MIPS_WIN32_CCDEFS = -DHAVE_LIBSDL -DUSE_SIM_VIDEO -DHAVE_LIBPNG -DHAVE_ZLIB $(filter-out -Dmain=SDL_main,$(shell sdl2-config --cflags))
+MIPS_WIN32_STATIC_GCC = $(if $(findstring clang,${GCC}),,-static-libgcc)
+MIPS_WIN32_LD     = -static ${MIPS_WIN32_STATIC_GCC} $(filter-out -mwindows -lSDL2main,$(shell sdl2-config --static-libs)) -lpng -lz -lpthread -lws2_32 -lwinmm -liphlpapi -luser32 -lgdi32 -limm32 -lole32 -loleaut32 -lversion -luuid -ladvapi32 -lsetupapi -lshell32
+else
+MIPS_WIN32_CCDEFS =
+MIPS_WIN32_LD     = -lpthread -lws2_32 -lwinmm -liphlpapi
+endif
+endif
 MIPS_CPU_CORE = ${MIPSD}/mips_cpu.c ${MIPSD}/mips_mmu.c ${MIPSD}/mips_fpu.c ${MIPSD}/mips_jit.c ${MIPSD}/mips_async_io.c \
     ${MIPSD}/mips_sys.c ${MIPSD}/mips_rtc.c ${MIPSD}/mips_asc.c \
     ${MIPSD}/mips_lance.c ${MIPSD}/mips_tc.c ${MIPSD}/mips_tc_fb.c \
@@ -2303,7 +2313,7 @@ MAGNUMD = ${MIPSD}/magnum
 MIPS_MAGNUM_CORE = ${MIPSD}/mips_cpu.c ${MIPSD}/mips_mmu.c ${MIPSD}/mips_fpu.c ${MIPSD}/mips_jit.c ${MIPSD}/mips_async_io.c \
 	${MIPSD}/mips_sys.c ${MIPSD}/mips_periph.c ${MIPSD}/mips_hostfs.c ${MIPSD}/mips_nfsd.c ${MIPSD}/mips_clip.c ${MIPSD}/mips_banner.c ${MIPS_MACOS_MENU}
 MAGNUM = ${KN05D}/kn05_syslist.c ${MAGNUMD}/magnum_io.c ${MAGNUMD}/magnum_scsi.c ${MAGNUMD}/magnum_sonic.c ${MAGNUMD}/magnum_g364.c ${MAGNUMD}/magnum_vxl.c ${MAGNUMD}/magnum_sound.c ${MAGNUMD}/magnum_mser.c ${SIMHD}/sim_scsi.c ${MIPS_MAGNUM_CORE}
-DS5900_OPT = -I ${KN05D} -I ${MIPSD} -DUSE_ADDR64 -DUSE_INT64 ${NETWORK_OPT} ${VIDEO_CCDEFS} ${VIDEO_LDFLAGS} ${MIPS_MACOS_LD} ${AIO_CCDEFS} $(if $(MIPS_JIT_ENABLE),-DMIPS_JIT_ENABLE=$(MIPS_JIT_ENABLE),)
+DS5900_OPT = -I ${KN05D} -I ${MIPSD} -DUSE_ADDR64 -DUSE_INT64 ${NETWORK_OPT} ${VIDEO_CCDEFS} ${VIDEO_LDFLAGS} ${MIPS_MACOS_LD} ${MIPS_WIN32_CCDEFS} ${MIPS_WIN32_LD} ${AIO_CCDEFS} $(if $(MIPS_JIT_ENABLE),-DMIPS_JIT_ENABLE=$(MIPS_JIT_ENABLE),)
 KN210_OPT = ${DS5900_OPT} -I ${KN210D} -I ${PDP11D} -DVM_VAX
 
 SPARCD = ${SIMHD}/sparc

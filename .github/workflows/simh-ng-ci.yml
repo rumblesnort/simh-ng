@@ -1,0 +1,178 @@
+# Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# simh-ng Multi-OS CI (Linux x86_64, Linux ARM64 JIT, Windows 10/11 MSYS2 UCRT64)
+# Additive workflow; upstream Open SIMH workflows remain untouched.
+
+name: simh-ng CI
+
+on:
+  push:
+    branches: [alpha, mips, sparc, bios, main]
+    paths-ignore:
+      - '**/*.md'
+  pull_request:
+    branches: [alpha, mips, sparc, bios, main]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+    inputs:
+      run_riscv:
+        description: 'Run optional self-hosted linux-riscv64 job'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: simh-ng-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x86_64:
+    name: Linux x86_64 (-Werror, SDL2 dummy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SDL_VIDEODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc make libsdl2-dev libpng-dev zlib1g-dev \
+            libpcap-dev libedit-dev libpcre2-dev python3
+      - name: Build MIPS targets (-Werror)
+        run: |
+          mkdir -p BIN
+          make mips CFLAGS_G="-Werror"
+      - name: Run MIPS unit & banner tests
+        run: |
+          for t in \
+            MIPS/kn05/firmware/tests/test_mips_asm.py \
+            MIPS/kn05/firmware/tests/test_hostfs.py \
+            MIPS/tests/test_ip22_ng1.py \
+            MIPS/tests/test_magnum_mser.py \
+            MIPS/tests/test_mips_clip.py \
+            MIPS/tests/test_mips_jit_parity.py \
+            MIPS/tests/test_mips_banners.py; do
+            echo "=== $t ==="
+            timeout 180 python3 "$t"
+          done
+
+  linux-arm64:
+    name: Linux ARM64 (-fPIC -Werror, JIT=1)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    env:
+      SDL_VIDEODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc make libsdl2-dev libpng-dev zlib1g-dev \
+            libpcap-dev libedit-dev libpcre2-dev python3
+      - name: Build MIPS targets (-fPIC -Werror)
+        run: |
+          mkdir -p BIN
+          make mips CFLAGS_G="-fPIC -Werror"
+      - name: Run MIPS unit & banner tests (ARM64 JIT)
+        run: |
+          for t in \
+            MIPS/kn05/firmware/tests/test_mips_asm.py \
+            MIPS/kn05/firmware/tests/test_hostfs.py \
+            MIPS/tests/test_ip22_ng1.py \
+            MIPS/tests/test_magnum_mser.py \
+            MIPS/tests/test_mips_clip.py \
+            MIPS/tests/test_mips_jit_parity.py \
+            MIPS/tests/test_mips_banners.py; do
+            echo "=== $t ==="
+            timeout 180 python3 "$t"
+          done
+
+  windows-amd64:
+    name: Windows 10/11 amd64 (MSYS2 UCRT64 static, -Werror)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      SDL_VIDEODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-python
+            zip
+      - name: Build MIPS static .exe targets (-Werror)
+        run: |
+          mkdir -p BIN
+          mingw32-make mips WIN32=1 SIMH_WIN32_STATIC=1 CFLAGS_G="-Werror"
+          ls -la BIN/*.exe
+      - name: Verify zero non-System32 DLL imports
+        run: |
+          echo "=== DLL imports for BIN/ds5900.exe ==="
+          objdump -p BIN/ds5900.exe | grep "DLL Name:"
+          BAD_DLLS=$(objdump -p BIN/ds5900.exe | grep "DLL Name:" | awk '{print $3}' | grep -viE '^(KERNEL32|USER32|GDI32|WINMM|IMM32|OLE32|OLEAUT32|VERSION|ADVAPI32|SETUPAPI|SHELL32|WS2_32|IPHLPAPI|MSVCRT|UCRTBASE|api-ms-win-crt-.*)\.dll$' || true)
+          if [ -n "$BAD_DLLS" ]; then
+            echo "ERROR: Unexpected non-System32 DLL imports: $BAD_DLLS"
+            exit 1
+          fi
+      - name: Run Windows-safe CLI smoke & unit tests
+        run: |
+          for sim in ds5900 pmax maxine 3min 3max 3maxplus mipsmate mipsfair isis news5000 ip22 magnum; do
+            echo "=== SHOW VERSION: $sim ==="
+            printf "SHOW VERSION\nQUIT\n" | "./BIN/${sim}.exe" | head -n 20
+          done
+          for t in \
+            MIPS/kn05/firmware/tests/test_mips_asm.py \
+            MIPS/tests/test_ip22_ng1.py \
+            MIPS/tests/test_magnum_mser.py \
+            MIPS/tests/test_mips_clip.py \
+            MIPS/tests/test_mips_jit_parity.py; do
+            echo "=== $t ==="
+            timeout 180 python3 "$t"
+          done
+      - name: Package Windows amd64 static artifact
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir -p dist/simh-ng-mips-win-amd64
+          cp BIN/ds5900.exe BIN/pmax.exe BIN/maxine.exe BIN/3min.exe BIN/3max.exe BIN/3maxplus.exe \
+             BIN/mipsmate.exe BIN/mipsfair.exe BIN/isis.exe BIN/news5000.exe BIN/ip22.exe BIN/magnum.exe \
+             dist/simh-ng-mips-win-amd64/
+          cp MIPS/kn05/firmware/build/*.bin dist/simh-ng-mips-win-amd64/
+          cp LICENSE.txt dist/simh-ng-mips-win-amd64/
+          (cd dist && sha256sum simh-ng-mips-win-amd64/* > simh-ng-mips-win-amd64/SHA256SUMS.txt && zip -r simh-ng-mips-win-amd64.zip simh-ng-mips-win-amd64)
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: simh-ng-mips-win-amd64
+          path: dist/simh-ng-mips-win-amd64.zip
+
+  linux-riscv64:
+    name: Linux RISC-V 64 (self-hosted, optional)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_riscv == true }}
+    runs-on: [self-hosted, linux, riscv64]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build MIPS targets (-Werror)
+        run: |
+          mkdir -p BIN
+          make mips CFLAGS_G="-Werror"
+      - name: Run MIPS unit tests
+        run: |
+          python3 MIPS/kn05/firmware/tests/test_mips_asm.py
+          python3 MIPS/tests/test_ip22_ng1.py
+          python3 MIPS/tests/test_mips_jit_parity.py

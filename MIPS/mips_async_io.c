@@ -36,6 +36,51 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+#if defined(_WIN32)
+#include <io.h>
+#include <windows.h>
+static ssize_t aio_win32_pread(int fd, void *buf, size_t count, off_t off)
+{
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    OVERLAPPED ov;
+    DWORD nread = 0;
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD)((t_uint64)off & 0xFFFFFFFFu);
+    ov.OffsetHigh = (DWORD)(((t_uint64)off >> 32) & 0xFFFFFFFFu);
+    if (!ReadFile(h, buf, (DWORD)count, &nread, &ov)) {
+        if (GetLastError() == ERROR_HANDLE_EOF)
+            return 0;
+        errno = EIO;
+        return -1;
+    }
+    return (ssize_t)nread;
+}
+static ssize_t aio_win32_pwrite(int fd, const void *buf, size_t count, off_t off)
+{
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    OVERLAPPED ov;
+    DWORD nwritten = 0;
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD)((t_uint64)off & 0xFFFFFFFFu);
+    ov.OffsetHigh = (DWORD)(((t_uint64)off >> 32) & 0xFFFFFFFFu);
+    if (!WriteFile(h, buf, (DWORD)count, &nwritten, &ov)) {
+        errno = EIO;
+        return -1;
+    }
+    return (ssize_t)nwritten;
+}
+#define pread(fd, buf, len, off)  aio_win32_pread((fd), (buf), (len), (off))
+#define pwrite(fd, buf, len, off) aio_win32_pwrite((fd), (buf), (len), (off))
+#endif
+
 #define MIPS_AIO_RING_SIZE 64u
 
 typedef enum {
@@ -304,7 +349,52 @@ t_uint64 mips_async_io_count(void)
 
 #else /* !MIPS_ASYNC_DISK_IO || !MIPS_HAS_PTHREAD */
 
+#include <errno.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#include <io.h>
+#include <windows.h>
+static ssize_t aio_win32_pread(int fd, void *buf, size_t count, off_t off)
+{
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    OVERLAPPED ov;
+    DWORD nread = 0;
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD)((t_uint64)off & 0xFFFFFFFFu);
+    ov.OffsetHigh = (DWORD)(((t_uint64)off >> 32) & 0xFFFFFFFFu);
+    if (!ReadFile(h, buf, (DWORD)count, &nread, &ov)) {
+        if (GetLastError() == ERROR_HANDLE_EOF)
+            return 0;
+        errno = EIO;
+        return -1;
+    }
+    return (ssize_t)nread;
+}
+static ssize_t aio_win32_pwrite(int fd, const void *buf, size_t count, off_t off)
+{
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    OVERLAPPED ov;
+    DWORD nwritten = 0;
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD)((t_uint64)off & 0xFFFFFFFFu);
+    ov.OffsetHigh = (DWORD)(((t_uint64)off >> 32) & 0xFFFFFFFFu);
+    if (!WriteFile(h, buf, (DWORD)count, &nwritten, &ov)) {
+        errno = EIO;
+        return -1;
+    }
+    return (ssize_t)nwritten;
+}
+#define pread(fd, buf, len, off)  aio_win32_pread((fd), (buf), (len), (off))
+#define pwrite(fd, buf, len, off) aio_win32_pwrite((fd), (buf), (len), (off))
+#endif
 
 t_bool mips_async_io_submit_rw(t_bool is_write, int fd, void *buf,
                                size_t len, t_uint64 offset,
