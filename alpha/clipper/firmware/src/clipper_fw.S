@@ -1,4 +1,4 @@
-; Copyright (c) 2026 Richard Fogle
+; Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 ; /*
 ;  * clipper_fw.S - Top-level Clipper Firmware Image (SROM + Resident + EV6 PALcode)

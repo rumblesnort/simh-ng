@@ -1,7 +1,7 @@
 /* maxine_io.c: Personal DECstation 5000/xx (KN02-CA/KN04-CA / MAXINE)
                 on-board devices: xcfb0 (IMS G332), dtop0, fdc0 (82077AA), bba0
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Redistribution and use in source and binary forms, with or without

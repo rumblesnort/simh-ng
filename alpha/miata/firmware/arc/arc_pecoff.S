@@ -1,6 +1,6 @@
 ; arc_pecoff.S: Clean-Room Alpha AXP (0x0184) PE32 & Raw COFF Loader
 ;
-; Copyright (c) 2026, Richard Fogle
+; Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 
         .align  3

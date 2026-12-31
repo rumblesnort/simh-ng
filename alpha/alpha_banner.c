@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026 Richard Fogle
+ * Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
@@ -66,7 +66,7 @@ const char *console_line = arc_style ? "Console: AlphaBIOS / ARC" : "Console: Op
 sim_printf ("\r\n");
 sim_printf ("     %s___%s%s___%s     %s\r\n",
             c_dec, c_rst, c_sun, c_rst, title);
-sim_printf ("   %s/###/%s%s\\###\\%s   (C) 2026 Richard Fogle\r\n",
+sim_printf ("   %s/###/%s%s\\###\\%s   (C) 2026 rumblesnort (github.com/rumblesnort/simh-ng)\r\n",
             c_dec, c_rst, c_sun, c_rst);
 sim_printf ("  %s|###|%s%s\\_ \\##|%s  Licensed under the BSD 3-Clause License\r\n",
             c_dec, c_rst, c_sun, c_rst);

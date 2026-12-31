@@ -1,6 +1,6 @@
 ; arc_block.S: ISP1020 Polled SCSI Block I/O, MBR Partitions & ARC File Table
 ;
-; Copyright (c) 2026, Richard Fogle
+; Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 
 ; arc_isp_read_sectors(scsi_id, lba, count, buf_pa, sec_size) -> 0=OK, else EIO

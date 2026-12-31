@@ -1,7 +1,7 @@
 ; /*
 ;  * pal_ev6_vms.S - Clean-room Alpha 21264 (EV6) OpenVMS PALcode
 ;  *
-;  * Copyright (c) 2026, Richard Fogle
+;  * Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ;  * SPDX-License-Identifier: BSD-3-Clause
 ;  *
 ;  * Clean-room implementation based on:

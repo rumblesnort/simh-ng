@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Richard Fogle
+# Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 """Synthetic KSEG writable-alias SMC regression test for Alpha ARM64 JIT.
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # test_alpha_asm.py: Unit & negative tests for alpha_asm.py
 #
-# Copyright (c) 2026 Richard Fogle
+# Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 """Unit and negative regression tests for alpha/PALcode/tools/alpha_asm.py."""
 

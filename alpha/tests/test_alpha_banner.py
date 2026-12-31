@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Richard Fogle
+# Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 """Headless dynamic firmware boot banner smoke test (FB-021)."""
 
@@ -50,7 +50,7 @@ class TestAlphaBanner(unittest.TestCase):
                 "GO",
             ])
             self.assertIn("simh-ng OpenSRM Console V1.0", out1)
-            self.assertIn("(C) 2026 Richard Fogle", out1)
+            self.assertIn("(C) 2026 rumblesnort (github.com/rumblesnort/simh-ng)", out1)
             self.assertIn("SPDX-License-Identifier: BSD-3-Clause", out1)
             self.assertIn("/###/\\###\\", out1)
             self.assertIn("\\###\\/###/", out1)

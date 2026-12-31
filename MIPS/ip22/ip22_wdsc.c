@@ -1,6 +1,6 @@
 /* ip22_wdsc.c: SGI IP22 WD33C93B SCSI-2 & HPC3 SCSI DMA Controller
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Redistribution and use in source and binary forms, with or without

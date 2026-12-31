@@ -1,6 +1,6 @@
 ; arc_tree.S: ARC v1.2 Hardware Component Tree for Miata (433a/500a/600a)
 ;
-; Copyright (c) 2026, Richard Fogle
+; Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 ;
 ; Component node layout (32 bytes):

@@ -6,7 +6,7 @@
    - KBD:  i8042 PS/2 Keyboard & Mouse Controller (0x60/0x64, IRQ 1 / IRQ 12)
    - VGA:  PCI VGA Framebuffer (S3 Trio64V+ 5333:8811, Bus 1 Slot 12)
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Redistribution and use in source and binary forms, with or without
@@ -5277,7 +5277,7 @@ if (lx + ALPHA_LOGO_8BIT_W <= w && ly + ALPHA_LOGO_8BIT_H <= h) {
 tx = lx + ALPHA_LOGO_8BIT_W + 24u;
 ty = ly + 4u;
 vga_splash_draw_str (w, h, tx, ty, hdr, fg);
-vga_splash_draw_str (w, h, tx, ty + 20u, "(C) 2026 Richard Fogle", fg);
+vga_splash_draw_str (w, h, tx, ty + 20u, "(C) 2026 rumblesnort (github.com/rumblesnort/simh-ng)", fg);
 vga_splash_draw_str (w, h, tx, ty + 38u, "SPDX-License-Identifier: BSD-3-Clause", muted);
 vga_splash_draw_str (w, h, tx, ty + 56u, "Upstream SIMH components MIT licensed.", muted);
 if (ly + ALPHA_LOGO_8BIT_H + 14u < h && w > 64u) {

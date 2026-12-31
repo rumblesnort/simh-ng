@@ -1,6 +1,6 @@
 /* alpha_fb_hotkey.h: Shared Ctrl+Alt+F fullscreen hotkey tracker
 
-   Copyright (c) 2026 Richard Fogle
+   Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Tracks left/right Ctrl and Alt modifiers across vid_poll_kb() events and

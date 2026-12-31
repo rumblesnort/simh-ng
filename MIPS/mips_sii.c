@@ -1,6 +1,6 @@
 /* mips_sii.c: DEC DC7061 SII SCSI controller for KN01 (PMAX) / KN230 (MIPSmate)
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Redistribution and use in source and binary forms, with or without

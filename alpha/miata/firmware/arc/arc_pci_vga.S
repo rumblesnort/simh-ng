@@ -1,6 +1,6 @@
 ; arc_pci_vga.S: Miata PCI0/PCI1 Bridge, Device BARs & VGA Text Init
 ;
-; Copyright (c) 2026, Richard Fogle
+; Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 
 ; arc_pci_vga_init:

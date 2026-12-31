@@ -1,4 +1,4 @@
-; Copyright (c) 2026 Richard Fogle
+; Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 ; /*
 ;  * pal_ev6_verify.S - Clean-room EV6 PALcode & Clipper 21272 verification suite

@@ -1,6 +1,6 @@
 /* alpha_mser.h: Clean-room OX16PCI954 4-port 16550A PCI serial & USR56K modem
 
-   Copyright (c) 2026 Richard Fogle
+   Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    References:

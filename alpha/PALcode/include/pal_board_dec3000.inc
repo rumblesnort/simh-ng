@@ -1,6 +1,6 @@
 ; pal_board_dec3000.inc: DEC 3000 (KN15AA) OSF/1 I/O Interrupt Dispatch
 ;
-; Copyright (c) 2026, Richard Fogle
+; Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 
 ; Entered from pal_osf1.S osf_intr_handler with:

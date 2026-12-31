@@ -1,6 +1,6 @@
 /* mips_dz.c: DEC DC7085 / DZ11 4-line serial controller for KN01/KN02/KN230
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Redistribution and use in source and binary forms, with or without

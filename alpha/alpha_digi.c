@@ -9,7 +9,7 @@
      command queue, event queue, and per-port channel descriptors).
    - No proprietary DigiBoard BIOS/FEPOS firmware code is included.
 
-   Copyright (c) 2026 Richard Fogle
+   Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 */
 

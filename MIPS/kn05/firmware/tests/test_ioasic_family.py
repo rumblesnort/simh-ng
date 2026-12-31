@@ -2,7 +2,7 @@
 # test_ioasic_family.py: NetBSD 11.1/pmax Boot Verification for 3MAX+ (R3000),
 #                        3MIN (KN02-BA/KN04-BA), and MAXINE (KN02-CA/KN04-CA)
 #
-# Copyright (c) 2026, Richard Fogle
+# Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Redistribution and use in source and binary forms, with or without

@@ -1,6 +1,6 @@
 /* ip22_newport.c: SGI Indy / Indigo2 Newport (NG1 / XL) GIO64 Graphics Board
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Redistribution and use in source and binary forms, with or without

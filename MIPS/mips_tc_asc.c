@@ -3,7 +3,7 @@
    Adapted from Open SIMH V4.1-0 VAX/vax4xx_rz94.c (Copyright (c) 2019, Matt Burke)
    and MIPS/mips_asc.c:
    Copyright (c) 2019, Matt Burke
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Redistribution and use in source and binary forms, with or without

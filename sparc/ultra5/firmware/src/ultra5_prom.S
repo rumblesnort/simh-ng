@@ -1,5 +1,5 @@
 ! ultra5_prom.S: Clean-room Sun Ultra 5 (sun4u) Reset & Open Firmware PROM stub
-! Copyright (c) 2026, Richard Fogle
+! Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ! SPDX-License-Identifier: BSD-3-Clause
 
     .org 0x1FFF0000000

@@ -1,6 +1,6 @@
 ; arc_iso9660.S: Clean-Room ISO-9660 Filesystem Reader (CD-ROM)
 ;
-; Copyright (c) 2026, Richard Fogle
+; Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 
         .align  3

@@ -1,4 +1,4 @@
-; Copyright (c) 2026 Richard Fogle
+; Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 ; /*
 ;  * entry_srom.S - Clipper SROM entry point (runs in PALmode at PA 0x10000)

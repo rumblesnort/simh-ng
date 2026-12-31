@@ -1,6 +1,6 @@
 /* clipper_syslist.c: Alpha device list for Clipper (AlphaServer ES40/DS20/DP264)
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 */
 

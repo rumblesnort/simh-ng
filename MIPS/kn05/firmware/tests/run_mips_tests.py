@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # run_mips_tests.py: End-to-End Phase 1 & Phase 2 Verification Runner
 #
-# Copyright (c) 2026, Richard Fogle
+# Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Redistribution and use in source and binary forms, with or without

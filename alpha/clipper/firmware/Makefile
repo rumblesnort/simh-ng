@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Richard Fogle
+# Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 ASM = python3 ../../PALcode/tools/alpha_asm.py --arch ev6
 SIM = ../../../BIN/clipper
