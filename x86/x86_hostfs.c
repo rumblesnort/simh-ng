@@ -848,7 +848,7 @@ static t_bool hostfs_scan_dir_raw (const char *host_dir, HOSTFS_DIR_LIST *dl)
         strcpy (e->lfn, nm);
         e->attr  = stat_to_dos_attr (&st, nm);
         e->size  = S_ISDIR (st.st_mode) ? 0u :
-                   ((st.st_size > 0xFFFFFFFFLL) ? 0xFFFFFFFFu : (uint32)st.st_size);
+                   (((int64_t)st.st_size > 0xFFFFFFFFLL) ? 0xFFFFFFFFu : (uint32)st.st_size);
         e->mtime = st.st_mtime;
         e->atime = st.st_atime;
         e->ctime = st.st_ctime;
@@ -1513,7 +1513,7 @@ static void fill_sft (uint32 sft_lin, int slot, uint16 open_mode,
 {
     uint16 dt, dd;
     unix_to_dos_time (st->st_mtime, &dt, &dd);
-    uint32 fsize = (st->st_size > 0xFFFFFFFFLL) ? 0xFFFFFFFFu : (uint32)st->st_size;
+    uint32 fsize = ((int64_t)st->st_size > 0xFFFFFFFFLL) ? 0xFFFFFFFFu : (uint32)st->st_size;
     uint8 attr = stat_to_dos_attr (st, sfn_leaf);
     char fcb[11];
     sfn_to_fcb (sfn_leaf, fcb);
@@ -1855,7 +1855,7 @@ static uint8 handle_int2f (void)
         case 0x21u: { /* Seek from end (CX:DX = signed 32-bit offset) */
             struct stat st;
             uint32 size = guest_rd32 (sft_lin + SFT_OFF_SIZE);
-            if (fstat (fd, &st) == 0 && st.st_size <= 0xFFFFFFFFLL) {
+            if (fstat (fd, &st) == 0 && (int64_t)st.st_size <= 0xFFFFFFFFLL) {
                 size = (uint32)st.st_size;
                 guest_wr32 (sft_lin + SFT_OFF_SIZE, size);
             }
@@ -2038,7 +2038,7 @@ static uint8 handle_int2f (void)
         uint16 dt, dd;
         unix_to_dos_time (st.st_mtime, &dt, &dd);
         uint32 sz = S_ISDIR (st.st_mode) ? 0u :
-                    ((st.st_size > 0xFFFFFFFFLL) ? 0xFFFFFFFFu : (uint32)st.st_size);
+                    (((int64_t)st.st_size > 0xFFFFFFFFLL) ? 0xFFFFFFFFu : (uint32)st.st_size);
         f.ax = stat_to_dos_attr (&st, lfn_rel);
         f.bx = (uint16)(sz >> 16);
         f.di = (uint16)(sz & 0xFFFFu);
@@ -2590,7 +2590,7 @@ static uint8 hostfs_exec_lfn (HOSTFS_LFN_CTX *c)
             break;
         case 2u: { /* Get physical file size -> DX:AX */
             uint32 sz = S_ISDIR (st.st_mode) ? 0u :
-                        ((st.st_size > 0xFFFFFFFFLL) ? 0xFFFFFFFFu : (uint32)st.st_size);
+                        (((int64_t)st.st_size > 0xFFFFFFFFLL) ? 0xFFFFFFFFu : (uint32)st.st_size);
             c->edx = (sz >> 16) & 0xFFFFu;
             c->eax = sz & 0xFFFFu;
             break;
