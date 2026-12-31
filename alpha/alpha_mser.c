@@ -12,6 +12,7 @@
 */
 
 #include "alpha_mser.h"
+#include "alpha_sleep.h"
 #include "sim_tmxr.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -127,6 +128,8 @@ static t_bool mser_irq_asserted = FALSE;
 
 static TMLN mser_ldsc[MSER_NUM_PORTS] = { { 0 } };
 static TMXR mser_desc = { MSER_NUM_PORTS, 0, 0, mser_ldsc };
+static t_bool mser_sleeping = FALSE;
+static uint32 mser_last_active_ms = 0u;
 
 static DEBTAB mser_deb[] = {
     { "IO",   MSER_DBG_IO,   "16550A register reads and writes" },
@@ -145,7 +148,7 @@ static t_stat mser_set_mode (UNIT *uptr, int32 val, CONST char *cptr, void *desc
 static const char *mser_description (DEVICE *dptr);
 
 static UNIT mser_unit[MSER_NUM_PORTS] = {
-    { UDATA (&mser_svc, UNIT_ATTABLE, 0), 10000 },
+    { UDATA (&mser_svc, UNIT_IDLE | UNIT_ATTABLE, 0), 10000 },
     { UDATA (NULL, UNIT_IDLE, 0) },
     { UDATA (NULL, UNIT_IDLE, 0) },
     { UDATA (NULL, UNIT_IDLE, 0) }
@@ -762,6 +765,15 @@ switch (reg) {
         else {
             mser_tx_byte (idx, val);
             pt->thre_ip = TRUE;
+            if (alpha_periph_sleep_enabled () && mser_desc.master != 0) {
+                mser_last_active_ms = sim_os_msec ();
+                if (mser_sleeping) {
+                    mser_sleeping = FALSE;
+                    ALPHA_SLEEP_TRACE ("MSER idle -> active (%uus)", ALPHA_SLEEP_MSER_ACTIVE_US);
+                    sim_cancel (&mser_unit[0]);
+                    sim_activate_after (&mser_unit[0], ALPHA_SLEEP_MSER_ACTIVE_US);
+                    }
+                }
             }
         break;
     case 1u:
@@ -946,22 +958,57 @@ if (p >= b1 && p < b1 + 32u) {
 static t_stat mser_svc (UNIT *uptr)
 {
 int32 ln, c;
+t_bool any_conn = FALSE;
+t_bool any_data = FALSE;
+uint32 now;
 (void) uptr;
 if (mser_desc.master == 0)
     return SCPE_OK;
 ln = tmxr_poll_conn (&mser_desc);
-if (ln >= 0 && (uint32) ln < MSER_NUM_PORTS)
+if (ln >= 0 && (uint32) ln < MSER_NUM_PORTS) {
     mser_ldsc[ln].rcve = 1;
+    any_conn = TRUE;
+    any_data = TRUE;
+    }
 tmxr_poll_rx (&mser_desc);
 for (ln = 0; ln < (int32) MSER_NUM_PORTS; ln++) {
+    if (mser_ldsc[ln].conn != 0)
+        any_conn = TRUE;
+    if (mser_ports[ln].rx_count > 0u || mser_ports[ln].tx_count > 0u ||
+        mser_ports[ln].mdm_rx_count > 0u)
+        any_data = TRUE;
     while ((c = tmxr_getc_ln (&mser_ldsc[ln])) != 0) {
         if (c & SCPE_BREAK) continue;
+        any_data = TRUE;
         if (!mser_ports[ln].modem_mode)
             mser_rx_push ((uint32) ln, (uint8) (c & 0xFF));
         }
     }
 mser_eval_irq ();
-sim_activate_after (&mser_unit[0], 10000);
+if (alpha_periph_sleep_enabled ()) {
+    t_bool active;
+    now = sim_os_msec ();
+    if (any_conn || any_data)
+        mser_last_active_ms = now;
+    active = any_conn || any_data || ((uint32) (now - mser_last_active_ms) < ALPHA_SLEEP_SER_ACTIVE_MS);
+    if (active) {
+        if (mser_sleeping) {
+            mser_sleeping = FALSE;
+            ALPHA_SLEEP_TRACE ("MSER idle -> active (%uus)", ALPHA_SLEEP_MSER_ACTIVE_US);
+            }
+        sim_activate_after (&mser_unit[0], ALPHA_SLEEP_MSER_ACTIVE_US);
+        }
+    else {
+        if (!mser_sleeping) {
+            mser_sleeping = TRUE;
+            ALPHA_SLEEP_TRACE ("MSER active -> idle (%uus)", ALPHA_SLEEP_MSER_IDLE_US);
+            }
+        sim_activate_after (&mser_unit[0], ALPHA_SLEEP_MSER_IDLE_US);
+        }
+    }
+else {
+    sim_activate_after (&mser_unit[0], 10000);
+    }
 return SCPE_OK;
 }
 
@@ -970,8 +1017,18 @@ static t_stat mser_attach (UNIT *uptr, CONST char *cptr)
 t_stat r;
 (void) uptr;
 r = tmxr_attach (&mser_desc, &mser_unit[0], cptr);
-if (r == SCPE_OK)
-    sim_activate_after (&mser_unit[0], 10000);
+if (r == SCPE_OK) {
+    if (alpha_periph_sleep_enabled ()) {
+        mser_sleeping = TRUE;
+        mser_last_active_ms = sim_os_msec () - ALPHA_SLEEP_SER_ACTIVE_MS - 1u;
+        ALPHA_SLEEP_TRACE ("MSER attach -> idle (%uus)", ALPHA_SLEEP_MSER_IDLE_US);
+        sim_activate_after (&mser_unit[0], ALPHA_SLEEP_MSER_IDLE_US);
+        }
+    else {
+        mser_sleeping = FALSE;
+        sim_activate_after (&mser_unit[0], 10000);
+        }
+    }
 return r;
 }
 
@@ -1028,7 +1085,16 @@ for (i = 0; i < MSER_NUM_PORTS; i++) {
 alpha_mser_init_pci (mser_bar0_def, mser_bar1_def, mser_int_line);
 mser_irq_asserted = FALSE;
 mser_eval_irq ();
-if (mser_desc.master != 0)
-    sim_activate_after (&mser_unit[0], 10000);
+if (mser_desc.master != 0) {
+    if (alpha_periph_sleep_enabled ()) {
+        mser_sleeping = TRUE;
+        mser_last_active_ms = sim_os_msec () - ALPHA_SLEEP_SER_ACTIVE_MS - 1u;
+        sim_activate_after (&mser_unit[0], ALPHA_SLEEP_MSER_IDLE_US);
+        }
+    else {
+        mser_sleeping = FALSE;
+        sim_activate_after (&mser_unit[0], 10000);
+        }
+    }
 return SCPE_OK;
 }

@@ -8,6 +8,7 @@
 #include "alpha_hostfs.h"
 #include "alpha_nfsd.h"
 #include "alpha_clip.h"
+#include "alpha_sleep.h"
 #include "alpha_sys_defs.h"
 #include "sim_disk.h"
 #include "sim_ether.h"
@@ -377,58 +378,95 @@ else {
 
 static t_stat tti_svc (UNIT *uptr)
 {
-int32 ch = sim_poll_kbd ();
-sim_clock_coschedule (uptr, 1000);
-if (ch < SCPE_KFLAG) return (ch == SCPE_OK) ? SCPE_OK : ch;
-ch &= 0x7F;
-/*
- * Route interactive console input to COMM2 when both COMM1_REN (0x40000000)
- * and COMM2_REN (0x10000000) are enabled in IOASIC SSR and COMM2 TX DMA is
- * active (DU 4.0E runs its serial console on COMM2 while keeping COMM1 REN set).
- */
-if ((ioasic_ssr & 0x10000000u) && (comm2_xdma_ptr != 0u || comm1_xdma_ptr == 0u)) {
-    t_uint64 pa = ioasic_dma_ptr_to_pa (comm2_rdma_ptr);
-    if (ADDR_IS_MEM (pa)) {
-        uint32 shift = (uint32) ((pa & 4u) * 8u);
-        t_uint64 word = ((t_uint64) ((uint32) ch << 8)) << shift;
-        M[pa >> 3] = (M[pa >> 3] & ~(0xFFFFFFFFULL << shift)) | word;
-        alpha_ifetch_invalidate_phys (pa, 4u);
-        comm2_rdma_ptr += 4u << 3;
-        ioasic_sir |= 0x02000000u;                      /* SIR_COMM2_RINT */
-        kn15aa_eval_irq ();
-        return SCPE_OK;
+static uint32 tti_last_active_ms = 0u;
+static t_bool tti_sleeping = FALSE;
+t_bool got_rx = FALSE;
+int burst = 0;
+t_stat stop_st = SCPE_OK;
+
+while (burst++ < 16) {
+    int32 ch = sim_poll_kbd ();
+    if (ch < SCPE_KFLAG) {
+        if (ch != SCPE_OK)
+            stop_st = ch;
+        break;
+        }
+    got_rx = TRUE;
+    ch &= 0x7F;
+    /*
+     * Route interactive console input to COMM2 when both COMM1_REN (0x40000000)
+     * and COMM2_REN (0x10000000) are enabled in IOASIC SSR and COMM2 TX DMA is
+     * active (DU 4.0E runs its serial console on COMM2 while keeping COMM1 REN set).
+     */
+    if ((ioasic_ssr & 0x10000000u) && (comm2_xdma_ptr != 0u || comm1_xdma_ptr == 0u)) {
+        t_uint64 pa = ioasic_dma_ptr_to_pa (comm2_rdma_ptr);
+        if (ADDR_IS_MEM (pa)) {
+            uint32 shift = (uint32) ((pa & 4u) * 8u);
+            t_uint64 word = ((t_uint64) ((uint32) ch << 8)) << shift;
+            M[pa >> 3] = (M[pa >> 3] & ~(0xFFFFFFFFULL << shift)) | word;
+            alpha_ifetch_invalidate_phys (pa, 4u);
+            comm2_rdma_ptr += 4u << 3;
+            ioasic_sir |= 0x02000000u;                  /* SIR_COMM2_RINT */
+            kn15aa_eval_irq ();
+            continue;
+            }
+        }
+    /*
+     * Route interactive console input to COMM1 RX DMA only when COMM1 is actually
+     * the active console (not when OpenVMS has enabled SSR_COMM1_REN for TTA0:
+     * during AUTOCONFIGURE while keeping OPA0: on SCC1 Ch B via CCB_SET_TERM_INT).
+     */
+    if ((ioasic_ssr & 0x40000000u) &&                   /* SSR_COMM1_REN */
+        !((scc_ch[3].wr[1] & 0x10u) && (ioasic_simr & 0x00000080u))) {
+        t_uint64 pa = ioasic_dma_ptr_to_pa (comm1_rdma_ptr);
+        if (ADDR_IS_MEM (pa)) {
+            uint32 shift = (uint32) ((pa & 4u) * 8u);
+            t_uint64 word = ((t_uint64) ((uint32) ch << 8)) << shift;
+            M[pa >> 3] = (M[pa >> 3] & ~(0xFFFFFFFFULL << shift)) | word;
+            alpha_ifetch_invalidate_phys (pa, 4u);
+            comm1_rdma_ptr += 4u << 3;
+            ioasic_sir |= 0x20000000u;                  /* SIR_COMM1_RINT */
+            kn15aa_eval_irq ();
+            continue;
+            }
+        }
+    {
+        uint32 target = (comm2_xdma_ptr != 0u || (ioasic_simr & 0x00000080u)) ? 3u : 1u;
+        if (scc_ch[target].rbr_cnt < 16u) {
+            scc_ch[target].rbr[scc_ch[target].rbr_tail] = (uint8) ch;
+            scc_ch[target].rbr_tail = (scc_ch[target].rbr_tail + 1u) & 15u;
+            scc_ch[target].rbr_cnt++;
+            ioasic_sir |= scc_ch[target].sir_bit;
+            kn15aa_eval_irq ();
+            }
+    }
+    }
+
+if (alpha_periph_sleep_enabled ()) {
+    uint32 now = sim_os_msec ();
+    t_bool active;
+    if (got_rx || tti_last_active_ms == 0u)
+        tti_last_active_ms = now;
+    active = ((uint32) (now - tti_last_active_ms) < ALPHA_SLEEP_SER_ACTIVE_MS);
+    if (active) {
+        if (tti_sleeping) {
+            tti_sleeping = FALSE;
+            ALPHA_SLEEP_TRACE ("TTI idle -> active (%uus)", ALPHA_SLEEP_SER_ACTIVE_US);
+            }
+        sim_activate_after (uptr, ALPHA_SLEEP_SER_ACTIVE_US);
+        }
+    else {
+        if (!tti_sleeping) {
+            tti_sleeping = TRUE;
+            ALPHA_SLEEP_TRACE ("TTI active -> idle (%uus)", ALPHA_SLEEP_SER_IDLE_US);
+            }
+        sim_activate_after (uptr, ALPHA_SLEEP_SER_IDLE_US);
         }
     }
-/*
- * Route interactive console input to COMM1 RX DMA only when COMM1 is actually
- * the active console (not when OpenVMS has enabled SSR_COMM1_REN for TTA0:
- * during AUTOCONFIGURE while keeping OPA0: on SCC1 Ch B via CCB_SET_TERM_INT).
- */
-if ((ioasic_ssr & 0x40000000u) &&                       /* SSR_COMM1_REN */
-    !((scc_ch[3].wr[1] & 0x10u) && (ioasic_simr & 0x00000080u))) {
-    t_uint64 pa = ioasic_dma_ptr_to_pa (comm1_rdma_ptr);
-    if (ADDR_IS_MEM (pa)) {
-        uint32 shift = (uint32) ((pa & 4u) * 8u);
-        t_uint64 word = ((t_uint64) ((uint32) ch << 8)) << shift;
-        M[pa >> 3] = (M[pa >> 3] & ~(0xFFFFFFFFULL << shift)) | word;
-        alpha_ifetch_invalidate_phys (pa, 4u);
-        comm1_rdma_ptr += 4u << 3;
-        ioasic_sir |= 0x20000000u;                      /* SIR_COMM1_RINT */
-        kn15aa_eval_irq ();
-        return SCPE_OK;
-        }
+else {
+    sim_clock_coschedule (uptr, 1000);
     }
-{
-    uint32 target = (comm2_xdma_ptr != 0u || (ioasic_simr & 0x00000080u)) ? 3u : 1u;
-    if (scc_ch[target].rbr_cnt < 16u) {
-        scc_ch[target].rbr[scc_ch[target].rbr_tail] = (uint8) ch;
-        scc_ch[target].rbr_tail = (scc_ch[target].rbr_tail + 1u) & 15u;
-        scc_ch[target].rbr_cnt++;
-        ioasic_sir |= scc_ch[target].sir_bit;
-        kn15aa_eval_irq ();
-        }
-}
-return SCPE_OK;
+return stop_st;
 }
 
 static t_stat tti_reset (DEVICE *dptr)
@@ -442,7 +480,7 @@ scc_ch[0].sir_bit = 0x00000040u;                        /* SIR_SCC0 */
 scc_ch[1].sir_bit = 0x00000040u;
 scc_ch[2].sir_bit = 0x00000080u;                        /* SIR_SCC1 */
 scc_ch[3].sir_bit = 0x00000080u;
-sim_activate (&dptr->units[0], 1000);
+sim_activate_after (&dptr->units[0], alpha_periph_sleep_enabled () ? ALPHA_SLEEP_SER_ACTIVE_US : 1000u);
 return SCPE_OK;
 }
 
@@ -697,6 +735,7 @@ rx_pkt.len = n;
 lance_deliver_rx (&rx_pkt);
 }
 
+static void ln_wake_poll (void);
 static void lance_process_tx (void)
 {
 static ETH_PACK tx_pkt;
@@ -809,8 +848,12 @@ if ((lance_rap & 3u) == 0u) {
         lance_csr[0] &= ~LANCE_CSR0_STOP;
         lance_csr[0] |= (LANCE_CSR0_RXON | LANCE_CSR0_TXON);
         lance_process_tx ();
+        ln_wake_poll ();
         }
-    if (val & LANCE_CSR0_TDMD) lance_process_tx ();
+    if (val & LANCE_CSR0_TDMD) {
+        lance_process_tx ();
+        ln_wake_poll ();
+        }
     lance_eval_irq ();
     }
 else {
@@ -818,13 +861,51 @@ else {
     }
 }
 
+static uint32 ln_poll_us = ALPHA_SLEEP_NIC_ACTIVE_US;
+static UNIT ln_unit;
+
+static void ln_wake_poll (void)
+{
+if (!ln_attached || !(lance_csr[0] & LANCE_CSR0_RXON))
+    return;
+if (alpha_periph_sleep_enabled ()) {
+    if (ln_poll_us > ALPHA_SLEEP_NIC_ACTIVE_US)
+        ALPHA_SLEEP_TRACE ("LN0 backoff -> active (%uus)", ALPHA_SLEEP_NIC_ACTIVE_US);
+    ln_poll_us = ALPHA_SLEEP_NIC_ACTIVE_US;
+    sim_cancel (&ln_unit);
+    sim_activate_after (&ln_unit, ALPHA_SLEEP_NIC_ACTIVE_US);
+    }
+else {
+    sim_activate (&ln_unit, LN_POLL_INTERVAL);
+    }
+}
+
 static t_stat ln_svc (UNIT *uptr)
 {
-if (!ln_attached) return SCPE_OK;
-sim_activate (uptr, LN_POLL_INTERVAL);
-if (!(lance_csr[0] & LANCE_CSR0_RXON)) return SCPE_OK;
-while (eth_read (&ln_eth, &ln_rx_pkt, NULL) > 0)
+int cnt = 0;
+if (!ln_attached || !(lance_csr[0] & LANCE_CSR0_RXON))
+    return SCPE_OK;
+while (cnt < 16 && eth_read (&ln_eth, &ln_rx_pkt, NULL) > 0) {
     lance_deliver_rx (&ln_rx_pkt);
+    cnt++;
+    }
+if (alpha_periph_sleep_enabled ()) {
+    if (cnt > 0) {
+        if (ln_poll_us > ALPHA_SLEEP_NIC_ACTIVE_US)
+            ALPHA_SLEEP_TRACE ("LN0 backoff -> active (%uus)", ALPHA_SLEEP_NIC_ACTIVE_US);
+        ln_poll_us = ALPHA_SLEEP_NIC_ACTIVE_US;
+        }
+    else {
+        uint32 next_us = alpha_sleep_nic_backoff (ln_poll_us);
+        if (next_us != ln_poll_us)
+            ALPHA_SLEEP_TRACE ("LN0 idle backoff %uus -> %uus", ln_poll_us, next_us);
+        ln_poll_us = next_us;
+        }
+    sim_activate_after (uptr, ln_poll_us);
+    }
+else {
+    sim_activate (uptr, LN_POLL_INTERVAL);
+    }
 return SCPE_OK;
 }
 
@@ -841,7 +922,7 @@ if (uptr->filename == NULL) {
 strncpy (uptr->filename, cptr, CBUFSIZE - 1);
 uptr->flags |= UNIT_ATT;
 ln_attached = TRUE;
-sim_activate (uptr, LN_POLL_INTERVAL);
+ln_wake_poll ();
 return SCPE_OK;
 }
 
@@ -867,10 +948,8 @@ lance_mode = 0;
 lance_rdra = lance_rlen = lance_rx_idx = 0;
 lance_tdra = lance_tlen = lance_tx_idx = 0;
 ioasic_sir &= ~IOASIC_SIR_LANCE;
-if (ln_attached)
-    sim_activate (&dptr->units[0], LN_POLL_INTERVAL);
-else
-    sim_cancel (&dptr->units[0]);
+ln_poll_us = ALPHA_SLEEP_NIC_ACTIVE_US;
+sim_cancel (&dptr->units[0]);
 return SCPE_OK;
 }
 
@@ -1671,13 +1750,16 @@ if (vid_open (&cfb_dev, "simh-ng: DEC 3000 (OpenSRM / PMAGB-BA)", CFB_WIDTH, CFB
 
 static t_stat cfb_svc (UNIT *uptr)
 {
+static uint32 cfb_last_active_ms = 0u;
+static uint32 cfb_poll_us = ALPHA_SLEEP_FB_ACTIVE_US;
+t_bool input_ev = FALSE;
+t_bool work_done = FALSE;
 uint32 i;
 #ifdef USE_SIM_VIDEO
 cfb_service_close ();
 if (stop_cpu)
     return SCPE_OK;
 #endif
-sim_activate_after (uptr, 16667);
 if (!cfb_enabled) return SCPE_OK;
 /*
  * NOTE: kn15aa_imr is active-low (bit 0 == 0 enables TC slot 0). Keep VBLANK
@@ -1715,6 +1797,7 @@ if (cfb_vid_open) {
     while (vid_poll_kb (&kev) == SCPE_OK) {
         t_bool toggle_fs = FALSE;
         t_bool do_paste = FALSE;
+        input_ev = TRUE;
         if (alpha_fb_hotkey_filter_ex (&cfb_fb_hotkey, kev.key, kev.state, &toggle_fs, &do_paste)) {
             if (toggle_fs) {
                 t_bool next = !vid_is_fullscreen ();
@@ -1747,6 +1830,32 @@ if (cfb_vid_open && !cfb_splash_active && cfb_dirty) {
     vid_draw (0, 0, (int32) CFB_WIDTH, (int32) CFB_HEIGHT, cfb_argb);
     vid_refresh ();
     cfb_dirty = FALSE;
+    work_done = TRUE;
+    }
+if (alpha_periph_sleep_enabled ()) {
+    uint32 now = sim_os_msec ();
+    t_bool active;
+    uint32 next_us;
+    if (work_done || input_ev || (cfb_vid_open && cfb_dirty) ||
+        cfb_fs_retry_stage != 0u || cfb_paste_head < cfb_paste_len)
+        cfb_last_active_ms = now;
+    active = ((uint32) (now - cfb_last_active_ms) < ALPHA_SLEEP_FB_ACTIVE_MS);
+    next_us = active ? ALPHA_SLEEP_FB_ACTIVE_US
+                     : (cfb_vid_open ? ALPHA_SLEEP_FB_IDLE_GUI_US : ALPHA_SLEEP_FB_IDLE_HEADLESS_US);
+    if (next_us != cfb_poll_us) {
+        if (next_us == ALPHA_SLEEP_FB_ACTIVE_US)
+            ALPHA_SLEEP_TRACE ("CFB idle -> active (%uus)", next_us);
+        else if (next_us == ALPHA_SLEEP_FB_IDLE_GUI_US)
+            ALPHA_SLEEP_TRACE ("CFB active -> idle-gui (%uus)", next_us);
+        else
+            ALPHA_SLEEP_TRACE ("CFB active -> idle-headless (%uus)", next_us);
+        cfb_poll_us = next_us;
+        }
+    sim_activate_after (uptr, next_us);
+    }
+else {
+    cfb_poll_us = ALPHA_SLEEP_FB_ACTIVE_US;
+    sim_activate_after (uptr, ALPHA_SLEEP_FB_ACTIVE_US);
     }
 return SCPE_OK;
 }

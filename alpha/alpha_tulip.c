@@ -32,6 +32,7 @@
 #include "alpha_sys_defs.h"
 #include "alpha_nfsd.h"
 #include "alpha_clip.h"
+#include "alpha_sleep.h"
 #include "sim_ether.h"
 #include "sim_timer.h"
 
@@ -140,6 +141,8 @@ typedef struct {
     /* Loopback queue */
     ETH_PACK lb_pkt;
     t_bool   lb_pending;
+    /* Demand-driven poll backoff (FB-029) */
+    uint32   poll_us;
     } TU_NIC;
 
 static TU_NIC tu_nics[TU_MAX_NICS];
@@ -483,6 +486,24 @@ TU_NIC *nic = (TU_NIC *) ctx;
 tu_deliver_rx_ex (nic, frame, flen, TRUE);
 }
 
+static void tu_wake_poll (TU_NIC *nic, uint32 unit_idx)
+{
+if (unit_idx >= TU_MAX_NICS || !tu_unit_enabled (unit_idx))
+    return;
+if (!nic->attached && !nic->lb_pending)
+    return;
+if (alpha_periph_sleep_enabled ()) {
+    if (nic->poll_us > ALPHA_SLEEP_NIC_ACTIVE_US)
+        ALPHA_SLEEP_TRACE ("TU%u backoff -> active (%uus)", unit_idx, ALPHA_SLEEP_NIC_ACTIVE_US);
+    nic->poll_us = ALPHA_SLEEP_NIC_ACTIVE_US;
+    sim_cancel (&tu_units[unit_idx]);
+    sim_activate_after (&tu_units[unit_idx], ALPHA_SLEEP_NIC_ACTIVE_US);
+    }
+else {
+    sim_activate (&tu_units[unit_idx], TU_POLL_INTERVAL);
+    }
+}
+
 static void tu_process_tx (TU_NIC *nic)
 {
 uint8 des_raw[16];
@@ -657,17 +678,19 @@ switch (idx) {
             nic->rx_cur = 0;
             nic->tx_cur = 0;
             nic->lb_pending = FALSE;
+            nic->poll_us = ALPHA_SLEEP_NIC_ACTIVE_US;
+            sim_cancel (&tu_units[unit_idx]);
             tu_eval_irq (nic);
             return;
             }
         nic->csr[0] = val & ~CSR0_SWR;
         if ((nic->csr[0] & CSR0_TAP_MASK) && (nic->csr[6] & CSR6_ST))
-            sim_activate (&tu_units[unit_idx], TU_POLL_INTERVAL);
+            tu_wake_poll (nic, unit_idx);
         break;
     case 1u:                                            /* CSR1: TX Poll Demand */
         tu_process_tx (nic);
-        if (nic->csr[6] & CSR6_SR)
-            sim_activate (&tu_units[unit_idx], TU_POLL_INTERVAL);
+        if ((nic->csr[6] & CSR6_SR) || ((nic->csr[6] & CSR6_ST) && (nic->csr[0] & CSR0_TAP_MASK)))
+            tu_wake_poll (nic, unit_idx);
         break;
     case 2u:                                            /* CSR2: RX Poll Demand */
         if (nic->lb_pending) {
@@ -675,7 +698,7 @@ switch (idx) {
             tu_deliver_rx (nic, nic->lb_pkt.msg, nic->lb_pkt.len);
             }
         if (nic->csr[6] & CSR6_SR)
-            sim_activate (&tu_units[unit_idx], TU_POLL_INTERVAL);
+            tu_wake_poll (nic, unit_idx);
         break;
     case 3u:                                            /* CSR3: RX List Base */
         nic->csr[3] = val & ~3u;
@@ -694,7 +717,7 @@ switch (idx) {
         nic->csr[6] = val;
         if (val & CSR6_SR) {
             nic->csr[5] = (nic->csr[5] & ~CSR5_RS_MASK) | (0x3u << 17);
-            sim_activate (&tu_units[unit_idx], TU_POLL_INTERVAL);
+            tu_wake_poll (nic, unit_idx);
             }
         else {
             nic->csr[5] &= ~CSR5_RS_MASK;
@@ -705,7 +728,7 @@ switch (idx) {
             nic->csr[5] = (nic->csr[5] & ~CSR5_TS_MASK) | (0x3u << 20);
             tu_process_tx (nic);
             if (nic->csr[0] & CSR0_TAP_MASK)
-                sim_activate (&tu_units[unit_idx], TU_POLL_INTERVAL);
+                tu_wake_poll (nic, unit_idx);
             }
         else {
             nic->csr[5] &= ~CSR5_TS_MASK;
@@ -881,6 +904,8 @@ nic = &tu_nics[idx];
 if (!(nic->csr[6] & CSR6_SR) &&
     !((nic->csr[6] & CSR6_ST) && (nic->csr[0] & CSR0_TAP_MASK)))
     return SCPE_OK;
+if (!nic->attached && !nic->lb_pending)
+    return SCPE_OK;
 
 t_bool tx_sent = FALSE;
 if ((nic->csr[6] & CSR6_ST) && (nic->csr[0] & CSR0_TAP_MASK) && nic->tx_cur != 0) {
@@ -909,10 +934,26 @@ if (nic->csr[6] & CSR6_SR) {
     if (cnt > 0)
         tu_eval_irq (nic);
     }
-if (cnt > 0 || nic->lb_pending || tx_sent)
-    sim_activate (uptr, TU_POLL_INTERVAL);
-else if (sim_clock_coschedule_tmr (uptr, TMR_CLK, 50) != SCPE_OK)
-    sim_activate (uptr, TU_POLL_INTERVAL);
+if (alpha_periph_sleep_enabled ()) {
+    if (cnt > 0 || nic->lb_pending || tx_sent) {
+        if (nic->poll_us > ALPHA_SLEEP_NIC_ACTIVE_US)
+            ALPHA_SLEEP_TRACE ("TU%u backoff -> active (%uus)", idx, ALPHA_SLEEP_NIC_ACTIVE_US);
+        nic->poll_us = ALPHA_SLEEP_NIC_ACTIVE_US;
+        }
+    else {
+        uint32 next_us = alpha_sleep_nic_backoff (nic->poll_us);
+        if (next_us != nic->poll_us)
+            ALPHA_SLEEP_TRACE ("TU%u idle backoff %uus -> %uus", idx, nic->poll_us, next_us);
+        nic->poll_us = next_us;
+        }
+    sim_activate_after (uptr, nic->poll_us);
+    }
+else {
+    if (cnt > 0 || nic->lb_pending || tx_sent)
+        sim_activate (uptr, TU_POLL_INTERVAL);
+    else if (sim_clock_coschedule_tmr (uptr, TMR_CLK, 50) != SCPE_OK)
+        sim_activate (uptr, TU_POLL_INTERVAL);
+    }
 return SCPE_OK;
 }
 
@@ -929,6 +970,7 @@ for (i = 0; i < TU_MAX_NICS; i++) {
     nic->rx_cur = 0;
     nic->tx_cur = 0;
     nic->lb_pending = FALSE;
+    nic->poll_us = ALPHA_SLEEP_NIC_ACTIVE_US;
     tu_init_pci_cfg (nic, i);
     sim_cancel (&tu_units[i]);
     }
@@ -966,6 +1008,8 @@ uptr->flags |= UNIT_ATT;
 nic->attached = TRUE;
 eth_setcrc (&nic->eth, 0);
 tu_apply_filter (nic);
+if ((nic->csr[6] & CSR6_SR) || ((nic->csr[6] & CSR6_ST) && (nic->csr[0] & CSR0_TAP_MASK)))
+    tu_wake_poll (nic, idx);
 return SCPE_OK;
 }
 
@@ -979,6 +1023,7 @@ if (idx >= TU_MAX_NICS || !(uptr->flags & UNIT_ATT))
 nic = &tu_nics[idx];
 eth_close (&nic->eth);
 nic->attached = FALSE;
+sim_cancel (uptr);
 uptr->flags &= ~UNIT_ATT;
 free (uptr->filename);
 uptr->filename = NULL;

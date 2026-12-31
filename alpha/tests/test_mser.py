@@ -214,6 +214,7 @@ def test_mser_unit() -> None:
             '#include "sim_tmxr.h"\n'
             't_stat sim_activate_after(UNIT *u, uint32 us){(void)u;(void)us;return SCPE_OK;}\n'
             't_stat sim_cancel(UNIT *u){(void)u;return SCPE_OK;}\n'
+            'uint32 sim_os_msec(void){return 0;}\n'
             't_stat tmxr_attach_ex(TMXR *mp, UNIT *up, CONST char *cp, t_bool f){(void)mp;(void)up;(void)cp;(void)f;return SCPE_OK;}\n'
             't_stat tmxr_detach(TMXR *mp, UNIT *up){(void)mp;(void)up;return SCPE_OK;}\n'
             'int32 tmxr_poll_conn(TMXR *mp){(void)mp;return -1;}\n'

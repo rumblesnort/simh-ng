@@ -10,6 +10,7 @@
 */
 
 #include "alpha_defs.h"
+#include "alpha_sleep.h"
 #include "alpha_hostfs.h"
 #include "alpha_sys_defs.h"
 #include "alpha_isp1020.h"
@@ -411,19 +412,54 @@ return alpha_uart_tx_svc (&clipper_uart, (uint32) (uptr - &tti_units[1]));
 
 static t_stat tti_svc (UNIT *uptr)
 {
-int32 c = sim_poll_kbd ();
-if (c >= SCPE_KFLAG)
+static uint32 tti_last_active_ms = 0u;
+static t_bool tti_sleeping = FALSE;
+t_bool got_rx = FALSE;
+int burst = 0;
+t_stat stop_st = SCPE_OK;
+while (burst++ < 16) {
+    int32 c = sim_poll_kbd ();
+    if (c < SCPE_KFLAG) {
+        if (c != SCPE_OK)
+            stop_st = c;
+        break;
+        }
+    got_rx = TRUE;
     alpha_uart_rx_push (&clipper_uart, 0u, (uint8) (c & 0x7F));
-if (sim_clock_coschedule_tmr (uptr, TMR_CLK, 20) != SCPE_OK)
+    }
+if (alpha_periph_sleep_enabled ()) {
+    uint32 now = sim_os_msec ();
+    t_bool active;
+    if (got_rx || tti_last_active_ms == 0u)
+        tti_last_active_ms = now;
+    active = ((uint32) (now - tti_last_active_ms) < ALPHA_SLEEP_SER_ACTIVE_MS);
+    if (active) {
+        if (tti_sleeping) {
+            tti_sleeping = FALSE;
+            ALPHA_SLEEP_TRACE ("TTI idle -> active (%uus)", ALPHA_SLEEP_SER_ACTIVE_US);
+            }
+        sim_activate_after (uptr, ALPHA_SLEEP_SER_ACTIVE_US);
+        }
+    else {
+        if (!tti_sleeping) {
+            tti_sleeping = TRUE;
+            ALPHA_SLEEP_TRACE ("TTI active -> idle (%uus)", ALPHA_SLEEP_SER_IDLE_US);
+            }
+        sim_activate_after (uptr, ALPHA_SLEEP_SER_IDLE_US);
+        }
+    }
+else if (sim_clock_coschedule_tmr (uptr, TMR_CLK, 20) != SCPE_OK)
     sim_activate (uptr, 5000);
-return SCPE_OK;
+return stop_st;
 }
 
 static t_stat tti_reset (DEVICE *dptr)
 {
 (void) dptr;
 alpha_uart_reset (&clipper_uart);
-if (sim_clock_coschedule_tmr (dptr->units, TMR_CLK, 20) != SCPE_OK)
+if (alpha_periph_sleep_enabled ())
+    sim_activate_after (dptr->units, ALPHA_SLEEP_SER_ACTIVE_US);
+else if (sim_clock_coschedule_tmr (dptr->units, TMR_CLK, 20) != SCPE_OK)
     sim_activate (dptr->units, 5000);
 return SCPE_OK;
 }

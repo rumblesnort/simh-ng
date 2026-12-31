@@ -27,6 +27,7 @@
 */
 
 #include "alpha_defs.h"
+#include "alpha_sleep.h"
 #include "alpha_hostfs.h"
 #include "alpha_sys_defs.h"
 #include "alpha_isp1020.h"
@@ -2497,15 +2498,48 @@ return SCPE_OK;
 
 t_stat tti_svc (UNIT *uptr)
 {
-int32 c;
+static uint32 tti_last_active_ms = 0u;
+static t_bool tti_sleeping = FALSE;
+t_bool got_rx = FALSE;
+int burst = 0;
+t_stat stop_st = SCPE_OK;
 
-if (sim_clock_coschedule_tmr (uptr, TMR_CLK, 20) != SCPE_OK)
+while (burst++ < 16) {
+    int32 c = sim_poll_kbd ();
+    if (c < SCPE_KFLAG) {
+        if (c != SCPE_OK)
+            stop_st = c;
+        break;
+        }
+    got_rx = TRUE;
+    if (c & SCPE_BREAK) c = 0;
+    else c = c & 0x7F;
+    uart_rx_push (0, (uint8) c);
+    }
+if (alpha_periph_sleep_enabled ()) {
+    uint32 now = sim_os_msec ();
+    t_bool active;
+    if (got_rx || tti_last_active_ms == 0u)
+        tti_last_active_ms = now;
+    active = ((uint32) (now - tti_last_active_ms) < ALPHA_SLEEP_SER_ACTIVE_MS);
+    if (active) {
+        if (tti_sleeping) {
+            tti_sleeping = FALSE;
+            ALPHA_SLEEP_TRACE ("TTI idle -> active (%uus)", ALPHA_SLEEP_SER_ACTIVE_US);
+            }
+        sim_activate_after (uptr, ALPHA_SLEEP_SER_ACTIVE_US);
+        }
+    else {
+        if (!tti_sleeping) {
+            tti_sleeping = TRUE;
+            ALPHA_SLEEP_TRACE ("TTI active -> idle (%uus)", ALPHA_SLEEP_SER_IDLE_US);
+            }
+        sim_activate_after (uptr, ALPHA_SLEEP_SER_IDLE_US);
+        }
+    }
+else if (sim_clock_coschedule_tmr (uptr, TMR_CLK, 20) != SCPE_OK)
     sim_activate (uptr, uptr->wait);
-if ((c = sim_poll_kbd ()) < SCPE_KFLAG) return c;
-if (c & SCPE_BREAK) c = 0;
-else c = c & 0x7F;
-uart_rx_push (0, (uint8) c);
-return SCPE_OK;
+return stop_st;
 }
 
 t_stat tti_reset (DEVICE *dptr)
@@ -2523,7 +2557,9 @@ for (i = 0; i < 2; i++) {
     com_uart[i].irq = (i == 0)? 4: 3;
     }
 if (tti_units[0].wait == 0) tti_units[0].wait = 5000;
-if (sim_clock_coschedule_tmr (&tti_units[0], TMR_CLK, 20) != SCPE_OK)
+if (alpha_periph_sleep_enabled ())
+    sim_activate_after (&tti_units[0], ALPHA_SLEEP_SER_ACTIVE_US);
+else if (sim_clock_coschedule_tmr (&tti_units[0], TMR_CLK, 20) != SCPE_OK)
     sim_activate (&tti_units[0], tti_units[0].wait);
 return SCPE_OK;
 }
@@ -2579,23 +2615,52 @@ extern UNIT com2_unit;
 
 static t_stat com2_svc (UNIT *uptr)
 {
+static uint32 com2_last_active_ms = 0u;
+static t_bool com2_sleeping = FALSE;
 int32 ln, c;
+t_bool active_io = FALSE;
 
 if ((uptr->flags & UNIT_ATT) == 0)
     return SCPE_OK;
-if (sim_clock_coschedule_tmr (uptr, TMR_CLK, 20) != SCPE_OK)
-    sim_activate (uptr, uptr->wait);
 ln = tmxr_poll_conn (&com2_desc);
-if (ln >= 0)
+if (ln >= 0) {
     com2_ldsc.rcve = 1;
+    active_io = TRUE;
+    }
 tmxr_poll_rx (&com2_desc);
-if (com2_ldsc.conn && (com_uart[1].rx_cnt < UART_RX_FIFO_SZ)) {
-    c = tmxr_getc_ln (&com2_ldsc);
-    if (c & TMXR_VALID) {
-        uart_rx_push (1, (uint8) (c & 0xFF));
+if (com2_ldsc.conn) {
+    active_io = TRUE;
+    if (com_uart[1].rx_cnt < UART_RX_FIFO_SZ) {
+        c = tmxr_getc_ln (&com2_ldsc);
+        if (c & TMXR_VALID)
+            uart_rx_push (1, (uint8) (c & 0xFF));
         }
     }
 tmxr_poll_tx (&com2_desc);
+if (alpha_periph_sleep_enabled ()) {
+    uint32 now = sim_os_msec ();
+    t_bool active;
+    if (active_io)
+        com2_last_active_ms = now;
+    active = active_io || (com2_last_active_ms != 0u &&
+                           (uint32) (now - com2_last_active_ms) < ALPHA_SLEEP_SER_ACTIVE_MS);
+    if (active) {
+        if (com2_sleeping) {
+            com2_sleeping = FALSE;
+            ALPHA_SLEEP_TRACE ("COM2 idle -> active (%uus)", ALPHA_SLEEP_SER_ACTIVE_US);
+            }
+        sim_activate_after (uptr, ALPHA_SLEEP_SER_ACTIVE_US);
+        }
+    else {
+        if (!com2_sleeping) {
+            com2_sleeping = TRUE;
+            ALPHA_SLEEP_TRACE ("COM2 active -> idle (%uus)", ALPHA_SLEEP_SER_IDLE_US);
+            }
+        sim_activate_after (uptr, ALPHA_SLEEP_SER_IDLE_US);
+        }
+    }
+else if (sim_clock_coschedule_tmr (uptr, TMR_CLK, 20) != SCPE_OK)
+    sim_activate (uptr, uptr->wait);
 return SCPE_OK;
 }
 

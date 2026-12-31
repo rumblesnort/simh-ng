@@ -38,6 +38,7 @@
 #include "alpha_sys_defs.h"
 #include "alpha_fb_hotkey.h"
 #include "alpha_clip.h"
+#include "alpha_sleep.h"
 #include "alpha_logo_8bit.h"
 #if !defined(ALPHA_CLIPPER) && !defined(ALPHA_ALCOR) && !defined(ALPHA_DEC3000)
 #include "alpha_banner.h"
@@ -2580,11 +2581,18 @@ static struct {
 #if ALPHA_HAS_SDL_AUDIO
     SDL_AudioDeviceID sdl_dev;
     t_bool sdl_failed;
+    t_bool sdl_paused;
+    uint32 sdl_idle_since_ms;
 #endif
     } sb_state;
 
 static t_stat sb_svc (UNIT *uptr);
-static UNIT sb_unit = { UDATA (&sb_svc, UNIT_ATTABLE, 0) };
+static UNIT sb_unit = { UDATA (&sb_svc, UNIT_IDLE | UNIT_ATTABLE, 0) };
+
+static t_bool alpha_sb16_is_active (void)
+{
+return sb_state.dma_active && !sb_state.dma_paused;
+}
 
 static uint32 sb16_irq_num (void)
 {
@@ -2662,6 +2670,8 @@ static void sb16_sdl_close (void)
 if (sb_state.sdl_dev != 0) {
     SDL_CloseAudioDevice (sb_state.sdl_dev);
     sb_state.sdl_dev = 0;
+    sb_state.sdl_paused = FALSE;
+    sb_state.sdl_idle_since_ms = 0u;
     }
 }
 
@@ -2686,8 +2696,22 @@ if (sb_state.sdl_dev == 0) {
     sb_state.sdl_failed = TRUE;
     return;
     }
+sb_state.sdl_paused = FALSE;
+sb_state.sdl_idle_since_ms = 0u;
 SDL_PauseAudioDevice (sb_state.sdl_dev, 0);
 }
+
+static void sb16_wake_audio (void)
+{
+if (sb_state.sdl_dev != 0 && sb_state.sdl_paused) {
+    SDL_PauseAudioDevice (sb_state.sdl_dev, 0);
+    sb_state.sdl_paused = FALSE;
+    sb_state.sdl_idle_since_ms = 0u;
+    ALPHA_SLEEP_TRACE ("SB16 paused -> active");
+    }
+}
+#else
+static inline void sb16_wake_audio (void) {}
 #endif
 
 static void sb16_wav_write_header (FILE *fp, uint32 data_bytes)
@@ -2733,8 +2757,10 @@ if (sb_state.audio_enabled) {
     sb16_sdl_ensure_open ();
     if (sb_state.sdl_dev != 0) {
         uint32 max_q = (SB16_OUT_RATE * 4u * 160u) / 1000u;
+        sb16_wake_audio ();
         if (SDL_GetQueuedAudioSize (sb_state.sdl_dev) < max_q)
             SDL_QueueAudio (sb_state.sdl_dev, pcm, frames * 4u);
+        sb_state.sdl_idle_since_ms = 0u;
         }
     }
 #endif
@@ -2800,6 +2826,8 @@ uint32 saved_wav_bytes = sb_state.wav_data_bytes;
 t_bool saved_audio = sb_state.audio_enabled;
 #if ALPHA_HAS_SDL_AUDIO
 SDL_AudioDeviceID saved_dev = sb_state.sdl_dev;
+t_bool saved_paused = sb_state.sdl_paused;
+uint32 saved_idle_since = sb_state.sdl_idle_since_ms;
 #endif
 (void) dptr;
 memset (&sb_state, 0, sizeof (sb_state));
@@ -2808,11 +2836,19 @@ sb_state.wav_data_bytes = saved_wav_bytes;
 sb_state.audio_enabled = saved_audio;
 #if ALPHA_HAS_SDL_AUDIO
 sb_state.sdl_dev = saved_dev;
+sb_state.sdl_paused = saved_paused;
+sb_state.sdl_idle_since_ms = saved_idle_since;
 #endif
 sb16_mixer_reset ();
 sb16_dsp_reset ();
 if (sim_is_active (&sb_unit))
     sim_cancel (&sb_unit);
+#if ALPHA_HAS_SDL_AUDIO
+if (alpha_periph_sleep_enabled () && sb_state.sdl_dev != 0 && !sb_state.sdl_paused) {
+    sb_state.sdl_idle_since_ms = sim_os_msec ();
+    sim_activate_after (&sb_unit, ALPHA_SLEEP_AUDIO_CHECK_US);
+    }
+#endif
 return SCPE_OK;
 }
 
@@ -2853,6 +2889,7 @@ if ((cmd >= 0xB0u && cmd <= 0xBFu) || (cmd >= 0xC0u && cmd <= 0xCFu)) {
     sb_state.silence_active = FALSE;
     sb_state.last_poll_ms   = sim_os_msec ();
     sb_state.frac_accum     = 0;
+    sb16_wake_audio ();
     sim_activate (&sb_unit, SB16_POLL_INTERVAL);
     return;
     }
@@ -2879,6 +2916,7 @@ switch (cmd) {
         sb_state.silence_active = FALSE;
         sb_state.last_poll_ms   = sim_os_msec ();
         sb_state.frac_accum     = 0;
+        sb16_wake_audio ();
         sim_activate (&sb_unit, SB16_POLL_INTERVAL);
         break;
     case 0x1Cu:
@@ -2896,6 +2934,7 @@ switch (cmd) {
         sb_state.silence_active = FALSE;
         sb_state.last_poll_ms   = sim_os_msec ();
         sb_state.frac_accum     = 0;
+        sb16_wake_audio ();
         sim_activate (&sb_unit, SB16_POLL_INTERVAL);
         break;
     case 0x40u: {
@@ -2932,6 +2971,7 @@ switch (cmd) {
     case 0xD4u: case 0xD6u:
         sb_state.dma_paused = FALSE;
         sb_state.last_poll_ms = sim_os_msec ();
+        sb16_wake_audio ();
         sim_activate (&sb_unit, SB16_POLL_INTERVAL);
         break;
     case 0xD9u: case 0xDAu:
@@ -2983,8 +3023,28 @@ int16 out_pcm[2048 * 2];
 uint32 out_cnt = 0u;
 (void) uptr;
 
-if (!sb_state.dma_active || sb_state.dma_paused)
+if (!sb_state.dma_active || sb_state.dma_paused) {
+#if ALPHA_HAS_SDL_AUDIO
+    if (alpha_periph_sleep_enabled () && sb_state.sdl_dev != 0 && !sb_state.sdl_paused) {
+        if (SDL_GetQueuedAudioSize (sb_state.sdl_dev) == 0u) {
+            uint32 tnow = sim_os_msec ();
+            if (sb_state.sdl_idle_since_ms == 0u)
+                sb_state.sdl_idle_since_ms = tnow;
+            if ((uint32) (tnow - sb_state.sdl_idle_since_ms) >= ALPHA_SLEEP_AUDIO_PAUSE_MS) {
+                SDL_PauseAudioDevice (sb_state.sdl_dev, 1);
+                sb_state.sdl_paused = TRUE;
+                ALPHA_SLEEP_TRACE ("SB16 idle -> paused");
+                return SCPE_OK;
+                }
+            }
+        else {
+            sb_state.sdl_idle_since_ms = 0u;
+            }
+        sim_activate_after (&sb_unit, ALPHA_SLEEP_AUDIO_CHECK_US);
+        }
+#endif
     return SCPE_OK;
+    }
 
 now = sim_os_msec ();
 dt_ms = now - sb_state.last_poll_ms;
@@ -3116,6 +3176,12 @@ if (out_cnt > 0u)
     sb16_emit_stereo (out_pcm, out_cnt);
 if (sb_state.dma_active && !sb_state.dma_paused)
     sim_activate (&sb_unit, SB16_POLL_INTERVAL);
+#if ALPHA_HAS_SDL_AUDIO
+else if (alpha_periph_sleep_enabled () && sb_state.sdl_dev != 0 && !sb_state.sdl_paused) {
+    sb_state.sdl_idle_since_ms = (SDL_GetQueuedAudioSize (sb_state.sdl_dev) == 0u) ? sim_os_msec () : 0u;
+    sim_activate_after (&sb_unit, ALPHA_SLEEP_AUDIO_CHECK_US);
+    }
+#endif
 return SCPE_OK;
 }
 
@@ -4202,6 +4268,7 @@ while (vga_paste_head < vga_paste_len) {
 }
 #endif
 
+static t_bool vga_input_event = FALSE;
 static void kbd_poll_video (void)
 {
 #ifdef USE_SIM_VIDEO
@@ -4211,6 +4278,7 @@ SIM_MOUSE_EVENT mev;
 while (vid_poll_kb (&kev) == SCPE_OK) {
     t_bool toggle_fs = FALSE;
     t_bool do_paste = FALSE;
+    vga_input_event = TRUE;
     if (alpha_fb_hotkey_filter_ex (&vga_fb_hotkey, kev.key, kev.state, &toggle_fs, &do_paste)) {
         if (toggle_fs) {
             t_bool next = !vid_is_fullscreen ();
@@ -4228,6 +4296,7 @@ while (vid_poll_kb (&kev) == SCPE_OK) {
     }
 
 while (vid_poll_mouse (&mev) == SCPE_OK) {
+    vga_input_event = TRUE;
     if (kbd8042.aux_reporting) {
         int32 dx = mev.x_rel;
         int32 dy = -mev.y_rel;
@@ -4321,6 +4390,10 @@ static uint32 vga_vid_h = 480u;
 static uint32 vga_vram_writes = 0u;
 static t_bool vga_dirty[1024];
 static t_bool vga_any_dirty = TRUE;
+static uint32 vga_last_active_ms = 0u;
+static uint32 vga_poll_us = ALPHA_SLEEP_FB_ACTIVE_US;
+static UNIT vga_unit;
+
 static t_bool vga_cmap_dirty = TRUE;
 
 static inline void vga_mark_dirty_row (uint32 y)
@@ -4328,6 +4401,13 @@ static inline void vga_mark_dirty_row (uint32 y)
 if (y < 1024u) {
     vga_dirty[y] = TRUE;
     vga_any_dirty = TRUE;
+    if (alpha_periph_sleep_enabled () && vga_poll_us > ALPHA_SLEEP_FB_ACTIVE_US) {
+        vga_last_active_ms = sim_os_msec ();
+        vga_poll_us = ALPHA_SLEEP_FB_ACTIVE_US;
+        sim_cancel (&vga_unit);
+        sim_activate_after (&vga_unit, ALPHA_SLEEP_FB_ACTIVE_US);
+        ALPHA_SLEEP_TRACE ("VGA idle -> active (%uus)", ALPHA_SLEEP_FB_ACTIVE_US);
+        }
     }
 }
 
@@ -4335,6 +4415,13 @@ static inline void vga_mark_dirty_all (void)
 {
 memset (vga_dirty, 1, sizeof (vga_dirty));
 vga_any_dirty = TRUE;
+if (alpha_periph_sleep_enabled () && vga_poll_us > ALPHA_SLEEP_FB_ACTIVE_US) {
+    vga_last_active_ms = sim_os_msec ();
+    vga_poll_us = ALPHA_SLEEP_FB_ACTIVE_US;
+    sim_cancel (&vga_unit);
+    sim_activate_after (&vga_unit, ALPHA_SLEEP_FB_ACTIVE_US);
+    ALPHA_SLEEP_TRACE ("VGA idle -> active (%uus)", ALPHA_SLEEP_FB_ACTIVE_US);
+    }
 }
 
 static inline void vga_mark_text_cursor_row (uint16 pos)
@@ -5058,7 +5145,7 @@ vga_cfg[0x3D] = 0x01u;                                  /* INTA# */
 
 static t_stat vga_svc (UNIT *uptr);
 static t_stat vga_reset (DEVICE *dptr);
-static UNIT vga_unit = { UDATA (&vga_svc, 0, 0), 16667 };
+static UNIT vga_unit = { UDATA (&vga_svc, UNIT_IDLE, 0), ALPHA_SLEEP_FB_ACTIVE_US };
 extern DEVICE vga_dev;
 
 static void vga_get_dims (uint32 *w_out, uint32 *h_out)
@@ -5441,8 +5528,11 @@ if (alpha_vga_enabled () && vga_window_en && !vga_vid_open)
 #endif
 if (!alpha_vga_enabled ())
     sim_cancel (&vga_unit);
-else
-    sim_activate_after (&vga_unit, vga_unit.wait);
+else {
+    vga_last_active_ms = sim_os_msec ();
+    vga_poll_us = ALPHA_SLEEP_FB_ACTIVE_US;
+    sim_activate_after (&vga_unit, ALPHA_SLEEP_FB_ACTIVE_US);
+    }
 return SCPE_OK;
 }
 
@@ -5856,6 +5946,8 @@ return !(kbd_dev.flags & DEV_DIS) || alpha_vga_enabled ();
 
 static t_stat vga_svc (UNIT *uptr)
 {
+t_bool work_done = FALSE;
+vga_input_event = FALSE;
 #ifdef USE_SIM_VIDEO
 vga_service_close ();
 if (stop_cpu)
@@ -6075,8 +6167,10 @@ if (vga_is_pbxga_active ()) {
             vid_draw (0, (int32) (h - span), (int32) w, (int32) span, &vga_scan_buf[(h - span) * w]);
         vga_any_dirty = FALSE;
         vga_cmap_dirty = FALSE;
-        if (any)
+        if (any) {
             vid_refresh ();
+            work_done = TRUE;
+            }
         }
         }
 #endif
@@ -6090,7 +6184,34 @@ if (vga_is_pbxga_active ()) {
         pyxis_set_pci_irq (vga_cfg[0x3C], 22u, &vga_asserted_irq, TRUE);
 #endif
         }
-    sim_activate_after (uptr, uptr->wait);
+    if (alpha_periph_sleep_enabled ()) {
+        uint32 now = sim_os_msec ();
+        t_bool active;
+        uint32 next_us;
+        if (work_done || vga_input_event ||
+            (vga_vid_open && (vga_any_dirty || vga_cmap_dirty)) ||
+            vga_resize_pending || vga_fs_retry_stage != 0u ||
+            vga_paste_head < vga_paste_len || alpha_sb16_is_active () ||
+            (vga_model_idx == VGA_MODEL_PBXGA && (vga_mmio_regs[0x7Cu >> 2] & 0x10000u)))
+            vga_last_active_ms = now;
+        active = ((uint32) (now - vga_last_active_ms) < ALPHA_SLEEP_FB_ACTIVE_MS);
+        next_us = active ? ALPHA_SLEEP_FB_ACTIVE_US
+                         : (vga_vid_open ? ALPHA_SLEEP_FB_IDLE_GUI_US : ALPHA_SLEEP_FB_IDLE_HEADLESS_US);
+        if (next_us != vga_poll_us) {
+            if (next_us == ALPHA_SLEEP_FB_ACTIVE_US)
+                ALPHA_SLEEP_TRACE ("VGA idle -> active (%uus)", next_us);
+            else if (next_us == ALPHA_SLEEP_FB_IDLE_GUI_US)
+                ALPHA_SLEEP_TRACE ("VGA active -> idle-gui (%uus)", next_us);
+            else
+                ALPHA_SLEEP_TRACE ("VGA active -> idle-headless (%uus)", next_us);
+            vga_poll_us = next_us;
+            }
+        sim_activate_after (uptr, next_us);
+        }
+    else {
+        vga_poll_us = (uint32) uptr->wait;
+        sim_activate_after (uptr, uptr->wait);
+        }
     }
 return SCPE_OK;
 }
