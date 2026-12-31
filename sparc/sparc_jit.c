@@ -548,11 +548,14 @@ void sparc_jit_drain_smc(SPARC_CPU *cpu)
         __atomic_store_n(&cpu->smc_tail,
                          __atomic_load_n(&cpu->smc_head, __ATOMIC_ACQUIRE),
                          __ATOMIC_RELEASE);
+        cpu->idle_mmio_seq++;
         sparc_jit_invalidate_all(cpu);
         return;
     }
     tail = __atomic_load_n(&cpu->smc_tail, __ATOMIC_RELAXED);
     head = __atomic_load_n(&cpu->smc_head, __ATOMIC_ACQUIRE);
+    if (tail != head)
+        cpu->idle_mmio_seq++;
     while (tail != head) {
         SPARC_SMC_INVAL_ENTRY e = cpu->smc_ring[tail & SPARC_SMC_RING_MASK];
         jit_apply_inval_range(cpu, e.pa, e.len);
@@ -975,15 +978,6 @@ static void emit_block_chain_exit(JIT_CTX *j, uint32 wmask, uint32 ret_insns,
     emit_ldr32_sp(j, A64_X13, JIT_OFF_EXECCNT);
     emit32(j, 0x110005ADu); /* add w13, w13, #1 */
     emit_str32_sp(j, A64_X13, JIT_OFF_EXECCNT);
-
-    /* Pure-poll self-loops return to sim_instr() when SET CPU IDLE is active. */
-    if (j->is_pure_poll &&
-        ((has_static0 && target0 == j->block_start_pc) ||
-         (has_dual && target1 == j->block_start_pc))) {
-        emit_ldrb_off(j, A64_X13, A64_X19, (uint32)offsetof(SPARC_CPU, idle_enabled));
-        emit32(j, 0x3400004Du); /* cbz w13, +8 (skip B imm26) */
-        emit_b_abs(j, j->slice_exit_off);
-    }
 
     /* Check rem_budget >= SPARC_JIT_MAX_INSNS (w12 still holds rem_budget).
      * Use short skip + B imm26 (+-128 MB) because slice_exit may be >1 MB away. */
@@ -3079,7 +3073,6 @@ uint32 sparc_jit_exec(SPARC_CPU *cpu, int32 max_budget)
     uint32 set, w;
     SPARC_JIT_SLOT *bucket, *s = NULL;
 
-    cpu->last_jit_pure_poll = 0u;
     if (no_jit < 0) {
         const char *env = getenv("SPARC_NO_JIT");
         no_jit = (env && env[0] && env[0] != '0') ? 1 : 0;
@@ -3248,8 +3241,6 @@ uint32 sparc_jit_exec(SPARC_CPU *cpu, int32 max_budget)
     }
     if (s->hits < 65535u)
         s->hits++;
-    if (total_insns > 0u && (s->flags & SPARC_JIT_FLAG_PURE_POLL) && cpu->pc == pc)
-        cpu->last_jit_pure_poll = 1u;
     return total_insns;
 }
 

@@ -2466,6 +2466,7 @@ void ultra5_io_poll_done(void)
         return;
     while ((req = simh_blkio_poll_done()) != NULL) {
         IDE_DMA_CTX *dctx = (IDE_DMA_CTX *)req->user_ctx;
+        sparc_cpu.idle_mmio_seq++;
         if (dctx)
             ide_complete_dma_cpu(dctx, req);
         simh_blkio_free_req(req);
@@ -2901,6 +2902,10 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
         return TRUE;
     }
 
+    sparc_cpu.idle_mmio_seq++;
+    sparc_cpu.idle_tick_credit = 0ULL;
+    sparc_cpu.idle_warm_cnt = 0u;
+
     if (pa >= U5_PHYS_SABRE_PBM && pa <= U5_PHYS_SABRE_END) {
         t_uint64 off = pa - U5_PHYS_SABRE_PBM;
         if (off == 0x0000) *val = sabre.pbm_ctrl;
@@ -3252,6 +3257,10 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
         }
         return TRUE;
     }
+
+    sparc_cpu.idle_mmio_seq++;
+    sparc_cpu.idle_tick_credit = 0ULL;
+    sparc_cpu.idle_warm_cnt = 0u;
 
     if (pa >= U5_PHYS_SABRE_PBM && pa <= U5_PHYS_SABRE_END) {
         t_uint64 off = pa - U5_PHYS_SABRE_PBM;

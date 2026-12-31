@@ -34,6 +34,7 @@ import argparse
 import fcntl
 import os
 import pty
+import re
 import select
 import signal
 import socket
@@ -233,7 +234,7 @@ def _free_tcp_port() -> int:
 
 
 def test_headless_sleep_and_wake(simh: str, prom_bin: str) -> None:
-    print("  [1/5] Headless M64 5Hz + SE 20Hz idle + instant wake + Ctrl-E...", end=" ", flush=True)
+    print("  [1/7] Headless M64 5Hz + SE 20Hz idle + instant wake + Ctrl-E...", end=" ", flush=True)
     out, err, ce_dt = _run_pty_session(simh, prom_bin, sleep_env="1", idle_wait_s=2.8)
     err_s = err.decode("utf-8", errors="replace")
     assert "[SLEEP] M64 active -> idle-headless (200000us)" in err_s, f"Missing M64 idle-headless trace:\n{err_s}"
@@ -244,7 +245,7 @@ def test_headless_sleep_and_wake(simh: str, prom_bin: str) -> None:
 
 
 def test_kill_switch_override(simh: str, prom_bin: str) -> None:
-    print("  [2/5] SIMH_PERIPH_SLEEP=0 legacy polling override...", end=" ", flush=True)
+    print("  [2/7] SIMH_PERIPH_SLEEP=0 legacy polling override...", end=" ", flush=True)
     out, err, ce_dt = _run_pty_session(simh, prom_bin, sleep_env="0", idle_wait_s=2.6)
     err_s = err.decode("utf-8", errors="replace")
     assert "[SLEEP]" not in err_s, f"Unexpected sleep trace when SIMH_PERIPH_SLEEP=0:\n{err_s}"
@@ -253,7 +254,7 @@ def test_kill_switch_override(simh: str, prom_bin: str) -> None:
 
 
 def test_mser_idle_and_detached(simh: str, prom_bin: str) -> None:
-    print("  [3/5] MSER detached (0 wakeups) & attached idle (50ms)...", end=" ", flush=True)
+    print("  [3/7] MSER detached (0 wakeups) & attached idle (50ms)...", end=" ", flush=True)
     # First confirm detached MSER produces zero MSER sleep trace lines
     _, err_det, _ = _run_pty_session(simh, prom_bin, sleep_env="1", idle_wait_s=0.6, send_input_after_idle=False)
     err_det_s = err_det.decode("utf-8", errors="replace")
@@ -285,7 +286,7 @@ def test_mser_idle_and_detached(simh: str, prom_bin: str) -> None:
 
 
 def test_hme_sync_and_idle_cli(simh: str, prom_bin: str) -> None:
-    print("  [4/5] HME sync fallback + UNIT_IDLE sanity...", end=" ", flush=True)
+    print("  [4/7] HME sync fallback + UNIT_IDLE sanity...", end=" ", flush=True)
     _, err, ce_dt = _run_pty_session(
         simh, prom_bin, sleep_env="1",
         idle_wait_s=0.5, send_input_after_idle=False,
@@ -298,7 +299,7 @@ def test_hme_sync_and_idle_cli(simh: str, prom_bin: str) -> None:
 
 
 def test_source_contracts() -> None:
-    print("  [5/5] Audio/M64/HME/SE source contract checks...", end=" ", flush=True)
+    print("  [5/7] Audio/M64/HME/SE source contract checks...", end=" ", flush=True)
     with open(os.path.join(ULTRA5_DIR, "ultra5_cs4231.inc"), "r", encoding="utf-8") as f:
         cs = f.read()
     assert "ultra5_cs4231_is_active" in cs
@@ -328,19 +329,234 @@ def test_source_contracts() -> None:
     print("PASS")
 
 
+def _run_bare_cpu_test(simh: str, prom_bin: str, setup_cmds: list[str],
+                       run_s: float = 0.25, nojit: bool = False) -> tuple[int, dict[str, int], float]:
+    """Run a bare-metal RAM program under SIMH PTY and return (idle_waits, regs, ctrl_e_dt)."""
+    env = os.environ.copy()
+    env["SIMH_PERIPH_SLEEP"] = "1"
+    env["SIMH_SLEEP_TRACE"] = "0"
+    if nojit:
+        env["SPARC_NO_JIT"] = "1"
+
+    master_fd, slave_fd = pty.openpty()
+
+    def _setup_ctty() -> None:
+        os.setsid()
+        try:
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        except OSError:
+            pass
+
+    proc = subprocess.Popen(
+        [simh],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        preexec_fn=_setup_ctty,
+    )
+    os.close(slave_fd)
+    out_buf = bytearray()
+    ctrl_e_dt = -1.0
+
+    def send_cmd(cmd: str) -> str:
+        out_buf.clear()
+        os.write(master_fd, (cmd + "\r").encode("ascii"))
+        if not _wait_for(master_fd, b"sim> ", 10.0, out_buf):
+            raise RuntimeError(f"Command failed/hung: {cmd!r} -> {out_buf[-300:]!r}")
+        return out_buf.decode("latin-1", errors="replace")
+
+    try:
+        if not _wait_for(master_fd, b"sim> ", 10.0, out_buf):
+            raise RuntimeError(f"Did not reach initial sim> prompt: {out_buf[-300:]!r}")
+        base_cmds = [
+            "set cpu idle",
+            "set m64 headless",
+            f"attach rom {prom_bin}",
+            "reset all",
+        ]
+        for cmd in base_cmds + setup_cmds:
+            send_cmd(cmd)
+
+        out_buf.clear()
+        os.write(master_fd, b"go\r")
+        end_run = time.monotonic() + run_s
+        while time.monotonic() < end_run:
+            rem = min(0.05, max(0.001, end_run - time.monotonic()))
+            r, _, _ = select.select([master_fd], [], [], rem)
+            if r:
+                try:
+                    os.read(master_fd, 4096)
+                except OSError:
+                    break
+
+        out_buf.clear()
+        t_ce = time.monotonic()
+        os.write(master_fd, b"\x05")
+        if not _wait_for(master_fd, b"sim> ", 3.0, out_buf):
+            raise RuntimeError(f"Ctrl-E did not return to sim> within 3s: {out_buf[-300:]!r}")
+        ctrl_e_dt = time.monotonic() - t_ce
+
+        jit_txt = send_cmd("show cpu jit")
+        m_w = re.search(r"idle_waits=(\d+)", jit_txt)
+        waits = int(m_w.group(1)) if m_w else -1
+
+        reg_txt = send_cmd("ex pc,g2,tick,tickcmpr,softint")
+        regs: dict[str, int] = {}
+        for k in ("PC", "G2", "TICK", "TICKCMPR", "SOFTINT"):
+            m = re.search(rf"\b{k}:\s+([0-9A-Fa-f]+)", reg_txt)
+            if m:
+                regs[k] = int(m.group(1), 16)
+        mem_txt = send_cmd("ex -h 100100")
+        m_mem = re.search(r"100100:\s+([0-9A-Fa-f]+)", mem_txt)
+        if m_mem:
+            regs["IRQ_CNT"] = int(m_mem.group(1), 16)
+
+        os.write(master_fd, b"quit\r")
+        end_q = time.monotonic() + 5.0
+        while time.monotonic() < end_q and proc.poll() is None:
+            r, _, _ = select.select([master_fd], [], [], 0.05)
+            if r:
+                try:
+                    os.read(master_fd, 4096)
+                except OSError:
+                    break
+    finally:
+        _kill_pg(proc)
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+        os.close(master_fd)
+
+    return waits, regs, ctrl_e_dt
+
+
+def test_multiblock_idle_and_tick_irq(simh: str, prom_bin: str) -> None:
+    print("  [6/7] Multi-block call/retl kernel idle + TICK_INT (JIT & NOJIT)...", end=" ", flush=True)
+    # Multi-block kernel idle loop at 0x100000 calling leaf helper at 0x100020:
+    #   0x100000: call 0x100020       (0x40000008)
+    #   0x100004: nop                 (0x01000000)
+    #   0x100008: ba 0x100000         (0x10BFFFFE)
+    #   0x10000C: nop                 (0x01000000)
+    #   0x100020: mov 0, %o0          (0x90102000)
+    #   0x100024: retl                (0x81C3E008)
+    #   0x100028: nop                 (0x01000000)
+    # Level-14 (TT=0x4E -> TBA+0x9C0 = 0x1109C0) TICK_INT handler (runs with PSTATE.IG=1):
+    #   0x1109C0: sethi %hi(0x100000), %g1  (0x03000400)  ! 0x100000 (~3.5ms @ 300MHz)
+    #   0x1109C4: add %g2, 1, %g2           (0x8400A001)  ! interrupt-global IRQ count
+    #   0x1109C8: stw %g2, [%g1 + 0x100]    (0xC4206100)  ! publish count to PA 0x100100
+    #   0x1109CC: wr %g0, 1, %asr21         (0xAB802001)  ! CLEAR_SOFTINT[0]
+    #   0x1109D0: rd %tick, %g3             (0x87410000)
+    #   0x1109D4: add %g3, %g1, %g3         (0x8600C001)  ! +0x100000 ticks
+    #   0x1109D8: wr %g3, %g0, %asr23       (0xAF80C000)  ! TICK_CMPR
+    #   0x1109DC: retry                     (0x83F00000)
+    setup = [
+        "dep -l 100000 40000008",
+        "dep -l 100004 01000000",
+        "dep -l 100008 10bffffe",
+        "dep -l 10000c 01000000",
+        "dep -l 100020 90102000",
+        "dep -l 100024 81c3e008",
+        "dep -l 100028 01000000",
+        "dep -l 100100 0",
+        "dep -l 1109c0 03000400",
+        "dep -l 1109c4 8400a001",
+        "dep -l 1109c8 c4206100",
+        "dep -l 1109cc ab802001",
+        "dep -l 1109d0 87410000",
+        "dep -l 1109d4 8600c001",
+        "dep -l 1109d8 af80c000",
+        "dep -l 1109dc 83f00000",
+        "dep tba 110000",
+        "dep pc 100000",
+        "dep npc 100004",
+        "dep pstate 16",      # PRIV=1, IE=1, PEF=1
+        "dep pil 0",
+        "dep tl 0",
+        "dep tick 0",
+        "dep tickcmpr 100000",
+    ]
+    res = []
+    for nojit in (False, True):
+        waits, regs, ce_dt = _run_bare_cpu_test(simh, prom_bin, setup, run_s=0.25, nojit=nojit)
+        mode = "NOJIT" if nojit else "JIT"
+        assert waits > 0, f"[{mode}] multi-block call/retl idle did not sleep (idle_waits={waits})"
+        assert regs.get("IRQ_CNT", 0) > 0, f"[{mode}] TICK_INT did not fire during idle sleep (IRQ_CNT={regs.get('IRQ_CNT')})"
+        assert ce_dt <= 1.0, f"[{mode}] Ctrl-E wake too slow: {ce_dt:.2f}s"
+        res.append(f"{mode}:waits={waits},irqs={regs['IRQ_CNT']}")
+    print(f"PASS ({', '.join(res)})")
+
+
+def test_negative_no_false_positive_idle(simh: str, prom_bin: str) -> None:
+    print("  [7/7] Negative: user-mode / MMIO / compute loops stay idle_waits=0...", end=" ", flush=True)
+    # 7a: Tight user-mode loop (!PSTATE_PRIV: PSTATE=0x12, IE=1, PEF=1)
+    user_setup = [
+        "dep -l 100000 10800000",  # ba .
+        "dep -l 100004 01000000",  # nop
+        "dep pc 100000",
+        "dep npc 100004",
+        "dep pstate 12",           # PRIV=0!
+        "dep pil 0",
+        "dep tl 0",
+        "dep tick 0",
+        "dep tickcmpr 7fffffffffffffff",
+    ]
+    # 7b: Tight MMIO-touching kernel loop (LDXA [%g1] ASI_PHYS_BYPASS_EC_E=0x15, %g0)
+    mmio_setup = [
+        "dep -l 100000 c0d842a0",  # ldxa [%g1 + %g0] 0x15, %g0 (Sabre PBM ctrl)
+        "dep -l 100004 10bfffff",  # ba 0x100000
+        "dep -l 100008 01000000",  # nop
+        "dep pc 100000",
+        "dep npc 100004",
+        "dep g1 1fe00000000",      # U5_PHYS_SABRE_PBM
+        "dep pstate 16",           # PRIV=1, IE=1
+        "dep pil 0",
+        "dep tl 0",
+        "dep tick 0",
+        "dep tickcmpr 7fffffffffffffff",
+    ]
+    # 7c: Tight kernel compute loop incrementing %g2 (progressing register state)
+    comp_setup = [
+        "dep -l 100000 8400a001",  # add %g2, 1, %g2
+        "dep -l 100004 10bfffff",  # ba 0x100000
+        "dep -l 100008 01000000",  # nop
+        "dep pc 100000",
+        "dep npc 100004",
+        "dep g2 0",
+        "dep pstate 16",           # PRIV=1, IE=1
+        "dep pil 0",
+        "dep tl 0",
+        "dep tick 0",
+        "dep tickcmpr 7fffffffffffffff",
+    ]
+    for nojit in (False, True):
+        mode = "NOJIT" if nojit else "JIT"
+        w_u, _, _ = _run_bare_cpu_test(simh, prom_bin, user_setup, run_s=0.15, nojit=nojit)
+        assert w_u == 0, f"[{mode}] user-mode loop falsely slept (idle_waits={w_u})"
+        w_m, _, _ = _run_bare_cpu_test(simh, prom_bin, mmio_setup, run_s=0.15, nojit=nojit)
+        assert w_m == 0, f"[{mode}] MMIO kernel loop falsely slept (idle_waits={w_m})"
+        w_c, r_c, _ = _run_bare_cpu_test(simh, prom_bin, comp_setup, run_s=0.15, nojit=nojit)
+        assert w_c == 0, f"[{mode}] kernel compute loop falsely slept (idle_waits={w_c})"
+        assert r_c.get("G2", 0) > 10000, f"[{mode}] kernel compute loop stalled (G2={r_c.get('G2')})"
+    print("PASS (user=0, mmio=0, compute=0 in JIT & NOJIT)")
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Verify FB-029 demand-driven peripheral sleep.")
+    ap = argparse.ArgumentParser(description="Verify FB-029 demand-driven peripheral sleep & FB-029b CPU idle.")
     ap.add_argument("--simh", default=os.path.join(REPO_ROOT, "BIN", "ultra5"))
     ap.add_argument("--prom-bin", default=os.path.join(FW_DIR, "build", "ultra5_prom.bin"))
     args = ap.parse_args()
 
-    print("Testing FB-029 demand-driven peripheral sleep...")
+    print("Testing FB-029/FB-029b demand-driven sleep & multi-block CPU idle...")
     test_headless_sleep_and_wake(args.simh, args.prom_bin)
     test_kill_switch_override(args.simh, args.prom_bin)
     test_mser_idle_and_detached(args.simh, args.prom_bin)
     test_hme_sync_and_idle_cli(args.simh, args.prom_bin)
     test_source_contracts()
-    print("ALL 5/5 FB-029 SLEEP TESTS PASSED")
+    test_multiblock_idle_and_tick_irq(args.simh, args.prom_bin)
+    test_negative_no_false_positive_idle(args.simh, args.prom_bin)
+    print("ALL 7/7 FB-029/FB-029b SLEEP TESTS PASSED")
     return 0
 
 

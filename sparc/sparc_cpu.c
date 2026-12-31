@@ -93,6 +93,15 @@ REG cpu_reg[] = {
     { NULL }
 };
 
+static void sparc_idle_reset(SPARC_CPU *cpu)
+{
+    cpu->idle_in_loop = 0u;
+    cpu->idle_set_cnt = 0u;
+    cpu->idle_match_insns = 0u;
+    cpu->idle_sample_accum = 0u;
+    cpu->idle_last_mmio_seq = cpu->idle_mmio_seq;
+}
+
 static t_stat cpu_set_idle(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 {
     (void)uptr;
@@ -100,7 +109,9 @@ static t_stat cpu_set_idle(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
     (void)desc;
     sparc_idle_default = (val != 0);
     sparc_cpu.idle_enabled = sparc_idle_default;
-    sparc_cpu.idle_pc_streak = 0u;
+    sparc_idle_reset(&sparc_cpu);
+    sparc_cpu.idle_warm_cnt = 0u;
+    sparc_cpu.idle_tick_credit = 0ULL;
     sparc_cpu.idle_uart_poll = FALSE;
     return SCPE_OK;
 }
@@ -125,7 +136,9 @@ static t_stat cpu_show_jit(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
                 (unsigned long long)sparc_cpu.idle_waits);
     }
 #else
-    fprintf(st, "jit=off idle=%s", sparc_cpu.idle_enabled ? "on" : "off");
+    fprintf(st, "jit=off idle=%s (idle_waits=%llu)",
+            sparc_cpu.idle_enabled ? "on" : "off",
+            (unsigned long long)sparc_cpu.idle_waits);
 #endif
     return SCPE_OK;
 }
@@ -295,6 +308,13 @@ void sparc_trap(SPARC_CPU *cpu, uint32 tt)
 {
     t_uint64 tstate;
     uint32 tl;
+
+    /* Any trap (IRQ, syscall, page fault, window spill/fill) breaks idle quiescence.
+     * Preserve warm idle cache across 100 Hz TICK_INT and its window spill/fills;
+     * invalidate immediately on any I/O IRQ, syscall, fault, MMIO, or user mode. */
+    cpu->idle_mmio_seq++;
+    if (tt != TT_INT_LVL14 && !(tt >= TT_SPILL_0N && tt < TT_SW_TRAP))
+        cpu->idle_warm_cnt = 0u;
 
     if (sparc_pc_trace_interval() != 0u && tt < 512u) {
         trap_hist[tt]++;
@@ -1367,34 +1387,304 @@ void sparc_xcall_send(SPARC_CPU *target, t_uint64 d0, t_uint64 d1, t_uint64 d2)
     sparc_vcpu_wake(target);
 }
 
-static void sparc_cpu_idle_wait(SPARC_CPU *cpu)
+static SIM_INLINE t_uint64 sparc_idle_mix64(t_uint64 h, t_uint64 v)
 {
+    h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+static t_uint64 sparc_idle_state_hash(const SPARC_CPU *cpu)
+{
+    const t_uint64 *g = (cpu->pstate & PSTATE_IG) ? cpu->r_g_intr :
+                        (cpu->pstate & PSTATE_MG) ? cpu->r_g_mmu :
+                        (cpu->pstate & PSTATE_AG) ? cpu->r_g_alt :
+                                                    cpu->r_g_norm;
+    const t_uint64 *ow = cpu->regwin[(cpu->cwp + 1u) & SPARC_MAXWIN];
+    const t_uint64 *lw = cpu->regwin[cpu->cwp & SPARC_MAXWIN];
+    t_uint64 h = 0xCBF29CE484222325ULL;
+    uint32 i;
+
+    h = sparc_idle_mix64(h, ((t_uint64)cpu->cwp) |
+                            ((t_uint64)cpu->cansave << 8) |
+                            ((t_uint64)cpu->canrestore << 16) |
+                            ((t_uint64)cpu->ccr << 24) |
+                            ((t_uint64)cpu->pstate << 32));
+    h = sparc_idle_mix64(h, cpu->dmmu.primary_ctx);
+    for (i = 1u; i < 8u; i++)
+        h = sparc_idle_mix64(h, g[i]);
+    for (i = 0u; i < 8u; i++)
+        h = sparc_idle_mix64(h, ow[i]);
+    for (i = 0u; i < 16u; i++)
+        h = sparc_idle_mix64(h, lw[i]);
+    return h;
+}
+
+static SIM_INLINE t_bool sparc_idle_eligible(const SPARC_CPU *cpu)
+{
+    return (cpu->idle_enabled &&
+            (cpu->pstate & PSTATE_PRIV) &&
+            (cpu->pstate & PSTATE_IE) &&
+            cpu->pil == 0u &&
+            cpu->tl == 0u &&
+            (cpu->softint & 0x1FFFFu) == 0u &&
+            (cpu->intr_rx_reg & (1ULL << 5)) == 0ULL &&
+            !__atomic_load_n(&sparc_irq_dirty, __ATOMIC_RELAXED) &&
+            !simh_blkio_has_done() &&
+            !(cpu->tick_cmpr & (1ULL << 63)));
+}
+
+static void sparc_cpu_idle_wait(SPARC_CPU *cpu, t_bool from_uart_poll)
+{
+    t_bool have_tick = ((cpu->tick_cmpr & (1ULL << 63)) == 0ULL);
+    t_bool have_stick = ((cpu->stick_cmpr & (1ULL << 63)) == 0ULL);
+    t_uint64 tick_delta = have_tick ? ((cpu->tick_cmpr - cpu->tick) & 0x7FFFFFFFFFFFFFFFULL) : 0ULL;
+    t_uint64 stick_delta = have_stick ? ((cpu->stick_cmpr - cpu->tick) & 0x7FFFFFFFFFFFFFFFULL) : 0ULL;
+    t_uint64 min_delta = 0ULL;
+    t_uint64 sleep_us = from_uart_poll ? 1000ULL : 8000ULL;
+
+    if (sim_interval <= 0 || sparc_halt_req || stop_cpu)
+        return;
+
+    if (have_tick || have_stick) {
+        if (have_tick && have_stick)
+            min_delta = (tick_delta < stick_delta) ? tick_delta : stick_delta;
+        else
+            min_delta = have_tick ? tick_delta : stick_delta;
+
+        if (!from_uart_poll) {
+            t_uint64 max_8ms_ticks = ((t_uint64)SPARC_MACH_CLOCK_HZ * 8ULL) / 1000ULL;
+            t_uint64 need_ticks;
+            /*
+             * If wall-clock overshoot credit from the prior coalesced sleep already
+             * covers min_delta, advance tick strictly to tick_cmpr and raise TICK_INT
+             * immediately without sleeping again (preserves 1.0x guest clock rate).
+             */
+            if (min_delta == 0ULL || cpu->idle_tick_credit >= min_delta) {
+                if (min_delta > 0ULL) {
+                    cpu->tick += min_delta;
+                    cpu->idle_tick_credit -= min_delta;
+                }
+                if (have_tick && tick_delta <= min_delta)
+                    cpu->softint |= 1u;
+                if (have_stick && stick_delta <= min_delta) {
+#if SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
+                    cpu->softint |= 1u;
+#else
+                    cpu->softint |= (1u << 16);
+#endif
+                }
+                __atomic_store_n(&sparc_irq_dirty, 1u, __ATOMIC_RELEASE);
+                sparc_idle_reset(cpu);
+                return;
+            }
+            need_ticks = min_delta - cpu->idle_tick_credit;
+            if (need_ticks < max_8ms_ticks) {
+                t_uint64 rem_us = (need_ticks * 1000000ULL) / (t_uint64)SPARC_MACH_CLOCK_HZ;
+                if (rem_us < sleep_us)
+                    sleep_us = rem_us;
+            }
+        }
+    }
+
+    if (!from_uart_poll && sim_clock_queue != NULL && sim_clock_queue != QUEUE_LIST_END) {
+        double next_ev_us = sim_activate_time_usecs(sim_clock_queue);
+        if (next_ev_us > 0.0 && next_ev_us < (double)sleep_us)
+            sleep_us = (t_uint64)next_ev_us;
+    }
+
+    if (sleep_us < 1000ULL)
+        sleep_us = 1000ULL;
+    else if (sleep_us > 8000ULL)
+        sleep_us = 8000ULL;
+
     cpu->idle_waits++;
 #if SPARC_HAS_PTHREAD
-    struct timespec ts;
-    /*
-     * Bounded 1 ms cond_timedwait quantum prevents Solaris missed-tick/NTP
-     * drift while cutting host idle CPU from ~100% to ~1-5%. Never advance
-     * tick past tick_cmpr here without raising TICK_INT (softint |= 1u).
-     */
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_nsec += 1000000L;
-    if (ts.tv_nsec >= 1000000000L) {
-        ts.tv_sec += 1;
-        ts.tv_nsec -= 1000000000L;
-    }
-    pthread_mutex_lock(&sparc_idle_lock);
-    if (!__atomic_load_n(&sparc_irq_dirty, __ATOMIC_ACQUIRE) &&
-        !sparc_halt_req && !stop_cpu &&
-        !simh_blkio_has_done() &&
-        __atomic_load_n(&cpu->smc_head, __ATOMIC_ACQUIRE) ==
-        __atomic_load_n(&cpu->smc_tail, __ATOMIC_RELAXED)) {
-        pthread_cond_timedwait(&sparc_idle_cond, &sparc_idle_lock, &ts);
-    }
-    pthread_mutex_unlock(&sparc_idle_lock);
+    {
+        struct timespec ts_dead, ts_start, ts_end;
+        t_uint64 elapsed_ns = 0ULL;
+
+        /*
+         * Adaptive [1 ms .. 8 ms] cond_timedwait bounded by TICKCMPR/STICKCMP
+         * and next SIMH event. Measure actual wall-clock sleep via CLOCK_MONOTONIC
+         * and advance tick strictly up to min_delta — never past tick_cmpr
+         * without raising TICK_INT (softint |= 1u).
+         */
+        clock_gettime(CLOCK_MONOTONIC, &ts_start);
+        clock_gettime(CLOCK_REALTIME, &ts_dead);
+        ts_dead.tv_nsec += (long)(sleep_us * 1000ULL);
+        while (ts_dead.tv_nsec >= 1000000000L) {
+            ts_dead.tv_sec += 1;
+            ts_dead.tv_nsec -= 1000000000L;
+        }
+
+        pthread_mutex_lock(&sparc_idle_lock);
+        if (!__atomic_load_n(&sparc_irq_dirty, __ATOMIC_ACQUIRE) &&
+            !sparc_halt_req && !stop_cpu &&
+            !simh_blkio_has_done() &&
+            __atomic_load_n(&cpu->smc_head, __ATOMIC_ACQUIRE) ==
+            __atomic_load_n(&cpu->smc_tail, __ATOMIC_RELAXED)) {
+            pthread_cond_timedwait(&sparc_idle_cond, &sparc_idle_lock, &ts_dead);
+        }
+        pthread_mutex_unlock(&sparc_idle_lock);
+
+        clock_gettime(CLOCK_MONOTONIC, &ts_end);
+        if (ts_end.tv_sec > ts_start.tv_sec ||
+            (ts_end.tv_sec == ts_start.tv_sec && ts_end.tv_nsec > ts_start.tv_nsec)) {
+            t_uint64 dsec = (t_uint64)(ts_end.tv_sec - ts_start.tv_sec);
+            if (dsec > 0ULL) {
+                t_int64 dnsec = (t_int64)ts_end.tv_nsec - (t_int64)ts_start.tv_nsec;
+                elapsed_ns = dsec * 1000000000ULL + (t_uint64)dnsec;
+            } else {
+                elapsed_ns = (t_uint64)(ts_end.tv_nsec - ts_start.tv_nsec);
+            }
+            if (elapsed_ns > 50000000ULL)
+                elapsed_ns = 50000000ULL;
+        }
+
+        if (elapsed_ns > 0ULL) {
+            double ips = sim_timer_inst_per_sec();
+            if (ips > 0.0 && sim_interval > 0) {
+                double dec_d = ips * ((double)elapsed_ns / 1000000000.0);
+                int32 dec = (dec_d >= (double)sim_interval) ? sim_interval : (int32)dec_d;
+                if (dec > 0)
+                    sim_interval -= dec;
+            }
+
+            if (have_tick || have_stick) {
+                t_uint64 add_ticks = (elapsed_ns * (t_uint64)SPARC_MACH_CLOCK_HZ) / 1000000000ULL;
+                t_uint64 total_ticks = add_ticks + (from_uart_poll ? 0ULL : cpu->idle_tick_credit);
+                t_uint64 max_credit = ((t_uint64)SPARC_MACH_CLOCK_HZ * 20ULL) / 1000ULL;
+                if (total_ticks >= min_delta) {
+                    cpu->tick += min_delta;
+                    if (!from_uart_poll) {
+                        t_uint64 rem_credit = total_ticks - min_delta;
+                        cpu->idle_tick_credit = (rem_credit > max_credit) ? max_credit : rem_credit;
+                    }
+                    if (have_tick && tick_delta <= min_delta) {
+                        cpu->softint |= 1u; /* TICK_INT */
+                        __atomic_store_n(&sparc_irq_dirty, 1u, __ATOMIC_RELEASE);
+                    }
+                    if (have_stick && stick_delta <= min_delta) {
+#if SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
+                        /* [US2E] Hummingbird STICK_CMPR signals SOFTINT[0] (TICK_INT). */
+                        cpu->softint |= 1u;
 #else
-    (void)cpu;
+                        cpu->softint |= (1u << 16); /* [US2E] STICK_INT */
 #endif
+                        __atomic_store_n(&sparc_irq_dirty, 1u, __ATOMIC_RELEASE);
+                    }
+                    sparc_idle_reset(cpu);
+                } else if (total_ticks > 0ULL) {
+                    cpu->tick += total_ticks;
+                    if (!from_uart_poll)
+                        cpu->idle_tick_credit = 0ULL;
+                }
+            }
+        }
+    }
+#else
+    (void)sleep_us;
+#endif
+}
+
+static void sparc_idle_warm_record(SPARC_CPU *cpu, t_uint64 pc, t_uint64 h)
+{
+    uint32 i;
+    for (i = 0u; i < (uint32)cpu->idle_warm_cnt; i++) {
+        if (cpu->idle_warm_pcs[i] == pc && cpu->idle_warm_hashes[i] == h)
+            return;
+    }
+    if (cpu->idle_warm_cnt < SPARC_IDLE_WARM_MAX) {
+        cpu->idle_warm_pcs[cpu->idle_warm_cnt] = pc;
+        cpu->idle_warm_hashes[cpu->idle_warm_cnt] = h;
+        cpu->idle_warm_cnt++;
+    }
+}
+
+static t_bool sparc_idle_warm_match(const SPARC_CPU *cpu, t_uint64 pc, t_uint64 h)
+{
+    uint32 i;
+    for (i = 0u; i < (uint32)cpu->idle_warm_cnt; i++) {
+        if (cpu->idle_warm_pcs[i] == pc && cpu->idle_warm_hashes[i] == h)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static void sparc_idle_observe(SPARC_CPU *cpu, uint32 span_insns)
+{
+    t_uint64 pc, h;
+    uint32 i, pc_seen = 0u;
+
+    if (!sparc_idle_eligible(cpu)) {
+        if (!(cpu->pstate & PSTATE_PRIV)) {
+            cpu->idle_tick_credit = 0ULL;
+            cpu->idle_warm_cnt = 0u;
+        }
+        sparc_idle_reset(cpu);
+        return;
+    }
+    if (cpu->idle_mmio_seq != cpu->idle_last_mmio_seq) {
+        /* Reset prior candidate orbit, then fall through to record this eligible sample. */
+        sparc_idle_reset(cpu);
+    }
+
+    pc = cpu->pc;
+    if (cpu->pstate & PSTATE_AM)
+        pc &= 0xFFFFFFFFULL;
+    h = sparc_idle_state_hash(cpu);
+
+    /*
+     * Fast re-entry after a no-op 100 Hz TICK_INT: if this exact (pc, state_hash)
+     * was already confirmed in the warm idle cache with zero MMIO/non-timer traps
+     * in between, re-enter idle after SPARC_IDLE_WARM_INSNS (4K) instead of
+     * burning 32K+ instructions re-learning the exact same orbit 100x/sec.
+     */
+    if (cpu->idle_warm_cnt > 0u && sparc_idle_warm_match(cpu, pc, h)) {
+        cpu->idle_match_insns += span_insns;
+        if (cpu->idle_in_loop || cpu->idle_match_insns >= SPARC_IDLE_WARM_INSNS) {
+            cpu->idle_in_loop = 1u;
+            sparc_cpu_idle_wait(cpu, FALSE);
+            return;
+        }
+    }
+
+    /*
+     * Track a bounded orbit of (pc, architectural_state_hash) pairs.
+     * Supports both period-1 idle loops (Solaris 9 idle()->disp_getwork())
+     * and small periodic multi-state idle loops (NetBSD 11.1 idle_loop()
+     * period-3 orbit), while rejecting any progressing compute/DELAY() loop
+     * once a single PC produces > SPARC_IDLE_PC_HASH_MAX distinct hashes.
+     */
+    for (i = 0u; i < (uint32)cpu->idle_set_cnt; i++) {
+        if (cpu->idle_pcs[i] == pc) {
+            if (cpu->idle_hashes[i] == h) {
+                cpu->idle_match_insns += span_insns;
+                if (cpu->idle_in_loop || cpu->idle_match_insns >= SPARC_IDLE_ENTER_INSNS) {
+                    uint32 k;
+                    cpu->idle_in_loop = 1u;
+                    for (k = 0u; k < (uint32)cpu->idle_set_cnt && cpu->idle_warm_cnt < SPARC_IDLE_WARM_MAX; k++)
+                        sparc_idle_warm_record(cpu, cpu->idle_pcs[k], cpu->idle_hashes[k]);
+                    sparc_cpu_idle_wait(cpu, FALSE);
+                }
+                return;
+            }
+            pc_seen++;
+        }
+    }
+
+    if (pc_seen >= SPARC_IDLE_PC_HASH_MAX || cpu->idle_set_cnt >= SPARC_IDLE_SET_MAX) {
+        /* Progressing register state at same PC or >64-state working set: not idle. */
+        sparc_idle_reset(cpu);
+        cpu->idle_warm_cnt = 0u;
+        cpu->idle_pcs[0] = pc;
+        cpu->idle_hashes[0] = h;
+        cpu->idle_set_cnt = 1u;
+    } else {
+        cpu->idle_pcs[cpu->idle_set_cnt] = pc;
+        cpu->idle_hashes[cpu->idle_set_cnt] = h;
+        cpu->idle_set_cnt++;
+    }
 }
 
 t_stat sim_instr(void)
@@ -1461,6 +1751,14 @@ t_stat sim_instr(void)
             int32 max_budget = sim_interval;
             if (max_budget > 16384)
                 max_budget = 16384;
+            if (sparc_cpu.idle_enabled) {
+                if (sparc_cpu.idle_in_loop &&
+                    max_budget > (int32)SPARC_IDLE_RECHECK_BUDGET)
+                    max_budget = (int32)SPARC_IDLE_RECHECK_BUDGET;
+                else if ((sparc_cpu.idle_set_cnt > 0u || sparc_cpu.idle_warm_cnt > 0u) &&
+                         max_budget > (int32)SPARC_IDLE_PROBE_BUDGET)
+                    max_budget = (int32)SPARC_IDLE_PROBE_BUDGET;
+            }
             if (!(sparc_cpu.tick_cmpr & (1ULL << 63))) {
                 t_uint64 delta = (sparc_cpu.tick_cmpr - sparc_cpu.tick) & 0x7FFFFFFFFFFFFFFFULL;
                 if (delta <= (t_uint64)SPARC_JIT_MAX_INSNS)
@@ -1476,7 +1774,6 @@ t_stat sim_instr(void)
                     max_budget = (int32)sdelta;
             }
             if (max_budget >= (int32)SPARC_JIT_MAX_INSNS) {
-                t_uint64 pre_pc = sparc_cpu.pc;
                 t_uint64 pre_delta = (sparc_cpu.tick_cmpr - sparc_cpu.tick) & 0x7FFFFFFFFFFFFFFFULL;
                 t_uint64 pre_sdelta = (sparc_cpu.stick_cmpr - sparc_cpu.tick) & 0x7FFFFFFFFFFFFFFFULL;
                 uint32 n = sparc_jit_exec(&sparc_cpu, max_budget);
@@ -1507,24 +1804,16 @@ t_stat sim_instr(void)
                     if (sparc_cpu.idle_enabled) {
                         if (sparc_cpu.idle_uart_poll) {
                             sparc_cpu.idle_uart_poll = FALSE;
-                            sparc_cpu_idle_wait(&sparc_cpu);
-                        } else if (sparc_cpu.last_jit_pure_poll &&
-                                   !(sparc_cpu.tick_cmpr & (1ULL << 63)) &&
-                                   (sparc_cpu.pstate & PSTATE_PRIV) &&
-                                   (sparc_cpu.pstate & PSTATE_IE) &&
-                                   sparc_cpu.pil == 0u && sparc_cpu.tl <= 1u &&
-                                   !sparc_irq_dirty) {
-                            if (sparc_cpu.idle_last_pc == pre_pc) {
-                                if (++sparc_cpu.idle_pc_streak >= 4096u) {
-                                    sparc_cpu.idle_pc_streak = 0u;
-                                    sparc_cpu_idle_wait(&sparc_cpu);
-                                }
-                            } else {
-                                sparc_cpu.idle_last_pc = pre_pc;
-                                sparc_cpu.idle_pc_streak = 1u;
-                            }
+                            sparc_cpu_idle_wait(&sparc_cpu, TRUE);
                         } else {
-                            sparc_cpu.idle_pc_streak = 0u;
+                            uint32 thresh = sparc_cpu.idle_in_loop ?
+                                            SPARC_IDLE_RECHECK_INSNS : SPARC_IDLE_SAMPLE_INSNS;
+                            sparc_cpu.idle_sample_accum += n;
+                            if (sparc_cpu.idle_sample_accum >= thresh) {
+                                uint32 span = sparc_cpu.idle_sample_accum;
+                                sparc_cpu.idle_sample_accum = 0u;
+                                sparc_idle_observe(&sparc_cpu, span);
+                            }
                         }
                     }
                     continue;
@@ -1535,7 +1824,7 @@ t_stat sim_instr(void)
 
         if (sparc_cpu.idle_enabled && sparc_cpu.idle_uart_poll) {
             sparc_cpu.idle_uart_poll = FALSE;
-            sparc_cpu_idle_wait(&sparc_cpu);
+            sparc_cpu_idle_wait(&sparc_cpu, TRUE);
         }
 
         if (!sparc_ifetch_fast(&sparc_cpu, sparc_cpu.pc, &insn)) {
@@ -1594,6 +1883,15 @@ tick_advance:
             sparc_irq_dirty = 1u;
         }
         sim_interval--;
+        if (sparc_cpu.idle_enabled) {
+            uint32 thresh = sparc_cpu.idle_in_loop ?
+                            SPARC_IDLE_RECHECK_INSNS : SPARC_IDLE_SAMPLE_INSNS;
+            if (++sparc_cpu.idle_sample_accum >= thresh) {
+                uint32 span = sparc_cpu.idle_sample_accum;
+                sparc_cpu.idle_sample_accum = 0u;
+                sparc_idle_observe(&sparc_cpu, span);
+            }
+        }
         if (trace_iv != 0u && ++trace_cnt >= trace_iv) {
             uint32 ti;
             trace_cnt = 0;

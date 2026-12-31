@@ -407,13 +407,31 @@ typedef struct {
     t_uint64 next_npc_val;
     uint32   last_insn;
 
-    /* Per-vCPU idle detection state */
+    /* Per-vCPU idle detection state (FB-029b: multi-block fixed-point detector) */
+#define SPARC_IDLE_SET_MAX        64u
+#define SPARC_IDLE_WARM_MAX       8u
+#define SPARC_IDLE_PC_HASH_MAX    8u
+#define SPARC_IDLE_SAMPLE_INSNS   2048u
+#define SPARC_IDLE_ENTER_INSNS    8192u
+#define SPARC_IDLE_WARM_INSNS     2048u
+#define SPARC_IDLE_PROBE_BUDGET   4096u
+#define SPARC_IDLE_RECHECK_BUDGET 256u
+#define SPARC_IDLE_RECHECK_INSNS  128u
     t_bool   idle_enabled;
     t_bool   idle_uart_poll;
-    uint8    last_jit_pure_poll;
-    t_uint64 idle_last_pc;
-    uint32   idle_pc_streak;
+    uint8    idle_in_loop;
+    uint8    idle_set_cnt;
+    uint8    idle_warm_cnt;
+    uint32   idle_mmio_seq;
+    uint32   idle_last_mmio_seq;
+    uint32   idle_match_insns;
+    uint32   idle_sample_accum;
+    t_uint64 idle_tick_credit;
     t_uint64 idle_waits;
+    t_uint64 idle_pcs[SPARC_IDLE_SET_MAX];
+    t_uint64 idle_hashes[SPARC_IDLE_SET_MAX];
+    t_uint64 idle_warm_pcs[SPARC_IDLE_WARM_MAX];
+    t_uint64 idle_warm_hashes[SPARC_IDLE_WARM_MAX];
 } SPARC_CPU;
 
 extern SPARC_CPU sparc_cpu;
