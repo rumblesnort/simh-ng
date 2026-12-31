@@ -1,6 +1,6 @@
 /* mips_splash.h: Depth-Matched Framebuffer Boot Splash Helpers [FB-021]
  *
- * Copyright (c) 2026 Richard Fogle
+ * Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Clean-Room Sources Cited:

@@ -1,6 +1,6 @@
 /* kn05_syslist.c: DECsystem 5900/260 (KN05 / 3MAX+) device list
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Redistribution and use in source and binary forms, with or without

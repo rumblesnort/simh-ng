@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026 Richard Fogle
+ * Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * mips_hostfs.c: Clean-room endian-aware Tier 1 Firmware HostFS device for

@@ -1,5 +1,5 @@
 <!--
-  Copyright (c) 2026, Richard Fogle
+  Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
   SPDX-License-Identifier: BSD-3-Clause
 -->
 # DEC MIPS (R4400) & DECsystem 5900/260 (KN05) Clean-Room Sources

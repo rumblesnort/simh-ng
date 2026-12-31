@@ -1,6 +1,6 @@
 ; entry_resident.S: Resident Chipset, PT, & HWRPB Setup (Relocated Below 2MB)
 ;
-; Copyright (c) 2026, Richard Fogle
+; Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 ;
 ; Redistribution and use in source and binary forms, with or without

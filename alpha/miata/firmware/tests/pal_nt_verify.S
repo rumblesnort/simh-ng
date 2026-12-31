@@ -1,6 +1,6 @@
 ; pal_nt_verify.S: Clean-Room EV56 Windows NT PALcode Unit Test
 ;
-; Copyright (c) 2026, Richard Fogle
+; Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 ;
 ; Bare-metal test booted at PA 0x400000 via DEC ROM header.

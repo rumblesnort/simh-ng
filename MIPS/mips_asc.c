@@ -21,7 +21,7 @@
    CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
    KN03/KN05 IOASIC DMA integration:
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Clean-Room Sources Cited:

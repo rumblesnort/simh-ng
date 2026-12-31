@@ -1,6 +1,6 @@
 /* mips_banner.c: Dynamic Clean-Room Firmware Boot Banner Generator [FB-021]
  *
- * Copyright (c) 2026 Richard Fogle
+ * Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Clean-Room Sources Cited:
@@ -124,7 +124,7 @@ static void bn_box(BnWriter *w, const char *title, const char *console_line)
      * (STYLE_GUIDE.md §1.3). Strictly pure 7-bit monochrome ASCII (zero ANSI
      * escapes) for VT100 / guest serial ROM / os_regress.py compatibility. */
     bn_printf(w, "     ______     %.64s\n", title);
-    bn_printf(w, "   /###/\\###\\   (C) 2026 Richard Fogle\n");
+    bn_printf(w, "   /###/\\###\\   (C) 2026 rumblesnort (github.com/rumblesnort/simh-ng)\n");
     bn_printf(w, "  |###|\\_ \\##|  Licensed under the BSD 3-Clause License\n");
     bn_printf(w, "  |###\\ _\\/##|  SPDX-License-Identifier: BSD-3-Clause\n");
     bn_printf(w, "   \\###\\/###/   Upstream SIMH components MIT licensed.\n");

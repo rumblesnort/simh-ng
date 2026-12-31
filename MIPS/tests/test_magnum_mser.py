@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # test_magnum_mser.py: Headless unit test for Magnum 4-port ISA 16550A MSER + USR56K modems
 #
-# Copyright (c) 2026, Richard Fogle
+# Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 
 import os

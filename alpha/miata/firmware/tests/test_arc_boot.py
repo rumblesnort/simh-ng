@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """test_arc_boot.py: Automated ARC v1.2 / AlphaBIOS + PE/COFF + FAT16 + ISO-9660 test.
 
-Copyright (c) 2026, Richard Fogle
+Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 SPDX-License-Identifier: BSD-3-Clause
 """
 

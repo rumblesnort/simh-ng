@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Richard Fogle
+# Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # test_mips_banners.py: Verify FB-021 dynamic clean-room firmware boot banners
@@ -156,7 +156,7 @@ def main():
             out = run_banner(sim, ["SET CPU 64M"] if sim != "pmax" else ["SET CPU 16M"])
             assert_contains(out, "/###/\\###\\", sim)
             assert_contains(out, "\\###\\/###/", sim)
-            assert_contains(out, "(C) 2026 Richard Fogle", sim)
+            assert_contains(out, "(C) 2026 rumblesnort (github.com/rumblesnort/simh-ng)", sim)
             assert_contains(out, "BSD-3-Clause", sim)
             assert_absent(out, "\x1b[", sim)
             non_ascii = [ch for ch in out if ord(ch) > 0x7F]

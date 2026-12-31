@@ -1,6 +1,6 @@
 /* mips_fpu.c: R4400 CP1 Floating-Point Unit
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Redistribution and use in source and binary forms, with or without

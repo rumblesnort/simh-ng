@@ -1,7 +1,7 @@
 /* magnum_sonic.c: National Semiconductor DP83932 SONIC Ethernet for MIPS Magnum R4000 (Jazz)
 
    Adapted from MIPS/news/news_sonic.c:
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Redistribution and use in source and binary forms, with or without

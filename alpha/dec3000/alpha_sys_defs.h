@@ -1,6 +1,6 @@
 /* alpha_sys_defs.h: DEC 3000 (KN15AA, EV4 + TURBOchannel) system definitions
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Clean-room implementation based on:

@@ -1,6 +1,6 @@
 /* mips_tc.c: TURBOchannel bus manager, Extender, PMAZC-AA, and PMAD-BA (DECaudio)
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Permission is hereby granted, free of charge, to any person obtaining a

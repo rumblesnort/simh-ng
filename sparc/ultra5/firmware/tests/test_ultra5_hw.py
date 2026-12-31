@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # test_ultra5_hw.py: Ultra 5 Sabre/IDE/ATAPI/Serial/OFW hardware tests
 #
-# Copyright (c) 2026, Richard Fogle
+# Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Redistribution and use in source and binary forms, with or without

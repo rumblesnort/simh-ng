@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # test_mips_fb.py: MIPS TURBOchannel Framebuffer (PMAG-BA/AA) & LK201/VSXXX Verification
 #
-# Copyright (c) 2026, Richard Fogle
+# Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Redistribution and use in source and binary forms, with or without

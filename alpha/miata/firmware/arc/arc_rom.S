@@ -1,6 +1,6 @@
 ; arc_rom.S: DEC ROM Header & SROM Relocator for Miata ARC Firmware
 ;
-; Copyright (c) 2026, Richard Fogle
+; Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 ;
 ; Clean-room DEC Alpha ROM header (EBSDK romhead.h magic 0xEA030001/0x15FCFFFE)

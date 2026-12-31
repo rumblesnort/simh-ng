@@ -1,6 +1,6 @@
 ; arc_spb_mem.S: ARC v1.2 SPB, 43-Entry FirmwareVector, 32-Entry VendorVector, Memory, Time & Env
 ;
-; Copyright (c) 2026, Richard Fogle
+; Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 
 arc_spb_init:

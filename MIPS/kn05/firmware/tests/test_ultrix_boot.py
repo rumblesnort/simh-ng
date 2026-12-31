@@ -2,7 +2,7 @@
 # test_ultrix_boot.py: Automated ULTRIX V4.5 (RISC/pmax) Boot, Networking,
 #                      Root Password Change, and Cold-Reboot Survival Regression
 #
-# Copyright (c) 2026, Richard Fogle
+# Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Redistribution and use in source and binary forms, with or without

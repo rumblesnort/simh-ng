@@ -2,7 +2,7 @@
 # test_news5000_boot.py: Sony NEWS NWS-5000 (R4400 Big-Endian, APbus)
 #                        Clean-Room PROM + NetBSD 11.1/newsmips Boot Test
 #
-# Copyright (c) 2026, Richard Fogle
+# Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Redistribution and use in source and binary forms, with or without

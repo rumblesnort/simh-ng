@@ -1,6 +1,6 @@
 /* ultra5_io.c: Sun Ultra 5 chipset, Sabre PBM/IOMMU, EBus2, M48T59, SAB82532, CMD646 IDE
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Redistribution and use in source and binary forms, with or without

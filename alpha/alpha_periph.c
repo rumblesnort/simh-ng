@@ -6,7 +6,7 @@
    - KBD:  i8042 PS/2 Keyboard & Mouse Controller (0x60/0x64, IRQ 1 / IRQ 12)
    - VGA:  PCI VGA Framebuffer (S3 Trio64V+ 5333:8811, Bus 1 Slot 12)
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Redistribution and use in source and binary forms, with or without

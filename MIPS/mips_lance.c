@@ -1,6 +1,6 @@
 /* mips_lance.c: AMD Am7990 LANCE Ethernet controller for DECsystem 5900 (KN05)
 
-   Copyright (c) 2026, Richard Fogle
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
    SPDX-License-Identifier: BSD-3-Clause
 
    Permission is hereby granted, free of charge, to any person obtaining a

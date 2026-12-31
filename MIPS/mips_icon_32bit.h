@@ -1,6 +1,6 @@
 /* mips_icon_32bit.h: Embedded 128x128 32-bit Interlocking S-Diamond Dock Icon
  *
- * Copyright (c) 2026 Richard Fogle
+ * Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
  * SPDX-License-Identifier: BSD-3-Clause
  */
 

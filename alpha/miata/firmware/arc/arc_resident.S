@@ -1,6 +1,6 @@
 ; arc_resident.S: Top-Level Resident Image for Miata ARC Firmware
 ;
-; Copyright (c) 2026, Richard Fogle
+; Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 ;
 ; Combines 16 KB clean-room Windows NT PALcode (PA 0x008000..0x00BFFF) and
