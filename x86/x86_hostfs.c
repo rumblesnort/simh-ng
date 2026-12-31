@@ -36,7 +36,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
 #include <sys/statvfs.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #include <utime.h>
@@ -44,6 +46,116 @@
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
+
+#if defined(_WIN32)
+#include <direct.h>
+#include <io.h>
+#include <windows.h>
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#ifndef O_BINARY
+#define O_BINARY _O_BINARY
+#endif
+#ifndef S_ISLNK
+#define S_ISLNK(m) 0
+#endif
+#define lstat(p, st) stat ((p), (st))
+#define mkdir(p, m) _mkdir (p)
+#define fsync(fd) _commit (fd)
+
+static char *hostfs_win32_realpath (const char *path, char *out)
+{
+    char *p;
+    if (_fullpath (out, path, PATH_MAX) == NULL)
+        return NULL;
+    for (p = out; *p != '\0'; p++) {
+        if (*p == '\\')
+            *p = '/';
+    }
+    struct stat st;
+    if (stat (out, &st) != 0)
+        return NULL;
+    return out;
+}
+#define realpath(p, out) hostfs_win32_realpath ((p), (out))
+
+static ssize_t hostfs_win32_pread (int fd, void *buf, size_t count, int64_t off)
+{
+    HANDLE h = (HANDLE)_get_osfhandle (fd);
+    OVERLAPPED ov;
+    DWORD nread = 0;
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    if (off < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    memset (&ov, 0, sizeof (ov));
+    ov.Offset = (DWORD)((uint64_t)off & 0xFFFFFFFFu);
+    ov.OffsetHigh = (DWORD)(((uint64_t)off >> 32) & 0xFFFFFFFFu);
+    if (!ReadFile (h, buf, (DWORD)count, &nread, &ov)) {
+        if (GetLastError () == ERROR_HANDLE_EOF)
+            return 0;
+        errno = EIO;
+        return -1;
+    }
+    return (ssize_t)nread;
+}
+
+static ssize_t hostfs_win32_pwrite (int fd, const void *buf, size_t count, int64_t off)
+{
+    HANDLE h = (HANDLE)_get_osfhandle (fd);
+    OVERLAPPED ov;
+    DWORD nwritten = 0;
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    if (off < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    memset (&ov, 0, sizeof (ov));
+    ov.Offset = (DWORD)((uint64_t)off & 0xFFFFFFFFu);
+    ov.OffsetHigh = (DWORD)(((uint64_t)off >> 32) & 0xFFFFFFFFu);
+    if (!WriteFile (h, buf, (DWORD)count, &nwritten, &ov)) {
+        errno = EIO;
+        return -1;
+    }
+    return (ssize_t)nwritten;
+}
+#define pread(fd, buf, len, off) hostfs_win32_pread ((fd), (buf), (len), (int64_t)(off))
+#define pwrite(fd, buf, len, off) hostfs_win32_pwrite ((fd), (buf), (len), (int64_t)(off))
+#endif
+
+static t_bool hostfs_query_disk_space (const char *path, t_uint64 *out_total, t_uint64 *out_avail)
+{
+#if defined(_WIN32)
+    ULARGE_INTEGER avail_caller, total_bytes, total_free;
+    if (!GetDiskFreeSpaceExA (path, &avail_caller, &total_bytes, &total_free))
+        return FALSE;
+    *out_total = (t_uint64)total_bytes.QuadPart;
+    *out_avail = (t_uint64)avail_caller.QuadPart;
+    return TRUE;
+#else
+    struct statvfs sv;
+    if (statvfs (path, &sv) != 0)
+        return FALSE;
+    t_uint64 bsz = sv.f_frsize ? (t_uint64)sv.f_frsize : (t_uint64)sv.f_bsize;
+    *out_total = (t_uint64)sv.f_blocks * bsz;
+    *out_avail = (t_uint64)sv.f_bavail * bsz;
+    return TRUE;
+#endif
+}
 
 /* Paravirtual I/O port window (clean-room SIMH HostFS) */
 #define HOSTFS_PORT_BASE    0x5640u
@@ -311,7 +423,10 @@ static t_uint64 hostfs_dir_cache_tick = 0;
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
 #endif
-#define HOSTFS_OPEN_SAFE_FLAGS (O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+#define HOSTFS_OPEN_SAFE_FLAGS (O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_BINARY)
 
 static void hostfs_dir_cache_invalidate (void)
 {
@@ -485,7 +600,11 @@ static uint16 errno_to_dos (int e)
 static void unix_to_dos_time (time_t t, uint16 *out_time, uint16 *out_date)
 {
     struct tm tm_buf;
+#if defined(_WIN32)
+    struct tm *tm = (localtime_s (&tm_buf, &t) == 0) ? &tm_buf : NULL;
+#else
     struct tm *tm = localtime_r (&t, &tm_buf);
+#endif
     if (!tm) {
         *out_time = 0u;
         *out_date = 0x0021u; /* 1980-01-01 */
@@ -1763,13 +1882,12 @@ static uint8 handle_int2f (void)
         if (toupper ((unsigned char)cds_head[0]) != ('A' + hfs.drive_idx) || cds_head[1] != ':')
             return 0u;
         hfs.int2f_calls++;
-        struct statvfs vfs;
+        t_uint64 total_bytes = 0, avail_bytes = 0;
         uint32 total_cl = 32768u;
         uint32 free_cl  = 16384u;
-        if (statvfs (hfs.root, &vfs) == 0) {
-            t_uint64 bsz = (t_uint64)(vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize);
-            t_uint64 tot = ((t_uint64)vfs.f_blocks * bsz) / 32768ULL;
-            t_uint64 av  = ((t_uint64)vfs.f_bavail * bsz) / 32768ULL;
+        if (hostfs_query_disk_space (hfs.root, &total_bytes, &avail_bytes)) {
+            t_uint64 tot = total_bytes / 32768ULL;
+            t_uint64 av  = avail_bytes / 32768ULL;
             /* Cap below 65535 clusters (32 KB clusters = ~2 GB max for 16-bit DOS) */
             if (tot > 65500ULL) tot = 65500ULL;
             if (av > tot) av = tot;
@@ -3863,15 +3981,10 @@ static uint8 handle_nt (void)
             status = NT_STATUS_INVALID_PARAMETER;
             break;
         }
-        struct statvfs sv;
         t_uint64 total = 2147483648ULL;
         t_uint64 avail = 1073741824ULL;
-        if (statvfs (hfs.root, &sv) == 0) {
-            t_uint64 bsz = sv.f_frsize ? (t_uint64)sv.f_frsize : (t_uint64)sv.f_bsize;
-            total = (t_uint64)sv.f_blocks * bsz;
-            avail = (t_uint64)sv.f_bavail * bsz;
-            /* Clamp slightly below 2 GB? No, 64-bit AllocationUnits handles > 4 GB cleanly */
-        }
+        hostfs_query_disk_space (hfs.root, &total, &avail);
+        /* Clamp slightly below 2 GB? No, 64-bit AllocationUnits handles > 4 GB cleanly */
         uint32 ssz = 512u;
         uint32 spc = 8u;
         uint8 vbuf[HFS_NT_VOLINFO_SIZE];

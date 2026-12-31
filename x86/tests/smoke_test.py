@@ -20,7 +20,10 @@ from __future__ import annotations
 
 import argparse
 import os
-import pty
+try:
+    import pty
+except ImportError:
+    pty = None
 import re
 import select
 import signal
@@ -339,9 +342,13 @@ def run_bios_banner_check(binary: str, bios_path: str, timeout_s: float) -> tupl
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Headless CI smoke test for BIN/x86")
-    ap.add_argument("--bin", default="BIN/x86", help="Path to x86 simulator binary")
+    ap.add_argument("--bin", default="BIN/x86" + (".exe" if os.name == "nt" else ""), help="Path to x86 simulator binary")
     ap.add_argument("--timeout", type=float, default=15.0, help="Per-mode wall-clock timeout in seconds")
     args = ap.parse_args()
+
+    if pty is None:
+        print("SKIP: smoke_test.py requires POSIX pty")
+        return 0
 
     if not os.path.isfile(args.bin):
         print(f"ERROR: simulator binary not found: {args.bin}", file=sys.stderr)

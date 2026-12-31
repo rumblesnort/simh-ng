@@ -2231,8 +2231,18 @@ CDC1700_OPT = -I ${CDC1700D}
 # NETWORK_OPT (PCAP/VDE/NAT/UDP), VIDEO_CCDEFS/LDFLAGS, plus AIO_CCDEFS (async disk/console I/O) for UNIX/VMS guests.
 ALPHAD = ${SIMHD}/alpha
 X86D = ${SIMHD}/x86
+ifneq (${WIN32},)
+ifeq (1,${SIMH_WIN32_STATIC})
+X86_WIN32_CCDEFS = -DHAVE_LIBSDL -DUSE_SIM_VIDEO -DHAVE_LIBPNG -DHAVE_ZLIB $(filter-out -Dmain=SDL_main,$(shell sdl2-config --cflags))
+X86_WIN32_STATIC_GCC = $(if $(findstring clang,${GCC}),,-static-libgcc)
+X86_WIN32_LD     = -static ${X86_WIN32_STATIC_GCC} $(filter-out -mwindows -lSDL2main,$(shell sdl2-config --static-libs)) -lpng -lz -lpthread -lws2_32 -lwinmm -liphlpapi -luser32 -lgdi32 -limm32 -lole32 -loleaut32 -lversion -luuid -ladvapi32 -lsetupapi -lshell32
+else
+X86_WIN32_CCDEFS =
+X86_WIN32_LD     = -lpthread -lws2_32 -lwinmm -liphlpapi
+endif
+endif
 X86 = ${X86D}/x86_cpu.c ${X86D}/x86_jit.c ${X86D}/x86_chipset.c ${X86D}/x86_ne2000.c ${X86D}/x86_rtl8139.c ${X86D}/x86_mser.c ${X86D}/x86_vga.c ${X86D}/x86_sb16.c ${X86D}/x86_hostfs.c ${X86D}/x86_clip.c ${X86D}/x86_sys.c
-X86_OPT = -I ${X86D} -DUSE_INT64 ${NETWORK_OPT} ${VIDEO_CCDEFS} ${VIDEO_LDFLAGS} ${AIO_CCDEFS}
+X86_OPT = -I ${X86D} -DUSE_INT64 ${NETWORK_OPT} ${VIDEO_CCDEFS} ${X86_WIN32_CCDEFS} ${VIDEO_LDFLAGS} ${X86_WIN32_LD} ${AIO_CCDEFS}
 ifeq (Darwin,$(OSTYPE))
 X86 += ${X86D}/x86_macos_menu.m
 X86_OPT += -framework AppKit

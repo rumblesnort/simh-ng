@@ -4,7 +4,10 @@
 """Headless CI unit test for Oxford OX16PCI954 4-port PCI 16550A (MSER) + USR 56K modems."""
 
 import os
-import pty
+try:
+    import pty
+except ImportError:
+    pty = None
 import re
 import select
 import signal
@@ -14,7 +17,7 @@ import sys
 import tempfile
 import time
 
-SIM_BIN = os.environ.get("SIMH_X86_BIN", os.path.join("BIN", "x86"))
+SIM_BIN = os.environ.get("SIMH_X86_BIN", os.path.join("BIN", "x86" + (".exe" if os.name == "nt" else "")))
 BIOS_BIN = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "BIOS", "build", "bios_simh.bin",
@@ -75,6 +78,9 @@ def run_simh(cmds, timeout=20.0):
 
 
 def main():
+    if pty is None:
+        print("SKIP: test_mser.py requires POSIX pty")
+        return 0
     if not os.path.exists(SIM_BIN):
         print(f"ERROR: simulator binary not found: {SIM_BIN}", file=sys.stderr)
         return 1

@@ -19,7 +19,10 @@ from __future__ import annotations
 
 import argparse
 import os
-import pty
+try:
+    import pty
+except ImportError:
+    pty = None
 import re
 import select
 import signal
@@ -333,9 +336,13 @@ def run_mode(sim_bin: str, rom_path: str, jit: bool, timeout_s: float) -> tuple[
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Cross-page #PF write atomicity unit test")
-    ap.add_argument("--bin", default="BIN/x86", help="Path to simh-ng x86 binary")
+    ap.add_argument("--bin", default="BIN/x86" + (".exe" if os.name == "nt" else ""), help="Path to simh-ng x86 binary")
     ap.add_argument("--timeout", type=float, default=15.0, help="Per-mode timeout (s)")
     args = ap.parse_args()
+
+    if pty is None:
+        print("SKIP: test_cpu_pf_atomic.py requires POSIX pty")
+        return 0
 
     if not os.path.exists(args.bin):
         print(f"FAIL: simulator binary not found: {args.bin}", file=sys.stderr)

@@ -1,0 +1,259 @@
+# Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# simh-ng Multi-OS CI (Linux x86_64, Linux ARM64 JIT, Windows 10/11 amd64 & arm64)
+# Additive workflow; upstream Open SIMH workflows remain untouched.
+
+name: simh-ng CI
+
+on:
+  push:
+    branches: [bios, alpha, mips, sparc, main]
+    paths-ignore:
+      - '**/*.md'
+  pull_request:
+    branches: [bios, alpha, mips, sparc, main]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+    inputs:
+      run_riscv:
+        description: 'Run optional self-hosted linux-riscv64 job'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: simh-ng-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x86_64:
+    name: Linux x86_64 (-Werror, SDL2 dummy + nasm)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SDL_VIDEODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc make libsdl2-dev libpng-dev zlib1g-dev \
+            libpcap-dev libedit-dev libpcre2-dev nasm python3
+      - name: Build x86 BIOS and simulator (-Werror)
+        run: |
+          make -C x86/BIOS
+          mkdir -p BIN
+          make x86 CFLAGS_G="-Werror"
+      - name: Run x86 unit & smoke tests (7/7)
+        run: |
+          for t in \
+            x86/tests/smoke_test.py \
+            x86/tests/test_cpu_pf_atomic.py \
+            x86/tests/test_vga_s3.py \
+            x86/tests/test_x86_clip.py \
+            x86/tests/test_mser.py \
+            x86/tests/test_mk_vxd.py \
+            x86/tests/test_mk_sys.py; do
+            echo "=== $t ==="
+            timeout 180 python3 "$t"
+          done
+
+  linux-arm64:
+    name: Linux ARM64 (-fPIC -Werror, JIT=1)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    env:
+      SDL_VIDEODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc make libsdl2-dev libpng-dev zlib1g-dev \
+            libpcap-dev libedit-dev libpcre2-dev nasm python3
+      - name: Build x86 BIOS and simulator (-fPIC -Werror)
+        run: |
+          make -C x86/BIOS
+          mkdir -p BIN
+          make x86 CFLAGS_G="-fPIC -Werror"
+      - name: Run x86 unit & smoke tests (ARM64 JIT, 7/7)
+        run: |
+          for t in \
+            x86/tests/smoke_test.py \
+            x86/tests/test_cpu_pf_atomic.py \
+            x86/tests/test_vga_s3.py \
+            x86/tests/test_x86_clip.py \
+            x86/tests/test_mser.py \
+            x86/tests/test_mk_vxd.py \
+            x86/tests/test_mk_sys.py; do
+            echo "=== $t ==="
+            timeout 180 python3 "$t"
+          done
+
+  windows-amd64:
+    name: Windows 10/11 amd64 (MSYS2 UCRT64, static -Werror)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      SDL_VIDEODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-python
+            zip
+      - name: Build x86 standalone static .exe (-Werror)
+        run: |
+          mkdir -p BIN
+          mingw32-make x86 WIN32=1 SIMH_WIN32_STATIC=1 CFLAGS_G="-Werror"
+          ls -la BIN/x86.exe
+      - name: Verify zero non-inbox DLL imports
+        run: |
+          echo "=== DLL imports: BIN/x86.exe ==="
+          dlls=$(objdump -p BIN/x86.exe | grep "DLL Name:" | awk '{print $3}' | sort -u)
+          echo "$dlls"
+          if echo "$dlls" | grep -iE '(SDL2\.dll|libwinpthread|libgcc|libstdc\+\+|libssp|libpng|zlib|msys-|libc\+\+|libunwind)'; then
+            echo "ERROR: non-inbox DLL dependency detected in BIN/x86.exe" >&2
+            exit 1
+          fi
+      - name: Run Windows-safe CLI smoke & unit tests
+        run: |
+          echo "=== SHOW VERSION: x86 ==="
+          printf "SHOW VERSION\nQUIT\n" | ./BIN/x86.exe | head -n 20
+          for t in \
+            x86/tests/test_vga_s3.py \
+            x86/tests/test_x86_clip.py \
+            x86/tests/test_mk_vxd.py \
+            x86/tests/test_mk_sys.py; do
+            echo "=== $t ==="
+            timeout 180 python3 "$t"
+          done
+      - name: Package Windows amd64 standalone artifact
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir -p dist/simh-ng-x86-win-amd64
+          cp BIN/x86.exe x86/BIOS/build/bios_simh.bin LICENSE.txt dist/simh-ng-x86-win-amd64/
+          (cd dist/simh-ng-x86-win-amd64 && sha256sum x86.exe bios_simh.bin LICENSE.txt > SHA256SUMS.txt)
+          (cd dist && zip -r simh-ng-x86-win-amd64.zip simh-ng-x86-win-amd64)
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: simh-ng-x86-win-amd64
+          path: dist/simh-ng-x86-win-amd64.zip
+      - uses: actions/attest-build-provenance@v2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          subject-path: dist/simh-ng-x86-win-amd64.zip
+
+  windows-arm64:
+    name: Windows 11 arm64 (MSYS2 CLANGARM64, static -Werror)
+    runs-on: windows-11-arm
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      SDL_VIDEODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANGARM64
+          update: false
+          install: >-
+            mingw-w64-clang-aarch64-clang
+            mingw-w64-clang-aarch64-llvm
+            mingw-w64-clang-aarch64-make
+            mingw-w64-clang-aarch64-SDL2
+            mingw-w64-clang-aarch64-libpng
+            mingw-w64-clang-aarch64-zlib
+            mingw-w64-clang-aarch64-python
+            zip
+      - name: Build x86 standalone static .exe (CLANGARM64, -Werror)
+        run: |
+          mkdir -p BIN
+          mingw32-make x86 GCC=clang WIN32=1 SIMH_WIN32_STATIC=1 CFLAGS_G="-DX86_JIT_ENABLE=0 -Werror"
+          ls -la BIN/x86.exe
+      - name: Verify zero non-inbox DLL imports
+        run: |
+          OBJDUMP=$(command -v objdump || command -v llvm-objdump)
+          echo "=== DLL imports: BIN/x86.exe ==="
+          dlls=$("$OBJDUMP" -p BIN/x86.exe | grep "DLL Name:" | awk '{print $3}' | sort -u)
+          echo "$dlls"
+          if echo "$dlls" | grep -iE '(SDL2\.dll|libwinpthread|libgcc|libstdc\+\+|libssp|libpng|zlib|msys-|libc\+\+|libunwind)'; then
+            echo "ERROR: non-inbox DLL dependency detected in BIN/x86.exe" >&2
+            exit 1
+          fi
+      - name: Run Windows ARM64 CLI smoke & unit tests
+        run: |
+          echo "=== SHOW VERSION: x86 ==="
+          printf "SHOW VERSION\nQUIT\n" | ./BIN/x86.exe | head -n 20
+          for t in \
+            x86/tests/test_vga_s3.py \
+            x86/tests/test_x86_clip.py \
+            x86/tests/test_mk_vxd.py \
+            x86/tests/test_mk_sys.py; do
+            echo "=== $t ==="
+            timeout 180 python3 "$t"
+          done
+      - name: Package Windows arm64 standalone artifact
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir -p dist/simh-ng-x86-win-arm64
+          cp BIN/x86.exe x86/BIOS/build/bios_simh.bin LICENSE.txt dist/simh-ng-x86-win-arm64/
+          (cd dist/simh-ng-x86-win-arm64 && sha256sum x86.exe bios_simh.bin LICENSE.txt > SHA256SUMS.txt)
+          (cd dist && zip -r simh-ng-x86-win-arm64.zip simh-ng-x86-win-arm64)
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: simh-ng-x86-win-arm64
+          path: dist/simh-ng-x86-win-arm64.zip
+      - uses: actions/attest-build-provenance@v2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          subject-path: dist/simh-ng-x86-win-arm64.zip
+
+  linux-riscv64:
+    name: Linux RISC-V 64 (self-hosted, optional)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_riscv == true }}
+    runs-on: [self-hosted, linux, riscv64]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build x86 targets (-Werror)
+        run: |
+          mkdir -p BIN
+          make x86 CFLAGS_G="-Werror"
+      - name: Run x86 unit tests
+        run: |
+          python3 x86/tests/smoke_test.py
+          python3 x86/tests/test_cpu_pf_atomic.py
+          python3 x86/tests/test_vga_s3.py
+          python3 x86/tests/test_x86_clip.py

@@ -5,9 +5,13 @@
 fullscreen preservation, and clean-room VBE 2.0 widescreen mode table."""
 
 import os
-import pty
+try:
+    import pty
+except ImportError:
+    pty = None
 import re
 import select
+import shutil
 import signal
 import struct
 import subprocess
@@ -17,7 +21,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO_ROOT = os.path.dirname(ROOT)
-SIM_BIN = os.path.join(REPO_ROOT, "BIN", "x86")
+SIM_BIN = os.path.join(REPO_ROOT, "BIN", "x86" + (".exe" if os.name == "nt" else ""))
 VGA_C = os.path.join(ROOT, "x86_vga.c")
 MENU_M = os.path.join(ROOT, "x86_macos_menu.m")
 BIOS_ASM = os.path.join(ROOT, "BIOS", "bios.asm")
@@ -209,6 +213,9 @@ def _build_vbe_lfb_prog(w, h, bpp, tl_pix, br_pix):
 def _run_live_vbe_lfb_test(w, h, bpp, tl_pix, tl_rgb, br_pix, br_rgb):
     """Run BIN/x86 bare-metal to verify SHOW VGA MODE and SET VGA SCREENSHOT=
     at w x h x bpp with corner-pixel validation and zero overflow."""
+    if pty is None:
+        print(f"SKIP: live {w}x{h}x{bpp} LFB test (POSIX pty unavailable on this OS)")
+        return True
     if not os.path.exists(SIM_BIN):
         print(f"SKIP: live {w}x{h}x{bpp} LFB test (BIN/x86 not built)")
         return True
@@ -440,10 +447,13 @@ def main():
             else:
                 print(f"PASS: bios_simh.bin contains {needle.decode()}")
 
-    cc = os.environ.get("CC", "cc")
+    cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if not cc:
+        print("FAIL: no C compiler found", file=sys.stderr)
+        return 1
     with tempfile.TemporaryDirectory() as td:
         cpath = os.path.join(td, "test_vga_s3.c")
-        exe = os.path.join(td, "test_vga_s3")
+        exe = os.path.join(td, "test_vga_s3" + (".exe" if os.name == "nt" else ""))
         with open(cpath, "w", encoding="utf-8") as f:
             f.write(C_HARNESS)
         rc = subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", cpath, "-o", exe]).returncode

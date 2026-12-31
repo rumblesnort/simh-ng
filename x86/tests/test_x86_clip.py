@@ -217,7 +217,7 @@ def main() -> int:
     ap.add_argument("--simh", required=False, default=None)
     ap.parse_args()
 
-    cc = shutil.which("cc") or shutil.which("gcc")
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
     if not cc:
         print("FAIL: no C compiler found", file=sys.stderr)
         return 1
@@ -232,7 +232,7 @@ def main() -> int:
     )
     with tempfile.TemporaryDirectory(prefix="x86_clip_test_", dir=use_base) as td:
         harness_c = os.path.join(td, "clip_test.c")
-        exe = os.path.join(td, "clip_test")
+        exe = os.path.join(td, "clip_test" + (".exe" if os.name == "nt" else ""))
         with open(harness_c, "w", encoding="utf-8") as f:
             f.write(C_HARNESS)
         cmd = [
@@ -240,9 +240,10 @@ def main() -> int:
             f"-I{X86_DIR}",
             os.path.join(X86_DIR, "x86_clip.c"),
             harness_c,
-            "-lpthread",
-            "-o", exe,
         ]
+        if os.name != "nt":
+            cmd.append("-lpthread")
+        cmd.extend(["-o", exe])
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
         if res.returncode != 0:
             print(res.stdout, res.stderr, file=sys.stderr)

@@ -544,7 +544,11 @@ static void cmos_refresh_time (void)
     if (eff == cmos_last_sec)
         return;
     struct tm tm_buf;
+#if defined(_WIN32)
+    struct tm *t = (localtime_s (&tm_buf, &eff) == 0) ? &tm_buf : NULL;
+#else
     struct tm *t = localtime_r (&eff, &tm_buf);
+#endif
     if (!t)
         return;
     cmos_last_sec = eff;
