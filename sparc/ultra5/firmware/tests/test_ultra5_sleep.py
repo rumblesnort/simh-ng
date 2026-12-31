@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 import pty
 import select
@@ -38,6 +39,7 @@ import signal
 import socket
 import subprocess
 import sys
+import termios
 import time
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -92,13 +94,23 @@ def _run_pty_session(simh: str, prom_bin: str, sleep_env: str,
         env.update(extra_env)
 
     master_fd, slave_fd = pty.openpty()
+
+    def _setup_ctty() -> None:
+        # On headless Linux (!USE_SIM_VIDEO), sim_console.c sets VINTR = ^E,
+        # so the PTY needs a controlling terminal (TIOCSCTTY) to deliver SIGINT.
+        os.setsid()
+        try:
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        except OSError:
+            pass
+
     proc = subprocess.Popen(
         [simh],
         stdin=slave_fd,
         stdout=slave_fd,
         stderr=subprocess.PIPE,
         env=env,
-        start_new_session=True,
+        preexec_fn=_setup_ctty,
     )
     os.close(slave_fd)
     err_fd = proc.stderr.fileno() if proc.stderr else -1
