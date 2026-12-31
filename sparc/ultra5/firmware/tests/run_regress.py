@@ -35,6 +35,7 @@ import subprocess
 import sys
 import time
 
+EXE = ".exe" if os.name == "nt" else ""
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 FW_DIR = os.path.dirname(TESTS_DIR)
 REPO_ROOT = os.path.normpath(os.path.join(FW_DIR, "..", "..", ".."))
@@ -43,10 +44,11 @@ REPO_ROOT = os.path.normpath(os.path.join(FW_DIR, "..", "..", ".."))
 def _kill_pg(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
         return
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
+    if hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
     try:
         proc.kill()
     except OSError:
@@ -55,7 +57,7 @@ def _kill_pg(proc: subprocess.Popen) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run SPARC regression tests with hard wall-clock timeouts.")
-    ap.add_argument("--simh", default=os.path.join(REPO_ROOT, "BIN", "ultra5"))
+    ap.add_argument("--simh", default=os.path.join(REPO_ROOT, "BIN", f"ultra5{EXE}"))
     ap.add_argument("--prom-bin", default=os.path.join(FW_DIR, "build", "ultra5_prom.bin"))
     ap.add_argument("--per-test-timeout", type=float, default=None)
     ap.add_argument("--total-timeout", type=float, default=300.0)
@@ -74,6 +76,7 @@ def main() -> int:
         ("test_simh_blkio", "test_simh_blkio.py", [], 60.0),
         ("test_ultra5_sleep", "test_ultra5_sleep.py", ["--simh", args.simh, "--prom-bin", args.prom_bin], 60.0),
         ("test_ultra5_glm", "test_ultra5_glm.py", ["--simh", args.simh, "--prom-bin", args.prom_bin], 90.0),
+        ("test_simh_zblk", "test_simh_zblk.py", ["--simh", args.simh, "--prom-bin", args.prom_bin], 90.0),
     ]
 
     suite_start = time.monotonic()

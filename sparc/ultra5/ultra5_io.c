@@ -41,6 +41,7 @@
 #include "sparc_hostfs.h"
 #include "sparc_jit.h"
 #include "simh_blkio.h"
+#include "simh_zblk.h"
 #include "simh_proto_ide.h"
 #include <errno.h>
 #include <stdio.h>
@@ -51,6 +52,11 @@
 #include <mach-o/dyld.h>
 #elif defined(__linux__)
 #include <unistd.h>
+#elif defined(_WIN32)
+#include <io.h>
+#include <windows.h>
+#define fseeko _fseeki64
+#define ftello _ftelli64
 #endif
 #if SPARC_HAS_PTHREAD
 #include <pthread.h>
@@ -215,6 +221,16 @@ static t_stat rom_load_exe_relative(void)
     if (n <= 0)
         return SCPE_OPENERR;
     exe_path[n] = '\0';
+#elif defined(_WIN32)
+    DWORD n = GetModuleFileNameA(NULL, exe_path, (DWORD)(sizeof(exe_path) - 1));
+    char *p;
+    if (n == 0 || n >= sizeof(exe_path))
+        return SCPE_OPENERR;
+    exe_path[n] = '\0';
+    for (p = exe_path; *p != '\0'; p++) {
+        if (*p == '\\')
+            *p = '/';
+    }
 #else
     return SCPE_OPENERR;
 #endif
@@ -2048,6 +2064,7 @@ static void ide_bind_unit_blkio(int unit, UNIT *uptr)
     uint32_t blk_id = SIMH_BLKIO_INVALID_ID;
     t_bool ro = ((uptr->flags & UNIT_RO) != 0) || (unit == 2);
     t_bool is_atapi = (unit == 2);
+    bool is_zblk = false;
     int fd;
 
     ide_ensure_blkio();
@@ -2057,8 +2074,12 @@ static void ide_bind_unit_blkio(int unit, UNIT *uptr)
         ide_drives[unit].present = false;
     }
     fd = uptr->fileref ? fileno(uptr->fileref) : -1;
-    if (fd >= 0 && simh_blkio_open_raw(fd, sz_bytes, ro ? true : false, &blk_id) == 0) {
-        /* Preferred fast path: stateless dup()'d OS descriptor (pread/pwrite/fsync). */
+    if (fd >= 0 && simh_zblk_open_auto_fd(fd, sz_bytes, false, ro ? true : false, &blk_id, &is_zblk) == 0) {
+        /* Preferred fast path: SIMH-ZBLK sparse compressed container or stateless dup()'d raw FD. */
+        if (is_zblk) {
+            uint64_t vcap = simh_blkio_get_capacity(blk_id);
+            uptr->capac = (uint32)(vcap / 512ULL);
+        }
     } else if (uptr->fileref) {
         IDE_UFILE_CTX *uc = (IDE_UFILE_CTX *)calloc(1u, sizeof(*uc));
         if (uc) {
@@ -2087,8 +2108,8 @@ static t_stat ide_attach(UNIT *uptr, CONST char *cptr)
     }
     st = attach_unit(uptr, cptr);
     if (st == SCPE_OK && uptr->fileref && fseeko(uptr->fileref, 0, SEEK_END) == 0) {
-        off_t sz = ftello(uptr->fileref);
-        uptr->capac = (sz > 0) ? (uint32)(sz / 512) : 0u;
+        int64_t sz = (int64_t)ftello(uptr->fileref);
+        uptr->capac = (sz > 0) ? (uint32)((uint64_t)sz / 512ULL) : 0u;
         (void)fseeko(uptr->fileref, 0, SEEK_SET);
         ide_bind_unit_blkio(unit, uptr);
         ultra5_prom_refresh_sram();

@@ -80,6 +80,9 @@ typedef struct SIMH_SCSI_DEV {
     uint32_t         tape_filemarks;
     bool             tape_eom;
     bool             sense_filemark;
+    bool             sense_ili;
+    bool             sense_valid;
+    uint32_t         sense_info;
 } SIMH_SCSI_DEV;
 
 typedef struct SIMH_SCSI_RESP {

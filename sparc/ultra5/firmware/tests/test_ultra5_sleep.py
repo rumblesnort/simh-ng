@@ -31,18 +31,25 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import os
-import pty
 import re
 import select
 import signal
 import socket
 import subprocess
 import sys
-import termios
 import time
 
+try:
+    import fcntl
+    import pty
+    import termios
+except ImportError:
+    fcntl = None
+    pty = None
+    termios = None
+
+EXE = ".exe" if os.name == "nt" else ""
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 FW_DIR = os.path.dirname(TESTS_DIR)
 ULTRA5_DIR = os.path.dirname(FW_DIR)
@@ -52,10 +59,11 @@ REPO_ROOT = os.path.normpath(os.path.join(ULTRA5_DIR, "..", ".."))
 def _kill_pg(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
         return
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
+    if hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
     try:
         proc.kill()
     except OSError:
@@ -542,13 +550,27 @@ def test_negative_no_false_positive_idle(simh: str, prom_bin: str) -> None:
     print("PASS (user=0, mmio=0, compute=0 in JIT & NOJIT)")
 
 
+def _test_win32_cli_smoke(simh: str) -> None:
+    print("  [win32] SET CPU IDLE/NOIDLE + SHOW CPU JIT CLI smoke...", end=" ", flush=True)
+    cmds = "set cpu idle\nshow cpu jit\nset cpu noidle\nshow cpu jit\nquit\n"
+    res = subprocess.run([simh], input=cmds, text=True, capture_output=True, timeout=20.0)
+    assert res.returncode == 0, f"rc={res.returncode} err={res.stderr}"
+    assert "idle=on" in res.stdout and "idle=off" in res.stdout, res.stdout
+    print("PASS")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify FB-029 demand-driven peripheral sleep & FB-029b CPU idle.")
-    ap.add_argument("--simh", default=os.path.join(REPO_ROOT, "BIN", "ultra5"))
+    ap.add_argument("--simh", default=os.path.join(REPO_ROOT, "BIN", f"ultra5{EXE}"))
     ap.add_argument("--prom-bin", default=os.path.join(FW_DIR, "build", "ultra5_prom.bin"))
     args = ap.parse_args()
 
     print("Testing FB-029/FB-029b demand-driven sleep & multi-block CPU idle...")
+    if pty is None or os.name == "nt":
+        test_source_contracts()
+        _test_win32_cli_smoke(args.simh)
+        print("PASS: FB-029/FB-029b Windows source-contract & CLI idle smoke")
+        return 0
     test_headless_sleep_and_wake(args.simh, args.prom_bin)
     test_kill_switch_override(args.simh, args.prom_bin)
     test_mser_idle_and_detached(args.simh, args.prom_bin)

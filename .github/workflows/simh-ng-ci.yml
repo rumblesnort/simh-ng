@@ -1,0 +1,226 @@
+# Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# simh-ng Multi-OS CI (Linux x86_64, Linux ARM64 JIT, Windows 10/11 amd64 & arm64)
+# Additive workflow; upstream Open SIMH workflows remain untouched.
+
+name: simh-ng CI
+
+on:
+  push:
+    branches: [sparc, alpha, mips, bios, main]
+    paths-ignore:
+      - '**/*.md'
+  pull_request:
+    branches: [sparc, alpha, mips, bios, main]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+    inputs:
+      run_riscv:
+        description: 'Run optional self-hosted linux-riscv64 job'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: simh-ng-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x86_64:
+    name: Linux x86_64 (-Werror, SDL2 dummy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SDL_VIDEODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc make libsdl2-dev libpng-dev zlib1g-dev \
+            libpcap-dev libedit-dev libpcre2-dev python3
+      - name: Build SPARC ultra5 and clean-room OFW (-Werror)
+        run: |
+          mkdir -p BIN
+          make sparc CFLAGS_G="-Werror"
+          make -C sparc/ultra5/firmware all
+      - name: Run SPARC regression (12/12) & HostFS (4/4) suites
+        run: |
+          timeout 600 python3 sparc/ultra5/firmware/tests/run_regress.py --per-test-timeout 180 --total-timeout 600
+          timeout 180 python3 sparc/ultra5/firmware/tests/test_hostfs.py --simh BIN/ultra5
+
+  linux-arm64:
+    name: Linux ARM64 (-fPIC -Werror, JIT=1)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    env:
+      SDL_VIDEODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc make libsdl2-dev libpng-dev zlib1g-dev \
+            libpcap-dev libedit-dev libpcre2-dev python3
+      - name: Build SPARC ultra5 and clean-room OFW (-fPIC -Werror)
+        run: |
+          mkdir -p BIN
+          make sparc CFLAGS_G="-fPIC -Werror"
+          make -C sparc/ultra5/firmware all
+      - name: Run SPARC regression (12/12) & HostFS (4/4) suites (ARM64 JIT)
+        run: |
+          timeout 600 python3 sparc/ultra5/firmware/tests/run_regress.py --per-test-timeout 180 --total-timeout 600
+          timeout 180 python3 sparc/ultra5/firmware/tests/test_hostfs.py --simh BIN/ultra5
+
+  windows-amd64:
+    name: Windows 10/11 amd64 (MSYS2 UCRT64, static -Werror)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      SDL_VIDEODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-python
+            zip
+      - name: Build SPARC ultra5.exe standalone static target (-Werror)
+        run: |
+          mkdir -p BIN
+          mingw32-make sparc WIN32=1 SIMH_WIN32_STATIC=1 CFLAGS_G="-Werror"
+          mingw32-make -C sparc/ultra5/firmware all PYTHON=python3
+          ls -la BIN/ultra5.exe sparc/ultra5/firmware/build/ultra5_prom.bin
+      - name: Verify zero non-inbox DLL imports
+        run: |
+          echo "=== DLL imports: BIN/ultra5.exe ==="
+          dlls=$(objdump -p BIN/ultra5.exe | grep "DLL Name:" | awk '{print $3}' | sort -u)
+          echo "$dlls"
+          if echo "$dlls" | grep -iE '(SDL2\.dll|libwinpthread|libgcc|libstdc\+\+|libssp|libpng|zlib|msys-|libc\+\+|libunwind)'; then
+            echo "ERROR: non-inbox DLL dependency detected in BIN/ultra5.exe" >&2
+            exit 1
+          fi
+      - name: Run Windows amd64 CLI smoke & 12/12 regression suites
+        run: |
+          echo "=== SHOW VERSION: ultra5 ==="
+          printf "SHOW VERSION\nQUIT\n" | ./BIN/ultra5.exe | head -n 20
+          timeout 600 python3 sparc/ultra5/firmware/tests/run_regress.py --per-test-timeout 180 --total-timeout 600
+      - name: Package Windows amd64 standalone artifact
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir -p dist/simh-ng-sparc-win-amd64
+          cp BIN/ultra5.exe sparc/ultra5/firmware/build/ultra5_prom.bin LICENSE.txt dist/simh-ng-sparc-win-amd64/
+          (cd dist/simh-ng-sparc-win-amd64 && sha256sum ultra5.exe ultra5_prom.bin LICENSE.txt > SHA256SUMS.txt)
+          (cd dist && zip -r simh-ng-sparc-win-amd64.zip simh-ng-sparc-win-amd64)
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: simh-ng-sparc-win-amd64
+          path: dist/simh-ng-sparc-win-amd64.zip
+      - uses: actions/attest-build-provenance@v2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          subject-path: dist/simh-ng-sparc-win-amd64.zip
+
+  windows-arm64:
+    name: Windows 11 arm64 (MSYS2 CLANGARM64, static -Werror)
+    runs-on: windows-11-arm
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      SDL_VIDEODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANGARM64
+          update: false
+          install: >-
+            mingw-w64-clang-aarch64-clang
+            mingw-w64-clang-aarch64-llvm
+            mingw-w64-clang-aarch64-make
+            mingw-w64-clang-aarch64-SDL2
+            mingw-w64-clang-aarch64-libpng
+            mingw-w64-clang-aarch64-zlib
+            mingw-w64-clang-aarch64-python
+            zip
+      - name: Build SPARC ultra5.exe standalone static target (CLANGARM64, -Werror)
+        run: |
+          mkdir -p BIN
+          mingw32-make sparc GCC=clang WIN32=1 SIMH_WIN32_STATIC=1 CFLAGS_G="-DSPARC_JIT_ENABLE=0 -Werror"
+          mingw32-make -C sparc/ultra5/firmware all PYTHON=python3
+          ls -la BIN/ultra5.exe sparc/ultra5/firmware/build/ultra5_prom.bin
+      - name: Verify zero non-inbox DLL imports
+        run: |
+          OBJDUMP=$(command -v llvm-objdump || command -v objdump)
+          echo "=== DLL imports: BIN/ultra5.exe ==="
+          dlls=$("$OBJDUMP" -p BIN/ultra5.exe | grep "DLL Name:" | awk '{print $3}' | sort -u)
+          echo "$dlls"
+          if echo "$dlls" | grep -iE '(SDL2\.dll|libwinpthread|libgcc|libstdc\+\+|libssp|libpng|zlib|msys-|libc\+\+|libunwind)'; then
+            echo "ERROR: non-inbox DLL dependency detected in BIN/ultra5.exe" >&2
+            exit 1
+          fi
+      - name: Run Windows ARM64 CLI smoke & 12/12 regression suites
+        run: |
+          echo "=== SHOW VERSION: ultra5 ==="
+          printf "SHOW VERSION\nQUIT\n" | ./BIN/ultra5.exe | head -n 20
+          timeout 600 python3 sparc/ultra5/firmware/tests/run_regress.py --per-test-timeout 180 --total-timeout 600
+      - name: Package Windows arm64 standalone artifact
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir -p dist/simh-ng-sparc-win-arm64
+          cp BIN/ultra5.exe sparc/ultra5/firmware/build/ultra5_prom.bin LICENSE.txt dist/simh-ng-sparc-win-arm64/
+          (cd dist/simh-ng-sparc-win-arm64 && sha256sum ultra5.exe ultra5_prom.bin LICENSE.txt > SHA256SUMS.txt)
+          (cd dist && zip -r simh-ng-sparc-win-arm64.zip simh-ng-sparc-win-arm64)
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: simh-ng-sparc-win-arm64
+          path: dist/simh-ng-sparc-win-arm64.zip
+      - uses: actions/attest-build-provenance@v2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          subject-path: dist/simh-ng-sparc-win-arm64.zip
+
+  linux-riscv64:
+    name: Linux RISC-V 64 (self-hosted, optional)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_riscv == true }}
+    runs-on: [self-hosted, linux, riscv64]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build SPARC ultra5 (-Werror)
+        run: |
+          mkdir -p BIN
+          make sparc CFLAGS_G="-Werror"
+          make -C sparc/ultra5/firmware all
+      - name: Run SPARC regression suites
+        run: |
+          python3 sparc/ultra5/firmware/tests/run_regress.py --per-test-timeout 180 --total-timeout 600

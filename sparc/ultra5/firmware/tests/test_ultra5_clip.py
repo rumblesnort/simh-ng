@@ -217,22 +217,23 @@ def main() -> int:
     ap.add_argument("--simh", required=False, default=None)
     ap.parse_args()
 
-    cc = shutil.which("cc") or shutil.which("gcc")
+    cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
     if not cc:
         print("FAIL: no C compiler found", file=sys.stderr)
         return 1
 
+    exe_ext = ".exe" if os.name == "nt" else ""
     with tempfile.TemporaryDirectory() as td:
         harness_c = os.path.join(td, "clip_test.c")
-        exe = os.path.join(td, "clip_test")
+        exe = os.path.join(td, f"clip_test{exe_ext}")
         with open(harness_c, "w", encoding="utf-8") as f:
             f.write(C_HARNESS)
         cmd = [
             cc, "-std=c99", "-D_POSIX_C_SOURCE=200809L", "-O2", "-Werror", "-Wall",
+            "-pthread",
             f"-I{SPARC_DIR}",
             os.path.join(SPARC_DIR, "sparc_clip.c"),
             harness_c,
-            "-lpthread",
             "-o", exe,
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)

@@ -37,6 +37,7 @@ import sys
 import tempfile
 import time
 
+EXE = ".exe" if os.name == "nt" else ""
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 FW_DIR = os.path.dirname(TESTS_DIR)
 REPO_ROOT = os.path.normpath(os.path.join(FW_DIR, "..", "..", ".."))
@@ -57,17 +58,18 @@ def _run_simh(simh: str, commands: list[str], timeout: float = 20.0) -> tuple[in
         out, err = proc.communicate(script, timeout=timeout)
         return proc.returncode, out, err
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        if hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
         proc.kill()
         raise
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Test dynamic Ultra 5 OFW banner & M64 splash.")
-    ap.add_argument("--simh", default=os.path.join(REPO_ROOT, "BIN", "ultra5"))
+    ap.add_argument("--simh", default=os.path.join(REPO_ROOT, "BIN", f"ultra5{EXE}"))
     ap.add_argument("--prom-bin", default=os.path.join(FW_DIR, "build", "ultra5_prom.bin"))
     args = ap.parse_args()
 

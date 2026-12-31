@@ -90,8 +90,8 @@
 #define SPARC_FAST_TLB 1
 #endif
 
-/* ARM64 basic-block JIT: default 1 on ARM64 macOS/Linux, forced 0 otherwise */
-#if SPARC_HOST_ARM64 && (SPARC_OS_APPLE || SPARC_OS_LINUX)
+/* ARM64 basic-block JIT: default 1 on ARM64 macOS/Linux (portable C on Win32) */
+#if SPARC_HOST_ARM64 && (SPARC_OS_APPLE || SPARC_OS_LINUX) && !defined(_WIN32)
 #ifndef SPARC_JIT_ENABLE
 #define SPARC_JIT_ENABLE 1
 #endif
@@ -102,7 +102,7 @@
 #define SPARC_JIT_ENABLE 0
 #endif
 
-#if SPARC_JIT_ENABLE && SPARC_HOST_ARM64 && (SPARC_OS_APPLE || SPARC_OS_LINUX)
+#if SPARC_JIT_ENABLE && SPARC_HOST_ARM64 && (SPARC_OS_APPLE || SPARC_OS_LINUX) && !defined(_WIN32)
 #define SPARC_HAS_ARM64_JIT 1
 #else
 #define SPARC_HAS_ARM64_JIT 0

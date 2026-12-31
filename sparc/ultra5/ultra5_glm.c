@@ -43,13 +43,17 @@
 
 #include "ultra5_defs.h"
 #include "simh_hba_53c8xx.h"
+#include "simh_zblk.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if !defined(_WIN32)
 #include <sys/stat.h>
+#if !defined(_WIN32)
 #include <unistd.h>
+#else
+#include <io.h>
+#include <windows.h>
 #endif
 
 #define GLM_NUM_CHANNELS   2u
@@ -358,10 +362,9 @@ static t_stat glm_attach_common(UNIT *uptr, CONST char *cptr,
 {
     t_stat r;
     int fd;
-    struct stat st;
     uint64_t size_bytes = 0u;
     uint32_t blk_id = SIMH_BLKIO_INVALID_ID;
-    bool ro;
+    bool ro, is_tape, is_zblk = false;
     char serial[17];
 
     glm_ensure_init();
@@ -377,16 +380,39 @@ static t_stat glm_attach_common(UNIT *uptr, CONST char *cptr,
     if (r != SCPE_OK)
         return r;
     ro = ((uptr->flags & UNIT_RO) != 0) || (preset == SIMH_SCSI_SUN_XM6201) || (preset == SIMH_SCSI_CDROM_SUN);
+    is_tape = (preset == SIMH_SCSI_TAPE_DDS3 || preset == SIMH_SCSI_TAPE_DDS4 ||
+               preset == SIMH_SCSI_TAPE_EXB8505 || preset == SIMH_SCSI_TAPE_DLT7000);
     fd = fileno(uptr->fileref);
-    if (fd < 0 || fstat(fd, &st) != 0) {
+    if (fd < 0) {
         detach_unit(uptr);
         return SCPE_IOERR;
     }
-    size_bytes = (st.st_size > 0) ? (uint64_t)st.st_size : 0u;
-    if (simh_blkio_open_raw(fd, size_bytes, ro, &blk_id) != 0) {
+#if defined(_WIN32)
+    {
+        HANDLE h = (HANDLE)_get_osfhandle(fd);
+        LARGE_INTEGER li;
+        if (h == INVALID_HANDLE_VALUE || !GetFileSizeEx(h, &li)) {
+            detach_unit(uptr);
+            return SCPE_IOERR;
+        }
+        size_bytes = (li.QuadPart > 0) ? (uint64_t)li.QuadPart : 0u;
+    }
+#else
+    {
+        struct stat st;
+        if (fstat(fd, &st) != 0) {
+            detach_unit(uptr);
+            return SCPE_IOERR;
+        }
+        size_bytes = (st.st_size > 0) ? (uint64_t)st.st_size : 0u;
+    }
+#endif
+    if (simh_zblk_open_auto_fd(fd, size_bytes, is_tape, ro, &blk_id, &is_zblk) != 0) {
         detach_unit(uptr);
         return SCPE_IOERR;
     }
+    if (is_zblk && !is_tape)
+        size_bytes = simh_blkio_get_capacity(blk_id);
     uptr->capac = (t_addr)size_bytes;
     simh_proto_scsi_format_serial(serial, sizeof(serial), "SP", ch, tid, (uint32_t)preset);
     simh_proto_scsi_init_dev(&g_glm[ch].devs[tid], preset, blk_id, size_bytes, ro, serial);
@@ -468,6 +494,13 @@ static t_stat st_reset(DEVICE *dptr)
         uint32 ch = 0u, tid = 0u;
         glm_tape_map(i, &ch, &tid);
         if (g_glm[ch].devs[tid].present) {
+            void *tctx = NULL;
+            const SIMH_BLKIO_TAPE_OPS *tops =
+                simh_blkio_get_tape_ops(g_glm[ch].devs[tid].blk_id, &tctx);
+            if (tops && tops->rewind) {
+                (void)simh_blkio_drain_target(g_glm[ch].devs[tid].blk_id);
+                (void)tops->rewind(tctx);
+            }
             g_glm[ch].devs[tid].tape_pos_bytes = 0u;
             g_glm[ch].devs[tid].tape_file_no = 0u;
             g_glm[ch].devs[tid].tape_eom = false;

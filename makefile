@@ -2299,11 +2299,21 @@ DS5900_OPT = -I ${KN05D} -I ${MIPSD} -DUSE_ADDR64 -DUSE_INT64 ${NETWORK_OPT} ${V
 KN210_OPT = ${DS5900_OPT} -I ${KN210D} -I ${PDP11D} -DVM_VAX
 
 SPARCD = ${SIMHD}/sparc
-SPARC_CORE = ${SPARCD}/sparc_cpu.c ${SPARCD}/sparc_fpu.c ${SPARCD}/sparc_mmu.c ${SPARCD}/sparc_sys.c ${SPARCD}/sparc_jit.c ${SPARCD}/sparc_hostfs.c ${SPARCD}/sparc_clip.c ${SPARCD}/simh_blkio.c ${SPARCD}/simh_proto_ide.c ${SPARCD}/simh_proto_scsi.c ${SPARCD}/simh_hba_53c8xx.c
+ifneq (${WIN32},)
+ifeq (1,${SIMH_WIN32_STATIC})
+SPARC_WIN32_CCDEFS = -DHAVE_LIBSDL -DUSE_SIM_VIDEO -DHAVE_LIBPNG -DHAVE_ZLIB $(filter-out -Dmain=SDL_main,$(shell sdl2-config --cflags))
+SPARC_WIN32_STATIC_GCC = $(if $(findstring clang,${GCC}),,-static-libgcc)
+SPARC_WIN32_LD     = -static ${SPARC_WIN32_STATIC_GCC} $(filter-out -mwindows -lSDL2main,$(shell sdl2-config --static-libs)) -lpng -lz -lpthread -lws2_32 -lwinmm -liphlpapi -luser32 -lgdi32 -limm32 -lole32 -loleaut32 -lversion -luuid -ladvapi32 -lsetupapi -lshell32
+else
+SPARC_WIN32_CCDEFS = -DHAVE_ZLIB
+SPARC_WIN32_LD     = -lz -lpthread -lws2_32 -lwinmm -liphlpapi
+endif
+endif
+SPARC_CORE = ${SPARCD}/sparc_cpu.c ${SPARCD}/sparc_fpu.c ${SPARCD}/sparc_mmu.c ${SPARCD}/sparc_sys.c ${SPARCD}/sparc_jit.c ${SPARCD}/sparc_hostfs.c ${SPARCD}/sparc_clip.c ${SPARCD}/simh_blkio.c ${SPARCD}/simh_zblk.c ${SPARCD}/simh_proto_ide.c ${SPARCD}/simh_proto_scsi.c ${SPARCD}/simh_hba_53c8xx.c
 ULTRA5D = ${SPARCD}/ultra5
 ULTRA5 = ${ULTRA5D}/ultra5_syslist.c ${ULTRA5D}/ultra5_io.c ${ULTRA5D}/ultra5_prom.c ${ULTRA5D}/ultra5_hme.c ${ULTRA5D}/ultra5_m64.c ${ULTRA5D}/ultra5_mser.c ${ULTRA5D}/ultra5_glm.c ${SPARC_CORE}
 ULTRA5_INCS = ${ULTRA5D}/ultra5_sbus.inc ${ULTRA5D}/ultra5_cs4231.inc ${ULTRA5D}/ultra5_nfsd.inc
-ULTRA5_OPT = -I ${ULTRA5D} -I ${SPARCD} -DUSE_ADDR64 -DUSE_INT64 ${NETWORK_OPT} ${VIDEO_CCDEFS} ${VIDEO_LDFLAGS} ${AIO_CCDEFS} $(if $(SPARC_JIT_ENABLE),-DSPARC_JIT_ENABLE=$(SPARC_JIT_ENABLE),)
+ULTRA5_OPT = -I ${ULTRA5D} -I ${SPARCD} -DUSE_ADDR64 -DUSE_INT64 ${NETWORK_OPT} ${VIDEO_CCDEFS} ${SPARC_WIN32_CCDEFS} ${VIDEO_LDFLAGS} ${SPARC_WIN32_LD} ${AIO_CCDEFS} $(if $(SPARC_JIT_ENABLE),-DSPARC_JIT_ENABLE=$(SPARC_JIT_ENABLE),)
 ifeq (Darwin,$(OSTYPE))
 ULTRA5 += ${SPARCD}/sparc_macos_menu.m
 ULTRA5_OPT += -framework AppKit

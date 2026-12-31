@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 
+EXE = ".exe" if os.name == "nt" else ""
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 FW_DIR = os.path.dirname(TESTS_DIR)
 SPARC_DIR = os.path.normpath(os.path.join(FW_DIR, "..", ".."))
@@ -56,6 +57,14 @@ C_HARNESS = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#include <io.h>
+#define ftruncate(fd, sz) _chsize_s((fd), (__int64)(sz))
+#endif
+
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
 
 #define MEM_SIZE (1024u * 1024u)
 
@@ -173,8 +182,8 @@ static void run_suite(const char *dir, bool sync_mode)
 
     snprintf(disk_path, sizeof(disk_path), "%s/glm_disk_%d.img", dir, sync_mode ? 1 : 0);
     snprintf(tape_path, sizeof(tape_path), "%s/glm_tape_%d.img", dir, sync_mode ? 1 : 0);
-    dfd = open(disk_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
-    tfd = open(tape_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    dfd = open(disk_path, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, 0600);
+    tfd = open(tape_path, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, 0600);
     assert(dfd >= 0 && tfd >= 0);
     assert(ftruncate(dfd, 64 * 1024) == 0);
     assert(ftruncate(tfd, 64 * 1024) == 0);
@@ -408,10 +417,11 @@ def _run_simh(simh: str, commands: list[str], timeout: float = 25.0) -> tuple[in
         out, err = proc.communicate(script, timeout=timeout)
         return proc.returncode, out, err
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        if hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
         proc.kill()
         raise
 
@@ -594,7 +604,7 @@ def _run_banner(simh: str, prom_bin: str, extra_cmds: list[str]) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--simh", default=os.path.join(REPO_ROOT, "BIN", "ultra5"))
+    ap.add_argument("--simh", default=os.path.join(REPO_ROOT, "BIN", f"ultra5{EXE}"))
     ap.add_argument("--prom-bin", default=os.path.join(FW_DIR, "build", "ultra5_prom.bin"))
     args = ap.parse_args()
 
@@ -603,10 +613,10 @@ def main() -> int:
     try:
         # 1. Standalone C unit test (-Wall -Wextra -Werror)
         c_src = os.path.join(work, "test_53c8xx.c")
-        c_bin = os.path.join(work, "test_53c8xx")
+        c_bin = os.path.join(work, f"test_53c8xx{EXE}")
         with open(c_src, "w", encoding="utf-8") as f:
             f.write(C_HARNESS)
-        cc = shutil.which("cc") or shutil.which("gcc")
+        cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
         assert cc, "C compiler not found"
         cmd = [
             cc, "-std=c11", "-D_GNU_SOURCE", "-include", "time.h",

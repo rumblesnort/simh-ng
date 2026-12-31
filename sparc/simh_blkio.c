@@ -61,6 +61,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #else
+#include <io.h>
 #include <windows.h>
 #endif
 
@@ -79,16 +80,17 @@ typedef struct BLKIO_RAW_CTX {
 } BLKIO_RAW_CTX;
 
 typedef struct BLKIO_TARGET {
-    bool            in_use;
-    bool            read_only;
-    bool            in_flight;
-    bool            in_ready_q;
-    uint32_t        pending_cnt;
-    uint64_t        size_bytes;
-    SIMH_BLKIO_OPS  ops;
-    void           *ctx;
-    SIMH_BLKIO_REQ *q_head;
-    SIMH_BLKIO_REQ *q_tail;
+    bool                       in_use;
+    bool                       read_only;
+    bool                       in_flight;
+    bool                       in_ready_q;
+    uint32_t                   pending_cnt;
+    uint64_t                   size_bytes;
+    SIMH_BLKIO_OPS             ops;
+    const SIMH_BLKIO_TAPE_OPS *tape_ops;
+    void                      *ctx;
+    SIMH_BLKIO_REQ            *q_head;
+    SIMH_BLKIO_REQ            *q_tail;
 } BLKIO_TARGET;
 
 typedef struct BLKIO_SLOT {
@@ -225,36 +227,50 @@ static void raw_close(void *ctx)
     free(rc);
 }
 #else
-/* Windows OVERLAPPED backend stubs ready for FB-016 */
+/* Windows OVERLAPPED backend (FB-016) */
 static int raw_read(void *ctx, uint64_t offset, uint32_t len, uint8_t *buf)
 {
     BLKIO_RAW_CTX *rc = (BLKIO_RAW_CTX *)ctx;
-    OVERLAPPED ov;
-    DWORD got = 0;
+    uint32_t done = 0u;
     if (!rc || rc->handle == INVALID_HANDLE_VALUE)
         return -EBADF;
-    memset(&ov, 0, sizeof(ov));
-    ov.Offset = (DWORD)(offset & 0xFFFFFFFFu);
-    ov.OffsetHigh = (DWORD)(offset >> 32);
-    if (!ReadFile(rc->handle, buf, len, &got, &ov) || got != len)
+    if (rc->size_bytes > 0u && (offset > rc->size_bytes || (uint64_t)len > rc->size_bytes - offset))
         return -EIO;
+    while (done < len) {
+        OVERLAPPED ov;
+        DWORD got = 0;
+        uint64_t cur = offset + done;
+        memset(&ov, 0, sizeof(ov));
+        ov.Offset = (DWORD)(cur & 0xFFFFFFFFu);
+        ov.OffsetHigh = (DWORD)(cur >> 32);
+        if (!ReadFile(rc->handle, buf + done, (DWORD)(len - done), &got, &ov) || got == 0u)
+            return -EIO;
+        done += (uint32_t)got;
+    }
     return 0;
 }
 
 static int raw_write(void *ctx, uint64_t offset, uint32_t len, const uint8_t *buf)
 {
     BLKIO_RAW_CTX *rc = (BLKIO_RAW_CTX *)ctx;
-    OVERLAPPED ov;
-    DWORD put = 0;
+    uint32_t done = 0u;
     if (!rc || rc->handle == INVALID_HANDLE_VALUE)
         return -EBADF;
     if (rc->read_only)
         return -EROFS;
-    memset(&ov, 0, sizeof(ov));
-    ov.Offset = (DWORD)(offset & 0xFFFFFFFFu);
-    ov.OffsetHigh = (DWORD)(offset >> 32);
-    if (!WriteFile(rc->handle, buf, len, &put, &ov) || put != len)
-        return -EIO;
+    if (rc->size_bytes > 0u && (offset > rc->size_bytes || (uint64_t)len > rc->size_bytes - offset))
+        return -ENOSPC;
+    while (done < len) {
+        OVERLAPPED ov;
+        DWORD put = 0;
+        uint64_t cur = offset + done;
+        memset(&ov, 0, sizeof(ov));
+        ov.Offset = (DWORD)(cur & 0xFFFFFFFFu);
+        ov.OffsetHigh = (DWORD)(cur >> 32);
+        if (!WriteFile(rc->handle, buf + done, (DWORD)(len - done), &put, &ov) || put == 0u)
+            return -EIO;
+        done += (uint32_t)put;
+    }
     return 0;
 }
 
@@ -669,16 +685,73 @@ int simh_blkio_open_raw(int fd, uint64_t size_bytes, bool read_only, uint32_t *o
     rc->size_bytes = size_bytes;
     rc->read_only = read_only;
 #else
-    (void)fd;
-    (void)size_bytes;
-    (void)read_only;
-    (void)out_id;
-    return -ENOTSUP;
+    HANDLE src_h, dup_h = INVALID_HANDLE_VALUE;
+    if (fd < 0 || !out_id)
+        return -EINVAL;
+    src_h = (HANDLE)_get_osfhandle(fd);
+    if (src_h == INVALID_HANDLE_VALUE)
+        return -EBADF;
+    if (!DuplicateHandle(GetCurrentProcess(), src_h,
+                         GetCurrentProcess(), &dup_h,
+                         0, FALSE, DUPLICATE_SAME_ACCESS))
+        return -EBADF;
+    rc = (BLKIO_RAW_CTX *)calloc(1u, sizeof(*rc));
+    if (!rc) {
+        CloseHandle(dup_h);
+        return -ENOMEM;
+    }
+    rc->handle = dup_h;
+    rc->size_bytes = size_bytes;
+    rc->read_only = read_only;
 #endif
     st = simh_blkio_open_custom(&g_raw_ops, rc, read_only, out_id);
     if (st != 0)
         raw_close(rc);
     return st;
+}
+
+int simh_blkio_set_tape_ops(uint32_t blk_id, const SIMH_BLKIO_TAPE_OPS *tape_ops)
+{
+    if (blk_id >= SIMH_BLKIO_MAX_TARGETS)
+        return -EINVAL;
+    POOL_LOCK();
+    if (!g_targets[blk_id].in_use) {
+        POOL_UNLOCK();
+        return -EBADF;
+    }
+    g_targets[blk_id].tape_ops = tape_ops;
+    POOL_UNLOCK();
+    return 0;
+}
+
+const SIMH_BLKIO_TAPE_OPS *simh_blkio_get_tape_ops(uint32_t blk_id, void **out_ctx)
+{
+    const SIMH_BLKIO_TAPE_OPS *tops = NULL;
+    if (blk_id >= SIMH_BLKIO_MAX_TARGETS)
+        return NULL;
+    POOL_LOCK();
+    if (g_targets[blk_id].in_use && g_targets[blk_id].tape_ops) {
+        tops = g_targets[blk_id].tape_ops;
+        if (out_ctx)
+            *out_ctx = g_targets[blk_id].ctx;
+    }
+    POOL_UNLOCK();
+    return tops;
+}
+
+void *simh_blkio_get_custom_ctx(uint32_t blk_id, const SIMH_BLKIO_OPS *expected_ops)
+{
+    void *ctx = NULL;
+    if (blk_id >= SIMH_BLKIO_MAX_TARGETS || !expected_ops)
+        return NULL;
+    POOL_LOCK();
+    if (g_targets[blk_id].in_use &&
+        g_targets[blk_id].ops.read == expected_ops->read &&
+        g_targets[blk_id].ops.close == expected_ops->close) {
+        ctx = g_targets[blk_id].ctx;
+    }
+    POOL_UNLOCK();
+    return ctx;
 }
 
 void simh_blkio_close(uint32_t blk_id)

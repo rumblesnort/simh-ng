@@ -53,7 +53,7 @@ extern "C" {
 #define SIMH_BLKIO_DONE_RING_SIZE 64u     /* power of 2, >= POOL_SLOTS */
 
 #ifndef SIMH_BLKIO_HAVE_PTHREAD
-#if !defined(_WIN32)
+#if !defined(_WIN32) || defined(__MINGW32__)
 #define SIMH_BLKIO_HAVE_PTHREAD   1
 #else
 #define SIMH_BLKIO_HAVE_PTHREAD   0
@@ -89,6 +89,21 @@ typedef struct SIMH_BLKIO_OPS {
     void     (*close)(void *ctx);
 } SIMH_BLKIO_OPS;
 
+/* Optional sequential framed-tape vtable (SIMH-ZBLK kind=2, decouples Layer 2 SCSI). */
+typedef struct SIMH_BLKIO_TAPE_OPS {
+    int (*write_record)(void *ctx, const uint8_t *buf, uint32_t len);
+    int (*read_stream)(void *ctx, bool fixed_mode, uint32_t req_bytes,
+                       uint8_t *buf, uint32_t *out_bytes,
+                       bool *out_filemark, bool *out_eod, bool *out_ili);
+    int (*write_filemarks)(void *ctx, uint32_t count);
+    int (*write_eom)(void *ctx);
+    int (*rewind)(void *ctx);
+    int (*space)(void *ctx, uint8_t code, int32_t count,
+                 int32_t *out_moved, bool *out_filemark, bool *out_eod);
+    int (*get_stats)(void *ctx, uint64_t *out_num_records, uint64_t *out_cur_rec,
+                     uint32_t *out_filemarks, uint8_t *out_density);
+} SIMH_BLKIO_TAPE_OPS;
+
 typedef void (*SIMH_BLKIO_NOTIFY_CB)(void *ctx);
 
 /* Lifecycle & configuration */
@@ -102,6 +117,9 @@ void simh_blkio_shutdown(void); /* quiesce + close all open targets */
 /* Backend registration (caller retains ownership of raw fd; Layer 1 dup()s it) */
 int      simh_blkio_open_raw(int fd, uint64_t size_bytes, bool read_only, uint32_t *out_id);
 int      simh_blkio_open_custom(const SIMH_BLKIO_OPS *ops, void *ctx, bool read_only, uint32_t *out_id);
+int      simh_blkio_set_tape_ops(uint32_t blk_id, const SIMH_BLKIO_TAPE_OPS *tape_ops);
+const SIMH_BLKIO_TAPE_OPS *simh_blkio_get_tape_ops(uint32_t blk_id, void **out_ctx);
+void    *simh_blkio_get_custom_ctx(uint32_t blk_id, const SIMH_BLKIO_OPS *expected_ops);
 void     simh_blkio_close(uint32_t blk_id);
 bool     simh_blkio_is_open(uint32_t blk_id);
 bool     simh_blkio_is_ro(uint32_t blk_id);

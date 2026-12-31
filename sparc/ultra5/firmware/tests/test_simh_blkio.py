@@ -53,6 +53,34 @@ C_HARNESS = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#include <io.h>
+#include <windows.h>
+#endif
+
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+
+static void blkio_test_sleep_200us(void)
+{
+#if defined(_WIN32)
+    Sleep(1);
+#else
+    struct timespec ts = { 0, 200000L };
+    nanosleep(&ts, NULL);
+#endif
+}
+
+static void blkio_test_sleep_2ms(void)
+{
+#if defined(_WIN32)
+    Sleep(2);
+#else
+    struct timespec ts = { 0, 2000000L };
+    nanosleep(&ts, NULL);
+#endif
+}
 
 static _Atomic uint32_t g_notify_hits = 0;
 
@@ -76,8 +104,7 @@ static void drain_expect(uint32_t expected, int *seen_mask)
     while (got < expected) {
         SIMH_BLKIO_REQ *r = simh_blkio_poll_done();
         if (!r) {
-            struct timespec ts = { 0, 200000L };
-            nanosleep(&ts, NULL);
+            blkio_test_sleep_200us();
             spins++;
             assert(spins < 10000);
             continue;
@@ -124,8 +151,7 @@ static int mem_write(void *ctx, uint64_t off, uint32_t len, const uint8_t *buf)
         atomic_store(&m->max_active, cur);
     /* Delay first write to catch any violation of per-target FIFO serialization. */
     if ((s & 3u) == 0u) {
-        struct timespec ts = { 0, 2000000L };
-        nanosleep(&ts, NULL);
+        blkio_test_sleep_2ms();
     }
     if (off > m->size || len > m->size - off) {
         atomic_fetch_sub(&m->active, 1u);
@@ -162,7 +188,7 @@ static int make_temp_disk(const char *dir, const char *name, uint32_t bytes, cha
     int fd;
     uint8_t *z;
     snprintf(path_out, path_sz, "%s/%s", dir, name);
-    fd = open(path_out, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    fd = open(path_out, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, 0600);
     assert(fd >= 0);
     z = (uint8_t *)calloc(1u, bytes);
     assert(z != NULL);
@@ -287,8 +313,7 @@ static void test_same_target_fifo_and_flush(void)
         while (got < 4u) {
             SIMH_BLKIO_REQ *r = simh_blkio_poll_done();
             if (!r) {
-                struct timespec ts = { 0, 200000L };
-                nanosleep(&ts, NULL);
+                blkio_test_sleep_200us();
                 assert(++spins < 10000);
                 continue;
             }
@@ -340,6 +365,9 @@ static void test_layer2_ide_and_scsi(const char *dir)
     hdd_fd = make_temp_disk(dir, "ide_hdd.img", 64u * 1024u, hdd_path, sizeof(hdd_path));
     cd_fd  = make_temp_disk(dir, "ide_cd.iso",  64u * 1024u, cd_path,  sizeof(cd_path));
     scsi_fd = make_temp_disk(dir, "scsi.img",   64u * 1024u, scsi_path, sizeof(scsi_path));
+    fill_pattern(ref, 2048u, 55u);
+    assert(lseek(cd_fd, 2048, SEEK_SET) == 2048);
+    assert(write(cd_fd, ref, 2048u) == 2048);
     assert(simh_blkio_open_raw(hdd_fd, 64u * 1024u, false, &hdd_id) == 0);
     assert(simh_blkio_open_raw(cd_fd,  64u * 1024u, true,  &cd_id) == 0);
     assert(simh_blkio_open_raw(scsi_fd, 64u * 1024u, false, &scsi_id) == 0);
@@ -363,7 +391,6 @@ static void test_layer2_ide_and_scsi(const char *dir)
 
     /* IDE ATAPI INQUIRY / EVPD reject / READ CAPACITY / READ(10) / REQUEST SENSE */
     fill_pattern(ref, 2048u, 55u);
-    assert(pwrite(cd_fd, ref, 2048u, 2048u) == 2048);
     simh_proto_ide_init_drive(&cd, cd_id, true, true, 128u, NULL, NULL, NULL);
     memset(cdb, 0, sizeof(cdb)); cdb[0] = 0x12u; cdb[4] = 36u;
     assert(simh_proto_ide_atapi_exec(&cd, cdb, buf, sizeof(buf), &out_len, &out_err) == 0);
@@ -468,9 +495,10 @@ def main() -> int:
         print("FAIL: no C compiler found", file=sys.stderr)
         return 1
 
+    exe_ext = ".exe" if os.name == "nt" else ""
     with tempfile.TemporaryDirectory(prefix="blkio_test_", dir=_pick_temp_base()) as td:
         src = os.path.join(td, "test_harness.c")
-        exe = os.path.join(td, "test_harness")
+        exe = os.path.join(td, f"test_harness{exe_ext}")
         with open(src, "w", encoding="utf-8") as f:
             f.write(C_HARNESS)
 

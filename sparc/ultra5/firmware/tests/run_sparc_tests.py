@@ -1060,8 +1060,9 @@ sf_newval:     .asciz "OK5"
     and     %g1, 0xFF, %g1
     hcall   2
 """
+        exe_ext = ".exe" if os.name == "nt" else ""
         for exe, banner, expected_impl, pn, sn in machines:
-            m_bin = os.path.join(bin_dir, exe)
+            m_bin = os.path.join(bin_dir, exe + exe_ext)
             if not os.path.exists(m_bin):
                 continue
             rc, out, err = run_simh(m_bin, [

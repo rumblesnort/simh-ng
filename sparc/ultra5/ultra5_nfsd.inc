@@ -47,9 +47,139 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
 #include <sys/statvfs.h>
+#endif
 #include <sys/time.h>
 #include <unistd.h>
+
+#if defined(_WIN32)
+#include <direct.h>
+#include <io.h>
+#include <sys/utime.h>
+#include <windows.h>
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
+#ifndef S_ISLNK
+#define S_ISLNK(m) 0
+#endif
+#ifndef S_ISBLK
+#define S_ISBLK(m) 0
+#endif
+#define lstat(p, st) stat((p), (st))
+#define mkdir(p, m) _mkdir((p))
+#define ftruncate(fd, sz) _chsize_s((fd), (__int64)(sz))
+static char *u5_nfsd_win32_realpath(const char *path, char *out)
+{
+    char *p;
+    struct stat st;
+    if (_fullpath(out, path, PATH_MAX) == NULL)
+        return NULL;
+    for (p = out; *p != '\0'; p++) {
+        if (*p == '\\')
+            *p = '/';
+    }
+    if (stat(out, &st) != 0)
+        return NULL;
+    return out;
+}
+#define realpath(p, out) u5_nfsd_win32_realpath((p), (out))
+static int u5_nfsd_win32_truncate(const char *path, uint64_t sz)
+{
+    int flags = O_RDWR;
+    int fd, rc;
+#ifdef O_BINARY
+    flags |= O_BINARY;
+#endif
+    fd = open(path, flags);
+    if (fd < 0)
+        return -1;
+    rc = _chsize_s(fd, (__int64)sz);
+    close(fd);
+    if (rc != 0) {
+        errno = rc;
+        return -1;
+    }
+    return 0;
+}
+#define truncate(p, sz) u5_nfsd_win32_truncate((p), (uint64_t)(sz))
+static int u5_nfsd_win32_utimes(const char *path, const struct timeval tv[2])
+{
+    struct _utimbuf ut;
+    ut.actime = (time_t)tv[0].tv_sec;
+    ut.modtime = (time_t)tv[1].tv_sec;
+    return _utime(path, &ut);
+}
+#define utimes(p, tv) u5_nfsd_win32_utimes((p), (tv))
+static ssize_t u5_nfsd_win32_readlink(const char *path, char *buf, size_t sz)
+{
+    (void)path; (void)buf; (void)sz;
+    errno = EINVAL;
+    return -1;
+}
+#define readlink(p, b, s) u5_nfsd_win32_readlink((p), (b), (s))
+static int u5_nfsd_win32_symlink(const char *target, const char *linkpath)
+{
+    (void)target; (void)linkpath;
+    errno = ENOSYS;
+    return -1;
+}
+#define symlink(t, p) u5_nfsd_win32_symlink((t), (p))
+static int u5_nfsd_win32_link(const char *oldpath, const char *newpath)
+{
+    if (!CreateHardLinkA(newpath, oldpath, NULL)) {
+        errno = EACCES;
+        return -1;
+    }
+    return 0;
+}
+#define link(o, n) u5_nfsd_win32_link((o), (n))
+static ssize_t u5_nfsd_win32_pread(int fd, void *buf, size_t count, uint64_t off)
+{
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    OVERLAPPED ov;
+    DWORD nread = 0;
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD)(off & 0xFFFFFFFFu);
+    ov.OffsetHigh = (DWORD)((off >> 32) & 0xFFFFFFFFu);
+    if (!ReadFile(h, buf, (DWORD)count, &nread, &ov)) {
+        DWORD err = GetLastError();
+        if (err == ERROR_HANDLE_EOF)
+            return 0;
+        errno = EIO;
+        return -1;
+    }
+    return (ssize_t)nread;
+}
+static ssize_t u5_nfsd_win32_pwrite(int fd, const void *buf, size_t count, uint64_t off)
+{
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    OVERLAPPED ov;
+    DWORD nwritten = 0;
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD)(off & 0xFFFFFFFFu);
+    ov.OffsetHigh = (DWORD)((off >> 32) & 0xFFFFFFFFu);
+    if (!WriteFile(h, buf, (DWORD)count, &nwritten, &ov)) {
+        errno = EIO;
+        return -1;
+    }
+    return (ssize_t)nwritten;
+}
+#define pread(fd, buf, len, off)  u5_nfsd_win32_pread((fd), (buf), (len), (uint64_t)(off))
+#define pwrite(fd, buf, len, off) u5_nfsd_win32_pwrite((fd), (buf), (len), (uint64_t)(off))
+#endif
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -531,6 +661,11 @@ static uint32 nfsd_resolve_existing(const char *root, size_t root_len,
             size_t plen = (size_t)(slash - cand);
             if (plen == 0u) {
                 strcpy(parent, "/");
+            } else if (plen == 2u && cand[1] == ':') {
+                parent[0] = cand[0];
+                parent[1] = ':';
+                parent[2] = '/';
+                parent[3] = '\0';
             } else {
                 if (plen >= sizeof(parent))
                     return NFSERR_NAMETOOLONG;
@@ -604,7 +739,10 @@ static void nfsd_out_fattr(NFSD_XDR_OUT *x, const struct stat *st)
     nfsd_out_u32(x, (uint32)st->st_nlink);
     nfsd_out_u32(x, (uint32)st->st_uid);
     nfsd_out_u32(x, (uint32)st->st_gid);
-    nfsd_out_u32(x, (uint32)(st->st_size > 0xFFFFFFFFLL ? 0xFFFFFFFFu : st->st_size));
+    {
+        t_uint64 fsize = (st->st_size > 0) ? (t_uint64)st->st_size : 0ULL;
+        nfsd_out_u32(x, (fsize > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32)fsize);
+    }
     nfsd_out_u32(x, 4096u); /* blocksize */
     nfsd_out_u32(x, 0u);    /* rdev */
     nfsd_out_u32(x, blocks);
@@ -805,9 +943,9 @@ static uint32 nfsd_dispatch_nfs(const char *root, size_t root_len,
         if (at_sec != 0xFFFFFFFFu || mt_sec != 0xFFFFFFFFu) {
             struct timeval tv[2];
             tv[0].tv_sec = (at_sec != 0xFFFFFFFFu) ? (time_t)at_sec : st.st_atime;
-            tv[0].tv_usec = (at_usec != 0xFFFFFFFFu) ? (suseconds_t)(at_usec % 1000000u) : 0;
+            tv[0].tv_usec = (at_usec != 0xFFFFFFFFu) ? (long)(at_usec % 1000000u) : 0;
             tv[1].tv_sec = (mt_sec != 0xFFFFFFFFu) ? (time_t)mt_sec : st.st_mtime;
-            tv[1].tv_usec = (mt_usec != 0xFFFFFFFFu) ? (suseconds_t)(mt_usec % 1000000u) : 0;
+            tv[1].tv_usec = (mt_usec != 0xFFFFFFFFu) ? (long)(mt_usec % 1000000u) : 0;
             (void)utimes(abs_p, tv);
         }
         if (lstat(abs_p, &st) != 0)
@@ -875,6 +1013,9 @@ static uint32 nfsd_dispatch_nfs(const char *root, size_t root_len,
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
         status = nfsd_resolve_existing(root, root_len, rel, abs_p, sizeof(abs_p), FALSE);
         if (status != NFS_OK) { nfsd_out_u32(out, status); return 1u; }
+#ifdef O_BINARY
+        oflags |= O_BINARY;
+#endif
 #ifdef O_NOFOLLOW
         oflags |= O_NOFOLLOW;
 #endif
@@ -928,6 +1069,9 @@ static uint32 nfsd_dispatch_nfs(const char *root, size_t root_len,
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
         status = nfsd_resolve_existing(root, root_len, rel, abs_p, sizeof(abs_p), FALSE);
         if (status != NFS_OK) { nfsd_out_u32(out, status); return 1u; }
+#ifdef O_BINARY
+        oflags |= O_BINARY;
+#endif
 #ifdef O_NOFOLLOW
         oflags |= O_NOFOLLOW;
 #endif
@@ -982,6 +1126,9 @@ static uint32 nfsd_dispatch_nfs(const char *root, size_t root_len,
         if (status == NFS_OK)
             status = nfsd_resolve_existing(root, root_len, rel2, abs_p, sizeof(abs_p), FALSE);
         if (status != NFS_OK) { nfsd_out_u32(out, status); return 1u; }
+#ifdef O_BINARY
+        oflags |= O_BINARY;
+#endif
 #ifdef O_NOFOLLOW
         oflags |= O_NOFOLLOW;
 #endif
@@ -1220,7 +1367,6 @@ static uint32 nfsd_dispatch_nfs(const char *root, size_t root_len,
     }
 
     case NFSPROC_STATFS: {
-        struct statvfs sv;
         uint32 bsize = 4096u;
         uint32 blocks = 1024u * 1024u, bfree = 512u * 1024u, bavail = 512u * 1024u;
         if (!nfsd_in_fh(in, fh)) { nfsd_out_u32(out, NFSD_RPC_GARBAGE_ARGS); return 0u; }
@@ -1228,15 +1374,20 @@ static uint32 nfsd_dispatch_nfs(const char *root, size_t root_len,
         if (!nfsd_fh_lookup(fh, rel, sizeof(rel))) { nfsd_out_u32(out, NFSERR_STALE); return 1u; }
         status = nfsd_resolve_existing(root, root_len, rel, abs_p, sizeof(abs_p), TRUE);
         if (status != NFS_OK) { nfsd_out_u32(out, status); return 1u; }
-        if (statvfs(abs_p, &sv) == 0 && sv.f_frsize > 0u) {
-            uint64_t scale = (uint64_t)sv.f_frsize;
-            uint64_t tb = ((uint64_t)sv.f_blocks * scale) / bsize;
-            uint64_t tf = ((uint64_t)sv.f_bfree * scale) / bsize;
-            uint64_t ta = ((uint64_t)sv.f_bavail * scale) / bsize;
-            blocks = (tb > 0x7FFFFFFFULL) ? 0x7FFFFFFFu : (uint32)tb;
-            bfree  = (tf > 0x7FFFFFFFULL) ? 0x7FFFFFFFu : (uint32)tf;
-            bavail = (ta > 0x7FFFFFFFULL) ? 0x7FFFFFFFu : (uint32)ta;
+#if !defined(_WIN32)
+        {
+            struct statvfs sv;
+            if (statvfs(abs_p, &sv) == 0 && sv.f_frsize > 0u) {
+                uint64_t scale = (uint64_t)sv.f_frsize;
+                uint64_t tb = ((uint64_t)sv.f_blocks * scale) / bsize;
+                uint64_t tf = ((uint64_t)sv.f_bfree * scale) / bsize;
+                uint64_t ta = ((uint64_t)sv.f_bavail * scale) / bsize;
+                blocks = (tb > 0x7FFFFFFFULL) ? 0x7FFFFFFFu : (uint32)tb;
+                bfree  = (tf > 0x7FFFFFFFULL) ? 0x7FFFFFFFu : (uint32)tf;
+                bavail = (ta > 0x7FFFFFFFULL) ? 0x7FFFFFFFu : (uint32)ta;
+            }
         }
+#endif
         nfsd_out_u32(out, NFS_OK);
         nfsd_out_u32(out, NFSD_MAX_DATA); /* tsize */
         nfsd_out_u32(out, bsize);         /* bsize */

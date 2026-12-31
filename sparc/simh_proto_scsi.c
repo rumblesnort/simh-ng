@@ -124,6 +124,19 @@ void simh_proto_scsi_init_dev(SIMH_SCSI_DEV *dev, SIMH_SCSI_PRESET preset,
     copy_fixed(dev->product, sizeof(dev->product), p->product);
     copy_fixed(dev->revision, sizeof(dev->revision), p->revision);
     copy_fixed(dev->serial, sizeof(dev->serial), serial ? serial : "SNG0-0000-0001");
+    if (dev->present && dev->dev_type == 0x01u) {
+        void *tctx = NULL;
+        const SIMH_BLKIO_TAPE_OPS *tops = simh_blkio_get_tape_ops(blk_id, &tctx);
+        if (tops && tops->get_stats) {
+            uint8_t dens = 0u;
+            uint32_t fms = 0u;
+            if (tops->get_stats(tctx, NULL, NULL, &fms, &dens) == 0) {
+                dev->tape_filemarks = fms;
+                if (dens != 0u)
+                    dev->density_code = dens;
+            }
+        }
+    }
 }
 
 static bool ascii_ieq(const char *a, const char *b)
@@ -223,6 +236,17 @@ int simh_proto_scsi_commit_write(SIMH_SCSI_DEV *dev, uint64_t byte_offset,
         return -EROFS;
     if (len == 0u)
         return 0;
+    if (dev->dev_type == 0x01u) {
+        void *tctx = NULL;
+        const SIMH_BLKIO_TAPE_OPS *tops = simh_blkio_get_tape_ops(dev->blk_id, &tctx);
+        if (tops && tops->write_record) {
+            (void)simh_blkio_drain_target(dev->blk_id);
+            st = tops->write_record(tctx, data_buf, len);
+            if (st == 0)
+                dev->tape_pos_bytes += len;
+            return st;
+        }
+    }
     cap = dev->block_count * (uint64_t)dev->block_size;
     if (cap > 0u && (byte_offset > cap || (uint64_t)len > cap - byte_offset))
         return -ENOSPC;
@@ -260,10 +284,21 @@ int simh_proto_scsi_exec_cdb(SIMH_SCSI_DEV *dev, const uint8_t *cdb, uint32_t cd
             set_check(dev, resp, 0x05u, 0x20u, 0x00u);
             return -ENOTSUP;
         }
+        {
+            void *tctx = NULL;
+            const SIMH_BLKIO_TAPE_OPS *tops = simh_blkio_get_tape_ops(dev->blk_id, &tctx);
+            if (tops && tops->rewind) {
+                (void)simh_blkio_drain_target(dev->blk_id);
+                (void)tops->rewind(tctx);
+            }
+        }
         dev->tape_pos_bytes = 0u;
         dev->tape_file_no = 0u;
         dev->tape_eom = false;
         dev->sense_filemark = false;
+        dev->sense_ili = false;
+        dev->sense_valid = false;
+        dev->sense_info = 0u;
         return 0;
 
     case 0x03: { /* [SPC-3] REQUEST SENSE */
@@ -277,8 +312,16 @@ int simh_proto_scsi_exec_cdb(SIMH_SCSI_DEV *dev, const uint8_t *cdb, uint32_t cd
             return -EINVAL;
         }
         memset(data_buf, 0, alloc);
-        data_buf[0] = 0x70u;
-        data_buf[2] = (uint8_t)(dev->sense_key | (dev->sense_filemark ? 0x80u : 0x00u));
+        data_buf[0] = (uint8_t)(0x70u | (dev->sense_valid ? 0x80u : 0x00u));
+        data_buf[2] = (uint8_t)(dev->sense_key |
+                                (dev->sense_filemark ? 0x80u : 0x00u) |
+                                (dev->sense_ili ? 0x20u : 0x00u));
+        if (dev->sense_valid) {
+            data_buf[3] = (uint8_t)(dev->sense_info >> 24);
+            data_buf[4] = (uint8_t)(dev->sense_info >> 16);
+            data_buf[5] = (uint8_t)(dev->sense_info >> 8);
+            data_buf[6] = (uint8_t)dev->sense_info;
+        }
         data_buf[7] = 10u;
         data_buf[12] = dev->sense_asc;
         data_buf[13] = dev->sense_ascq;
@@ -286,6 +329,9 @@ int simh_proto_scsi_exec_cdb(SIMH_SCSI_DEV *dev, const uint8_t *cdb, uint32_t cd
         dev->sense_asc = 0u;
         dev->sense_ascq = 0u;
         dev->sense_filemark = false;
+        dev->sense_ili = false;
+        dev->sense_valid = false;
+        dev->sense_info = 0u;
         resp->data_dir = SIMH_SCSI_DIR_IN;
         resp->data_len = alloc;
         return 0;
@@ -392,8 +438,49 @@ int simh_proto_scsi_exec_cdb(SIMH_SCSI_DEV *dev, const uint8_t *cdb, uint32_t cd
         if (dev->dev_type == 0x01u) {
             bool fixed = (cdb_len >= 2u) && ((cdb[1] & 0x01u) != 0u);
             uint32_t xfer = ((uint32_t)cdb[2] << 16) | ((uint32_t)cdb[3] << 8) | cdb[4];
+            void *tctx = NULL;
+            const SIMH_BLKIO_TAPE_OPS *tops = simh_blkio_get_tape_ops(dev->blk_id, &tctx);
             len = fixed ? (xfer * dev->block_size) : xfer;
             off = dev->tape_pos_bytes;
+            if (len > data_cap) {
+                set_check(dev, resp, 0x05u, 0x24u, 0x00u);
+                return -EINVAL;
+            }
+            if (len == 0u)
+                return 0;
+            if (tops && tops->read_stream) {
+                uint32_t got = 0u;
+                bool hit_fm = false, hit_eod = false, hit_ili = false;
+                (void)simh_blkio_drain_target(dev->blk_id);
+                st = tops->read_stream(tctx, fixed, len, data_buf, &got, &hit_fm, &hit_eod, &hit_ili);
+                if (st != 0) {
+                    set_check(dev, resp, 0x03u, 0x11u, 0x00u);
+                    return st;
+                }
+                dev->tape_pos_bytes += got;
+                if (hit_fm) {
+                    dev->tape_file_no++;
+                    set_check(dev, resp, 0x00u, 0x00u, 0x01u); /* FILEMARK DETECTED */
+                    dev->sense_filemark = true;
+                    dev->sense_valid = true;
+                    dev->sense_info = fixed ? ((len - got) / dev->block_size) : (len - got);
+                    resp->data_dir = (got > 0u) ? SIMH_SCSI_DIR_IN : SIMH_SCSI_DIR_NONE;
+                    resp->data_len = got;
+                    return 0;
+                }
+                if (hit_eod) {
+                    dev->tape_eom = true;
+                    set_check(dev, resp, 0x08u, 0x00u, 0x05u); /* BLANK CHECK / EOD */
+                    dev->sense_valid = true;
+                    dev->sense_info = fixed ? ((len - got) / dev->block_size) : (len - got);
+                    resp->data_dir = (got > 0u) ? SIMH_SCSI_DIR_IN : SIMH_SCSI_DIR_NONE;
+                    resp->data_len = got;
+                    return 0;
+                }
+                resp->data_dir = SIMH_SCSI_DIR_IN;
+                resp->data_len = got;
+                return 0;
+            }
         } else {
             uint64_t lba = (op == 0x08u)
                 ? (uint64_t)(((uint32_t)(cdb[1] & 0x1Fu) << 16) | ((uint32_t)cdb[2] << 8) | cdb[3])
@@ -464,6 +551,8 @@ int simh_proto_scsi_exec_cdb(SIMH_SCSI_DEV *dev, const uint8_t *cdb, uint32_t cd
 
     case 0x10: { /* [SSC-2] WRITE FILEMARKS(6) */
         uint32_t cnt;
+        void *tctx = NULL;
+        const SIMH_BLKIO_TAPE_OPS *tops;
         if (dev->dev_type != 0x01u) {
             set_check(dev, resp, 0x05u, 0x20u, 0x00u);
             return -ENOTSUP;
@@ -473,6 +562,22 @@ int simh_proto_scsi_exec_cdb(SIMH_SCSI_DEV *dev, const uint8_t *cdb, uint32_t cd
             return -EROFS;
         }
         cnt = ((uint32_t)cdb[2] << 16) | ((uint32_t)cdb[3] << 8) | cdb[4];
+        tops = simh_blkio_get_tape_ops(dev->blk_id, &tctx);
+        if (tops && tops->write_filemarks) {
+            int st;
+            (void)simh_blkio_drain_target(dev->blk_id);
+            st = tops->write_filemarks(tctx, cnt);
+            if (st != 0) {
+                set_check(dev, resp, 0x03u, 0x0Cu, 0x00u);
+                return st;
+            }
+            if (tops->get_stats)
+                (void)tops->get_stats(tctx, NULL, NULL, &dev->tape_filemarks, NULL);
+            else
+                dev->tape_filemarks += cnt;
+            dev->tape_file_no += cnt;
+            return 0;
+        }
         dev->tape_filemarks += cnt;
         dev->tape_file_no += cnt;
         return simh_blkio_flush_sync(dev->blk_id);
@@ -481,6 +586,8 @@ int simh_proto_scsi_exec_cdb(SIMH_SCSI_DEV *dev, const uint8_t *cdb, uint32_t cd
     case 0x11: { /* [SSC-2] SPACE(6) */
         uint8_t code;
         int32_t cnt;
+        void *tctx = NULL;
+        const SIMH_BLKIO_TAPE_OPS *tops;
         if (dev->dev_type != 0x01u) {
             set_check(dev, resp, 0x05u, 0x20u, 0x00u);
             return -ENOTSUP;
@@ -489,6 +596,30 @@ int simh_proto_scsi_exec_cdb(SIMH_SCSI_DEV *dev, const uint8_t *cdb, uint32_t cd
         cnt = (int32_t)(((uint32_t)cdb[2] << 16) | ((uint32_t)cdb[3] << 8) | cdb[4]);
         if (cnt & 0x00800000)
             cnt |= (int32_t)0xFF000000u;
+        tops = simh_blkio_get_tape_ops(dev->blk_id, &tctx);
+        if (tops && tops->space) {
+            int32_t moved = 0;
+            bool hit_fm = false, hit_eod = false;
+            int st;
+            (void)simh_blkio_drain_target(dev->blk_id);
+            st = tops->space(tctx, code, cnt, &moved, &hit_fm, &hit_eod);
+            if (st != 0) {
+                set_check(dev, resp, 0x05u, 0x24u, 0x00u);
+                return st;
+            }
+            if (code == 1u) {
+                int64_t nf = (int64_t)dev->tape_file_no + (int64_t)moved;
+                dev->tape_file_no = (nf > 0) ? (uint32_t)nf : 0u;
+            }
+            if (hit_fm) {
+                set_check(dev, resp, 0x00u, 0x00u, 0x01u);
+                dev->sense_filemark = true;
+            } else if (hit_eod) {
+                dev->tape_eom = true;
+                set_check(dev, resp, 0x08u, 0x00u, 0x05u);
+            }
+            return 0;
+        }
         if (code == 0x00u) { /* blocks */
             int64_t delta = (int64_t)cnt * (int64_t)dev->block_size;
             if (delta < 0 && (uint64_t)(-delta) > dev->tape_pos_bytes)

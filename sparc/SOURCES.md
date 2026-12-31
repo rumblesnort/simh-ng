@@ -78,14 +78,14 @@ All source files, definitions, Open Firmware PROM, assembler tooling, and tests 
 21. **`[RFC1833]` — _Binding Protocols for ONC RPC Version 2 (Portmap)_**
     - R. Srinivasan (August 1995) — Portmap v2 (`prog=100000`, `vers=2`, UDP port `111`) `NULL`, `GETPORT`, and `DUMP` procedures used in `sparc/ultra5/ultra5_nfsd.inc`.
 
-22. **`[ATA4]`, `[SPC-3]`, `[SBC-2]` — _ATA/ATAPI-4_ (`INCITS 317-1998`), _SCSI Primary Commands - 3_ (`INCITS 408-2005`), & _SCSI Block Commands - 2_ (`INCITS 405-2005`)**
-    - Polled PIO ATA `READ SECTORS` (`0x20`), ATAPI `PACKET` (`0xA0`), and SCSI `READ(10)` (`0x28`) / `READ CAPACITY(10)` (`0x25`) implemented in `ofw_blk.S`.
+22. **`[ATA4]`, `[SPC-3]`, `[SBC-2]`, `[SSC-2]` — _ATA/ATAPI-4_ (`INCITS 317-1998`), _SCSI Primary Commands - 3_ (`INCITS 408-2005`), _SCSI Block Commands - 2_ (`INCITS 405-2005`), & _SCSI Stream Commands - 2_ (`INCITS 380-2003`)**
+    - Polled PIO ATA `READ SECTORS` (`0x20`), ATAPI `PACKET` (`0xA0`), and SCSI `READ(10)` (`0x28`) / `READ CAPACITY(10)` (`0x25`) implemented in `ofw_blk.S`, plus Layer 2 ATA/ATAPI (`sparc/simh_proto_ide.{h,c}`) and SCSI-2/3 disk/CD-ROM/sequential tape (`REWIND`, `READ BLOCK LIMITS`, `WRITE FILEMARKS`, `SPACE`, `FILEMARK`/`EOD` sense reporting in `sparc/simh_proto_scsi.{h,c}` & `sparc/simh_zblk.{h,c}`).
 
 23. **`[SUNVTOC]`, `[UFS]`, `[ELF]` — _SunOS Disk Label / VTOC (`0xDABE`)_, _BSD FFS / Solaris UFS1 (`0x011954`) / UFS2 (`0x19540119`) / NetBSD FFSv2ea (`0x19012038`)_, & _System V ABI / SPARC Compliance Definition 2.4.1 (ELF32/ELF64 & Sun `a.out` `0x01030107`)_**
     - Partition table parsing, read-only filesystem traversal, and executable segment loading implemented cleanly in SPARC v9 assembler (`ofw_blk.S`, `ofw_fs.S`, `ofw_boot.S`, `ofw_devboot.S`).
 
 24. **`[RFC1950]` & `[RFC1951]` — _ZLIB Compressed Data Format Specification v3.3_ & _DEFLATE Compressed Data Format Specification v1.3_**
-    - P. Deutsch & J-L. Gailly (May 1996) — clean-room SPARC v9 canonical Huffman / LZ77 DEFLATE decompressor (`ofw_inflate.S`) supporting stored, fixed-Huffman, and dynamic-Huffman blocks for transparent Solaris `fiocompress`/`DCFS` (`'Zcmp'` v1) decompression inside `OF_IH_BOOTFS` (`ofw_bootfs.S`).
+    - P. Deutsch & J-L. Gailly (May 1996) — clean-room SPARC v9 canonical Huffman / LZ77 DEFLATE decompressor (`ofw_inflate.S`) supporting stored, fixed-Huffman, and dynamic-Huffman blocks for transparent Solaris `fiocompress`/`DCFS` (`'Zcmp'` v1) decompression inside `OF_IH_BOOTFS` (`ofw_bootfs.S`), plus Layer 1 `SIMH-ZBLK` (`sparc/simh_zblk.{h,c}`) sparse 64 KiB random-access disk clusters and sequential framed tape records using standard `zlib` (`Z_BEST_SPEED`, `crc32()`).
 
 25. **`[US2E]` — _UltraSPARC-IIe User's Manual_**
     - Sun Microsystems, Inc. (Part No. `806-1398-10`, 2000) — Sun Blade 100/150 CPU core (`VER.impl = 0x13`), `STICK`/`STICK_CMPR` registers, and integrated PCI bridge topology.
