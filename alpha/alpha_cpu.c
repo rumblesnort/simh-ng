@@ -375,7 +375,7 @@ REG cpu_reg[] = {
     { FLDATA (LOCK, lock_flag, 0) },
     { FLDATA (VAXF, vax_flag, 0) },
     { FLDATA (PALMODE, pal_mode, 0) },
-    { HRDATA (PALTYPE, pal_type, 2), REG_HRO },
+    { HRDATA (PALTYPE, pal_type, 2), REG_HIDDEN },
     { FLDATA (DMAPEN, dmapen, 0) },
     { HRDATA (AMASK, arch_mask, 13), REG_RO },
     { HRDATA (IMPLV, impl_ver, 2), REG_RO },

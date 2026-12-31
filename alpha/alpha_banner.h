@@ -20,6 +20,7 @@ void alpha_banner_maybe_print (void);
 void alpha_banner_print (void);
 
 /* Read-only state getters implemented in peripheral/board modules. */
+t_bool alpha_vga_enabled (void);
 const char *alpha_vga_model_desc (void);
 t_bool alpha_vga_is_graphics_console (void);
 t_bool alpha_tulip_get_mac (uint8 out[6]);

@@ -60,16 +60,23 @@ class TestAlphaBanner(unittest.TestCase):
             self.assertIn("CPU 0 booting", out1)
             self.assertNotIn("CPU 1 starting secondary console", out1)
             self.assertIn("(no SCSI devices attached)", out1)
+            self.assertIn("OSF/1 PALcode (HLE) installed", out1)
+            self.assertIn("os_type          UNIX", out1)
             self.assertIn(">>>", out1)
 
+            kz_disk = os.path.join(tmp, "test_kz0.dsk")
+            make_sparse_disk(kz_disk, 256)
             out2 = run_sim("clipper", [
                 "SET CPU ES40",
                 "SET CPU 512M",
                 "SET CPU NCPUS=2",
                 f"ATTACH DKA0 {disk}",
+                "SET KZ ENABLE",
+                f"ATTACH KZ0 {kz_disk}",
                 "SET MSER ENABLE",
                 f"LOAD {ROOT}/alpha/clipper/firmware/build/clipper_fw.elf",
                 "DEP PALMODE 1",
+                "DEP PALTYPE 1",
                 "DEP PC 10000",
                 'EXPECT ">>> " EXIT',
                 "GO",
@@ -79,6 +86,11 @@ class TestAlphaBanner(unittest.TestCase):
             self.assertIn("OX16PCI954", out2)
             self.assertIn("DKA0", out2)
             self.assertIn("512 MB", out2)
+            self.assertIn("KZ0", out2)
+            self.assertIn("256 MB", out2)
+            self.assertNotIn("KZ1", out2)
+            self.assertIn("VMS   PALcode (HLE) installed", out2)
+            self.assertIn("os_type          OpenVMS", out2)
             self.assertNotIn("(no SCSI devices attached)", out2)
 
     def test_alcor_dynamic_ram(self):

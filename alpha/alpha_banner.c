@@ -22,7 +22,7 @@
 #include <unistd.h>
 #endif
 
-extern t_uint64 pal_type;
+extern uint32 pal_type;
 extern uint32 cpu_model;
 extern t_uint64 PC;
 extern uint32 pal_mode;
@@ -215,11 +215,61 @@ sim_printf ("  os_type          %s\r\n\r\n", os_type);
 sim_printf ("Type 'help' for a list of commands.\r\n");
 }
 
+static t_bool print_h1_attached_units (const char *dev_name, const char *srm_prefix,
+                                       const char *short_prefix, const char *bus_suffix)
+{
+DEVICE *dptr = find_dev (dev_name);
+uint32 i;
+t_bool any = FALSE;
+
+if (dptr == NULL || (dptr->flags & DEV_DIS) || dptr->units == NULL)
+    return FALSE;
+for (i = 0; i < dptr->numunits; i++) {
+    UNIT *uptr = &dptr->units[i];
+    t_bool is_cdrom = (uptr->u3 != 0);
+    const char *kind = is_cdrom ? "SIMH-NG VIRTUAL CDROM" : "SIMH-NG VIRTUAL DISK ";
+    char cap[32];
+    char dev_id[64];
+    char short_id[32];
+
+    if ((uptr->flags & UNIT_ATT) == 0)
+        continue;
+    if (!any) {
+        sim_printf ("\r\nprobing %s0.0.%s (%s bus 0)\r\n", srm_prefix, bus_suffix, dev_name);
+        any = TRUE;
+        }
+    format_capacity (uptr->capac, is_cdrom, FALSE, cap, sizeof (cap));
+    snprintf (dev_id, sizeof (dev_id), "%s%u.%u.%s", srm_prefix, i, i, bus_suffix);
+    snprintf (short_id, sizeof (short_id), "%s%u", short_prefix, i);
+    sim_printf ("  %-18s %-7s %s  %s\r\n", dev_id, short_id, kind, cap);
+    }
+return any;
+}
+
+static const char *srm_os_type (void)
+{
+if (pal_type == PAL_VMS)
+    return "OpenVMS";
+if (pal_type == PAL_NT)
+    return "NT";
+return "UNIX";
+}
+
 static void print_palcode_summary (void)
 {
 sim_printf ("Loading clean-room PALcode...\r\n");
-sim_printf ("  OSF/1 PALcode (HLE) installed at 0x0000000000010000\r\n");
-sim_printf ("  VMS   PALcode (HLE) resident (inactive)\r\n");
+if (pal_type == PAL_VMS) {
+    sim_printf ("  VMS   PALcode (HLE) installed at 0x0000000000010000\r\n");
+    sim_printf ("  OSF/1 PALcode (HLE) resident (inactive)\r\n");
+    }
+else if (pal_type == PAL_NT) {
+    sim_printf ("  NT    PALcode (HLE) installed at 0x0000000000010000\r\n");
+    sim_printf ("  OSF/1 PALcode (HLE) resident (inactive)\r\n");
+    }
+else {
+    sim_printf ("  OSF/1 PALcode (HLE) installed at 0x0000000000010000\r\n");
+    sim_printf ("  VMS   PALcode (HLE) resident (inactive)\r\n");
+    }
 sim_printf ("  HWRPB constructed at 0x0000000000008000\r\n");
 sim_printf ("  Transferring control to Clean-Room SRM Console...\r\n");
 }
@@ -282,6 +332,10 @@ if (dev_is_enabled ("IDE")) {
     if (!print_attached_units ("IDE", "dqa", "0.2.0", FALSE, NULL))
         sim_printf ("  (no IDE devices attached)\r\n");
     }
+if (dev_is_enabled ("KZ"))
+    (void) print_h1_attached_units ("KZ", "kz", "KZ", "0.2.1");
+if (dev_is_enabled ("HSZ"))
+    (void) print_h1_attached_units ("HSZ", "hsz", "HSZ", "0.3.1");
 if (dev_is_enabled ("TU")) {
     has_mac = alpha_tulip_get_mac (mac);
     sim_printf ("\r\nprobing ewa0.0.0.4.0 (DEC 21143)\r\n");
@@ -296,7 +350,7 @@ print_smp_bringup ();
 bootdev = first_attached_bootdev ("DKA", "dka", "0.3.0");
 if (bootdev == NULL)
     bootdev = first_attached_bootdev ("IDE", "dqa", "0.2.0");
-print_srm_env (bootdev, gfx ? "graphics" : "serial", "UNIX");
+print_srm_env (bootdev, gfx ? "graphics" : "serial", srm_os_type ());
 
 #elif defined(ALPHA_ALCOR)
 sim_printf ("simh-ng %s  (Alcor HLE)\r\n", m->desc);
@@ -336,7 +390,7 @@ if (dev_is_enabled ("TU")) {
 sim_printf ("\r\n");
 print_smp_bringup ();
 bootdev = first_attached_bootdev ("DKA", "dka", "0.6.0");
-print_srm_env (bootdev, gfx ? "graphics" : "serial", "UNIX");
+print_srm_env (bootdev, gfx ? "graphics" : "serial", srm_os_type ());
 
 #elif defined(ALPHA_DEC3000)
 sim_printf ("simh-ng %s  (Sandpiper HLE)\r\n", m->desc);
@@ -379,7 +433,7 @@ if (dev_is_enabled ("LN")) {
 sim_printf ("\r\n");
 print_smp_bringup ();
 bootdev = first_attached_bootdev ("DKA", "dka", "0.5.0");
-print_srm_env (bootdev, gfx ? "graphics" : "serial", "UNIX");
+print_srm_env (bootdev, gfx ? "graphics" : "serial", srm_os_type ());
 
 #else /* MIATA */
 if (alpha_miata_is_arc ()) {
@@ -404,7 +458,7 @@ if (alpha_miata_is_arc ()) {
     sim_printf ("  bus 0, slot 7  - Cypress CY82C693 PCI-ISA/IDE Bridge\r\n");
     if (dev_is_enabled ("MSER"))
         sim_printf ("  bus 0, slot 9  - Oxford OX16PCI954 4-Port Serial (mser0)\r\n");
-    if (dev_is_enabled ("VGA"))
+    if (dev_is_enabled ("VGA") && alpha_vga_enabled ())
         sim_printf ("  bus 0, slot 11 - %s\r\n", alpha_vga_model_desc ());
     if (dev_is_enabled ("DIGI"))
         sim_printf ("  bus 0, slot 12 - DigiBoard FEP5 8-Port Serial (digi0)\r\n");
@@ -459,10 +513,9 @@ else {
     bootdev = first_attached_bootdev ("DKA", "dka", "0.1008.0");
     if (bootdev == NULL)
         bootdev = first_attached_bootdev ("IDE", "dqa", "0.7.0");
-    print_srm_env (bootdev, gfx ? "graphics" : "serial", "UNIX");
+    print_srm_env (bootdev, gfx ? "graphics" : "serial", srm_os_type ());
     }
 #endif
-(void) pal_type;
 fflush (stdout);
 }
 
