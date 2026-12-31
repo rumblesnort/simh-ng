@@ -401,6 +401,10 @@ static uint32 pci_bar_size_mask(const uint8 *c, uint32 reg)
         if (reg == 0x20) return 0xFFFFFFF1u;                /* 16 B I/O */
     } else if (vid == U5_PCI_VID_OXFORD && did == U5_PCI_DID_OX954) {
         if (reg == 0x10 || reg == 0x14) return 0xFFFFFFE1u; /* 32 B I/O */
+    } else if (vid == U5_PCI_VID_SYMBIOS && did == U5_PCI_DID_53C875) {
+        if (reg == 0x10) return 0xFFFFFF01u;                /* 256 B I/O */
+        if (reg == 0x14) return 0xFFFFFF00u;                /* 256 B MMIO */
+        if (reg == 0x18) return 0xFFFFF000u;                /* 4 KB SCRIPTS RAM */
     }
     return 0u;
 }
@@ -547,6 +551,40 @@ static void init_pci_cfg(void)
         if (mbus == 2u)
             sabre.pci_cfg[1][0][0xDE] |= 0x02u; /* Simba A I/O window 0x200000..0x3FFFFF */
         ultra5_mser_set_bars(b0, b1);
+    }
+    /* Sun X6540A Dual-Channel Symbios 53C875 UltraSCSI (1000:000F, rev 0x04, subsys 1000:1000) */
+    if (ultra5_glm_is_enabled()) {
+        uint32 gbus = 2u, gdev = 1u, fn;
+        ultra5_glm_get_slot(&gbus, &gdev);
+        for (fn = 0u; fn < 2u; fn++) {
+            uint32 io_b = ((gbus == 2u) ? U5_GLM_A_IO_BASE : U5_GLM_B_IO_BASE) + fn * 0x100u;
+            uint32 m1_b = ((gbus == 2u) ? U5_GLM_A_MEM_BASE : U5_GLM_B_MEM_BASE) + fn * 0x2000u;
+            uint32 m2_b = m1_b + 0x1000u;
+            uint8 *c = sabre.pci_cfg[gbus * 32u + gdev][fn];
+            c[0x00] = 0x00; c[0x01] = 0x10; c[0x02] = 0x0F; c[0x03] = 0x00; /* 1000:000F */
+            c[0x04] = 0x07; /* IO + MEM + Bus Master */
+            c[0x08] = 0x04; /* rev 0x04 (Ultra-Wide, 4KB RAM) */
+            c[0x09] = 0x00; c[0x0A] = 0x00; c[0x0B] = 0x01; /* class 01:00:00 SCSI */
+            c[0x0E] = (fn == 0u) ? 0x80u : 0x00u; /* multi-function card */
+            c[0x10] = (uint8)((io_b | 1u) & 0xFFu); c[0x11] = (uint8)(io_b >> 8);
+            c[0x12] = (uint8)(io_b >> 16);          c[0x13] = (uint8)(io_b >> 24);
+            c[0x14] = (uint8)(m1_b & 0xFFu);        c[0x15] = (uint8)(m1_b >> 8);
+            c[0x16] = (uint8)(m1_b >> 16);          c[0x17] = (uint8)(m1_b >> 24);
+            c[0x18] = (uint8)(m2_b & 0xFFu);        c[0x19] = (uint8)(m2_b >> 8);
+            c[0x1A] = (uint8)(m2_b >> 16);          c[0x1B] = (uint8)(m2_b >> 24);
+            c[0x2C] = 0x00; c[0x2D] = 0x10; c[0x2E] = 0x00; c[0x2F] = 0x10; /* subsys 1000:1000 */
+            c[0x3C] = (uint8)ultra5_pci_route_ino(gbus, gdev, fn + 1u);
+            c[0x3D] = (uint8)(fn + 1u); /* INTA# / INTB# */
+            ultra5_glm_set_bars(fn, io_b | 1u, m1_b, m2_b, c[0x04]);
+        }
+        if (gbus == 2u) {
+            uint8 *br = sabre.pci_cfg[1][0];
+            br[0x04] |= 0x07u;
+            br[0x1C] = 0x00u; br[0x1D] = 0x30u; /* I/O window */
+            br[0x20] = 0x00u; br[0x21] = 0xA0u; br[0x22] = 0xF0u; br[0x23] = 0xBFu; /* Mem A0000000..BFFFFFFF */
+            br[0xDE] |= 0x02u; /* Simba A I/O 0x200000..0x3FFFFF */
+            br[0xDF] |= 0x20u; /* Simba A Mem 0xA0000000..0xBFFFFFFF */
+        }
     }
 #elif SPARC_MACH_BUS == SPARC_BUS_HUMMINGBIRD
     /* 0:0.0 Hummingbird (108e:a001) */
@@ -2492,6 +2530,7 @@ static void ide_drain_channel(int ch)
 
 void ultra5_io_quiesce(void)
 {
+    ultra5_glm_quiesce();
     (void)simh_blkio_drain_all();
     ultra5_io_poll_done();
     simh_blkio_quiesce();
@@ -3052,6 +3091,10 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
                 return TRUE;
 #endif
         }
+#if SPARC_MACH_BUS == SPARC_BUS_SABRE
+        if (ultra5_glm_io_read(port, size, val))
+            return TRUE;
+#endif
         *val = res;
         if (u5_io_trace() && u5_io_trace_cnt < 2000u && port != 0x1F0u && port != 0x170u &&
             !((port == 0x1F7u || port == 0x177u) && res == 0x7Fu) &&
@@ -3230,6 +3273,8 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
                 *val = ultra5_m64_read(addr - m64_b0, size);
                 return TRUE;
             }
+            if (ultra5_glm_mem_read(addr, size, val))
+                return TRUE;
         }
 #endif
         *val = 0;
@@ -3441,6 +3486,11 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                         uint32 b0 = pci_cfg_rd32_le(c, 0x10);
                         uint32 b1 = pci_cfg_rd32_le(c, 0x14);
                         ultra5_mser_set_bars(b0, b1);
+                    } else if (vid == U5_PCI_VID_SYMBIOS && did == U5_PCI_DID_53C875) {
+                        uint32 b0 = pci_cfg_rd32_le(c, 0x10);
+                        uint32 b1 = pci_cfg_rd32_le(c, 0x14);
+                        uint32 b2 = pci_cfg_rd32_le(c, 0x18);
+                        ultra5_glm_set_bars(fn, b0, b1, b2, c[0x04]);
                     }
                 }
 #endif
@@ -3523,6 +3573,8 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                 ultra5_mser_io_write(port, size, val))
                 return TRUE;
         }
+        if (ultra5_glm_io_write(port, size, val))
+            return TRUE;
 #endif
         return TRUE;
     }
@@ -3687,6 +3739,8 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
                 ultra5_m64_write(addr - m64_b0, size, val);
                 return TRUE;
             }
+            if (ultra5_glm_mem_write(addr, size, val))
+                return TRUE;
         }
 #endif
         return TRUE;

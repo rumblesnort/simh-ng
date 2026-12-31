@@ -44,7 +44,12 @@ typedef enum SIMH_SCSI_PRESET {
     SIMH_SCSI_TAPE_DDS3      = 3,
     SIMH_SCSI_TAPE_DDS4      = 4,
     SIMH_SCSI_TAPE_EXB8505   = 5,
-    SIMH_SCSI_TAPE_DLT7000   = 6
+    SIMH_SCSI_TAPE_DLT7000   = 6,
+    /* FB-030 authentic Sun UniPack/MultiPack presets */
+    SIMH_SCSI_SUN_4_2G       = 7,
+    SIMH_SCSI_SUN_9_0G       = 8,
+    SIMH_SCSI_SUN_18G        = 9,
+    SIMH_SCSI_SUN_XM6201     = 10
 } SIMH_SCSI_PRESET;
 
 typedef enum SIMH_SCSI_DIR {
@@ -69,10 +74,12 @@ typedef struct SIMH_SCSI_DEV {
     uint8_t          sense_asc;
     uint8_t          sense_ascq;
     /* Sequential tape state (dev_type == 0x01) */
+    uint8_t          density_code;
     uint64_t         tape_pos_bytes;
     uint32_t         tape_file_no;
     uint32_t         tape_filemarks;
     bool             tape_eom;
+    bool             sense_filemark;
 } SIMH_SCSI_DEV;
 
 typedef struct SIMH_SCSI_RESP {
@@ -86,6 +93,11 @@ typedef struct SIMH_SCSI_RESP {
 void simh_proto_scsi_init_dev(SIMH_SCSI_DEV *dev, SIMH_SCSI_PRESET preset,
                               uint32_t blk_id, uint64_t size_bytes, bool read_only,
                               const char *serial);
+bool simh_proto_scsi_preset_by_name(const char *name, SIMH_SCSI_PRESET *out);
+const char *simh_proto_scsi_preset_name(SIMH_SCSI_PRESET preset);
+void simh_proto_scsi_format_serial(char *dst, uint32_t dst_sz,
+                                   const char *arch_code, uint32_t bus_id,
+                                   uint32_t unit_id, uint32_t preset_id);
 int  simh_proto_scsi_exec_cdb(SIMH_SCSI_DEV *dev, const uint8_t *cdb, uint32_t cdb_len,
                               uint8_t *data_buf, uint32_t data_cap,
                               SIMH_SCSI_RESP *resp);

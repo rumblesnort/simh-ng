@@ -73,6 +73,9 @@
     .equ BAN_SAVE_DEV,       0xFB30
     .equ BAN_SAVE_FN,        0xFB38
     .equ BAN_IDE_MODELS,     0xFB40
+    .equ BAN_GLM_CNT,        0xFC00
+    .equ BAN_GLM_TBL,        0xFC08
+    .equ BAN_GLM_STRIDE,     64
     .equ BAN_IDE_MDL_STRIDE, 48
 
 ! ==================== Pure-ASM POR Startup Banner (FB-021 Dynamic Probe) ====================
@@ -668,6 +671,94 @@ boot_pc_ref:
     add     %o4, %o1, %o1
     ba,a    57f
 565:
+    ! Check Sun X6540A Symbios 53C875 UltraSCSI (1000:000F -> 0x00100F00)
+    set     0x00100F00, %g1
+    cmp     %o3, %g1
+    bne     %xcc, 568f
+    nop
+    call    ban_put_pci_prefix
+    nop
+    set     s_ban_glm_name - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    mov     %g3, %o1
+    call    ban_put_hex_byte
+    mov     0, %o2
+    call    ofw_uart_putc
+    mov     0x2C, %o1                       ! ','
+    mov     %g4, %o1
+    call    ban_put_hex_byte
+    mov     0, %o2
+    set     s_ban_glm_desc - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    ! Print any live probed SCSI INQUIRY targets matching channel %g4
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_GLM_CNT, %g1
+    lduwa   [%o5 + %g1] 0x14, %o2           ! %o2 = glm_cnt
+    mov     0, %o3                          ! %o3 = idx
+566:
+    cmp     %o3, %o2
+    bgeu    %xcc, 57f
+    nop
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_GLM_TBL, %g1
+    add     %o5, %g1, %o5
+    mulx    %o3, BAN_GLM_STRIDE, %g1
+    add     %o5, %g1, %o5                   ! %o5 = entry PA
+    lduba   [%o5 + 0] 0x14, %g1             ! entry.fn
+    cmp     %g1, %g4
+    bne     %xcc, 567f
+    nop
+    set     BAN_SAVE_TMP0, %g1
+    setx    BOOT_SRAM_PA, %o1, %o5
+    stxa    %o2, [%o5 + %g1] 0x14
+    set     BAN_SAVE_TMP1, %g1
+    stxa    %o3, [%o5 + %g1] 0x14
+    set     s_ban_glm_tgt - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_TMP1, %g1
+    ldxa    [%o5 + %g1] 0x14, %o3
+    set     BAN_GLM_TBL, %g1
+    add     %o5, %g1, %o5
+    mulx    %o3, BAN_GLM_STRIDE, %g1
+    add     %o5, %g1, %o5
+    add     %o5, 1, %o5
+    lduba   [%o5 + %g0] 0x14, %o1           ! entry.tid
+    call    ban_put_hex_byte
+    mov     0, %o2
+    set     s_ban_glm_col - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_TMP1, %g1
+    ldxa    [%o5 + %g1] 0x14, %o3
+    set     BAN_GLM_TBL, %g1
+    add     %o5, %g1, %o5
+    mulx    %o3, BAN_GLM_STRIDE, %g1
+    add     %o5, %g1, %o5
+    add     %o5, 8, %o0                     ! line PA ptr (%o0 preserved by ofw_uart_putc)
+5665:
+    lduba   [%o0 + %g0] 0x14, %o1
+    brz     %o1, 5666f
+    nop
+    call    ofw_uart_putc
+    add     %o0, 1, %o0
+    ba,a    5665b
+5666:
+    call    ofw_uart_putc
+    mov     0x0A, %o1
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_TMP0, %g1
+    ldxa    [%o5 + %g1] 0x14, %o2
+    set     BAN_SAVE_TMP1, %g1
+    ldxa    [%o5 + %g1] 0x14, %o3
+567:
+    ba      566b
+    add     %o3, 1, %o3
+568:
     ! Generic fallback: "<prefix>pci<vid>,<did>@<dev>\n" for any future PCI expansion card
     setx    BOOT_SRAM_PA, %g1, %o5
     set     BAN_SAVE_TMP1, %g1
@@ -1772,6 +1863,10 @@ s_ban_pfx_simba_a: .asciz "  /pci@1f,0/pci@1,0/"
 s_ban_pfx_hb:      .asciz "  /pci@1f,0/"
 s_ban_mser_name: .asciz "serial@"
 s_ban_mser_desc: .asciz "         (pci1415,9501 - OX16PCI954 Quad 16550A)\n"
+s_ban_glm_name:  .asciz "scsi@"
+s_ban_glm_desc:  .asciz "         (pci1000,000f - Symbios 53C875 UltraSCSI)\n"
+s_ban_glm_tgt:   .asciz "      target "
+s_ban_glm_col:   .asciz ": "
 s_ban_pci_gen:   .asciz "pci"
 s_ban_fas:      .asciz "  /sbus@1f,0/SUNW,fas                (Fast-Wide SCSI)\n"
 s_ban_esp:      .asciz "  /sbus@1f,0/esp                     (SCSI-2)\n"

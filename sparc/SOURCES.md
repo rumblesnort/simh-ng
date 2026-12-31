@@ -99,6 +99,9 @@ All source files, definitions, Open Firmware PROM, assembler tooling, and tests 
 28. **`[MACH64]` — _ATI Mach64 Programmer's Guide_**
     - ATI Technologies — GUI engine, scissor registers (`SC_LEFT_RIGHT`/`SC_TOP_BOTTOM`), `SRC_OFF_PITCH`, `DST_OFF_PITCH`, `DP_SRC`, and `HOST_DATA` registers used alongside `[ATYM64]` in `sparc/ultra5/ultra5_m64.c`.
 
+29. **`[SYM53C875]` — _Symbios Logic SYM53C875 PCI-SCSI I/O Processor Data Manual_**
+    - Symbios Logic / LSI Logic (`1000:000F`, rev `0x04`, Ultra-Wide PCI SCSI, 4 KB on-chip SCRIPTS RAM BAR2) — Ch. 4 SCRIPTS instruction encodings (Block Move, `SELECT`/`WAIT DISCONNECT`/`WAIT RESELECT`/`SET`/`CLEAR`, Register RMW, Transfer Control, `MEMORY MOVE`, `LOAD`/`STORE`) and Ch. 5 register set & interrupt masking (`DSTAT`/`DIEN`, `SIST0..1`/`SIEN0..1`, `ISTAT`, `DMODE.MAN`, `DCNTL.COM`) used in `sparc/simh_hba_53c8xx.{h,c}` and `sparc/ultra5/ultra5_glm.c`.
+
 29. **`[NS16550A]`, `[OX16PCI954]`, `[ITU-V250]`, `[PNP-SER10A]`, `[USR-AT]` — 4-Port PCI Serial Expansion & Virtual 56K Modem (`FB-003`)**
     - National Semiconductor PC16550D/NS16550A UART datasheet, Oxford Semiconductor OX16PCI954 Quad PCI UART datasheet (`1415:9501`, BAR0 4×8B UARTs + BAR1 GIS), ITU-T Recommendation V.250 (AT command set), External Serial Plug-and-Play Device Spec 1.0a, and U.S. Robotics 56K FAX EXT / Courier V.Everything AT reference implemented clean-room in `sparc/ultra5/ultra5_mser.c`.
 

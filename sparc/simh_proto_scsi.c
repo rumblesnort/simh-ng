@@ -42,6 +42,8 @@ typedef struct SCSI_PRESET_INFO {
     uint8_t     dev_type;
     bool        removable;
     uint32_t    block_size;
+    uint8_t     density_code;
+    const char *name;
     const char *vendor;
     const char *product;
     const char *revision;
@@ -49,19 +51,27 @@ typedef struct SCSI_PRESET_INFO {
 
 static const SCSI_PRESET_INFO g_presets[] = {
     /* SIMH_SCSI_DISK_UNIPACK */
-    { 0x00u, false, 512u,  "SUN     ", "UNIPACK 9G      ", "1.0 " },
+    { 0x00u, false, 512u,  0x00u, "UNIPACK",   "SUN     ", "UNIPACK 9G      ", "1.0 " },
     /* SIMH_SCSI_DISK_MULTIPACK */
-    { 0x00u, false, 512u,  "SUN     ", "MULTIPACK 18G   ", "1.0 " },
+    { 0x00u, false, 512u,  0x00u, "MULTIPACK", "SUN     ", "MULTIPACK 18G   ", "1.0 " },
     /* SIMH_SCSI_CDROM_SUN */
-    { 0x05u, true,  2048u, "SUN     ", "CD-ROM XM-6201TA", "1.0 " },
+    { 0x05u, true,  2048u, 0x00u, "CDROM",     "SUN     ", "CD-ROM XM-6201TA", "1.0 " },
     /* SIMH_SCSI_TAPE_DDS3 */
-    { 0x01u, true,  512u,  "SONY    ", "SDT-9000        ", "0602" },
+    { 0x01u, true,  512u,  0x25u, "DDS3",      "SONY    ", "SDT-9000        ", "0100" },
     /* SIMH_SCSI_TAPE_DDS4 */
-    { 0x01u, true,  512u,  "SONY    ", "SDT-10000       ", "0108" },
+    { 0x01u, true,  512u,  0x26u, "DDS4",      "SONY    ", "SDT-10000       ", "0100" },
     /* SIMH_SCSI_TAPE_EXB8505 */
-    { 0x01u, true,  512u,  "EXABYTE ", "EXB-8505        ", "0793" },
+    { 0x01u, true,  512u,  0x15u, "EXB8505",   "EXABYTE ", "EXB-8505        ", "0793" },
     /* SIMH_SCSI_TAPE_DLT7000 */
-    { 0x01u, true,  512u,  "QUANTUM ", "DLT7000         ", "245F" }
+    { 0x01u, true,  512u,  0x1Bu, "DLT7000",   "QUANTUM ", "DLT7000         ", "245F" },
+    /* SIMH_SCSI_SUN_4_2G (FB-030) */
+    { 0x00u, false, 512u,  0x00u, "SUN4.2G",   "SEAGATE ", "ST34371W SUN4.2G", "7462" },
+    /* SIMH_SCSI_SUN_9_0G (FB-030) */
+    { 0x00u, false, 512u,  0x00u, "SUN9.0G",   "SEAGATE ", "ST39102LCSUN9.0G", "6244" },
+    /* SIMH_SCSI_SUN_18G (FB-030) */
+    { 0x00u, false, 512u,  0x00u, "SUN18G",    "SEAGATE ", "ST318203LSUN18G ", "034A" },
+    /* SIMH_SCSI_SUN_XM6201 (FB-030) */
+    { 0x05u, true,  2048u, 0x00u, "XM6201",    "TOSHIBA ", "XM6201TASUN32XCD", "1103" }
 };
 
 static void copy_fixed(char *dst, size_t dst_sz, const char *src)
@@ -108,11 +118,98 @@ void simh_proto_scsi_init_dev(SIMH_SCSI_DEV *dev, SIMH_SCSI_PRESET preset,
     dev->read_only = read_only || (p->dev_type == 0x05u);
     dev->dev_type = p->dev_type;
     dev->block_size = p->block_size;
+    dev->density_code = p->density_code;
     dev->block_count = (p->block_size > 0u) ? (size_bytes / p->block_size) : 0u;
     copy_fixed(dev->vendor, sizeof(dev->vendor), p->vendor);
     copy_fixed(dev->product, sizeof(dev->product), p->product);
     copy_fixed(dev->revision, sizeof(dev->revision), p->revision);
-    copy_fixed(dev->serial, sizeof(dev->serial), serial ? serial : "SIMHSCSI00000001");
+    copy_fixed(dev->serial, sizeof(dev->serial), serial ? serial : "SNG0-0000-0001");
+}
+
+static bool ascii_ieq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'a' && ca <= 'z') ca = (unsigned char)(ca - 'a' + 'A');
+        if (cb >= 'a' && cb <= 'z') cb = (unsigned char)(cb - 'a' + 'A');
+        if (ca != cb)
+            return false;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+bool simh_proto_scsi_preset_by_name(const char *name, SIMH_SCSI_PRESET *out)
+{
+    uint32_t i, n;
+    if (!name || !name[0] || !out)
+        return false;
+    n = (uint32_t)(sizeof(g_presets) / sizeof(g_presets[0]));
+    for (i = 0u; i < n; i++) {
+        if (ascii_ieq(name, g_presets[i].name)) {
+            *out = (SIMH_SCSI_PRESET)i;
+            return true;
+        }
+    }
+    /* Friendly aliases from PERIPHERAL_IDENTITY_CATALOG.md */
+    if (ascii_ieq(name, "SUN_SCSI_4G"))   { *out = SIMH_SCSI_SUN_4_2G;  return true; }
+    if (ascii_ieq(name, "SUN_SCSI_9G"))   { *out = SIMH_SCSI_SUN_9_0G;  return true; }
+    if (ascii_ieq(name, "SUN_SCSI_18G"))  { *out = SIMH_SCSI_SUN_18G;   return true; }
+    if (ascii_ieq(name, "SUN_SCSI_CD"))   { *out = SIMH_SCSI_SUN_XM6201; return true; }
+    if (ascii_ieq(name, "SUN_DDS3"))      { *out = SIMH_SCSI_TAPE_DDS3; return true; }
+    if (ascii_ieq(name, "SUN_DDS4"))      { *out = SIMH_SCSI_TAPE_DDS4; return true; }
+    if (ascii_ieq(name, "SUN_EXB8505"))   { *out = SIMH_SCSI_TAPE_EXB8505; return true; }
+    if (ascii_ieq(name, "SUN_DLT7000"))   { *out = SIMH_SCSI_TAPE_DLT7000; return true; }
+    if (ascii_ieq(name, "DDS-3"))         { *out = SIMH_SCSI_TAPE_DDS3; return true; }
+    if (ascii_ieq(name, "DDS-4"))         { *out = SIMH_SCSI_TAPE_DDS4; return true; }
+    if (ascii_ieq(name, "EXB-8505"))      { *out = SIMH_SCSI_TAPE_EXB8505; return true; }
+    return false;
+}
+
+const char *simh_proto_scsi_preset_name(SIMH_SCSI_PRESET preset)
+{
+    uint32_t idx = (uint32_t)preset;
+    uint32_t n = (uint32_t)(sizeof(g_presets) / sizeof(g_presets[0]));
+    if (idx >= n)
+        idx = (uint32_t)SIMH_SCSI_DISK_UNIPACK;
+    return g_presets[idx].name;
+}
+
+void simh_proto_scsi_format_serial(char *dst, uint32_t dst_sz,
+                                   const char *arch_code, uint32_t bus_id,
+                                   uint32_t unit_id, uint32_t preset_id)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    char a0 = 'S', a1 = 'P';
+    uint32_t hash = 0x5A3Cu ^ (bus_id * 0x131u) ^ (unit_id * 0x271u) ^ (preset_id * 0x9E3u);
+    char tmp[17];
+    uint32_t n;
+    if (!dst || dst_sz == 0u)
+        return;
+    if (arch_code && arch_code[0]) {
+        a0 = arch_code[0];
+        if (arch_code[1]) a1 = arch_code[1];
+    }
+    tmp[0]  = 'S';
+    tmp[1]  = 'N';
+    tmp[2]  = a0;
+    tmp[3]  = a1;
+    tmp[4]  = '-';
+    tmp[5]  = hex[(bus_id >> 4) & 0xFu];
+    tmp[6]  = hex[bus_id & 0xFu];
+    tmp[7]  = hex[(unit_id >> 4) & 0xFu];
+    tmp[8]  = hex[unit_id & 0xFu];
+    tmp[9]  = '-';
+    tmp[10] = hex[(hash >> 12) & 0xFu];
+    tmp[11] = hex[(hash >> 8) & 0xFu];
+    tmp[12] = hex[(hash >> 4) & 0xFu];
+    tmp[13] = hex[hash & 0xFu];
+    tmp[14] = ' ';
+    tmp[15] = ' ';
+    tmp[16] = '\0';
+    n = (dst_sz - 1u < 16u) ? (dst_sz - 1u) : 16u;
+    memcpy(dst, tmp, n);
+    dst[n] = '\0';
 }
 
 int simh_proto_scsi_commit_write(SIMH_SCSI_DEV *dev, uint64_t byte_offset,
@@ -151,7 +248,10 @@ int simh_proto_scsi_exec_cdb(SIMH_SCSI_DEV *dev, const uint8_t *cdb, uint32_t cd
     op = cdb[0];
     switch (op) {
     case 0x00: /* TEST UNIT READY */
+    case 0x16: /* RESERVE(6) */
+    case 0x17: /* RELEASE(6) */
     case 0x1B: /* START/STOP UNIT / LOAD/UNLOAD */
+    case 0x1D: /* SEND DIAGNOSTIC */
     case 0x1E: /* PREVENT/ALLOW MEDIUM REMOVAL */
         return 0;
 
@@ -163,6 +263,7 @@ int simh_proto_scsi_exec_cdb(SIMH_SCSI_DEV *dev, const uint8_t *cdb, uint32_t cd
         dev->tape_pos_bytes = 0u;
         dev->tape_file_no = 0u;
         dev->tape_eom = false;
+        dev->sense_filemark = false;
         return 0;
 
     case 0x03: { /* [SPC-3] REQUEST SENSE */
@@ -177,13 +278,14 @@ int simh_proto_scsi_exec_cdb(SIMH_SCSI_DEV *dev, const uint8_t *cdb, uint32_t cd
         }
         memset(data_buf, 0, alloc);
         data_buf[0] = 0x70u;
-        data_buf[2] = dev->sense_key;
+        data_buf[2] = (uint8_t)(dev->sense_key | (dev->sense_filemark ? 0x80u : 0x00u));
         data_buf[7] = 10u;
         data_buf[12] = dev->sense_asc;
         data_buf[13] = dev->sense_ascq;
         dev->sense_key = 0u;
         dev->sense_asc = 0u;
         dev->sense_ascq = 0u;
+        dev->sense_filemark = false;
         resp->data_dir = SIMH_SCSI_DIR_IN;
         resp->data_len = alloc;
         return 0;
@@ -413,26 +515,63 @@ int simh_proto_scsi_exec_cdb(SIMH_SCSI_DEV *dev, const uint8_t *cdb, uint32_t cd
     case 0x1A: /* MODE SENSE(6) */
     case 0x5A: { /* MODE SENSE(10) */
         uint32_t len = (op == 0x1Au) ? 12u : 16u;
-        if (!data_buf || data_cap < len)
+        uint32_t alloc;
+        if (op == 0x1Au)
+            alloc = (cdb_len >= 5u && cdb[4]) ? (uint32_t)cdb[4] : len;
+        else
+            alloc = (cdb_len >= 9u) ? (((uint32_t)cdb[7] << 8) | cdb[8]) : len;
+        if (alloc == 0u || alloc > len)
+            alloc = len;
+        if (alloc > data_cap)
+            alloc = data_cap;
+        if (!data_buf || alloc < 4u)
             return -EINVAL;
-        memset(data_buf, 0, len);
+        memset(data_buf, 0, len <= data_cap ? len : alloc);
         if (op == 0x1Au) {
             data_buf[0] = (uint8_t)(len - 1u);
-            data_buf[2] = dev->read_only ? 0x80u : 0x00u;
+            data_buf[2] = (uint8_t)((dev->read_only ? 0x80u : 0x00u) |
+                                    ((dev->dev_type == 0x01u) ? 0x10u : 0x00u));
             data_buf[3] = 8u; /* block descriptor length */
-            data_buf[9]  = (uint8_t)(dev->block_size >> 16);
-            data_buf[10] = (uint8_t)(dev->block_size >> 8);
-            data_buf[11] = (uint8_t)dev->block_size;
+            if (alloc >= 12u) {
+                data_buf[4]  = dev->density_code;
+                data_buf[9]  = (uint8_t)(dev->block_size >> 16);
+                data_buf[10] = (uint8_t)(dev->block_size >> 8);
+                data_buf[11] = (uint8_t)dev->block_size;
+            }
         } else {
             data_buf[1] = (uint8_t)(len - 2u);
-            data_buf[3] = dev->read_only ? 0x80u : 0x00u;
+            data_buf[3] = (uint8_t)((dev->read_only ? 0x80u : 0x00u) |
+                                    ((dev->dev_type == 0x01u) ? 0x10u : 0x00u));
             data_buf[7] = 8u;
-            data_buf[13] = (uint8_t)(dev->block_size >> 16);
-            data_buf[14] = (uint8_t)(dev->block_size >> 8);
-            data_buf[15] = (uint8_t)dev->block_size;
+            if (alloc >= 16u) {
+                data_buf[8]  = dev->density_code;
+                data_buf[13] = (uint8_t)(dev->block_size >> 16);
+                data_buf[14] = (uint8_t)(dev->block_size >> 8);
+                data_buf[15] = (uint8_t)dev->block_size;
+            }
         }
         resp->data_dir = SIMH_SCSI_DIR_IN;
-        resp->data_len = len;
+        resp->data_len = alloc;
+        return 0;
+    }
+
+    case 0xA0: { /* [SPC-3] REPORT LUNS */
+        uint32_t alloc = (cdb_len >= 10u)
+            ? (((uint32_t)cdb[6] << 24) | ((uint32_t)cdb[7] << 16) |
+               ((uint32_t)cdb[8] << 8) | cdb[9])
+            : 16u;
+        if (alloc < 16u)
+            alloc = 16u;
+        if (alloc > 16u)
+            alloc = 16u;
+        if (alloc > data_cap)
+            alloc = data_cap;
+        if (!data_buf || alloc < 8u)
+            return -EINVAL;
+        memset(data_buf, 0, alloc);
+        data_buf[3] = 8u; /* 1 LUN (8 bytes) */
+        resp->data_dir = SIMH_SCSI_DIR_IN;
+        resp->data_len = alloc;
         return 0;
     }
 

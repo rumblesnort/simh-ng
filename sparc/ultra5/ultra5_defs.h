@@ -85,6 +85,12 @@
 #define U5_MSER_CFG_SLOT    (32u + 4u)
 #define U5_PCI_VID_OXFORD   0x1415u
 #define U5_PCI_DID_OX954    0x9501u
+#define U5_PCI_VID_SYMBIOS  0x1000u
+#define U5_PCI_DID_53C875   0x000Fu
+#define U5_GLM_A_IO_BASE    0x201000u
+#define U5_GLM_A_MEM_BASE   0xA0000000u
+#define U5_GLM_B_IO_BASE    0xC800u
+#define U5_GLM_B_MEM_BASE   0xF3000000u
 
 /* Sabre INO Interrupt Numbers */
 #define U5_INO_IDE          0x1C
@@ -108,6 +114,8 @@ extern DEVICE ide_dev;
 extern DEVICE hme_dev;
 extern DEVICE m64_dev;
 extern DEVICE mser_dev;
+extern DEVICE glm_dev;
+extern DEVICE st_dev;
 
 /* Board helpers */
 void ultra5_set_irq(uint32 ino, t_bool level);
@@ -120,6 +128,20 @@ uint32 ultra5_mser_get_ino(void);
 t_bool ultra5_mser_is_enabled(void);
 t_bool ultra5_mser_io_read(uint32 port, uint32 size, t_uint64 *val);
 t_bool ultra5_mser_io_write(uint32 port, uint32 size, t_uint64 val);
+t_bool ultra5_glm_is_enabled(void);
+void ultra5_glm_get_slot(uint32 *bus_out, uint32 *dev_out);
+void ultra5_glm_set_bars(uint32 fn, uint32 bar0, uint32 bar1, uint32 bar2, uint8 cmd);
+void ultra5_glm_get_bars(uint32 fn, uint32 *bar0_out, uint32 *bar1_out, uint32 *bar2_out);
+uint32 ultra5_glm_get_ino(uint32 fn);
+void ultra5_glm_quiesce(void);
+t_bool ultra5_glm_io_read(uint32 port, uint32 size, t_uint64 *val);
+t_bool ultra5_glm_io_write(uint32 port, uint32 size, t_uint64 val);
+t_bool ultra5_glm_mem_read(uint32 addr, uint32 size, t_uint64 *val);
+t_bool ultra5_glm_mem_write(uint32 addr, uint32 size, t_uint64 val);
+void ultra5_glm_get_inquiry(uint32 fn, uint32 tid, t_bool *present_out,
+                            uint8 *dev_type_out, t_uint64 *blocks_out,
+                            uint32 *blk_sz_out, char *vendor_out,
+                            char *product_out, char *rev_out);
 t_bool ultra5_iommu_translate(t_uint64 dma_addr, t_uint64 *pa);
 t_bool ultra5_dma_copy_to_guest(uint32 dma_addr, const uint8 *src, uint32 len);
 t_bool ultra5_dma_copy_from_guest(uint32 dma_addr, uint8 *dst, uint32 len);

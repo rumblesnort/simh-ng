@@ -73,6 +73,7 @@ def main() -> int:
         ("test_ultra5_bus_probe", "test_ultra5_bus_probe.py", ["--simh", args.simh, "--prom-bin", args.prom_bin], 60.0),
         ("test_simh_blkio", "test_simh_blkio.py", [], 60.0),
         ("test_ultra5_sleep", "test_ultra5_sleep.py", ["--simh", args.simh, "--prom-bin", args.prom_bin], 60.0),
+        ("test_ultra5_glm", "test_ultra5_glm.py", ["--simh", args.simh, "--prom-bin", args.prom_bin], 90.0),
     ]
 
     suite_start = time.monotonic()

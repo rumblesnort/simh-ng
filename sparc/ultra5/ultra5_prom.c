@@ -144,6 +144,11 @@ static OF_IDE_PROBE_INFO of_ide_info[4];
 /* 4 x 48 B probed ATA/ATAPI IDENTIFY model strings (0xFB40..0xFBFF, free in ofw_boot.S/ofw_cif.S) */
 #define OF_SRAM_IDE_MODELS  (U5_PROM_SCRATCH_OFF + 0xFB40u)
 #define OF_SRAM_IDE_MDL_STRIDE 48u
+/* Probed X6540A 53C875 SCSI target INQUIRY summary table (0xFC00..0xFE87, free in all OFW ASM) */
+#define OF_SRAM_GLM_CNT     (U5_PROM_SCRATCH_OFF + 0xFC00u)
+#define OF_SRAM_GLM_TBL     (U5_PROM_SCRATCH_OFF + 0xFC08u)
+#define OF_SRAM_GLM_STRIDE  64u
+#define OF_SRAM_GLM_MAX     10u
 
 void ultra5_prom_get_ide_info(int unit, t_bool *present_out, t_bool *atapi_out,
                               uint32 *sectors_out, char *model_out, uint32 model_sz)
@@ -220,6 +225,44 @@ static void of_sram_refresh_board_header(void)
         ultra5_prom_write_bytes(OF_SRAM_IDE_MODELS + u * OF_SRAM_IDE_MDL_STRIDE, mdl, (uint32)sizeof(mdl));
     }
     ultra5_prom_patch_u32(OF_SRAM_IDE_TYPES,   ide_types);
+    {
+        uint32 glm_cnt = 0u, ch, tid;
+        ultra5_prom_patch_u32(OF_SRAM_GLM_CNT, 0u);
+        if (ultra5_glm_is_enabled()) {
+            for (ch = 0u; ch < 2u && glm_cnt < OF_SRAM_GLM_MAX; ch++) {
+                for (tid = 0u; tid < 16u && glm_cnt < OF_SRAM_GLM_MAX; tid++) {
+                    t_bool pres = FALSE;
+                    uint8 dtype = 0u;
+                    t_uint64 blks = 0ULL;
+                    uint32 bsz = 512u;
+                    char ven[9], prod[17], rev[5], line[56];
+                    uint32 off = OF_SRAM_GLM_TBL + glm_cnt * OF_SRAM_GLM_STRIDE;
+                    uint8 hdr[8];
+                    int vl, pl;
+                    ultra5_glm_get_inquiry(ch, tid, &pres, &dtype, &blks, &bsz, ven, prod, rev);
+                    if (!pres)
+                        continue;
+                    vl = 8; while (vl > 0 && ven[vl - 1] == ' ') vl--; ven[vl] = '\0';
+                    pl = 16; while (pl > 0 && prod[pl - 1] == ' ') pl--; prod[pl] = '\0';
+                    memset(line, 0, sizeof(line));
+                    if (dtype == 0x01u) {
+                        snprintf(line, sizeof(line), "%s %s (tape)", ven, prod);
+                    } else if (dtype == 0x05u) {
+                        snprintf(line, sizeof(line), "%s %s (CD-ROM)", ven, prod);
+                    } else {
+                        t_uint64 mb = (blks * (t_uint64)bsz) / (1024ULL * 1024ULL);
+                        snprintf(line, sizeof(line), "%s %s (%llu MB)", ven, prod, (unsigned long long)mb);
+                    }
+                    hdr[0] = (uint8)ch; hdr[1] = (uint8)tid; hdr[2] = dtype; hdr[3] = 0u;
+                    hdr[4] = 0u; hdr[5] = 0u; hdr[6] = 0u; hdr[7] = 0u;
+                    ultra5_prom_write_bytes(off, hdr, 8u);
+                    ultra5_prom_write_bytes(off + 8u, line, (uint32)sizeof(line));
+                    glm_cnt++;
+                }
+            }
+            ultra5_prom_patch_u32(OF_SRAM_GLM_CNT, glm_cnt);
+        }
+    }
 }
 
 static void of_sram_ih_write(uint32 idx, t_bool used, uint32 phandle, int ide_unit,
@@ -595,10 +638,14 @@ static void of_probe_simba_bus(uint32 bridge_n, uint32 pci_ph, uint32 bus,
 
             {
                 int l1 = snprintf(compat_buf, sizeof(compat_buf), "pci%x,%x", vid, did);
-                int l2 = 0;
-                if (l1 > 0 && (size_t)l1 + 1u < sizeof(compat_buf)) {
-                    l2 = snprintf(compat_buf + l1 + 1, sizeof(compat_buf) - (size_t)l1 - 1u,
-                                  "pciclass,%06x", class_code);
+                if (vid == U5_PCI_VID_SYMBIOS && did == U5_PCI_DID_53C875) {
+                    static const char glm_c[] = "pci1000,f\0SUNW,glm\0pciclass,010000";
+                    memcpy(compat_buf, glm_c, sizeof(glm_c));
+                    compat_len = (uint32)sizeof(glm_c);
+                    dtype_str = "scsi-2";
+                } else if (l1 > 0 && (size_t)l1 + 1u < sizeof(compat_buf)) {
+                    int l2 = snprintf(compat_buf + l1 + 1, sizeof(compat_buf) - (size_t)l1 - 1u,
+                                      "pciclass,%06x", class_code);
                     compat_len = (uint32)(l1 + 1 + ((l2 > 0) ? (l2 + 1) : 0));
                 } else {
                     compat_len = (l1 > 0) ? (uint32)(l1 + 1) : 1u;
@@ -610,6 +657,11 @@ static void of_probe_simba_bus(uint32 bridge_n, uint32 pci_ph, uint32 bus,
             if (dtype_str)
                 of_set_str(node_n, "device_type", dtype_str);
             of_set_prop(node_n, "compatible", compat_buf, compat_len);
+            if (vid == U5_PCI_VID_SYMBIOS && did == U5_PCI_DID_53C875) {
+                of_set_u32(node_n, "scsi-initiator-id", 7u);
+                of_set_u32(node_n, "#address-cells", 2u);
+                of_set_u32(node_n, "#size-cells", 0u);
+            }
             of_set_u32(node_n, "vendor-id", vid);
             of_set_u32(node_n, "device-id", did);
             of_set_u32(node_n, "subsystem-vendor-id", sub_vid);

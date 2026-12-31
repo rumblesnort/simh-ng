@@ -1,0 +1,654 @@
+/* ultra5_glm.c: Sun X6540A Dual-Channel Symbios 53C875 PCI UltraSCSI (glm)
+
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
+   SPDX-License-Identifier: BSD-3-Clause
+
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are met:
+
+   1. Redistributions of source code must retain the above copyright notice,
+      this list of conditions and the following disclaimer.
+   2. Redistributions in binary form must reproduce the above copyright notice,
+      this list of conditions and the following disclaimer in the documentation
+      and/or other materials provided with the distribution.
+   3. Neither the name of the copyright holder nor the names of its
+      contributors may be used to endorse or promote products derived from
+      this software without specific prior written permission.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+   AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+   ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+   LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+   CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+   SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+   INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+   CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+   ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+   POSSIBILITY OF SUCH DAMAGE.
+
+   Standards / Manuals Cited:
+     [SYM53C875] Symbios Logic SYM53C875 PCI-SCSI I/O Processor Data Manual
+     [SIMBA]     SME2411BGA-66 Advanced PCI Bridge (APB) User's Manual
+     [IEEE1275]  IEEE Std 1275-1994 PCI Bus Binding
+
+   PCI Topology (Sun X6540A Dual-Channel UltraSCSI, disabled by default):
+     fn 0 (Channel A, glm0/siop0): BAR0 256B I/O, BAR1 256B MMIO, BAR2 4KB RAM
+       - GLM0..GLM6 -> targets 0..6 (disks / CD-ROM; initiator ID 7)
+     fn 1 (Channel B, glm1/siop1): BAR0 256B I/O, BAR1 256B MMIO, BAR2 4KB RAM
+       - GLM7       -> target 0 (disk / CD-ROM; initiator ID 7)
+       - ST0        -> target 4 (SCSI tape, default DDS3)
+       - ST1        -> target 5 (SCSI tape, default DLT7000)
+*/
+
+#include "ultra5_defs.h"
+#include "simh_hba_53c8xx.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#define GLM_NUM_CHANNELS   2u
+#define GLM_NUM_DISKS      8u
+#define GLM_NUM_TAPES      2u
+
+typedef struct GLM_CH_STATE {
+    SIMH_53C8XX   hba;
+    SIMH_SCSI_DEV devs[SIMH_53C8XX_MAX_TARGETS];
+    uint32        bar0_io;
+    uint32        bar1_mmio;
+    uint32        bar2_ram;
+    t_bool        io_en;
+    t_bool        mem_en;
+    uint32        ino;
+    t_bool        inited;
+} GLM_CH_STATE;
+
+static GLM_CH_STATE g_glm[GLM_NUM_CHANNELS];
+static t_bool g_glm_enabled = FALSE; /* DISABLED by default for zero IDE-only regression */
+static uint32 g_glm_bus = 2u;        /* Default Simba A (pci@1,0) */
+static uint32 g_glm_dev = 1u;        /* Default slot 2:1 */
+
+static SIMH_SCSI_PRESET g_disk_presets[GLM_NUM_DISKS] = {
+    SIMH_SCSI_SUN_9_0G, SIMH_SCSI_SUN_4_2G, SIMH_SCSI_SUN_4_2G, SIMH_SCSI_SUN_4_2G,
+    SIMH_SCSI_SUN_4_2G, SIMH_SCSI_SUN_4_2G, SIMH_SCSI_SUN_XM6201, SIMH_SCSI_SUN_9_0G
+};
+
+static SIMH_SCSI_PRESET g_tape_presets[GLM_NUM_TAPES] = {
+    SIMH_SCSI_TAPE_DDS3,
+    SIMH_SCSI_TAPE_DLT7000
+};
+
+static t_bool g_glm_blkio_ready = FALSE;
+
+static void glm_ensure_blkio(void)
+{
+    if (!g_glm_blkio_ready) {
+        (void)simh_blkio_init(4u);
+        g_glm_blkio_ready = TRUE;
+    }
+}
+
+/* ==================== Unit -> (Channel, Target) Mapping ==================== */
+
+static void glm_disk_map(uint32 unit_idx, uint32 *ch_out, uint32 *tid_out)
+{
+    if (unit_idx < 7u) {
+        *ch_out = 0u;
+        *tid_out = unit_idx;
+    } else {
+        *ch_out = 1u;
+        *tid_out = 0u;
+    }
+}
+
+static void glm_tape_map(uint32 unit_idx, uint32 *ch_out, uint32 *tid_out)
+{
+    *ch_out = 1u;
+    *tid_out = (unit_idx == 0u) ? 4u : 5u;
+}
+
+/* ==================== Bus Callbacks (CPU Thread Only) ==================== */
+
+static bool glm_cb_dma_read(void *ctx, uint32_t dma_addr, uint8_t *dst, uint32_t len)
+{
+    (void)ctx;
+    return ultra5_dma_copy_from_guest(dma_addr, dst, len) ? true : false;
+}
+
+static bool glm_cb_dma_write(void *ctx, uint32_t dma_addr, const uint8_t *src, uint32_t len)
+{
+    (void)ctx;
+    return ultra5_dma_copy_to_guest(dma_addr, src, len) ? true : false;
+}
+
+static void glm_cb_set_irq(void *ctx, bool level)
+{
+    GLM_CH_STATE *ch = (GLM_CH_STATE *)ctx;
+    ultra5_set_irq(ch->ino, level ? TRUE : FALSE);
+}
+
+static void glm_cb_wake_cpu(void *ctx)
+{
+    (void)ctx;
+    sparc_vcpu_wake(&sparc_cpu);
+}
+
+static void glm_ensure_init(void)
+{
+    uint32 c, t;
+    const char *tr = getenv("SPARC_GLM_TRACE");
+    bool trace_on = (tr && tr[0] && tr[0] != '0');
+
+    for (c = 0u; c < GLM_NUM_CHANNELS; c++) {
+        if (g_glm[c].inited)
+            continue;
+        SIMH_53C8XX_BUS bus;
+        memset(&bus, 0, sizeof(bus));
+        bus.ctx = &g_glm[c];
+        bus.dma_read = glm_cb_dma_read;
+        bus.dma_write = glm_cb_dma_write;
+        bus.set_irq = glm_cb_set_irq;
+        bus.wake_cpu = glm_cb_wake_cpu;
+        for (t = 0u; t < SIMH_53C8XX_MAX_TARGETS; t++)
+            bus.targets[t] = &g_glm[c].devs[t];
+        (void)simh_53c8xx_init(&g_glm[c].hba, &bus, (int)c);
+        simh_53c8xx_set_trace(&g_glm[c].hba, trace_on);
+        g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev, c + 1u);
+        g_glm[c].inited = TRUE;
+    }
+}
+
+/* ==================== Board Interface Helpers ==================== */
+
+t_bool ultra5_glm_is_enabled(void)
+{
+    return g_glm_enabled;
+}
+
+void ultra5_glm_get_slot(uint32 *bus_out, uint32 *dev_out)
+{
+    if (bus_out) *bus_out = g_glm_bus;
+    if (dev_out) *dev_out = g_glm_dev;
+}
+
+void ultra5_glm_set_bars(uint32 fn, uint32 bar0, uint32 bar1, uint32 bar2, uint8 cmd)
+{
+    if (fn >= GLM_NUM_CHANNELS)
+        return;
+    glm_ensure_init();
+    g_glm[fn].bar0_io = bar0 & ~0x3u;
+    g_glm[fn].bar1_mmio = bar1 & ~0xFu;
+    g_glm[fn].bar2_ram = bar2 & ~0xFu;
+    g_glm[fn].io_en = ((cmd & 0x01u) != 0u) && ((bar0 & 1u) != 0u) && (g_glm[fn].bar0_io != 0u) &&
+                      (g_glm[fn].bar0_io != 0xFFFFFF00u);
+    g_glm[fn].mem_en = ((cmd & 0x02u) != 0u);
+    simh_53c8xx_set_ram_bar(&g_glm[fn].hba, g_glm[fn].bar2_ram,
+                            g_glm[fn].mem_en && (g_glm[fn].bar2_ram != 0u) &&
+                            (g_glm[fn].bar2_ram != 0xFFFFF000u));
+}
+
+void ultra5_glm_get_bars(uint32 fn, uint32 *bar0_out, uint32 *bar1_out, uint32 *bar2_out)
+{
+    if (fn >= GLM_NUM_CHANNELS)
+        return;
+    if (bar0_out) *bar0_out = g_glm[fn].bar0_io;
+    if (bar1_out) *bar1_out = g_glm[fn].bar1_mmio;
+    if (bar2_out) *bar2_out = g_glm[fn].bar2_ram;
+}
+
+uint32 ultra5_glm_get_ino(uint32 fn)
+{
+    if (fn >= GLM_NUM_CHANNELS)
+        return 0u;
+    return ultra5_pci_route_ino(g_glm_bus, g_glm_dev, fn + 1u);
+}
+
+void ultra5_glm_quiesce(void)
+{
+    uint32 c, t;
+    for (c = 0u; c < GLM_NUM_CHANNELS; c++) {
+        for (t = 0u; t < SIMH_53C8XX_MAX_TARGETS; t++) {
+            if (g_glm[c].devs[t].present &&
+                g_glm[c].devs[t].blk_id != SIMH_BLKIO_INVALID_ID) {
+                (void)simh_blkio_drain_target(g_glm[c].devs[t].blk_id);
+            }
+        }
+    }
+}
+
+t_bool ultra5_glm_io_read(uint32 port, uint32 size, t_uint64 *val)
+{
+    uint32 c;
+    if (!g_glm_enabled)
+        return FALSE;
+    glm_ensure_init();
+    for (c = 0u; c < GLM_NUM_CHANNELS; c++) {
+        if (g_glm[c].io_en && port >= g_glm[c].bar0_io &&
+            port + size <= g_glm[c].bar0_io + SIMH_53C8XX_REG_SIZE) {
+            uint32 off = port - g_glm[c].bar0_io;
+            t_uint64 v = 0ULL;
+            uint32 i;
+            /* SPARC big-endian bus view over little-endian PCI register bytes */
+            for (i = 0u; i < size; i++)
+                v = (v << 8) | (t_uint64)simh_53c8xx_read_byte(&g_glm[c].hba, off + i);
+            *val = v;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+t_bool ultra5_glm_io_write(uint32 port, uint32 size, t_uint64 val)
+{
+    uint32 c;
+    if (!g_glm_enabled)
+        return FALSE;
+    glm_ensure_init();
+    for (c = 0u; c < GLM_NUM_CHANNELS; c++) {
+        if (g_glm[c].io_en && port >= g_glm[c].bar0_io &&
+            port + size <= g_glm[c].bar0_io + SIMH_53C8XX_REG_SIZE) {
+            uint32 off = port - g_glm[c].bar0_io;
+            uint32 i;
+            for (i = 0u; i < size; i++) {
+                uint8 b = (uint8)((val >> ((size - 1u - i) * 8u)) & 0xFFu);
+                simh_53c8xx_write_byte(&g_glm[c].hba, off + i, b);
+            }
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+t_bool ultra5_glm_mem_read(uint32 addr, uint32 size, t_uint64 *val)
+{
+    uint32 c;
+    if (!g_glm_enabled)
+        return FALSE;
+    glm_ensure_init();
+    for (c = 0u; c < GLM_NUM_CHANNELS; c++) {
+        if (!g_glm[c].mem_en)
+            continue;
+        if (g_glm[c].bar1_mmio != 0u && addr >= g_glm[c].bar1_mmio &&
+            addr + size <= g_glm[c].bar1_mmio + SIMH_53C8XX_REG_SIZE) {
+            uint32 off = addr - g_glm[c].bar1_mmio;
+            t_uint64 v = 0ULL;
+            uint32 i;
+            for (i = 0u; i < size; i++)
+                v = (v << 8) | (t_uint64)simh_53c8xx_read_byte(&g_glm[c].hba, off + i);
+            *val = v;
+            return TRUE;
+        }
+        if (g_glm[c].bar2_ram != 0u && addr >= g_glm[c].bar2_ram &&
+            addr + size <= g_glm[c].bar2_ram + SIMH_53C8XX_RAM_SIZE) {
+            uint32 off = addr - g_glm[c].bar2_ram;
+            t_uint64 v = 0ULL;
+            uint32 i;
+            for (i = 0u; i < size; i++)
+                v = (v << 8) | (t_uint64)simh_53c8xx_ram_read_byte(&g_glm[c].hba, off + i);
+            *val = v;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+t_bool ultra5_glm_mem_write(uint32 addr, uint32 size, t_uint64 val)
+{
+    uint32 c;
+    if (!g_glm_enabled)
+        return FALSE;
+    glm_ensure_init();
+    for (c = 0u; c < GLM_NUM_CHANNELS; c++) {
+        if (!g_glm[c].mem_en)
+            continue;
+        if (g_glm[c].bar1_mmio != 0u && addr >= g_glm[c].bar1_mmio &&
+            addr + size <= g_glm[c].bar1_mmio + SIMH_53C8XX_REG_SIZE) {
+            uint32 off = addr - g_glm[c].bar1_mmio;
+            uint32 i;
+            for (i = 0u; i < size; i++) {
+                uint8 b = (uint8)((val >> ((size - 1u - i) * 8u)) & 0xFFu);
+                simh_53c8xx_write_byte(&g_glm[c].hba, off + i, b);
+            }
+            return TRUE;
+        }
+        if (g_glm[c].bar2_ram != 0u && addr >= g_glm[c].bar2_ram &&
+            addr + size <= g_glm[c].bar2_ram + SIMH_53C8XX_RAM_SIZE) {
+            uint32 off = addr - g_glm[c].bar2_ram;
+            uint32 i;
+            for (i = 0u; i < size; i++) {
+                uint8 b = (uint8)((val >> ((size - 1u - i) * 8u)) & 0xFFu);
+                simh_53c8xx_ram_write_byte(&g_glm[c].hba, off + i, b);
+            }
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+void ultra5_glm_get_inquiry(uint32 fn, uint32 tid, t_bool *present_out,
+                            uint8 *dev_type_out, t_uint64 *blocks_out,
+                            uint32 *blk_sz_out, char *vendor_out,
+                            char *product_out, char *rev_out)
+{
+    if (present_out) *present_out = FALSE;
+    if (!g_glm_enabled || fn >= GLM_NUM_CHANNELS || tid >= SIMH_53C8XX_MAX_TARGETS)
+        return;
+    glm_ensure_init();
+    const SIMH_SCSI_DEV *d = &g_glm[fn].devs[tid];
+    if (!d->present)
+        return;
+    if (present_out) *present_out = TRUE;
+    if (dev_type_out) *dev_type_out = d->dev_type;
+    if (blocks_out) *blocks_out = d->block_count;
+    if (blk_sz_out) *blk_sz_out = d->block_size;
+    if (vendor_out) memcpy(vendor_out, d->vendor, 9u);
+    if (product_out) memcpy(product_out, d->product, 17u);
+    if (rev_out) memcpy(rev_out, d->revision, 5u);
+}
+
+/* ==================== Attach / Detach / Reset ==================== */
+
+static t_stat glm_attach_common(UNIT *uptr, CONST char *cptr,
+                                uint32 ch, uint32 tid, SIMH_SCSI_PRESET preset)
+{
+    t_stat r;
+    int fd;
+    struct stat st;
+    uint64_t size_bytes = 0u;
+    uint32_t blk_id = SIMH_BLKIO_INVALID_ID;
+    bool ro;
+    char serial[17];
+
+    glm_ensure_init();
+    glm_ensure_blkio();
+    if (!uptr || !cptr)
+        return SCPE_ARG;
+    if (g_glm[ch].devs[tid].present && g_glm[ch].devs[tid].blk_id != SIMH_BLKIO_INVALID_ID) {
+        (void)simh_blkio_drain_target(g_glm[ch].devs[tid].blk_id);
+        simh_blkio_close(g_glm[ch].devs[tid].blk_id);
+        memset(&g_glm[ch].devs[tid], 0, sizeof(g_glm[ch].devs[tid]));
+    }
+    r = attach_unit(uptr, cptr);
+    if (r != SCPE_OK)
+        return r;
+    ro = ((uptr->flags & UNIT_RO) != 0) || (preset == SIMH_SCSI_SUN_XM6201) || (preset == SIMH_SCSI_CDROM_SUN);
+    fd = fileno(uptr->fileref);
+    if (fd < 0 || fstat(fd, &st) != 0) {
+        detach_unit(uptr);
+        return SCPE_IOERR;
+    }
+    size_bytes = (st.st_size > 0) ? (uint64_t)st.st_size : 0u;
+    if (simh_blkio_open_raw(fd, size_bytes, ro, &blk_id) != 0) {
+        detach_unit(uptr);
+        return SCPE_IOERR;
+    }
+    uptr->capac = (t_addr)size_bytes;
+    simh_proto_scsi_format_serial(serial, sizeof(serial), "SP", ch, tid, (uint32_t)preset);
+    simh_proto_scsi_init_dev(&g_glm[ch].devs[tid], preset, blk_id, size_bytes, ro, serial);
+    /* Auto-enable X6540A card? No: keep explicit SET GLM ENABLE so IDE-only .ini files stay untouched. */
+    return SCPE_OK;
+}
+
+static t_stat glm_detach_common(UNIT *uptr, uint32 ch, uint32 tid)
+{
+    if (!uptr)
+        return SCPE_ARG;
+    if (g_glm[ch].devs[tid].present && g_glm[ch].devs[tid].blk_id != SIMH_BLKIO_INVALID_ID) {
+        (void)simh_blkio_drain_target(g_glm[ch].devs[tid].blk_id);
+        simh_blkio_close(g_glm[ch].devs[tid].blk_id);
+        memset(&g_glm[ch].devs[tid], 0, sizeof(g_glm[ch].devs[tid]));
+    }
+    return detach_unit(uptr);
+}
+
+static t_stat glm_attach(UNIT *uptr, CONST char *cptr)
+{
+    uint32 idx = (uint32)(uptr - glm_dev.units);
+    uint32 ch = 0u, tid = 0u;
+    if (idx >= GLM_NUM_DISKS)
+        return SCPE_ARG;
+    glm_disk_map(idx, &ch, &tid);
+    return glm_attach_common(uptr, cptr, ch, tid, g_disk_presets[idx]);
+}
+
+static t_stat glm_detach(UNIT *uptr)
+{
+    uint32 idx = (uint32)(uptr - glm_dev.units);
+    uint32 ch = 0u, tid = 0u;
+    if (idx >= GLM_NUM_DISKS)
+        return SCPE_ARG;
+    glm_disk_map(idx, &ch, &tid);
+    return glm_detach_common(uptr, ch, tid);
+}
+
+static t_stat st_attach(UNIT *uptr, CONST char *cptr)
+{
+    uint32 idx = (uint32)(uptr - st_dev.units);
+    uint32 ch = 0u, tid = 0u;
+    if (idx >= GLM_NUM_TAPES)
+        return SCPE_ARG;
+    glm_tape_map(idx, &ch, &tid);
+    return glm_attach_common(uptr, cptr, ch, tid, g_tape_presets[idx]);
+}
+
+static t_stat st_detach(UNIT *uptr)
+{
+    uint32 idx = (uint32)(uptr - st_dev.units);
+    uint32 ch = 0u, tid = 0u;
+    if (idx >= GLM_NUM_TAPES)
+        return SCPE_ARG;
+    glm_tape_map(idx, &ch, &tid);
+    return glm_detach_common(uptr, ch, tid);
+}
+
+static t_stat glm_reset(DEVICE *dptr)
+{
+    uint32 c;
+    (void)dptr;
+    glm_ensure_init();
+    ultra5_glm_quiesce();
+    for (c = 0u; c < GLM_NUM_CHANNELS; c++) {
+        g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev, c + 1u);
+        simh_53c8xx_reset(&g_glm[c].hba);
+    }
+    return SCPE_OK;
+}
+
+static t_stat st_reset(DEVICE *dptr)
+{
+    uint32 i;
+    (void)dptr;
+    glm_ensure_init();
+    for (i = 0u; i < GLM_NUM_TAPES; i++) {
+        uint32 ch = 0u, tid = 0u;
+        glm_tape_map(i, &ch, &tid);
+        if (g_glm[ch].devs[tid].present) {
+            g_glm[ch].devs[tid].tape_pos_bytes = 0u;
+            g_glm[ch].devs[tid].tape_file_no = 0u;
+            g_glm[ch].devs[tid].tape_eom = false;
+            g_glm[ch].devs[tid].sense_filemark = false;
+        }
+    }
+    return SCPE_OK;
+}
+
+/* ==================== SIMH SET / SHOW Modifiers ==================== */
+
+static t_stat glm_set_enable(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    uint32 c;
+    (void)uptr; (void)cptr; (void)desc;
+    g_glm_enabled = val ? TRUE : FALSE;
+    if (g_glm_enabled)
+        glm_dev.flags &= ~DEV_DIS;
+    else
+        glm_dev.flags |= DEV_DIS;
+    glm_ensure_init();
+    for (c = 0u; c < GLM_NUM_CHANNELS; c++)
+        g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev, c + 1u);
+    ultra5_pci_reinit_cfg();
+    ultra5_prom_init_tree();
+    return SCPE_OK;
+}
+
+static t_stat glm_set_slot(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    unsigned int bus = 0u, dev = 0u;
+    uint32 c;
+    (void)uptr; (void)val; (void)desc;
+    if (!cptr || sscanf(cptr, "%u:%u", &bus, &dev) != 2)
+        return SCPE_ARG;
+    if ((bus != 1u && bus != 2u) || dev == 0u || dev >= 32u)
+        return SCPE_ARG;
+    if (bus == 1u && (dev == 1u || dev == 2u || dev == 3u))
+        return SCPE_ARG;
+    g_glm_bus = (uint32)bus;
+    g_glm_dev = (uint32)dev;
+    glm_ensure_init();
+    for (c = 0u; c < GLM_NUM_CHANNELS; c++)
+        g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev, c + 1u);
+    ultra5_pci_reinit_cfg();
+    ultra5_prom_init_tree();
+    return SCPE_OK;
+}
+
+static t_stat glm_show_slot(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr; (void)val; (void)desc;
+    fprintf(st, "%s slot=%u:%u (inoA=0x%x inoB=0x%x)",
+            g_glm_enabled ? "enabled" : "disabled",
+            g_glm_bus, g_glm_dev,
+            ultra5_glm_get_ino(0u), ultra5_glm_get_ino(1u));
+    return SCPE_OK;
+}
+
+static t_stat glm_set_model(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    uint32 idx = (uint32)(uptr - glm_dev.units);
+    uint32 ch = 0u, tid = 0u;
+    SIMH_SCSI_PRESET preset;
+    (void)val; (void)desc;
+    if (idx >= GLM_NUM_DISKS || !cptr || !simh_proto_scsi_preset_by_name(cptr, &preset))
+        return SCPE_ARG;
+    g_disk_presets[idx] = preset;
+    glm_disk_map(idx, &ch, &tid);
+    if (g_glm[ch].devs[tid].present) {
+        char serial[17];
+        bool ro = ((uptr->flags & UNIT_RO) != 0) || (preset == SIMH_SCSI_SUN_XM6201) || (preset == SIMH_SCSI_CDROM_SUN);
+        uint32_t blk_id = g_glm[ch].devs[tid].blk_id;
+        uint64_t size_bytes = simh_blkio_get_capacity(blk_id);
+        simh_proto_scsi_format_serial(serial, sizeof(serial), "SP", ch, tid, (uint32_t)preset);
+        simh_proto_scsi_init_dev(&g_glm[ch].devs[tid], preset, blk_id, size_bytes, ro, serial);
+    }
+    ultra5_prom_init_tree();
+    return SCPE_OK;
+}
+
+static t_stat glm_show_model(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    uint32 idx = (uint32)(uptr - glm_dev.units);
+    (void)val; (void)desc;
+    if (idx >= GLM_NUM_DISKS)
+        return SCPE_ARG;
+    fprintf(st, "model=%s", simh_proto_scsi_preset_name(g_disk_presets[idx]));
+    return SCPE_OK;
+}
+
+static t_stat st_set_model(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    uint32 idx = (uint32)(uptr - st_dev.units);
+    uint32 ch = 0u, tid = 0u;
+    SIMH_SCSI_PRESET preset;
+    (void)val; (void)desc;
+    if (idx >= GLM_NUM_TAPES || !cptr || !simh_proto_scsi_preset_by_name(cptr, &preset))
+        return SCPE_ARG;
+    if (preset != SIMH_SCSI_TAPE_DDS3 && preset != SIMH_SCSI_TAPE_DDS4 &&
+        preset != SIMH_SCSI_TAPE_EXB8505 && preset != SIMH_SCSI_TAPE_DLT7000)
+        return SCPE_ARG;
+    g_tape_presets[idx] = preset;
+    glm_tape_map(idx, &ch, &tid);
+    if (g_glm[ch].devs[tid].present) {
+        char serial[17];
+        bool ro = ((uptr->flags & UNIT_RO) != 0);
+        uint32_t blk_id = g_glm[ch].devs[tid].blk_id;
+        uint64_t size_bytes = simh_blkio_get_capacity(blk_id);
+        simh_proto_scsi_format_serial(serial, sizeof(serial), "SP", ch, tid, (uint32_t)preset);
+        simh_proto_scsi_init_dev(&g_glm[ch].devs[tid], preset, blk_id, size_bytes, ro, serial);
+    }
+    ultra5_prom_init_tree();
+    return SCPE_OK;
+}
+
+static t_stat st_show_model(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    uint32 idx = (uint32)(uptr - st_dev.units);
+    (void)val; (void)desc;
+    if (idx >= GLM_NUM_TAPES)
+        return SCPE_ARG;
+    fprintf(st, "model=%s", simh_proto_scsi_preset_name(g_tape_presets[idx]));
+    return SCPE_OK;
+}
+
+static const char *glm_description(DEVICE *dptr)
+{
+    (void)dptr;
+    return "Sun X6540A Dual-Channel Symbios 53C875 UltraSCSI HBA (PCI 1000:000F)";
+}
+
+static const char *st_description(DEVICE *dptr)
+{
+    (void)dptr;
+    return "SCSI-2 Sequential Tape Drives (X6540A Channel B targets 4..5)";
+}
+
+static MTAB glm_mod[] = {
+    { MTAB_XTD | MTAB_VDV, 1, NULL, "ENABLE",  &glm_set_enable, NULL, NULL, "Enable X6540A dual-channel PCI SCSI card" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "DISABLE", &glm_set_enable, NULL, NULL, "Disable X6540A dual-channel PCI SCSI card" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, "SLOT", "SLOT", &glm_set_slot, &glm_show_slot, NULL, "Set PCI slot <bus>:<dev> (default 2:1)" },
+    { MTAB_XTD | MTAB_VUN | MTAB_VALR | MTAB_NC, 0, "MODEL", "MODEL", &glm_set_model, &glm_show_model, NULL, "Set SCSI identity preset (SUN4.2G/SUN9.0G/SUN18G/XM6201)" },
+    { 0 }
+};
+
+static MTAB st_mod[] = {
+    { MTAB_XTD | MTAB_VUN | MTAB_VALR | MTAB_NC, 0, "MODEL", "MODEL", &st_set_model, &st_show_model, NULL, "Set SCSI tape preset (DDS3/DDS4/EXB8505/DLT7000)" },
+    { 0 }
+};
+
+static UNIT glm_units[GLM_NUM_DISKS] = {
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) }
+};
+
+static UNIT st_units[GLM_NUM_TAPES] = {
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE, 0) }
+};
+
+DEVICE glm_dev = {
+    "GLM", glm_units, NULL, glm_mod,
+    GLM_NUM_DISKS, 16, 32, 4, 16, 32,
+    NULL, NULL, &glm_reset,
+    NULL, &glm_attach, &glm_detach,
+    NULL, DEV_DISABLE | DEV_DIS, 0, NULL,
+    NULL, NULL, NULL, NULL, NULL, &glm_description
+};
+
+DEVICE st_dev = {
+    "ST", st_units, NULL, st_mod,
+    GLM_NUM_TAPES, 16, 32, 4, 16, 32,
+    NULL, NULL, &st_reset,
+    NULL, &st_attach, &st_detach,
+    NULL, 0, 0, NULL,
+    NULL, NULL, NULL, NULL, NULL, &st_description
+};
