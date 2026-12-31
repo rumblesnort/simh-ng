@@ -135,6 +135,15 @@ static int nfsd_win32_symlink (const char *target, const char *linkpath)
     return -1;
 }
 #define symlink(t, p) nfsd_win32_symlink ((t), (p))
+static int nfsd_win32_link (const char *oldpath, const char *newpath)
+{
+    if (!CreateHardLinkA (newpath, oldpath, NULL)) {
+        errno = EACCES;
+        return -1;
+    }
+    return 0;
+}
+#define link(o, n) nfsd_win32_link ((o), (n))
 static ssize_t nfsd_win32_pread (int fd, void *buf, size_t count, off_t off)
 {
     HANDLE h = (HANDLE) _get_osfhandle (fd);
@@ -940,9 +949,9 @@ static uint32 nfsd_dispatch_nfs_locked (uint32 vers, uint32 proc, NFSD_XDR_IN *i
         if (at_sec != 0xFFFFFFFFu || mt_sec != 0xFFFFFFFFu) {
             struct timeval tv[2];
             tv[0].tv_sec = (at_sec != 0xFFFFFFFFu) ? (time_t) at_sec : st.st_atime;
-            tv[0].tv_usec = (at_usec != 0xFFFFFFFFu) ? (suseconds_t) (at_usec % 1000000u) : 0;
+            tv[0].tv_usec = (at_usec != 0xFFFFFFFFu) ? (long) (at_usec % 1000000u) : 0;
             tv[1].tv_sec = (mt_sec != 0xFFFFFFFFu) ? (time_t) mt_sec : st.st_mtime;
-            tv[1].tv_usec = (mt_usec != 0xFFFFFFFFu) ? (suseconds_t) (mt_usec % 1000000u) : 0;
+            tv[1].tv_usec = (mt_usec != 0xFFFFFFFFu) ? (long) (mt_usec % 1000000u) : 0;
             if (utimes (abs_p, tv) != 0) {
                 nfsd_out_u32 (out, nfsd_errno_to_nfs (errno));
                 return 1u;

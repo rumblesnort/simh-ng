@@ -146,8 +146,8 @@ if (seg_cnt == 0u) seg_cnt = 1u;
 memcpy (cur, iocb, 64u);
 while (seg_done < seg_cnt && rem > 0u) {
     for (; seg_done < seg_cnt && (dsd_off + dsd_sz) <= 64u && rem > 0u; seg_done++, dsd_off += dsd_sz) {
-        uint32 s_addr = ((uint32) cur[dsd_off]) | (((uint32) cur[dsd_off + 1u]) << 8) |
-                        (((uint32) cur[dsd_off + 2u]) << 16) | (((uint32) cur[dsd_off + 3u]) << 24);
+        uint32 seg_addr = ((uint32) cur[dsd_off]) | (((uint32) cur[dsd_off + 1u]) << 8) |
+                          (((uint32) cur[dsd_off + 2u]) << 16) | (((uint32) cur[dsd_off + 3u]) << 24);
         uint32 lo_off = is_a64 ? 8u : 4u;
         uint32 s_len = ((uint32) cur[dsd_off + lo_off]) | (((uint32) cur[dsd_off + lo_off + 1u]) << 8) |
                        (((uint32) cur[dsd_off + lo_off + 2u]) << 16) | (((uint32) cur[dsd_off + lo_off + 3u]) << 24);
@@ -155,10 +155,10 @@ while (seg_done < seg_cnt && rem > 0u) {
         {
             uint32 chunk = (s_len > rem) ? rem : s_len;
             if (to_host) {
-                if (ctx->ops.dma_wr) ctx->ops.dma_wr (s_addr, buf + pos, chunk);
+                if (ctx->ops.dma_wr) ctx->ops.dma_wr (seg_addr, buf + pos, chunk);
                 }
             else {
-                if (ctx->ops.dma_rd) ctx->ops.dma_rd (s_addr, buf + pos, chunk);
+                if (ctx->ops.dma_rd) ctx->ops.dma_rd (seg_addr, buf + pos, chunk);
                 }
             pos += chunk; rem -= chunk;
         }
