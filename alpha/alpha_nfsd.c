@@ -707,7 +707,10 @@ static void nfsd_out_fattr (NFSD_XDR_OUT *x, const struct stat *st)
     nfsd_out_u32 (x, (uint32) st->st_nlink);
     nfsd_out_u32 (x, (uint32) st->st_uid);
     nfsd_out_u32 (x, (uint32) st->st_gid);
-    nfsd_out_u32 (x, (uint32) (st->st_size > 0xFFFFFFFFLL ? 0xFFFFFFFFu : st->st_size));
+    {
+        t_uint64 fsize = st->st_size > 0 ? (t_uint64) st->st_size : 0;
+        nfsd_out_u32 (x, fsize > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (uint32) fsize);
+    }
     nfsd_out_u32 (x, 4096u); /* blocksize */
     nfsd_out_u32 (x, 0u);    /* rdev */
     nfsd_out_u32 (x, blocks);
