@@ -129,6 +129,7 @@ static UNIT rz_unit[] = {
 static MTAB rz_mod[] = {
     { MTAB_XTD|MTAB_VUN, 0, "write enabled", "WRITEENABLED", &scsi_set_wlk, &scsi_show_wlk, NULL },
     { MTAB_XTD|MTAB_VUN, 1, NULL, "LOCKED", &scsi_set_wlk, NULL, NULL },
+    { MTAB_XTD|MTAB_VUN|MTAB_VALR, 0, "MODEL", "MODEL", &mips_storage_set_model, &mips_storage_show_model, NULL, "Set FB-030 storage identity preset" },
 #if defined(MIPS_MACH_3MAX)
     { MTAB_XTD|MTAB_VDV, 0, "DEC PMAZ-AA (54-19912-01) NCR 53C94 SCSI-2 asc0, TC Slot 5, PA 0x1F400000, ID 7, S/N KA20014805", NULL, NULL, NULL, NULL, "Display SCSI controller" },
 #elif defined(MIPS_MACH_3MIN) || defined(MIPS_MACH_MAXINE)
@@ -188,7 +189,7 @@ DEVICE rz_dev = {
     "RZ", rz_unit, NULL, rz_mod,
     9, 16, 8, 1, 16, 8,
     NULL, NULL, &rz_reset,
-    NULL, &rz_attach, &scsi_detach,
+    NULL, &rz_attach, &mips_storage_detach,
     NULL, DEV_DISABLE | DEV_DEBUG | DEV_DISK | DEV_SECTORS,
     0, rz_debug, NULL, NULL, &scsi_help, &sim_disk_attach_help, NULL, &rz_description
 };
@@ -252,12 +253,16 @@ static void rz_dma_step(uint32 tgt)
 
     if (old_phase == SCSI_DATO || old_phase == SCSI_CMD) {
         ioasic_scsi_dma_from_mem(rz_buf, step);
-        txc = scsi_write(&rz_bus, rz_buf, step);
+        txc = (old_phase == SCSI_DATO)
+            ? mips_storage_write_data(&rz_bus, rz_buf, step)
+            : mips_storage_write_cmd(&rz_bus, rz_buf, step);
         rz_txc -= txc;
     } else if (old_phase == SCSI_DATI || old_phase == SCSI_STS || old_phase == SCSI_MSGI) {
         uint32 total = 0;
         while ((rz_bus.phase == old_phase) && (total < step)) {
-            txc = scsi_read(&rz_bus, rz_buf + total, step - total);
+            txc = (old_phase == SCSI_DATI)
+                ? mips_storage_read_data(&rz_bus, rz_buf + total, step - total)
+                : scsi_read(&rz_bus, rz_buf + total, step - total);
             if (txc == 0)
                 break;
             total += txc;
@@ -544,7 +549,9 @@ static void rz_cmd(uint32 cmd)
             if (cmd & 0x80u) {
                 uint32 total = 0;
                 while ((rz_bus.phase == old_phase) && (rz_txc != 0)) {
-                    txc = scsi_read(&rz_bus, rz_buf + total, rz_txc);
+                    txc = (old_phase == SCSI_DATI)
+                        ? mips_storage_read_data(&rz_bus, rz_buf + total, rz_txc)
+                        : scsi_read(&rz_bus, rz_buf + total, rz_txc);
                     if (txc == 0)
                         break;
                     total += txc;
@@ -560,7 +567,10 @@ static void rz_cmd(uint32 cmd)
                 if (rz_txc == 0)
                     rz_stat |= STS_TC;
             } else {
-                scsi_read(&rz_bus, rz_buf, 1);
+                if (old_phase == SCSI_DATI)
+                    mips_storage_read_data(&rz_bus, rz_buf, 1);
+                else
+                    scsi_read(&rz_bus, rz_buf, 1);
                 rz_fifo_wr(rz_buf[0]);
             }
             break;
@@ -704,5 +714,5 @@ static t_stat rz_show_type(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 
 static t_stat rz_attach(UNIT *uptr, CONST char *cptr)
 {
-    return scsi_attach_ex(uptr, cptr, drv_types);
+    return mips_storage_attach_ex(uptr, cptr, drv_types);
 }

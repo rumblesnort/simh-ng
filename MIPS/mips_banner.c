@@ -101,10 +101,7 @@ static void bn_fmt_cap(char *out, size_t sz, t_uint64 bytes)
 
 static t_uint64 bn_unit_bytes(const UNIT *uptr)
 {
-    struct stat st;
-    if (uptr->filename != NULL && stat(uptr->filename, &st) == 0 && st.st_size > 0)
-        return (t_uint64)st.st_size;
-    return (t_uint64)uptr->capac * 512ULL;
+    return (t_uint64)mips_storage_unit_bytes(uptr);
 }
 
 static void bn_fmt_mac(char *out, size_t sz, const uint8 *mac, char sep)
@@ -139,7 +136,16 @@ static t_bool bn_dev_enabled(const char *name)
 
 static int bn_scsi_kind(const UNIT *uptr)
 {
-    uint32 dt = BN_GET_DTYPE(uptr->flags);
+    const MIPS_STORAGE_PRESET *p = mips_storage_get_unit_preset(uptr);
+    uint32 dt;
+    if (p != NULL) {
+        if (p->devtype == SCSI_CDROM)
+            return 1;
+        if (p->devtype == SCSI_TAPE)
+            return 2;
+        return 0;
+    }
+    dt = BN_GET_DTYPE(uptr->flags);
     if (dt == RRD42_DTYPE || dt == RRD43_DTYPE || dt == RRD44_DTYPE)
         return 1; /* CD-ROM */
     if (dt >= TZ30_DTYPE && dt <= TSZ07_DTYPE)
@@ -147,6 +153,24 @@ static int bn_scsi_kind(const UNIT *uptr)
     if (uptr->flags & UNIT_RO)
         return 1;
     return 0; /* disk */
+}
+
+static void bn_fmt_model(char *out, size_t sz, const UNIT *uptr, t_bool *out_zblk)
+{
+    char vendor[16], product[24], rev[8], serial[24];
+    t_bool is_zblk = FALSE;
+    mips_storage_get_inquiry_info(uptr, vendor, sizeof(vendor),
+                                  product, sizeof(product),
+                                  rev, sizeof(rev),
+                                  serial, sizeof(serial), &is_zblk);
+    if (out_zblk)
+        *out_zblk = is_zblk;
+    if (vendor[0] && product[0])
+        snprintf(out, sz, "%s %s", vendor, product);
+    else if (product[0])
+        snprintf(out, sz, "%s", product);
+    else
+        snprintf(out, sz, "UNKNOWN");
 }
 
 static void bn_probe_rz(BnWriter *w, const char *fmt_disk, const char *fmt_cd, const char *fmt_tape)
@@ -163,6 +187,9 @@ static void bn_probe_rz(BnWriter *w, const char *fmt_disk, const char *fmt_cd, c
     for (i = 0; i < dptr->numunits; i++) {
         UNIT *uptr = &dptr->units[i];
         char cap[32];
+        char model[48];
+        char model_tag[56];
+        t_bool is_zblk = FALSE;
         int kind;
 
         if (!(uptr->flags & UNIT_ATT) || (uptr->flags & UNIT_DIS))
@@ -173,12 +200,14 @@ static void bn_probe_rz(BnWriter *w, const char *fmt_disk, const char *fmt_cd, c
         }
         kind = bn_scsi_kind(uptr);
         bn_fmt_cap(cap, sizeof(cap), bn_unit_bytes(uptr));
+        bn_fmt_model(model, sizeof(model), uptr, &is_zblk);
+        snprintf(model_tag, sizeof(model_tag), "%s%s", model, is_zblk ? " [ZBLK]" : "");
         if (kind == 1) {
-            bn_printf(w, fmt_cd, i, cap);
+            bn_printf(w, fmt_cd, i, model_tag, cap);
         } else if (kind == 2) {
-            bn_printf(w, fmt_tape, i);
+            bn_printf(w, fmt_tape, i, model_tag);
         } else {
-            bn_printf(w, fmt_disk, i, cap);
+            bn_printf(w, fmt_disk, i, model_tag, cap);
         }
         found = 1;
     }
@@ -283,9 +312,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
             bn_printf(&w, "  GIO64: (no graphics - serial console)                           OK\n");
         bn_printf(&w, "\nProbing SCSI bus 0 (scsi(0))...\n");
         bn_probe_rz(&w,
-                    "  scsi(0)disk(%u)rdisk(0)   SIMH-NG VIRTUAL DISK   %-8s (disk)\n",
-                    "  scsi(0)cdrom(%u)rdisk(0)  SIMH-NG VIRTUAL CDROM  %-8s (ro)\n",
-                    "  scsi(0)tape(%u)rdisk(0)   SIMH-NG VIRTUAL TAPE            (tape)\n");
+                    "  scsi(0)disk(%u)rdisk(0)   %-26s %-8s (disk)\n",
+                    "  scsi(0)cdrom(%u)rdisk(0)  %-26s %-8s (ro)\n",
+                    "  scsi(0)tape(%u)rdisk(0)   %-26s          (tape)\n");
         if (bn_dev_enabled("HOSTFS")) {
             DEVICE *hf = find_dev("HOSTFS");
             if (hf && (hf->units[0].flags & UNIT_ATT))
@@ -339,9 +368,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
         bn_printf(&w, "  slot 2: (empty)\n");
         bn_printf(&w, "\nProbing SCSI bus 0 (scsi(0))...\n");
         bn_probe_rz(&w,
-                    "  scsi(0)disk(%u)rdisk(0)   SIMH-NG VIRTUAL DISK   %-8s (disk)\n",
-                    "  scsi(0)cdrom(%u)rdisk(0)  SIMH-NG VIRTUAL CDROM  %-8s (ro)\n",
-                    "  scsi(0)tape(%u)rdisk(0)   SIMH-NG VIRTUAL TAPE            (tape)\n");
+                    "  scsi(0)disk(%u)rdisk(0)   %-26s %-8s (disk)\n",
+                    "  scsi(0)cdrom(%u)rdisk(0)  %-26s %-8s (ro)\n",
+                    "  scsi(0)tape(%u)rdisk(0)   %-26s          (tape)\n");
         if (bn_dev_enabled("HOSTFS")) {
             DEVICE *hf = find_dev("HOSTFS");
             if (hf && (hf->units[0].flags & UNIT_ATT))
@@ -384,9 +413,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
         bn_printf(&w, "  slot 3: (empty)\n");
         bn_printf(&w, "\nProbing SCSI bus 0 (sd)...\n");
         bn_probe_rz(&w,
-                    "  sd(0,%u,0)  SIMH-NG VIRTUAL DISK   %-8s (disk)\n",
-                    "  sd(0,%u,0)  SIMH-NG VIRTUAL CDROM  %-8s (ro)\n",
-                    "  sd(0,%u,0)  SIMH-NG VIRTUAL TAPE            (tape)\n");
+                    "  sd(0,%u,0)  %-26s %-8s (disk)\n",
+                    "  sd(0,%u,0)  %-26s %-8s (ro)\n",
+                    "  sd(0,%u,0)  %-26s          (tape)\n");
         bn_printf(&w, "\n");
     }
 
@@ -465,9 +494,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
             bn_printf(&w, "  VIDEO: (disabled - serial console)                                OK\n");
         bn_printf(&w, "\nProbing SCSI bus 0 (rz)...\n");
         bn_probe_rz(&w,
-                    "  rz(0,%u,0)  SIMH-NG VIRTUAL DISK   %-8s (disk)\n",
-                    "  rz(0,%u,0)  SIMH-NG VIRTUAL CDROM  %-8s (ro)\n",
-                    "  tz(0,%u,0)  SIMH-NG VIRTUAL TAPE            (tape)\n");
+                    "  rz(0,%u,0)  %-26s %-8s (disk)\n",
+                    "  rz(0,%u,0)  %-26s %-8s (ro)\n",
+                    "  tz(0,%u,0)  %-26s          (tape)\n");
         bn_printf(&w, "\n");
     }
 
@@ -490,9 +519,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
         bn_printf(&w, "  LANCE: AM7990 Ethernet (%s)                       OK\n", mac_str);
         bn_printf(&w, "\nProbing SCSI bus 0 (rz)...\n");
         bn_probe_rz(&w,
-                    "  rz(0,%u,0)  SIMH-NG VIRTUAL DISK   %-8s (disk)\n",
-                    "  rz(0,%u,0)  SIMH-NG VIRTUAL CDROM  %-8s (ro)\n",
-                    "  tz(0,%u,0)  SIMH-NG VIRTUAL TAPE            (tape)\n");
+                    "  rz(0,%u,0)  %-26s %-8s (disk)\n",
+                    "  rz(0,%u,0)  %-26s %-8s (ro)\n",
+                    "  tz(0,%u,0)  %-26s          (tape)\n");
         bn_printf(&w, "\n");
     }
 
@@ -550,9 +579,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
         bn_printf(&w, "  TC 3: IOASIC    (system I/O, LANCE Ethernet, SCC serial, ASC SCSI)\n");
         bn_printf(&w, "\nProbing SCSI bus 0 (3/rz)...\n");
         bn_probe_rz(&w,
-                    "  3/rz%u/   SIMH-NG VIRTUAL DISK   %-8s (disk)\n",
-                    "  3/rz%u/   SIMH-NG VIRTUAL CDROM  %-8s (ro)\n",
-                    "  3/tz%u/   SIMH-NG VIRTUAL TAPE            (tape)\n");
+                    "  3/rz%u/   %-26s %-8s (disk)\n",
+                    "  3/rz%u/   %-26s %-8s (ro)\n",
+                    "  3/tz%u/   %-26s          (tape)\n");
         bn_printf(&w, "\nEthernet address: %s  (3/tza / ln0)\n\n", mac_str);
 #elif defined(MIPS_MACH_3MIN)
         bn_printf(&w, "\nKN02-BA/KN04-BA V1.0  (Clean-Room HLE)\n");
@@ -574,9 +603,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
         bn_printf(&w, "  TC 3: IOASIC    (system I/O, LANCE Ethernet, SCC serial, ASC SCSI)\n");
         bn_printf(&w, "\nProbing SCSI bus 0 (3/rz)...\n");
         bn_probe_rz(&w,
-                    "  3/rz%u/   SIMH-NG VIRTUAL DISK   %-8s (disk)\n",
-                    "  3/rz%u/   SIMH-NG VIRTUAL CDROM  %-8s (ro)\n",
-                    "  3/tz%u/   SIMH-NG VIRTUAL TAPE            (tape)\n");
+                    "  3/rz%u/   %-26s %-8s (disk)\n",
+                    "  3/rz%u/   %-26s %-8s (ro)\n",
+                    "  3/tz%u/   %-26s          (tape)\n");
         bn_printf(&w, "\nEthernet address: %s  (3/tza / ln0)\n\n", mac_str);
 #elif defined(MIPS_MACH_3MAX)
         bn_printf(&w, "\nKN02 V1.0  (Clean-Room HLE)\n");
@@ -599,9 +628,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
         bn_printf(&w, "  TC 7: DC7085    4-line serial controller\n");
         bn_printf(&w, "\nProbing SCSI bus 0 (5/rz)...\n");
         bn_probe_rz(&w,
-                    "  5/rz%u/   SIMH-NG VIRTUAL DISK   %-8s (disk)\n",
-                    "  5/rz%u/   SIMH-NG VIRTUAL CDROM  %-8s (ro)\n",
-                    "  5/tz%u/   SIMH-NG VIRTUAL TAPE            (tape)\n");
+                    "  5/rz%u/   %-26s %-8s (disk)\n",
+                    "  5/rz%u/   %-26s %-8s (ro)\n",
+                    "  5/tz%u/   %-26s          (tape)\n");
         bn_printf(&w, "\nEthernet address: %s  (6/tza / ln0)\n\n", mac_str);
 #elif defined(MIPS_MACH_3MAXPLUS)
         bn_printf(&w, "\nKN03 V1.0  (Clean-Room HLE)\n");
@@ -623,9 +652,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
         bn_printf(&w, "  TC 3: IOASIC    (system I/O, LANCE Ethernet, SCC serial, ASC SCSI)\n");
         bn_printf(&w, "\nProbing SCSI bus 0 (5/rz)...\n");
         bn_probe_rz(&w,
-                    "  5/rz%u/   SIMH-NG VIRTUAL DISK   %-8s (disk)\n",
-                    "  5/rz%u/   SIMH-NG VIRTUAL CDROM  %-8s (ro)\n",
-                    "  5/tz%u/   SIMH-NG VIRTUAL TAPE            (tape)\n");
+                    "  5/rz%u/   %-26s %-8s (disk)\n",
+                    "  5/rz%u/   %-26s %-8s (ro)\n",
+                    "  5/tz%u/   %-26s          (tape)\n");
         bn_printf(&w, "\nEthernet address: %s  (5/tza / ln0)\n\n", mac_str);
 #else /* ds5900 / KN05 */
         bn_printf(&w, "\nKN05 V1.0  (Clean-Room HLE)\n");
@@ -647,9 +676,9 @@ void mips_banner_snapshot(char *buf, size_t sz)
         bn_printf(&w, "  TC 3: IOASIC    (system I/O, LANCE Ethernet, SCC serial, ASC SCSI)\n");
         bn_printf(&w, "\nProbing SCSI bus 0 (5/rz)...\n");
         bn_probe_rz(&w,
-                    "  5/rz%u/   SIMH-NG VIRTUAL DISK   %-8s (disk)\n",
-                    "  5/rz%u/   SIMH-NG VIRTUAL CDROM  %-8s (ro)\n",
-                    "  5/tz%u/   SIMH-NG VIRTUAL TAPE            (tape)\n");
+                    "  5/rz%u/   %-26s %-8s (disk)\n",
+                    "  5/rz%u/   %-26s %-8s (ro)\n",
+                    "  5/tz%u/   %-26s          (tape)\n");
         bn_printf(&w, "\nEthernet address: %s  (5/tza / ln0)\n\n", mac_str);
 #endif
         (void)xcfb_en;

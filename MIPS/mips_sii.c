@@ -150,6 +150,7 @@ static UNIT rz_unit[] = {
 static MTAB rz_mod[] = {
     { MTAB_XTD|MTAB_VUN, 0, "write enabled", "WRITEENABLED", &scsi_set_wlk, &scsi_show_wlk, NULL },
     { MTAB_XTD|MTAB_VUN, 1, NULL, "LOCKED", &scsi_set_wlk, NULL, NULL },
+    { MTAB_XTD|MTAB_VUN|MTAB_VALR, 0, "MODEL", "MODEL", &mips_storage_set_model, &mips_storage_show_model, NULL, "Set FB-030 storage identity preset" },
     { MTAB_XTD|MTAB_VDV, 0, "DEC DC7061 SII SCSI Controller sii0, PA 0x1A000000, ID 7", NULL, NULL, NULL, NULL, "Display SCSI controller" },
     { MTAB_XTD|MTAB_VUN, RZ24_DTYPE,  NULL, "RZ24",  &rz_set_type, NULL, NULL },
     { MTAB_XTD|MTAB_VUN, RZ25_DTYPE,  NULL, "RZ25",  &rz_set_type, NULL, NULL },
@@ -203,7 +204,7 @@ DEVICE rz_dev = {
     "RZ", rz_unit, NULL, rz_mod,
     9, 16, 24, 1, 16, 8,
     NULL, NULL, &rz_reset,
-    NULL, &rz_attach, &scsi_detach,
+    NULL, &rz_attach, &mips_storage_detach,
     NULL, DEV_DISABLE | DEV_DEBUG | DEV_DISK | DEV_SECTORS,
     0, rz_debug, NULL, NULL, &scsi_help, &sim_disk_attach_help, NULL, &rz_description
 };
@@ -306,7 +307,7 @@ static t_stat rz_attach(UNIT *uptr, CONST char *cptr)
 {
     if (uptr->flags & UNIT_DIS)
         uptr->flags &= ~UNIT_DIS;
-    return scsi_attach_ex(uptr, cptr, drv_types);
+    return mips_storage_attach_ex(uptr, cptr, drv_types);
 }
 
 static t_stat rz_set_type(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
@@ -634,7 +635,9 @@ void mips_sii_write(uint32 offset, uint32 data)
                         sii_rx_latched = FALSE;
                     }
                     while (sii_bus.phase == cur && total < len) {
-                        uint32 txc = scsi_read(&sii_bus, sii_buf + total, len - total);
+                        uint32 txc = (cur == SCSI_DATI)
+                            ? mips_storage_read_data(&sii_bus, sii_buf + total, len - total)
+                            : scsi_read(&sii_bus, sii_buf + total, len - total);
                         if (txc == 0)
                             break;
                         total += txc;

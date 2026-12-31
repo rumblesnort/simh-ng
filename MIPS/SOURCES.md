@@ -157,3 +157,6 @@ All source files, definitions, REX PROM firmware, assembler tooling, and tests u
 - **`MIPS/mips_periph.c`**: Shared MIPS peripheral registration and helper routines (`[R4400UM]`, `[KN05SYS]`).
 - **`MIPS/mips_jit.c`**: Clean-room ARM64 dynamic binary translator for MIPS-I/III with portable C fallback (`[R4400UM]`, `[R3000UM]`).
 - **`MIPS/mips_macos_menu.m`**: Native macOS AppKit menu bar and PNG screenshot export helper (`SIM_VID_RESIZABLE` SDL2 integration).
+- **`MIPS/simh_blkio.{h,c}`**: Architecture-neutral Layer 1 threaded block/tape host I/O core with lock-free atomic pending/done tracking and Windows `OVERLAPPED` / `FlushFileBuffers` support (`MENUCONFIG_DIST_SPEC.md` §3.6).
+- **`MIPS/simh_zblk.{h,c}`**: Architecture-neutral `SIMH-ZBLK` v1 (`SMHZBLK1`) growable 64 KiB sparse compressed disk and variable-record framed tape container over standard `zlib` `Z_BEST_SPEED` (`[RFC1950]`, `[RFC1951]`, `[SSC-2]`, `MENUCONFIG_DIST_SPEC.md` §3.6).
+- **`MIPS/mips_storage.{h,c}`**: MIPS shared `SIMH-ZBLK` SCSI attach/detach/command adapter and `FB-030` neutral era-appropriate storage identity preset table (`PERIPHERAL_IDENTITY_CATALOG.md` §§2.1 & 2.3, `[SBC-3]` §5.21, `[SSC-2]`).

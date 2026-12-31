@@ -130,6 +130,7 @@ static UNIT rzb_unit[] = {
 static MTAB rzb_mod[] = {
     { MTAB_XTD|MTAB_VUN, 0, "write enabled", "WRITEENABLED", &scsi_set_wlk, &scsi_show_wlk, NULL },
     { MTAB_XTD|MTAB_VUN, 1, NULL, "LOCKED", &scsi_set_wlk, NULL, NULL },
+    { MTAB_XTD|MTAB_VUN|MTAB_VALR, 0, "MODEL", "MODEL", &mips_storage_set_model, &mips_storage_show_model, NULL, "Set FB-030 storage identity preset" },
     { MTAB_XTD|MTAB_VDV, 0, "DEC PMAZ-AA (54-19912-01) TURBOchannel NCR 53C94 SCSI-2 asc1 (128KB SRAM, ID 7, S/N KA21051204)", NULL, NULL, NULL, NULL, "Display PMAZ-AA SCSI controller" },
     { MTAB_XTD|MTAB_VUN, RZ24_DTYPE,  NULL, "RZ24",  &rzb_set_type, NULL, NULL },
     { MTAB_XTD|MTAB_VUN, RZ25_DTYPE,  NULL, "RZ25",  &rzb_set_type, NULL, NULL },
@@ -172,7 +173,7 @@ DEVICE rzb_dev = {
     "RZB", rzb_unit, rzb_reg, rzb_mod,
     9, 16, 24, 1, 16, 8,
     NULL, NULL, &rzb_reset,
-    NULL, &rzb_attach, &scsi_detach,
+    NULL, &rzb_attach, &mips_storage_detach,
     NULL, DEV_DISABLE | DEV_DIS | DEV_DEBUG, 0, rzb_debug,
     NULL, NULL, &scsi_help, NULL, NULL, &rzb_description
 };
@@ -220,9 +221,9 @@ static void rzb_aio_work(void *ctx)
 {
     RZB_AIO_CTX *a = (RZB_AIO_CTX *)ctx;
     if (a->is_write)
-        a->xfer = scsi_write(&rzb_bus, rzb_buf, a->len);
+        a->xfer = mips_storage_write_data(&rzb_bus, rzb_buf, a->len);
     else
-        a->xfer = scsi_read(&rzb_bus, rzb_buf, a->len);
+        a->xfer = mips_storage_read_data(&rzb_bus, rzb_buf, a->len);
 }
 
 static void rzb_pmaz_to_sram(const uint8 *buf, uint32 len)
@@ -291,7 +292,7 @@ static t_stat rzb_reset(DEVICE *dptr)
 
 static t_stat rzb_attach(UNIT *uptr, CONST char *cptr)
 {
-    return scsi_attach(uptr, cptr);
+    return mips_storage_attach(uptr, cptr);
 }
 
 static t_stat rzb_set_type(UNIT *uptr, int32 val, CONST char *cptr, void *desc)

@@ -37,6 +37,7 @@
 #include "mips_defs.h"
 #include "mips_jit.h"
 #include "mips_async_io.h"
+#include "simh_blkio.h"
 #if MIPS_HAS_PTHREAD
 #include <errno.h>
 #include <time.h>
@@ -252,6 +253,9 @@ static inline t_bool mips_idle_eligible(const MIPS_CPU *c)
         return FALSE;
 #endif
     if ((cause & st & CAUSE_IP_MASK) != 0u)
+        return FALSE;
+    /* [QA-042-S1] Suppress idle sleep while Layer 1 storage I/O is pending or undrained. */
+    if (simh_blkio_pending_count() > 0u || simh_blkio_has_done())
         return FALSE;
     return TRUE;
 }

@@ -123,6 +123,7 @@ static UNIT rz_unit[] = {
 };
 
 static MTAB rz_mod[] = {
+    { MTAB_XTD|MTAB_VUN|MTAB_VALR, 0, "MODEL", "MODEL", &mips_storage_set_model, &mips_storage_show_model, NULL, "Set FB-030 storage identity preset" },
     { UNIT_DTYPE, (RZ24_DTYPE  << UNIT_V_DTYPE), "RZ24",  "RZ24",  &rz_set_type, &rz_show_type, NULL, "Set RZ24 disk" },
     { UNIT_DTYPE, (RZ25_DTYPE  << UNIT_V_DTYPE), "RZ25",  "RZ25",  &rz_set_type, &rz_show_type, NULL, "Set RZ25 disk" },
     { UNIT_DTYPE, (RZ26_DTYPE  << UNIT_V_DTYPE), "RZ26",  "RZ26",  &rz_set_type, &rz_show_type, NULL, "Set RZ26 disk" },
@@ -215,7 +216,7 @@ static void rz_dma_transfer_in(uint32 count, t_bool use_dma)
         return;
     if (count > RZ_MAXFR)
         count = RZ_MAXFR;
-    n = scsi_read(&rz_bus, rz_buf, count);
+    n = mips_storage_read_data(&rz_bus, rz_buf, count);
     if (n > 0u) {
         if (use_dma && magnum_dma_enabled(R4030_DMA_CH_SCSI)) {
             done = magnum_dma_to_mem(R4030_DMA_CH_SCSI, rz_buf, n);
@@ -249,7 +250,7 @@ static void rz_dma_transfer_out(uint32 count, t_bool use_dma)
     if (use_dma && magnum_dma_enabled(R4030_DMA_CH_SCSI)) {
         done = magnum_dma_from_mem(R4030_DMA_CH_SCSI, rz_buf, count);
         if (done > 0u) {
-            scsi_write(&rz_bus, rz_buf, done);
+            mips_storage_write_data(&rz_bus, rz_buf, done);
             if (done < rz_txc)
                 rz_txc -= done;
             else
@@ -574,7 +575,7 @@ static t_stat rz_reset(DEVICE *dptr)
 
 static t_stat rz_attach(UNIT *uptr, CONST char *cptr)
 {
-    return scsi_attach(uptr, cptr);
+    return mips_storage_attach(uptr, cptr);
 }
 
 static t_stat rz_set_type(UNIT *uptr, int32 val, CONST char *cptr, void *desc)

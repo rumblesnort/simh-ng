@@ -137,6 +137,7 @@ static UNIT rz_unit[] = {
 static MTAB rz_mod[] = {
     { MTAB_XTD|MTAB_VUN, 0, "write enabled", "WRITEENABLED", &scsi_set_wlk, &scsi_show_wlk, NULL },
     { MTAB_XTD|MTAB_VUN, 1, NULL, "LOCKED", &scsi_set_wlk, NULL, NULL },
+    { MTAB_XTD|MTAB_VUN|MTAB_VALR, 0, "MODEL", "MODEL", &mips_storage_set_model, &mips_storage_show_model, NULL, "Set FB-030 storage identity preset" },
     { MTAB_XTD|MTAB_VDV, 0, "Sony DMAC3 + HP SPIFI3-SE SCSI-2 Controller, PA 0x1E400000 / 0x1E800000, ID 7 (S/N NW50SC01)", NULL, NULL, NULL, NULL, "Display SCSI controller" },
     { MTAB_XTD|MTAB_VUN, RZ24_DTYPE,  NULL, "RZ24",  &rz_set_type, NULL, NULL },
     { MTAB_XTD|MTAB_VUN, RZ25_DTYPE,  NULL, "RZ25",  &rz_set_type, NULL, NULL },
@@ -195,7 +196,7 @@ DEVICE rz_dev = {
     "RZ", rz_unit, NULL, rz_mod,
     9, 16, 8, 1, 16, 8,
     NULL, NULL, &rz_reset,
-    NULL, &rz_attach, &scsi_detach,
+    NULL, &rz_attach, &mips_storage_detach,
     NULL, DEV_DISABLE | DEV_DEBUG | DEV_DISK | DEV_SECTORS,
     0, rz_debug, NULL, NULL, &scsi_help, &sim_disk_attach_help, NULL, &rz_description
 };
@@ -260,7 +261,7 @@ static t_stat rz_reset(DEVICE *dptr)
 
 static t_stat rz_attach(UNIT *uptr, CONST char *cptr)
 {
-    return scsi_attach_ex(uptr, cptr, drv_types);
+    return mips_storage_attach_ex(uptr, cptr, drv_types);
 }
 
 static t_stat rz_set_type(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
@@ -486,7 +487,7 @@ void news5000_spifi_write(uint32 off, uint32 val)
                 uint8 *ram = mips_ram_ptr(&ram_sz);
                 if (chunk > sizeof(spifi_dma_buf)) chunk = sizeof(spifi_dma_buf);
                 if (cmd == 0x01u) {
-                    uint32 got = scsi_read(&spifi_bus, spifi_dma_buf, chunk);
+                    uint32 got = mips_storage_read_data(&spifi_bus, spifi_dma_buf, chunk);
                     uint32 off = 0;
                     if (got == 0)
                         break;
@@ -547,7 +548,7 @@ void news5000_spifi_write(uint32 off, uint32 val)
                         }
                         off += seg;
                     }
-                    put = scsi_write(&spifi_bus, spifi_dma_buf, chunk);
+                    put = mips_storage_write_data(&spifi_bus, spifi_dma_buf, chunk);
                     if (put == 0)
                         break;
                     dmac3_addr += put;

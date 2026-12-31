@@ -144,6 +144,7 @@ static MTAB rz_mod[] = {
     { SCSI_WLK, 0, NULL, "WRITEENABLED", &scsi_set_wlk, NULL, NULL, "Write enable disk" },
     { SCSI_WLK, SCSI_WLK, NULL, "LOCKED", &scsi_set_wlk, NULL, NULL, "Write lock disk" },
     { MTAB_XTD|MTAB_VUN, 0, "FORMAT", "FORMAT", &scsi_set_fmt, &scsi_show_fmt, NULL, "Set disk format" },
+    { MTAB_XTD|MTAB_VUN|MTAB_VALR, 0, "MODEL", "MODEL", &mips_storage_set_model, &mips_storage_show_model, NULL, "Set FB-030 storage identity preset" },
     { MTAB_XTD|MTAB_VUN, RZ24_DTYPE,  NULL, "RZ24",  &rz_set_type, NULL, NULL },
     { MTAB_XTD|MTAB_VUN, RZ58_DTYPE,  NULL, "RZ58",  &rz_set_type, NULL, NULL },
     { MTAB_XTD|MTAB_VUN, ST34371N_DTYPE, NULL, "ST34371N", &rz_set_type, NULL, NULL },
@@ -309,13 +310,13 @@ static void wdsc_exec_select(uint32 bus)
 
 data_phase:
     if (wdsc_scsi_bus.phase == SCSI_DATI) {
-        xfer_len = scsi_read(&wdsc_scsi_bus, wdsc_xfer_buf, tc);
+        xfer_len = mips_storage_read_data(&wdsc_scsi_bus, wdsc_xfer_buf, tc);
         if ((w->ctrl & HPC3_DMACTRL_ENABLE) && xfer_len > 0)
             wdsc_hpc3_dma_xfer(bus, TRUE, wdsc_xfer_buf, NULL, xfer_len);
     } else if (wdsc_scsi_bus.phase == SCSI_DATO) {
         if ((w->ctrl & HPC3_DMACTRL_ENABLE) && tc > 0)
             wdsc_hpc3_dma_xfer(bus, FALSE, NULL, wdsc_xfer_buf, tc);
-        xfer_len = scsi_write(&wdsc_scsi_bus, wdsc_xfer_buf, tc);
+        xfer_len = mips_storage_write_data(&wdsc_scsi_bus, wdsc_xfer_buf, tc);
     }
 
     {
@@ -361,9 +362,9 @@ static void wdsc_aio_work(void *ctx)
 {
     WDSC_AIO_CTX *a = (WDSC_AIO_CTX *)ctx;
     if (a->is_write)
-        a->xfer_len = scsi_write(&wdsc_scsi_bus, wdsc_xfer_buf, a->want);
+        a->xfer_len = mips_storage_write_data(&wdsc_scsi_bus, wdsc_xfer_buf, a->want);
     else
-        a->xfer_len = scsi_read(&wdsc_scsi_bus, wdsc_xfer_buf, a->want);
+        a->xfer_len = mips_storage_read_data(&wdsc_scsi_bus, wdsc_xfer_buf, a->want);
 }
 
 static void wdsc_complete_dma_xfer(uint32 bus)
@@ -414,7 +415,7 @@ static void wdsc_exec_xfer_info(uint32 bus, t_bool sbt)
 
     if (wdsc_scsi_bus.phase == SCSI_DATI) {
         if (sbt) {
-            xfer_len = scsi_read(&wdsc_scsi_bus, wdsc_xfer_buf, 1u);
+            xfer_len = mips_storage_read_data(&wdsc_scsi_bus, wdsc_xfer_buf, 1u);
             if (xfer_len > 0)
                 w->regs[WD_DATA] = wdsc_xfer_buf[0];
             w->asr |= WD_ASR_DBR;
@@ -428,7 +429,7 @@ static void wdsc_exec_xfer_info(uint32 bus, t_bool sbt)
             else
                 w->dma_pending = 1u;
         } else {
-            xfer_len = (want > 0) ? scsi_read(&wdsc_scsi_bus, wdsc_xfer_buf, want) : 0u;
+            xfer_len = (want > 0) ? mips_storage_read_data(&wdsc_scsi_bus, wdsc_xfer_buf, want) : 0u;
             if (xfer_len > 0) {
                 w->buf_pos = 0u;
                 w->buf_len = xfer_len;
@@ -746,10 +747,10 @@ static t_stat rz_reset(DEVICE *dptr)
 
 static t_stat rz_attach(UNIT *uptr, CONST char *cptr)
 {
-    return scsi_attach(uptr, cptr);
+    return mips_storage_attach(uptr, cptr);
 }
 
 static t_stat rz_detach(UNIT *uptr)
 {
-    return scsi_detach(uptr);
+    return mips_storage_detach(uptr);
 }

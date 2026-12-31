@@ -60,6 +60,8 @@ jobs:
             MIPS/tests/test_mips_clip.py \
             MIPS/tests/test_mips_jit_parity.py \
             MIPS/tests/test_mips_sleep.py \
+            MIPS/tests/test_mips_zblk.py \
+            MIPS/tests/test_mips_bus_probe.py \
             MIPS/tests/test_mips_banners.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
@@ -94,6 +96,8 @@ jobs:
             MIPS/tests/test_mips_clip.py \
             MIPS/tests/test_mips_jit_parity.py \
             MIPS/tests/test_mips_sleep.py \
+            MIPS/tests/test_mips_zblk.py \
+            MIPS/tests/test_mips_bus_probe.py \
             MIPS/tests/test_mips_banners.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
@@ -153,7 +157,9 @@ jobs:
             MIPS/tests/test_magnum_mser.py \
             MIPS/tests/test_mips_clip.py \
             MIPS/tests/test_mips_jit_parity.py \
-            MIPS/tests/test_mips_sleep.py; do
+            MIPS/tests/test_mips_sleep.py \
+            MIPS/tests/test_mips_zblk.py \
+            MIPS/tests/test_mips_bus_probe.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done
@@ -237,7 +243,9 @@ jobs:
             MIPS/tests/test_magnum_mser.py \
             MIPS/tests/test_mips_clip.py \
             MIPS/tests/test_mips_jit_parity.py \
-            MIPS/tests/test_mips_sleep.py; do
+            MIPS/tests/test_mips_sleep.py \
+            MIPS/tests/test_mips_zblk.py \
+            MIPS/tests/test_mips_bus_probe.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done

@@ -37,6 +37,7 @@
 #define _MIPS_RZDEV_H_ 0
 
 #include "sim_scsi.h"
+#include "mips_storage.h"
 
 #define RZ24_DTYPE      0
 #define RZ25_DTYPE      1
@@ -141,9 +142,7 @@ static SIM_INLINE t_bool mips_scsi_try_sync_cache(SCSI_BUS *bus, const uint8 *da
 
 static SIM_INLINE uint32 mips_scsi_write_cmd(SCSI_BUS *bus, uint8 *data, uint32 len)
 {
-    if (mips_scsi_try_sync_cache(bus, data, len))
-        return 10u;
-    return scsi_write(bus, data, len);
+    return mips_storage_write_cmd(bus, data, len);
 }
 
 #endif /* _MIPS_RZDEV_H_ */
