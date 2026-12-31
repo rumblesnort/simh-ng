@@ -111,7 +111,8 @@ def main():
 
     code = build_program()
     with tempfile.TemporaryDirectory() as td:
-        ppm_path = os.path.join(td, "ng1_test.ppm")
+        ppm_name = "ng1_test.ppm"
+        ppm_path = os.path.join(td, ppm_name)
         ini_path = os.path.join(td, "ng1_test.ini")
         lines = [
             "SET CPU INDY-R4400",
@@ -131,22 +132,25 @@ def main():
         lines.append("EXAMINE PC")
         lines.append("EXAMINE NG1 DRAW_OPS")
         lines.append("EXAMINE NG1 PIXELS")
-        lines.append(f"SET NG1 SNAPSHOT={ppm_path}")
+        # Pass bare filename (SIMH uppercases unquoted SET NG1 SNAPSHOT=... args,
+        # which breaks mixed-case parent paths on case-sensitive Linux filesystems).
+        lines.append(f"SET NG1 SNAPSHOT={ppm_name}")
         lines.append("QUIT")
         with open(ini_path, "w") as f:
             f.write("\n".join(lines) + "\n")
 
         res = subprocess.run(
             [IP22_BIN, ini_path],
+            cwd=td,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             timeout=30,
         )
-        # SIMH may uppercase unquoted SNAPSHOT paths
+        # SIMH may uppercase unquoted SNAPSHOT filenames
         actual_ppm = ppm_path
         if not os.path.exists(actual_ppm):
-            upper = ppm_path.upper()
+            upper = os.path.join(td, ppm_name.upper())
             if os.path.exists(upper):
                 actual_ppm = upper
         if not os.path.exists(actual_ppm):
