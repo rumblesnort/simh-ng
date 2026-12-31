@@ -189,8 +189,91 @@ def _free_tcp_port() -> int:
         return int(s.getsockname()[1])
 
 
+def _run_idle_loop_probe(sim_name: str, cpu_mode: str, deposits: list[str],
+                         run_s: float = 0.6) -> int:
+    import fcntl
+    import pty
+    import re
+    import termios
+
+    sim_path = os.path.join(BIN_DIR, sim_name + EXE)
+    env = os.environ.copy()
+    env["SIMH_PERIPH_SLEEP"] = "1"
+    env.setdefault("SDL_VIDEODRIVER", "dummy")
+
+    master_fd, slave_fd = pty.openpty()
+
+    def _setup_ctty() -> None:
+        os.setsid()
+        try:
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        except OSError:
+            pass
+
+    proc = subprocess.Popen(
+        [sim_path],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        preexec_fn=_setup_ctty,
+    )
+    os.close(slave_fd)
+    out_buf = bytearray()
+
+    def send_cmd(cmd: str) -> str:
+        out_buf.clear()
+        os.write(master_fd, (cmd + "\r").encode("ascii"))
+        if not _wait_for(master_fd, b"sim> ", 10.0, out_buf):
+            raise RuntimeError(f"Idle probe cmd timed out: {cmd!r} -> {out_buf[-300:]!r}")
+        return out_buf.decode("utf-8", errors="replace")
+
+    try:
+        if not _wait_for(master_fd, b"sim> ", 10.0, out_buf):
+            raise RuntimeError("Idle probe did not reach initial sim> prompt")
+        for cmd in ["set cpu idle", cpu_mode, "reset all", *deposits]:
+            send_cmd(cmd)
+        os.write(master_fd, b"go\r")
+        out_buf.clear()
+        end = time.monotonic() + run_s
+        while time.monotonic() < end:
+            rem = min(0.05, end - time.monotonic())
+            if rem <= 0:
+                break
+            r, _, _ = select.select([master_fd], [], [], rem)
+            if r:
+                try:
+                    d = os.read(master_fd, 4096)
+                    if d:
+                        out_buf.extend(d)
+                except OSError:
+                    break
+        if b"sim> " not in out_buf:
+            out_buf.clear()
+            os.write(master_fd, b"\x05")
+            if not _wait_for(master_fd, b"sim> ", 5.0, out_buf):
+                raise RuntimeError(f"Idle probe Ctrl-E timed out: {out_buf[-400:]!r}")
+        else:
+            raise RuntimeError(f"Idle probe stopped early before Ctrl-E: {out_buf[-400:]!r}")
+        txt = send_cmd("show cpu jit")
+        m = re.search(r"idle_waits=(\d+)", txt)
+        if not m:
+            raise RuntimeError(f"Missing idle_waits in SHOW CPU JIT: {txt!r}")
+        waits = int(m.group(1))
+        os.write(master_fd, b"quit\r")
+        _wait_for(master_fd, b"Goodbye", 5.0, out_buf)
+        return waits
+    finally:
+        _kill_pg(proc)
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+        os.close(master_fd)
+
+
 def test_source_contracts() -> None:
-    print("  [1/5] Source contracts (UNIT_IDLE, pause/wake, backoff, kill-switch)...", end=" ", flush=True)
+    print("  [1/8] Source contracts (UNIT_IDLE, pause/wake, backoff, kill-switch)...", end=" ", flush=True)
     with open(os.path.join(ALPHA_DIR, "alpha_sleep.h"), "r", encoding="utf-8") as f:
         hdr = f.read()
     for tok in ("SIMH_PERIPH_SLEEP", "SIMH_SLEEP_TRACE", "ALPHA_SLEEP_FB_IDLE_HEADLESS_US",
@@ -252,7 +335,7 @@ def main() -> int:
         print("ALL ALPHA SLEEP TESTS PASSED (Windows)")
         return 0
 
-    print("  [2/5] clipper headless VGA 5Hz + TTI 20Hz idle -> wake + Ctrl-E...", end=" ", flush=True)
+    print("  [2/8] clipper headless VGA 5Hz + TTI 20Hz idle -> wake + Ctrl-E...", end=" ", flush=True)
     _, err_s, ce_dt = _run_posix_pty("clipper", "1", idle_wait_s=2.8, send_input_after_idle=True)
     assert "[SLEEP] VGA active -> idle-headless (200000us)" in err_s, f"Missing VGA idle-headless:\n{err_s}"
     assert "[SLEEP] TTI active -> idle (50000us)" in err_s, f"Missing TTI idle:\n{err_s}"
@@ -260,13 +343,13 @@ def main() -> int:
     assert ce_dt <= 2.0, f"Ctrl-E too slow: {ce_dt:.2f}s"
     print(f"PASS (Ctrl-E {ce_dt*1000:.0f}ms)")
 
-    print("  [3/5] SIMH_PERIPH_SLEEP=0 kill-switch override...", end=" ", flush=True)
+    print("  [3/8] SIMH_PERIPH_SLEEP=0 kill-switch override...", end=" ", flush=True)
     _, err_off, ce_off = _run_posix_pty("clipper", "0", idle_wait_s=2.5, send_input_after_idle=True)
     assert "[SLEEP]" not in err_off, f"Unexpected [SLEEP] with SIMH_PERIPH_SLEEP=0:\n{err_off}"
     assert ce_off <= 2.0, f"Ctrl-E too slow: {ce_off:.2f}s"
     print(f"PASS (0 sleep lines, Ctrl-E {ce_off*1000:.0f}ms)")
 
-    print("  [4/5] MSER detached (0 wakeups) & attached idle (50ms)...", end=" ", flush=True)
+    print("  [4/8] MSER detached (0 wakeups) & attached idle (50ms)...", end=" ", flush=True)
     assert "[SLEEP] MSER" not in err_s, f"Detached MSER should stay silent:\n{err_s}"
     try:
         port = _free_tcp_port()
@@ -282,7 +365,7 @@ def main() -> int:
         else:
             raise
 
-    print("  [5/5] dec3000 headless CFB 5Hz + TTI 20Hz idle -> wake + Ctrl-E...", end=" ", flush=True)
+    print("  [5/8] dec3000 headless CFB 5Hz + TTI 20Hz idle -> wake + Ctrl-E...", end=" ", flush=True)
     _, err_d, ce_d = _run_posix_pty("dec3000", "1", idle_wait_s=2.8, send_input_after_idle=True)
     assert "[SLEEP] CFB active -> idle-headless (200000us)" in err_d, f"Missing CFB idle-headless:\n{err_d}"
     assert "[SLEEP] TTI active -> idle (50000us)" in err_d, f"Missing dec3000 TTI idle:\n{err_d}"
@@ -290,7 +373,62 @@ def main() -> int:
     assert ce_d <= 2.0, f"Ctrl-E too slow: {ce_d:.2f}s"
     print(f"PASS (Ctrl-E {ce_d*1000:.0f}ms)")
 
-    print("ALL 5/5 ALPHA SLEEP TESTS PASSED")
+    # EV6 PALmode launchpad enabling 43-bit KSEG superpage (M_CTL=0x4),
+    # enabling interrupts architecturally (IER bit 29 -> IPL=0), and
+    # entering kernel mode (CM=0, IPL=0, PALMODE=0) at VA 0xFFFFFC0000100000.
+    #   0x10000: HW_MTPR R16, EV6_M_CTL (0x28 << 8)  = 0x76102800
+    #   0x10004: HW_MTPR R17, EV6_IER   (0x0A << 8)  = 0x76310A00
+    #   0x10008: HW_RET (R18)                        = 0x7BF20000
+    kseg_launch = [
+        "dep -l 10000 76102800",
+        "dep -l 10004 76310a00",
+        "dep -l 10008 7bf20000",
+        "dep r16 4",
+        "dep r17 20000000",
+        "dep r18 fffffc0000100000",
+        "dep palmode 1",
+        "dep ipl 0",
+        "dep pc 10000",
+    ]
+    # 3-block cyclic kernel idle loop spanning 0x100 bytes (> 0x40 single-block window).
+    # 0x100000: BR R31, +0x1F (-> 0x100080)
+    # 0x100080: BR R31, +0x1F (-> 0x100100)
+    # 0x100100: BR R31, -0x41 (-> 0x100000)
+    multiblock_deps = kseg_launch + [
+        "dep -l 100000 c3e0001f",
+        "dep -l 100080 c3e0001f",
+        "dep -l 100100 c3ffffbf",
+    ]
+    print("  [6/8] Multi-block kernel idle sleep (JIT + NOJIT)...", end=" ", flush=True)
+    w_jit = _run_idle_loop_probe("clipper", "set cpu jit", multiblock_deps, run_s=0.6)
+    w_nojit = _run_idle_loop_probe("clipper", "set cpu nojit", multiblock_deps, run_s=0.6)
+    assert w_jit > 0, f"Expected JIT idle_waits > 0, got {w_jit}"
+    assert w_nojit > 0, f"Expected NOJIT idle_waits > 0, got {w_nojit}"
+    print(f"PASS (JIT={w_jit}, NOJIT={w_nojit})")
+
+    # Negative compute loop: ADDQ R1, #1, R1; BR R31, -2
+    compute_deps = kseg_launch + [
+        "dep -l 100000 40203401",
+        "dep -l 100004 c3fffffe",
+        "dep r1 0",
+    ]
+    print("  [7/8] Negative compute-loop guard (idle_waits == 0)...", end=" ", flush=True)
+    w_cmp = _run_idle_loop_probe("clipper", "set cpu jit", compute_deps, run_s=0.5)
+    assert w_cmp == 0, f"Compute loop falsely parked: idle_waits={w_cmp}"
+    print(f"PASS (idle_waits={w_cmp})")
+
+    # Negative MMIO loop: LDL R1, 0(R2) (R2=0xFFFFFC00F0000000 non-RAM); BR R31, -2
+    mmio_deps = kseg_launch + [
+        "dep -l 100000 a0220000",
+        "dep -l 100004 c3fffffe",
+        "dep r2 fffffc00f0000000",
+    ]
+    print("  [8/8] Negative MMIO-loop guard (idle_waits == 0)...", end=" ", flush=True)
+    w_mmio = _run_idle_loop_probe("clipper", "set cpu jit", mmio_deps, run_s=0.5)
+    assert w_mmio == 0, f"MMIO loop falsely parked: idle_waits={w_mmio}"
+    print(f"PASS (idle_waits={w_mmio})")
+
+    print("ALL 8/8 ALPHA SLEEP TESTS PASSED")
     return 0
 
 

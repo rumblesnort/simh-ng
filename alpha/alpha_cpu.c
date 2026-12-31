@@ -493,14 +493,193 @@ fprintf (st, "ncpus=%u", alpha_ncpus);
 return SCPE_OK;
 }
 
+static SIM_INLINE t_uint64 alpha_idle_mix64 (t_uint64 h, t_uint64 v)
+{
+h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+return h;
+}
+
+static t_uint64 alpha_idle_state_hash (t_uint64 pc_val)
+{
+t_uint64 h = 0xCBF29CE484222325ULL;
+uint32 i;
+
+h = alpha_idle_mix64 (h, pc_val);
+h = alpha_idle_mix64 (h, ((t_uint64) (itlb_cm & 3u)) |
+                         ((t_uint64) (dtlb_cm & 3u) << 2) |
+                         ((t_uint64) (dtlb_asn & 0xFFu) << 8) |
+                         ((t_uint64) (lock_flag & 1u) << 16));
+for (i = 0u; i < 31u; i++)
+    h = alpha_idle_mix64 (h, R[i]);
+return h;
+}
+
+static SIM_INLINE t_bool alpha_idle_eligible (void)
+{
+return (sim_idle_enab && !pal_mode && (itlb_cm == MODE_K) &&
+        (ev5_ipl == 0u) && !intr_summ && !alpha_irq_dirty && !trap_summ);
+}
+
+static void alpha_idle_warm_record (ALPHA_VCPU *vcpu, t_uint64 pc_val, t_uint64 h)
+{
+uint32 i;
+for (i = 0u; i < (uint32) vcpu->idle_warm_cnt; i++) {
+    if (vcpu->idle_warm_pcs[i] == pc_val && vcpu->idle_warm_hashes[i] == h)
+        return;
+    }
+if (vcpu->idle_warm_cnt < ALPHA_IDLE_WARM_MAX) {
+    vcpu->idle_warm_pcs[vcpu->idle_warm_cnt] = pc_val;
+    vcpu->idle_warm_hashes[vcpu->idle_warm_cnt] = h;
+    vcpu->idle_warm_cnt++;
+    }
+}
+
+static t_bool alpha_idle_warm_match (const ALPHA_VCPU *vcpu, t_uint64 pc_val, t_uint64 h)
+{
+uint32 i;
+for (i = 0u; i < (uint32) vcpu->idle_warm_cnt; i++) {
+    if (vcpu->idle_warm_pcs[i] == pc_val && vcpu->idle_warm_hashes[i] == h)
+        return TRUE;
+    }
+return FALSE;
+}
+
+static t_bool alpha_idle_trace_on (void)
+{
+static int cached = -1;
+if (cached < 0) {
+    const char *e = getenv ("SIMH_IDLE_TRACE");
+    cached = (e != NULL && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+    }
+return cached != 0;
+}
+
+static void alpha_idle_sleep (ALPHA_VCPU *vcpu)
+{
+uint32 sleep_us = 8000u;
+
+if (sim_interval <= 0 || cpu_astop ||
+    atomic_load_explicit (&vcpu->cpu_astop, memory_order_relaxed))
+    return;
+
+/* Adaptive [1 ms .. 8 ms] sleep bounded by the next scheduled SIMH event. */
+if (sim_clock_queue != NULL && sim_clock_queue != QUEUE_LIST_END) {
+    double next_ev_us = sim_activate_time_usecs (sim_clock_queue);
+    if (next_ev_us > 0.0 && next_ev_us < (double) sleep_us)
+        sleep_us = (uint32) next_ev_us;
+    }
+if (sleep_us < 1000u)
+    sleep_us = 1000u;
+else if (sleep_us > 8000u)
+    sleep_us = 8000u;
+
+if (alpha_idle_trace_on () && (vcpu->idle_waits < 5u || (vcpu->idle_waits & 255u) == 0u)) {
+    fprintf (stderr, "[IDLE] SLEEP pc=%016llx sleep_us=%u waits=%llu set=%u warm=%u\n",
+             (unsigned long long) PC, sleep_us,
+             (unsigned long long) vcpu->idle_waits,
+             (unsigned) vcpu->idle_set_cnt, (unsigned) vcpu->idle_warm_cnt);
+    }
+
+alpha_smp_idle_wait (vcpu, sleep_us);
+sim_interval = 0;
+intr_summ = pal_eval_intr (1);
+alpha_irq_dirty = 0u;
+}
+
+static void alpha_idle_observe (ALPHA_VCPU *vcpu, uint32 span_insns)
+{
+t_uint64 h;
+uint32 cur_seq, i, pc_seen = 0u;
+static uint32 trace_cnt = 0u;
+
+if (!alpha_idle_eligible ()) {
+    if (alpha_idle_trace_on () && trace_cnt < 40u) {
+        trace_cnt++;
+        fprintf (stderr, "[IDLE] INELIG pc=%016llx pal=%u cm=%u ipl=%u intr=%u dirty=%u trap=%u\n",
+                 (unsigned long long) PC, (unsigned) pal_mode, (unsigned) itlb_cm,
+                 (unsigned) ev5_ipl, (unsigned) intr_summ, (unsigned) alpha_irq_dirty,
+                 (unsigned) trap_summ);
+        }
+    if (!pal_mode && itlb_cm != MODE_K)
+        alpha_idle_invalidate_warm (vcpu);
+    else
+        alpha_idle_reset (vcpu);
+    return;
+    }
+
+cur_seq = atomic_load_explicit (&alpha_idle_mmio_seq, memory_order_relaxed);
+if (cur_seq != vcpu->idle_last_mmio_seq) {
+    /* Reset prior candidate orbit, then fall through to record this eligible sample. */
+    if (alpha_idle_trace_on () && trace_cnt < 40u) {
+        trace_cnt++;
+        fprintf (stderr, "[IDLE] MMIO_SEQ pc=%016llx d=%u set=%u warm=%u\n",
+                 (unsigned long long) PC, (unsigned) (cur_seq - vcpu->idle_last_mmio_seq),
+                 (unsigned) vcpu->idle_set_cnt, (unsigned) vcpu->idle_warm_cnt);
+        }
+    alpha_idle_reset (vcpu);
+    }
+
+h = alpha_idle_state_hash (PC);
+
+/* Fast re-entry after a no-op clock tick if this exact (pc, state_hash)
+   was already confirmed in the warm idle cache with zero MMIO/faults in between. */
+if (vcpu->idle_warm_cnt > 0u && alpha_idle_warm_match (vcpu, PC, h)) {
+    vcpu->idle_match_insns += span_insns;
+    if (vcpu->idle_in_loop || vcpu->idle_match_insns >= ALPHA_IDLE_WARM_INSNS) {
+        vcpu->idle_in_loop = 1u;
+        alpha_idle_sleep (vcpu);
+        return;
+        }
+    }
+
+/* Bounded orbit of (pc, state_hash) pairs: detects both single-block and
+   periodic multi-block kernel idle loops while rejecting progressing compute
+   or DELAY() loops once one PC produces > ALPHA_IDLE_PC_HASH_MAX hashes. */
+for (i = 0u; i < (uint32) vcpu->idle_set_cnt; i++) {
+    if (vcpu->idle_pcs[i] == PC) {
+        if (vcpu->idle_hashes[i] == h) {
+            vcpu->idle_match_insns += span_insns;
+            if (vcpu->idle_in_loop || vcpu->idle_match_insns >= ALPHA_IDLE_ENTER_INSNS) {
+                uint32 k;
+                vcpu->idle_in_loop = 1u;
+                for (k = 0u; k < (uint32) vcpu->idle_set_cnt && vcpu->idle_warm_cnt < ALPHA_IDLE_WARM_MAX; k++)
+                    alpha_idle_warm_record (vcpu, vcpu->idle_pcs[k], vcpu->idle_hashes[k]);
+                alpha_idle_sleep (vcpu);
+                }
+            return;
+            }
+        pc_seen++;
+        }
+    }
+
+if (pc_seen >= ALPHA_IDLE_PC_HASH_MAX || vcpu->idle_set_cnt >= ALPHA_IDLE_SET_MAX) {
+    if (alpha_idle_trace_on () && trace_cnt < 40u) {
+        trace_cnt++;
+        fprintf (stderr, "[IDLE] OVERFLOW pc=%016llx pc_seen=%u set=%u warm=%u\n",
+                 (unsigned long long) PC, (unsigned) pc_seen,
+                 (unsigned) vcpu->idle_set_cnt, (unsigned) vcpu->idle_warm_cnt);
+        }
+    alpha_idle_invalidate_warm (vcpu);
+    vcpu->idle_pcs[0] = PC;
+    vcpu->idle_hashes[0] = h;
+    vcpu->idle_set_cnt = 1u;
+    }
+else {
+    vcpu->idle_pcs[vcpu->idle_set_cnt] = PC;
+    vcpu->idle_hashes[vcpu->idle_set_cnt] = h;
+    vcpu->idle_set_cnt++;
+    }
+}
+
 static t_stat cpu_show_jit (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
+ALPHA_VCPU *vcpu = alpha_smp_cur_vcpu ();
 (void) uptr; (void) val; (void) desc;
 #if ALPHA_HAS_ARM64_JIT
 {
     t_uint64 compiled, execs, insns, invals, resets, arena_used;
     alpha_jit_stats (&compiled, &execs, &insns, &invals, &resets, &arena_used);
-    fprintf (st, "jit=%s (utlb=%u, cache=%ux%u, compiled=%llu, exec=%llu, insns=%llu, invals=%llu, arena=%.2f/%uMB (%.1f%%), arena_resets=%llu)",
+    fprintf (st, "jit=%s (utlb=%u, cache=%ux%u, compiled=%llu, exec=%llu, insns=%llu, invals=%llu, arena=%.2f/%uMB (%.1f%%), arena_resets=%llu, idle_waits=%llu)",
              alpha_jit_enab ? "on" : "off", (unsigned) ALPHA_UTLB_SIZE,
              (unsigned) ALPHA_JIT_CACHE_SETS, (unsigned) ALPHA_JIT_CACHE_WAYS,
              (unsigned long long) compiled, (unsigned long long) execs,
@@ -508,10 +687,13 @@ static t_stat cpu_show_jit (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
              (double) arena_used / (1024.0 * 1024.0),
              (unsigned) (ALPHA_JIT_CODE_SIZE / (1024u * 1024u)),
              100.0 * (double) arena_used / (double) ALPHA_JIT_CODE_SIZE,
-             (unsigned long long) resets);
+             (unsigned long long) resets,
+             (unsigned long long) vcpu->idle_waits);
 }
 #else
-fprintf (st, "jit=unavailable (portable C fallback, utlb=%u)", (unsigned) ALPHA_UTLB_SIZE);
+fprintf (st, "jit=unavailable (portable C fallback, utlb=%u, idle_waits=%llu)",
+         (unsigned) ALPHA_UTLB_SIZE,
+         (unsigned long long) vcpu->idle_waits);
 #endif
 return SCPE_OK;
 }
@@ -621,14 +803,6 @@ alpha_irq_dirty = 0u;
 /* Main instruction loop */
 
 {
-t_uint64 idle_loop_pc = 0;
-t_uint64 idle_loop_end = 0;
-t_uint64 idle_snap_r[31] = { 0 };
-uint32 idle_loop_cnt = 0;
-uint32 idle_same_pc_cnt = 0;
-t_bool idle_loop_wr = FALSE;
-t_uint64 idle_jit_pc = 0;
-uint32 idle_jit_cnt = 0;
 ALPHA_VCPU *cur_vcpu = alpha_smp_cur_vcpu ();
 
 if (alpha_ncpus > 1u)
@@ -670,9 +844,8 @@ while (reason == 0) {
         }
 
     if (intr_summ && !pal_mode) {                       /* interrupt pending? */
-        idle_loop_cnt = 0;
-        idle_same_pc_cnt = 0;
-        idle_loop_wr = FALSE;
+        atomic_fetch_add_explicit (&alpha_idle_mmio_seq, 1u, memory_order_relaxed);
+        alpha_idle_reset (cur_vcpu);
         reason = pal_proc_intr (intr_summ);             /* pal processing */
         intr_summ = pal_eval_intr (1);                  /* eval interrupts */
         alpha_irq_dirty = 0u;
@@ -735,44 +908,21 @@ while (reason == 0) {
                              alpha_ifetch_page.host_page,
                              alpha_ifetch_page.ppage_base);
         if (jn > 0u) {
-            t_uint64 entry_pc = PC;
             PC = jctx.pc;
             lock_flag = jctx.lock_flag;
             alpha_ifetch_page.valid = jctx.ifetch_valid;
             sim_interval -= (int32) jn;
             pcc_l += pcc_enb * jn;
-            if (sim_idle_enab && !pal_mode && (itlb_cm == MODE_K) &&
-                (ev5_ipl == 0) && !intr_summ && !alpha_irq_dirty && !trap_summ &&
-                !(jctx.block_flags & (ALPHA_JIT_FLG_HAS_STORE | ALPHA_JIT_FLG_WIDE_SPAN)) &&
-                (PC >= entry_pc) && ((PC - entry_pc) <= 0x40u)) {
-                if (idle_jit_pc == entry_pc) {
-                    if (idle_jit_cnt == 0u) {
-                        memcpy (idle_snap_r, R, sizeof (idle_snap_r));
-                        idle_jit_cnt = 1u;
-                        }
-                    else if (memcmp (R, idle_snap_r, sizeof (idle_snap_r)) == 0) {
-                        if (++idle_jit_cnt >= 8u) {
-                            alpha_smp_idle_wait (cur_vcpu, 1000u);
-                            sim_interval = 0;
-                            intr_summ = pal_eval_intr (1);
-                            alpha_irq_dirty = 0u;
-                            idle_jit_cnt = 0u;
-                            }
-                        }
-                    else {
-                        memcpy (idle_snap_r, R, sizeof (idle_snap_r));
-                        idle_jit_cnt = 1u;
-                        }
+            if (sim_idle_enab) {
+                uint32 thresh = cur_vcpu->idle_in_loop
+                                ? ALPHA_IDLE_RECHECK_INSNS
+                                : ALPHA_IDLE_SAMPLE_INSNS;
+                cur_vcpu->idle_sample_accum += jn;
+                if (cur_vcpu->idle_sample_accum >= thresh) {
+                    uint32 span = cur_vcpu->idle_sample_accum;
+                    cur_vcpu->idle_sample_accum = 0u;
+                    alpha_idle_observe (cur_vcpu, span);
                     }
-                else {
-                    idle_jit_pc = entry_pc;
-                    idle_jit_cnt = 0u;
-                    }
-                }
-            else if (sim_idle_enab) {
-                idle_jit_cnt = 0u;
-                idle_loop_cnt = 0u;
-                idle_same_pc_cnt = 0u;
                 }
             continue;
             }
@@ -2052,62 +2202,18 @@ while (reason == 0) {
         ABORT (EXC_RSVI);
         }                                               /* end case */
     if (sim_idle_enab) {
-        if (op == OP_STB || op == OP_STW || op == OP_STL || op == OP_STQ ||
-            op == OP_STQ_U || op == OP_STL_C || op == OP_STQ_C ||
-            op == OP_STF || op == OP_STG || op == OP_STS || op == OP_STT ||
-            op == OP_BSR || op == OP_JMP || op == OP_PAL)
-            idle_loop_wr = TRUE;
-        if (pal_mode || (itlb_cm != MODE_K) || (ev5_ipl != 0) ||
-            intr_summ || alpha_irq_dirty || trap_summ) {
-            idle_loop_cnt = 0;
-            idle_same_pc_cnt = 0;
-            idle_jit_cnt = 0;
-            idle_loop_wr = FALSE;
-            }
-        else if (PC < seq_pc) {
-            /* PERF [Portable C: macOS ARM64, Linux ARM64, Linux x86_64]: Gate
-               idle_snap_r 248-byte memcpy/memcmp behind 16 consecutive repeats
-               of the same read-only backward branch. */
-            if (!idle_loop_wr && ((seq_pc - PC) <= 0x40u)) {
-                if (PC == idle_loop_pc && seq_pc == idle_loop_end) {
-                    if (idle_same_pc_cnt < 16u) {
-                        idle_same_pc_cnt++;
-                        if (idle_same_pc_cnt == 16u) {
-                            memcpy (idle_snap_r, R, sizeof (idle_snap_r));
-                            idle_loop_cnt = 1u;
-                            }
-                        }
-                    else if (memcmp (R, idle_snap_r, sizeof (idle_snap_r)) == 0) {
-                        if (++idle_loop_cnt >= 512u) {
-                            alpha_smp_idle_wait (cur_vcpu, 1000u);
-                            sim_interval = 0;
-                            intr_summ = pal_eval_intr (1);
-                            alpha_irq_dirty = 0u;
-                            idle_loop_cnt = 0;
-                            idle_same_pc_cnt = 0;
-                            }
-                        }
-                    else {
-                        memcpy (idle_snap_r, R, sizeof (idle_snap_r));
-                        idle_loop_cnt = 1u;
-                        }
-                    }
-                else {
-                    idle_loop_pc = PC;
-                    idle_loop_end = seq_pc;
-                    idle_same_pc_cnt = 1u;
-                    idle_loop_cnt = 0;
-                    }
-                }
-            else {
-                idle_loop_cnt = 0;
-                idle_same_pc_cnt = 0;
-                idle_jit_cnt = 0;
-                }
-            idle_loop_wr = FALSE;
+        uint32 thresh = cur_vcpu->idle_in_loop
+                        ? ALPHA_IDLE_RECHECK_INSNS
+                        : ALPHA_IDLE_SAMPLE_INSNS;
+        if (++cur_vcpu->idle_sample_accum >= thresh) {
+            uint32 span = cur_vcpu->idle_sample_accum;
+            cur_vcpu->idle_sample_accum = 0u;
+            alpha_idle_observe (cur_vcpu, span);
             }
         }
     if (trap_summ) {                                    /* any traps? */
+        atomic_fetch_add_explicit (&alpha_idle_mmio_seq, 1u, memory_order_relaxed);
+        alpha_idle_invalidate_warm (cur_vcpu);
         reason = pal_proc_trap (trap_summ);             /* process trap */
         trap_summ = 0;                                  /* clear trap reg */
         trap_mask = 0;

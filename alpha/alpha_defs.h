@@ -631,6 +631,7 @@ if (ADDR_IS_MEM (pa)) {
 #endif
     }
 alpha_irq_dirty = 1u;
+atomic_fetch_add_explicit (&alpha_idle_mmio_seq, 1u, memory_order_relaxed);
 if (alpha_ncpus > 1u) {
     pthread_mutex_lock (&alpha_io_lock);
     ok = ReadIO (pa, &val, L_BYTE);
@@ -658,6 +659,7 @@ if (ADDR_IS_MEM (pa)) {
 #endif
     }
 alpha_irq_dirty = 1u;
+atomic_fetch_add_explicit (&alpha_idle_mmio_seq, 1u, memory_order_relaxed);
 if (alpha_ncpus > 1u) {
     pthread_mutex_lock (&alpha_io_lock);
     ok = ReadIO (pa, &val, L_WORD);
@@ -685,6 +687,7 @@ if (ADDR_IS_MEM (pa)) {
 #endif
     }
 alpha_irq_dirty = 1u;
+atomic_fetch_add_explicit (&alpha_idle_mmio_seq, 1u, memory_order_relaxed);
 if (alpha_ncpus > 1u) {
     pthread_mutex_lock (&alpha_io_lock);
     ok = ReadIO (pa, &val, L_LONG);
@@ -703,6 +706,7 @@ t_uint64 val = 0;
 t_bool ok;
 if (ADDR_IS_MEM (pa)) return M[pa >> 3];
 alpha_irq_dirty = 1u;
+atomic_fetch_add_explicit (&alpha_idle_mmio_seq, 1u, memory_order_relaxed);
 if (alpha_ncpus > 1u) {
     pthread_mutex_lock (&alpha_io_lock);
     ok = ReadIO (pa, &val, L_QUAD);
@@ -730,6 +734,7 @@ if (ADDR_IS_MEM (pa)) {
     }
 else {
     alpha_irq_dirty = 1u;
+    atomic_fetch_add_explicit (&alpha_idle_mmio_seq, 1u, memory_order_relaxed);
     if (alpha_ncpus > 1u) {
         pthread_mutex_lock (&alpha_io_lock);
         WriteIO (pa, dat, L_BYTE);
@@ -757,6 +762,7 @@ if (ADDR_IS_MEM (pa)) {
     }
 else {
     alpha_irq_dirty = 1u;
+    atomic_fetch_add_explicit (&alpha_idle_mmio_seq, 1u, memory_order_relaxed);
     if (alpha_ncpus > 1u) {
         pthread_mutex_lock (&alpha_io_lock);
         WriteIO (pa, dat, L_WORD);
@@ -784,6 +790,7 @@ if (ADDR_IS_MEM (pa)) {
     }
 else {
     alpha_irq_dirty = 1u;
+    atomic_fetch_add_explicit (&alpha_idle_mmio_seq, 1u, memory_order_relaxed);
     if (alpha_ncpus > 1u) {
         pthread_mutex_lock (&alpha_io_lock);
         WriteIO (pa, dat, L_LONG);
@@ -803,6 +810,7 @@ if (ADDR_IS_MEM (pa)) {
     }
 else {
     alpha_irq_dirty = 1u;
+    atomic_fetch_add_explicit (&alpha_idle_mmio_seq, 1u, memory_order_relaxed);
     if (alpha_ncpus > 1u) {
         pthread_mutex_lock (&alpha_io_lock);
         WriteIO (pa, dat, L_QUAD);

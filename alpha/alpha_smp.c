@@ -12,6 +12,7 @@
 
 uint32 alpha_ncpus = 1u;
 uint32 alpha_aio_enab = 1u;
+_Atomic uint32 alpha_idle_mmio_seq = 0u;
 ALPHA_VCPU alpha_vcpus[ALPHA_MAX_CPUS];
 _Thread_local ALPHA_VCPU *alpha_cur_vcpu = NULL;
 
@@ -50,6 +51,13 @@ if (!alpha_smp_initialized) {
         atomic_init (&alpha_vcpus[i].idle_wake_seq, 0u);
         atomic_init (&alpha_vcpus[i].idle_park_us, 0u);
         alpha_vcpus[i].uart_empty_polls = 0u;
+        alpha_vcpus[i].idle_in_loop = 0u;
+        alpha_vcpus[i].idle_set_cnt = 0u;
+        alpha_vcpus[i].idle_warm_cnt = 0u;
+        alpha_vcpus[i].idle_match_insns = 0u;
+        alpha_vcpus[i].idle_sample_accum = 0u;
+        alpha_vcpus[i].idle_last_mmio_seq = 0u;
+        alpha_vcpus[i].idle_waits = 0ULL;
         }
     alpha_smp_initialized = 1u;
     }
@@ -89,6 +97,8 @@ for (i = 0; i < ALPHA_MAX_CPUS; i++) {
     v->inval_tail = 0u;
     atomic_store_explicit (&v->idle_park_us, 0u, memory_order_release);
     v->uart_empty_polls = 0u;
+    alpha_idle_invalidate_warm (v);
+    v->idle_waits = 0ULL;
     }
 }
 
@@ -181,6 +191,7 @@ if (ovf != 0u || cnt != 0u) {
     ALPHA_PHYS_INVAL local[ALPHA_PHYS_INVAL_RING];
     uint32 n = 0u, i;
 
+    atomic_fetch_add_explicit (&alpha_idle_mmio_seq, 1u, memory_order_relaxed);
     pthread_mutex_lock (&alpha_tlb_ipi_lock);
     ovf = atomic_exchange_explicit (&vcpu->inval_overflow, 0u,
                                     memory_order_acq_rel);
@@ -367,6 +378,25 @@ while (ts->tv_nsec >= 1000000000L) {
     }
 }
 
+void alpha_idle_reset (ALPHA_VCPU *vcpu)
+{
+if (vcpu == NULL)
+    return;
+vcpu->idle_in_loop = 0u;
+vcpu->idle_set_cnt = 0u;
+vcpu->idle_match_insns = 0u;
+vcpu->idle_sample_accum = 0u;
+vcpu->idle_last_mmio_seq = atomic_load_explicit (&alpha_idle_mmio_seq, memory_order_relaxed);
+}
+
+void alpha_idle_invalidate_warm (ALPHA_VCPU *vcpu)
+{
+if (vcpu == NULL)
+    return;
+alpha_idle_reset (vcpu);
+vcpu->idle_warm_cnt = 0u;
+}
+
 void alpha_smp_idle_wait (ALPHA_VCPU *vcpu, uint32 max_us)
 {
 uint32 snap_seq;
@@ -382,6 +412,7 @@ pthread_mutex_lock (&vcpu->idle_mtx);
 if (!atomic_load_explicit (&vcpu->cpu_astop, memory_order_acquire) &&
     !atomic_load_explicit (&vcpu->ipi_pending, memory_order_acquire) &&
     atomic_load_explicit (&vcpu->idle_wake_seq, memory_order_acquire) == snap_seq) {
+    vcpu->idle_waits++;
     atomic_store_explicit (&vcpu->idle_sleeping, 1u, memory_order_release);
     clock_gettime (CLOCK_REALTIME, &ts);
     alpha_add_timespec_us (&ts, max_us);

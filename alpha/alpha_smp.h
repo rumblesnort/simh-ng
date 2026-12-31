@@ -26,6 +26,15 @@
 #define ALPHA_MAX_CPUS          4u
 #define ALPHA_PHYS_INVAL_RING   32u
 
+/* Multi-block fixed-point CPU idle detector bounds (FB-029b) */
+#define ALPHA_IDLE_SET_MAX       64u
+#define ALPHA_IDLE_PC_HASH_MAX   8u
+#define ALPHA_IDLE_WARM_MAX      8u
+#define ALPHA_IDLE_SAMPLE_INSNS  4096u
+#define ALPHA_IDLE_RECHECK_INSNS 512u
+#define ALPHA_IDLE_ENTER_INSNS   32768u
+#define ALPHA_IDLE_WARM_INSNS    4096u
+
 #define ALPHA_SHOOTDOWN_I       (1u << 0)
 #define ALPHA_SHOOTDOWN_D       (1u << 1)
 
@@ -91,6 +100,19 @@ typedef struct ALPHA_VCPU {
     _Atomic uint32   idle_park_us;
     uint32           uart_empty_polls;
 
+    /* Multi-block fixed-point CPU idle detector state (FB-029b) */
+    uint8            idle_in_loop;
+    uint8            idle_set_cnt;
+    uint8            idle_warm_cnt;
+    uint32           idle_match_insns;
+    uint32           idle_sample_accum;
+    uint32           idle_last_mmio_seq;
+    t_uint64         idle_pcs[ALPHA_IDLE_SET_MAX];
+    t_uint64         idle_hashes[ALPHA_IDLE_SET_MAX];
+    t_uint64         idle_warm_pcs[ALPHA_IDLE_WARM_MAX];
+    t_uint64         idle_warm_hashes[ALPHA_IDLE_WARM_MAX];
+    t_uint64         idle_waits;
+
     /* Host thread handle (Phase 3B) */
     pthread_t        thread;
     uint32           thread_alive;
@@ -104,6 +126,7 @@ typedef struct {
 } ALPHA_LLSC_LOCK;
 
 extern uint32 alpha_ncpus;
+extern _Atomic uint32 alpha_idle_mmio_seq;
 extern ALPHA_VCPU alpha_vcpus[ALPHA_MAX_CPUS];
 extern _Thread_local ALPHA_VCPU *alpha_cur_vcpu;
 
@@ -152,6 +175,8 @@ extern uint32 alpha_aio_enab;
 void alpha_smp_start_secondaries (void);
 void alpha_smp_stop_secondaries (void);
 void alpha_smp_idle_wait (ALPHA_VCPU *vcpu, uint32 max_us);
+void alpha_idle_reset (ALPHA_VCPU *vcpu);
+void alpha_idle_invalidate_warm (ALPHA_VCPU *vcpu);
 void alpha_smp_note_uart_poll (uint32 is_empty);
 void alpha_smp_note_uart_activity (void);
 void alpha_smp_check_idle_park (void);
