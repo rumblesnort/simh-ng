@@ -305,6 +305,8 @@ def main() -> int:
         ]
         if os.name != "nt":
             cmd.append("-pthread")
+        elif "cl.exe" not in os.path.basename(cc).lower():
+            cmd.append("-pthread")
         cmd.extend(["-o", exe_path])
         subprocess.run(cmd, check=True, timeout=60)
         subprocess.run([exe_path, tmpdir], check=True, timeout=60)
