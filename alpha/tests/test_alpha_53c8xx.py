@@ -269,7 +269,7 @@ class TestAlpha53C875(unittest.TestCase):
             with open(cpath, "w", encoding="utf-8") as f:
                 f.write(C_HARNESS)
             cmd = [
-                cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
+                cc, "-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-pthread",
                 "-DHAVE_ZLIB",
                 f"-I{ALPHA_DIR}",
                 os.path.join(ALPHA_DIR, "simh_blkio.c"),
