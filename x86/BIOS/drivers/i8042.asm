@@ -1,4 +1,4 @@
-; Modified for simh-ng (Copyright (c) 2026 Richard Fogle); upstream b-dmitry1/BIOS (MIT).
+; Modified for simh-ng (Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)); upstream b-dmitry1/BIOS (MIT).
 i8042_init:
 	call i8042_wait
 	mov al, 0x60    ; i8042: write next byte to Command Byte

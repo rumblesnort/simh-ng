@@ -1,4 +1,4 @@
-; Modified for simh-ng (Copyright (c) 2026 Richard Fogle); upstream b-dmitry1/BIOS (MIT).
+; Modified for simh-ng (Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)); upstream b-dmitry1/BIOS (MIT).
 	; Timer interrupt ([IBM-PCAT] INT 08h)
 int08:
 	push ax

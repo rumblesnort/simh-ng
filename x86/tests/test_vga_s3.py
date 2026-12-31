@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Richard Fogle
+# Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 """Fast bare-metal unit test for S3 Trio64V+ pattern Y coords, hi-res geometry,
 fullscreen preservation, and clean-room VBE 2.0 widescreen mode table."""

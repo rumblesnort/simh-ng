@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026 Richard Fogle
+ * Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * x86_ne2000.c: Clean-room NE2000 (DP8390) ISA Ethernet controller (0x300-0x31F,

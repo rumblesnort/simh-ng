@@ -1,4 +1,4 @@
-; Copyright (c) 2026 Richard Fogle
+; Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 ;
 ; Clean-room VESA VBE 2.0 BIOS Extension (INT 10h AH=4Fh)

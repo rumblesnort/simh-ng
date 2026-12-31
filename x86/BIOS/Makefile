@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Richard Fogle
+# Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Clean-room Makefile for building the 64 KB x86 BIOS ROM image (bios_simh.bin)

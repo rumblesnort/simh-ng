@@ -1,4 +1,4 @@
-; Copyright (c) 2026 Richard Fogle
+; Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 ;
 ; hostfs_sys.asm: Clean-room Windows NT/2000/XP/2003 kernel-mode filesystem

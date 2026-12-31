@@ -1,4 +1,4 @@
-; Modified for simh-ng (Copyright (c) 2026 Richard Fogle); upstream b-dmitry1/BIOS (MIT).
+; Modified for simh-ng (Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)); upstream b-dmitry1/BIOS (MIT).
 	; Partial implementation of PC/AT int 15h ([IBM-PCAT], [IBM-PS2], [RBIL], [ACPI])
 	; Designed for use with FPGA / emulator and
 	; Intel 386EX / Texas Instruments 486 / Cyrix 486 CPUs

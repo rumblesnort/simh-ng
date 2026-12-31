@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026 Richard Fogle
+ * Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * x86_cpu.c: Clean-room Dual Intel Pentium Pro 200 (P6 06/01/09) CPU core

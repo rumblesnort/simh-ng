@@ -1,6 +1,6 @@
 # Dual Intel Pentium Pro 200 / 440FX (`x86`) Clean-Room Sources
 
-All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_jit.h`, `x86_jit.c`, `x86_cpu.c`, `x86_chipset.c`, `x86_vga.c`, `x86_ne2000.c`, `x86_rtl8139.c`, `x86_mser.c`, `x86_sb16.c`, `x86_hostfs.c`, `x86_sys.c`) are authored clean-room under the **BSD 3-Clause** license (`Copyright (c) 2026 Richard Fogle`) from published Intel, IBM, S3, VESA, National Semiconductor, Realtek, Creative, and ATA/ATAPI hardware manuals and specifications. No proprietary BIOS binaries or GPL/LGPL source code (such as QEMU, Bochs, SeaBIOS, or Linux kernel sources) were copied or translated into this repository.
+All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_jit.h`, `x86_jit.c`, `x86_cpu.c`, `x86_chipset.c`, `x86_vga.c`, `x86_ne2000.c`, `x86_rtl8139.c`, `x86_mser.c`, `x86_sb16.c`, `x86_hostfs.c`, `x86_sys.c`) are authored clean-room under the **BSD 3-Clause** license (`Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)`) from published Intel, IBM, S3, VESA, National Semiconductor, Realtek, Creative, and ATA/ATAPI hardware manuals and specifications. No proprietary BIOS binaries or GPL/LGPL source code (such as QEMU, Bochs, SeaBIOS, or Linux kernel sources) were copied or translated into this repository.
 
 ## 1. Primary Vendor Manuals & Standards Cited in Source Comments
 

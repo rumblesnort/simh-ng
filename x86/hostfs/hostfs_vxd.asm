@@ -1,4 +1,4 @@
-; Copyright (c) 2026 Richard Fogle
+; Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
 ; SPDX-License-Identifier: BSD-3-Clause
 ;
 ; hostfs_vxd.asm: Clean-room 32-bit Ring-0 Windows 95 VxD (HOSTFS.VXD) for

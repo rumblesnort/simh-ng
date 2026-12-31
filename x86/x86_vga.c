@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026 Richard Fogle
+ * Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * x86_vga.c: Clean-room VGA/SVGA (S3 Trio64V+ & VBE 2.0) register & framebuffer

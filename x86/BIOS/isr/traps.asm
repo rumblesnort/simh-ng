@@ -1,4 +1,4 @@
-; Modified for simh-ng (Copyright (c) 2026 Richard Fogle); upstream b-dmitry1/BIOS (MIT).
+; Modified for simh-ng (Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)); upstream b-dmitry1/BIOS (MIT).
 	; Traps / faults
 	; If your system working properly this will never be executed
 	; Otherwise you will see red error code in the top left corner of the screen
