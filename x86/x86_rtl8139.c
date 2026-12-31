@@ -16,6 +16,7 @@
  */
 
 #include "x86_defs.h"
+#include "x86_clip.h"
 #include "sim_ether.h"
 #include <string.h>
 
@@ -289,6 +290,12 @@ static void rl_rx_deliver (const uint8 *data, uint32 len)
     rl_update_irq ();
 }
 
+static void rl_clip_rx_cb (void *ctx, const uint8_t *frame, uint32_t flen)
+{
+    (void)ctx;
+    rl_rx_deliver (frame, flen);
+}
+
 static void rl_tx_send (int idx)
 {
     uint32 tsd = rl.tsd[idx];
@@ -309,11 +316,13 @@ static void rl_tx_send (int idx)
         /* Internal loopback */
         rl_rx_deliver (buf, send_len);
     } else if (rl_eth_attached) {
-        ETH_PACK pkt;
-        memset (&pkt, 0, sizeof (pkt));
-        pkt.len = (send_len > ETH_MAX_PACKET) ? ETH_MAX_PACKET : send_len;
-        memcpy (pkt.msg, buf, pkt.len);
-        eth_write (&rl_eth, &pkt, NULL);
+        if (!x86_clip_handle_tx (buf, send_len, rl_clip_rx_cb, NULL)) {
+            ETH_PACK pkt;
+            memset (&pkt, 0, sizeof (pkt));
+            pkt.len = (send_len > ETH_MAX_PACKET) ? ETH_MAX_PACKET : send_len;
+            memcpy (pkt.msg, buf, pkt.len);
+            eth_write (&rl_eth, &pkt, NULL);
+        }
     }
 
     rl.tsd[idx] = (tsd & 0xFFFF1FFFu) | 0x0000A000u; /* OWN (13) | TOK (15) */

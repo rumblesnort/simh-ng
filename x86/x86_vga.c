@@ -21,6 +21,8 @@
  */
 
 #include "x86_defs.h"
+#include "x86_clip.h"
+#include "x86_fb_hotkey.h"
 #include "x86_macos_menu.h"
 #include "sim_video.h"
 #include <stdatomic.h>
@@ -45,6 +47,7 @@
 #define VBE_DISPI_INDEX_VIRT_HEIGHT 0x07u
 #define VBE_DISPI_INDEX_X_OFFSET    0x08u
 #define VBE_DISPI_INDEX_Y_OFFSET    0x09u
+#define VBE_DISPI_INDEX_VIDEO_MEM64K 0x0Au
 #define VBE_DISPI_ID5               0xB0C5u
 #define VBE_DISPI_ENABLED           0x0001u
 #define VBE_DISPI_LFB_ENABLED       0x0040u
@@ -177,6 +180,7 @@ void x86_vga_set_lfb_base (uint32 base)
  * ========================================================================= */
 #define KBD_QSIZE           256
 #define KBD_PACE_QSIZE      512
+#define KBD_PASTE_QSIZE     4096u
 
 static struct {
     uint8  cmd_byte;
@@ -189,6 +193,8 @@ static struct {
     uint32 q_head, q_tail;
     uint8  pace_q[KBD_PACE_QSIZE];
     uint32 pace_head, pace_tail;
+    uint8  paste_q[KBD_PASTE_QSIZE]; /* Tier 1 paced ASCII clipboard paste queue */
+    uint32 paste_head, paste_tail;
     /* PS/2 mouse state */
     t_bool mouse_enabled;
     uint8  mouse_expect_arg;        /* Pending arg byte for 0xE8/0xF3 */
@@ -370,20 +376,47 @@ static void mouse_handle_cmd (uint8 b)
 }
 
 #if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
-/* Cross-platform Ctrl+Alt+F fullscreen toggle state (swallows F down/repeat/up). */
-static struct {
-    t_bool ctrl_l;
-    t_bool ctrl_r;
-    t_bool alt_l;
-    t_bool alt_r;
-    t_bool swallow_f_up;
-} vga_fs_hotkey;
-
-static void vga_fs_hotkey_reset (void)
-{
-    memset (&vga_fs_hotkey, 0, sizeof (vga_fs_hotkey));
-}
+/* Cross-platform Ctrl+Alt+F fullscreen & Ctrl+Shift+V paste hotkey tracker. */
+static X86_FB_HOTKEY vga_hotkey;
 #endif
+
+static void vga_paste_clear (void)
+{
+    kbd.paste_head = 0u;
+    kbd.paste_tail = 0u;
+}
+
+static void vga_paste_enqueue_utf8 (const char *utf8)
+{
+    if (!utf8 || !*utf8)
+        return;
+    for (const uint8 *p = (const uint8 *)utf8; *p; p++) {
+        uint8 c = *p;
+        if (c == '\r') {
+            if (p[1] == '\n')
+                p++;
+            c = '\r';
+        } else if (c == '\n') {
+            c = '\r';
+        } else if (c != '\t' && (c < 0x20u || c > 0x7Eu)) {
+            continue;
+        }
+        uint32 next = (kbd.paste_head + 1u) % KBD_PASTE_QSIZE;
+        if (next == kbd.paste_tail)
+            break; /* 4,096-byte paste queue full */
+        kbd.paste_q[kbd.paste_head] = c;
+        kbd.paste_head = next;
+    }
+}
+
+static void vga_paste_drain_one (void)
+{
+    if (kbd.paste_head == kbd.paste_tail || kbd_pace_free () < 8u)
+        return;
+    uint8 ch = kbd.paste_q[kbd.paste_tail];
+    kbd.paste_tail = (kbd.paste_tail + 1u) % KBD_PASTE_QSIZE;
+    x86_kbd_inject_ascii (ch);
+}
 
 static void vga_kbd_reset (const X86_BUS_CB *cb)
 {
@@ -427,8 +460,9 @@ static void vga_kbd_reset (const X86_BUS_CB *cb)
     kbd.mouse_rate = 100;
     kbd.mouse_res = 2;
 #if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
-    vga_fs_hotkey_reset ();
+    x86_fb_hotkey_reset (&vga_hotkey);
 #endif
+    vga_paste_clear ();
 }
 
 /* =========================================================================
@@ -1306,6 +1340,8 @@ static t_bool vga_kbd_io_rd (uint16 port, uint32 size, uint32 *val)
     if (size == 2u && port == 0x01CFu) {
         if (vga.vbe_idx == VBE_DISPI_INDEX_ID)
             *val = VBE_DISPI_ID5;
+        else if (vga.vbe_idx == VBE_DISPI_INDEX_VIDEO_MEM64K)
+            *val = (uint16)(X86_VGA_VRAM_SIZE / 65536u);
         else if (vga.vbe_idx < 16u)
             *val = vga.vbe_reg[vga.vbe_idx];
         else
@@ -1717,6 +1753,17 @@ t_stat x86_vga_set_type (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
             x86_kbd_inject_ascii ((uint8)*p);
         }
     }
+    return SCPE_OK;
+}
+
+t_stat x86_vga_set_paste (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr;
+    (void)val;
+    (void)desc;
+    if (!cptr)
+        return SCPE_ARG;
+    vga_paste_enqueue_utf8 (cptr);
     return SCPE_OK;
 }
 
@@ -2323,7 +2370,8 @@ static t_bool vga_check_close_request (void)
         vga_win_w = vga_win_h = 0;
         vga_pending_w = vga_pending_h = vga_pending_since_ms = 0;
         vga_fs_retry_stage = 0;
-        vga_fs_hotkey_reset ();
+        x86_fb_hotkey_reset (&vga_hotkey);
+        vga_paste_clear ();
     }
     sim_printf ("%%X86-VIDEO: Window closed; broke to sim>\n");
     stop_cpu = 1;
@@ -2372,7 +2420,7 @@ t_stat x86_vga_open_window (DEVICE *dptr)
     if (atomic_load_explicit (&vga_stretch_wanted, memory_order_acquire))
         open_flags |= SIM_VID_IGNORE_VBAR;
     vid_register_quit_callback (vga_quit_callback);
-    t_stat r = vid_open (dptr, "simh-ng Dual Pentium Pro 200 SVGA", w, h, open_flags);
+    t_stat r = vid_open (dptr, "simh-ng: Dual Pentium Pro 200 (S3 Trio64V+ / Clean-Room BIOS)", w, h, open_flags);
     if (r == SCPE_OK) {
         vga_vid_open = TRUE;
         vga_win_w = w;
@@ -2496,6 +2544,14 @@ static void vga_process_menu_actions (void)
             }
             break;
         }
+        case X86_MENU_PASTE: {
+            char *txt = x86_clip_get_host_utf8 ();
+            if (txt) {
+                vga_paste_enqueue_utf8 (txt);
+                free (txt);
+            }
+            break;
+        }
         case X86_MENU_BREAK:
             stop_cpu = 1;
             x86_cpu_wake (0u);
@@ -2516,33 +2572,23 @@ static void vga_poll_sdl_input (void)
     vga_process_menu_actions ();
     SIM_KEY_EVENT kev;
     while (vid_poll_kb (&kev) == SCPE_OK) {
-        /* Track Ctrl/Alt modifiers for cross-platform Ctrl+Alt+F fullscreen toggle. */
-        t_bool is_down = (kev.state == SIM_KEYPRESS_DOWN);
-        t_bool is_up   = (kev.state == SIM_KEYPRESS_UP);
-        switch (kev.key) {
-        case SIM_KEY_CTRL_L: if (is_down) vga_fs_hotkey.ctrl_l = TRUE; else if (is_up) vga_fs_hotkey.ctrl_l = FALSE; break;
-        case SIM_KEY_CTRL_R: if (is_down) vga_fs_hotkey.ctrl_r = TRUE; else if (is_up) vga_fs_hotkey.ctrl_r = FALSE; break;
-        case SIM_KEY_ALT_L:  if (is_down) vga_fs_hotkey.alt_l  = TRUE; else if (is_up) vga_fs_hotkey.alt_l  = FALSE; break;
-        case SIM_KEY_ALT_R:  if (is_down) vga_fs_hotkey.alt_r  = TRUE; else if (is_up) vga_fs_hotkey.alt_r  = FALSE; break;
-        default: break;
-        }
-        if (kev.key == SIM_KEY_F) {
-            if (is_up && vga_fs_hotkey.swallow_f_up) {
-                vga_fs_hotkey.swallow_f_up = FALSE;
-                continue;
+        t_bool fs_toggle = FALSE;
+        t_bool do_paste  = FALSE;
+        if (x86_fb_hotkey_filter_ex (&vga_hotkey, kev.key, kev.state, &fs_toggle, &do_paste)) {
+            if (fs_toggle) {
+                t_bool next = !vid_is_fullscreen ();
+                atomic_store_explicit (&vga_fullscreen_wanted, next ? 1 : 0, memory_order_release);
+                vga_fs_retry_stage = 0u;
+                (void)vid_set_fullscreen (next);
             }
-            if ((vga_fs_hotkey.ctrl_l || vga_fs_hotkey.ctrl_r) &&
-                (vga_fs_hotkey.alt_l  || vga_fs_hotkey.alt_r)) {
-                if (is_down) {
-                    t_bool next = !vid_is_fullscreen ();
-                    atomic_store_explicit (&vga_fullscreen_wanted, next ? 1 : 0, memory_order_release);
-                    vga_fs_retry_stage = 0u;
-                    (void)vid_set_fullscreen (next);
-                    vga_fs_hotkey.swallow_f_up = TRUE;
+            if (do_paste) {
+                char *txt = x86_clip_get_host_utf8 ();
+                if (txt) {
+                    vga_paste_enqueue_utf8 (txt);
+                    free (txt);
                 }
-                /* Swallow DOWN and REPEAT while Ctrl+Alt is held so guest never sees 'f'. */
-                continue;
             }
+            continue;
         }
         t_bool ext = FALSE;
         uint8 sc = vga_sim_key_to_xt (kev.key, &ext);
@@ -2684,7 +2730,8 @@ t_stat x86_vga_set_window (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
         vga_win_w = vga_win_h = 0;
         vga_pending_w = vga_pending_h = vga_pending_since_ms = 0;
         vga_fs_retry_stage = 0;
-        vga_fs_hotkey_reset ();
+        x86_fb_hotkey_reset (&vga_hotkey);
+        vga_paste_clear ();
     }
     return SCPE_OK;
 }
@@ -2784,6 +2831,7 @@ t_stat x86_vga_poll (void)
         uint8 ch = (uint8)(c & 0x7Fu);
         x86_kbd_inject_ascii (ch);
     }
+    vga_paste_drain_one ();
     if (!kbd_q_has () && kbd.pace_head != kbd.pace_tail) {
         uint8 sc = kbd.pace_q[kbd.pace_tail];
         kbd.pace_tail = (kbd.pace_tail + 1u) % KBD_PACE_QSIZE;

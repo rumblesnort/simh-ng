@@ -32,6 +32,7 @@ typedef enum {
     X86_MENU_SCREENSHOT,
     X86_MENU_TOGGLE_FULLSCREEN,
     X86_MENU_TOGGLE_STRETCH,
+    X86_MENU_PASTE,
     X86_MENU_BREAK
 } X86MenuAction;
 
@@ -52,6 +53,8 @@ typedef struct {
 void x86_macos_menu_install (const X86MenuConfig *cfg);
 int  x86_macos_menu_pop (X86MenuAction *act, char *path_out, size_t path_sz);
 int  x86_macos_save_png (const char *path, const uint32_t *argb, uint32_t w, uint32_t h);
+char *x86_macos_clip_get (void);
+void x86_macos_clip_set (const char *utf8);
 
 #else
 
@@ -66,6 +69,8 @@ static inline int  x86_macos_save_png (const char *path, const uint32_t *argb, u
     (void)path; (void)argb; (void)w; (void)h;
     return -1;
 }
+static inline char *x86_macos_clip_get (void) { return NULL; }
+static inline void  x86_macos_clip_set (const char *utf8) { (void)utf8; }
 
 #endif
 

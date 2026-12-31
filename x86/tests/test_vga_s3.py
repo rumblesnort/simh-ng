@@ -12,6 +12,8 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VGA_C = os.path.join(ROOT, "x86_vga.c")
+MENU_M = os.path.join(ROOT, "x86_macos_menu.m")
+BIOS_ASM = os.path.join(ROOT, "BIOS", "bios.asm")
 SVGA_ASM = os.path.join(ROOT, "BIOS", "isr", "int10_video_svga.asm")
 BIOS_BIN = os.path.join(ROOT, "BIOS", "build", "bios_simh.bin")
 
@@ -149,6 +151,9 @@ def main():
         ("1000ms fullscreen retry 2", r"#define\s+VGA_FS_RETRY2_MS\s+1000u"),
         ("preserve fullscreen before vid_close", r"atomic_store_explicit\s*\(\s*&vga_fullscreen_wanted,\s*vid_is_fullscreen\s*\(\s*\)\s*\?\s*1\s*:\s*0"),
         ("0x3DA 60Hz VBlank monotonic timing", r"case\s+0x3DA:\s*\{[\s\S]*?x86_monotonic_ns\s*\(\s*\)[\s\S]*?16666667ull"),
+        ("canonical simh-ng window title", r'vid_open\s*\(\s*dptr,\s*"simh-ng: Dual Pentium Pro 200 \(S3 Trio64V\+ / Clean-Room BIOS\)"'),
+        ("VBE_DISPI_INDEX_VIDEO_MEM64K", r"VBE_DISPI_INDEX_VIDEO_MEM64K\s+0x0Au"),
+        ("Tier 1 4096B paste queue", r"#define\s+KBD_PASTE_QSIZE\s+4096u"),
     ]
     for name, pat in src_checks:
         if not re.search(pat, vga_src):
@@ -182,6 +187,35 @@ def main():
         else:
             print(f"PASS: {name}")
 
+    with open(BIOS_ASM, "r", encoding="utf-8") as f:
+        bios_src = f.read()
+
+    for name, pat in [
+        ("bios.asm scan_roms 2KB stride (0x0080)", r"scan_roms:[\s\S]*?mov\s+ax,\s*0x0080"),
+        ("bios.asm 6-line ASCII S-Diamond", r"/###/\\###\\"),
+        ("bios.asm dynamic CMOS 0x5F CPU count", r"mov\s+al,\s*0x5F[\s\S]*?out\s+0x70,\s*al"),
+        ("bios.asm dynamic OpenVBIOS VRAM query", r"mov\s+dx,\s*0x01CE[\s\S]*?mov\s+ax,\s*0x000A"),
+    ]:
+        if not re.search(pat, bios_src):
+            print(f"FAIL: {name}", file=sys.stderr)
+            failed += 1
+        else:
+            print(f"PASS: {name}")
+
+    with open(MENU_M, "r", encoding="utf-8") as f:
+        menu_src = f.read()
+
+    for name, pat in [
+        ("macos_menu g_menu_ready guard", r"static\s+atomic_int\s+g_menu_ready\s*=\s*0;"),
+        ("macos_menu 32-bit Dock icon", r"setApplicationIconImage:\s*iconImg"),
+        ("macos_menu Edit -> Paste Cmd+V", r'@"Paste",\s*@selector\(onPaste:\),\s*@"v"'),
+    ]:
+        if not re.search(pat, menu_src):
+            print(f"FAIL: {name}", file=sys.stderr)
+            failed += 1
+        else:
+            print(f"PASS: {name}")
+
     if os.path.exists(BIOS_BIN):
         sz = os.path.getsize(BIOS_BIN)
         if sz != 65536:
@@ -189,6 +223,14 @@ def main():
             failed += 1
         else:
             print("PASS: bios_simh.bin exact 65536 B")
+        with open(BIOS_BIN, "rb") as f:
+            bdata = f.read()
+        for needle in (b"simh-ng Clean-Room BIOS V1.0", b"simh-ng OpenVBIOS", b"rumblesnort"):
+            if needle not in bdata:
+                print(f"FAIL: bios_simh.bin missing {needle!r}", file=sys.stderr)
+                failed += 1
+            else:
+                print(f"PASS: bios_simh.bin contains {needle.decode()}")
 
     cc = os.environ.get("CC", "cc")
     with tempfile.TemporaryDirectory() as td:

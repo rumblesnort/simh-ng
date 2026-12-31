@@ -660,6 +660,8 @@ static void cmos_reset (void)
         cmos_ram[0x2E] = (uint8)(sum >> 8);
         cmos_ram[0x2F] = (uint8)(sum & 0xFFu);
     }
+    /* CMOS 0x5F: live extra-CPU count (NCPUS - 1) for dynamic BIOS POST readout. */
+    cmos_ram[0x5F] = (uint8)((x86_sys.ncpus > 0u) ? (x86_sys.ncpus - 1u) : 0u);
     cmos_refresh_time ();
 }
 
@@ -2504,6 +2506,7 @@ static MTAB vga_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, "TEXT", NULL, NULL, &x86_vga_show_text, NULL, "Display 80x25 VGA text buffer" },
     { MTAB_XTD | MTAB_VDV, 0, "MODE", NULL, NULL, &x86_vga_show_mode, NULL, "Display active VGA/SVGA resolution & mode" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, "TYPE", "TYPE", &x86_vga_set_type, NULL, NULL, "Inject ASCII keystrokes into i8042" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, "PASTE", "PASTE", &x86_vga_set_paste, NULL, NULL, "Enqueue ASCII text into Tier 1 paste queue" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, "MOUSE", "MOUSE", &x86_vga_set_mouse, NULL, NULL, "Inject PS/2 mouse packet (dx,dy,btn)" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, "SCREENSHOT", "SCREENSHOT", &x86_vga_set_screenshot, NULL, NULL, "Dump rendered VGA/SVGA frame to PPM" },
     { MTAB_XTD | MTAB_VDV, 1, NULL, "WINDOW", &x86_vga_set_window, NULL, NULL, "Open SDL2 VGA/SVGA display window" },
@@ -3538,6 +3541,8 @@ static uint8 x86_io_rd8_impl (uint16 port)
         return 0x14u;           /* self-test passed, no output buffer full */
     if (port == 0x71) {
         uint8 reg = cmos_idx & 0x7Fu;
+        if (reg == 0x5Fu)
+            return (uint8)((x86_sys.ncpus > 0u) ? (x86_sys.ncpus - 1u) : 0u);
         cmos_refresh_time ();
         uint8 val = cmos_ram[reg];
         if (reg == 0x0Au) {

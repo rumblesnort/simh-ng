@@ -11,6 +11,7 @@
  */
 
 #include "x86_defs.h"
+#include "x86_clip.h"
 #include "sim_ether.h"
 #include <string.h>
 
@@ -144,6 +145,12 @@ static void ne_rx_deliver (const uint8 *data, uint32 len)
     ne_update_irq ();
 }
 
+static void ne_clip_rx_cb (void *ctx, const uint8_t *frame, uint32_t flen)
+{
+    (void)ctx;
+    ne_rx_deliver (frame, flen);
+}
+
 static void ne_tx_send (void)
 {
     uint32 len = ((uint32)ne.tbcr1 << 8) | ne.tbcr0;
@@ -154,11 +161,13 @@ static void ne_tx_send (void)
             /* DP8390 internal/external loopback mode */
             ne_rx_deliver (&ne.ram[start - NE_RAM_START], len);
         } else if (ne_eth_attached) {
-            ETH_PACK pkt;
-            memset (&pkt, 0, sizeof (pkt));
-            pkt.len = (len < ETH_MIN_PACKET) ? ETH_MIN_PACKET : len;
-            memcpy (pkt.msg, &ne.ram[start - NE_RAM_START], len);
-            eth_write (&ne_eth, &pkt, NULL);
+            if (!x86_clip_handle_tx (&ne.ram[start - NE_RAM_START], len, ne_clip_rx_cb, NULL)) {
+                ETH_PACK pkt;
+                memset (&pkt, 0, sizeof (pkt));
+                pkt.len = (len < ETH_MIN_PACKET) ? ETH_MIN_PACKET : len;
+                memcpy (pkt.msg, &ne.ram[start - NE_RAM_START], len);
+                eth_write (&ne_eth, &pkt, NULL);
+            }
         }
     }
     ne.cr &= (uint8)~0x04u;

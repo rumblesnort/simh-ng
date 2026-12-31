@@ -245,6 +245,98 @@ def run_mode(binary: str, rom_path: str, mode_cmd: str, timeout_s: float) -> tup
     return True, f"{mode_cmd}: PASS ({elapsed:.2f}s)"
 
 
+def run_bios_banner_check(binary: str, bios_path: str, timeout_s: float) -> tuple[bool, str]:
+    """Verify dynamic FB-021 BIOS POST banner across NCPUS=2 vs NCPUS=1."""
+    t0 = time.monotonic()
+    for ncpus, expected_cpu in ((2, "CPU: Dual Pentium Pro 200 (P6)"),
+                                (1, "CPU: Pentium Pro 200 (P6)")):
+        ini_path = ""
+        master_fd = -1
+        slave_fd = -1
+        proc = None
+        out = bytearray()
+        exit_rc: int | None = None
+        deadline = time.monotonic() + timeout_s
+        try:
+            with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as tf:
+                ini_path = tf.name
+                tf.write(
+                    f"DEP NCPUS {ncpus}\n"
+                    f"ATTACH ROM {bios_path}\n"
+                    "BOOT CPU\n"
+                )
+            master_fd, slave_fd = pty.openpty()
+            env = dict(os.environ)
+            env["SDL_VIDEODRIVER"] = "dummy"
+            proc = subprocess.Popen(
+                [binary, ini_path],
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                start_new_session=True,
+                close_fds=True,
+                env=env,
+            )
+            os.close(slave_fd)
+            slave_fd = -1
+            out.extend(read_until(master_fd, min(deadline, time.monotonic() + 3.0),
+                                  marker="No bootable device"))
+            os.write(master_fd, b"\x05")
+            out.extend(read_until(master_fd, min(deadline, time.monotonic() + 2.0), marker="sim>"))
+            for cmd in ("SHOW VGA TEXT", "SET VGA PASTE=simhclip", "QUIT"):
+                os.write(master_fd, (cmd + "\n").encode("ascii"))
+                if cmd == "QUIT":
+                    out.extend(read_until(master_fd, min(deadline, time.monotonic() + 2.0)))
+                else:
+                    out.extend(read_until(master_fd, min(deadline, time.monotonic() + 2.0), marker="\nsim>"))
+            try:
+                exit_rc = proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        finally:
+            if slave_fd >= 0:
+                try:
+                    os.close(slave_fd)
+                except OSError:
+                    pass
+            if proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    exit_rc = proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            if master_fd >= 0:
+                try:
+                    os.close(master_fd)
+                except OSError:
+                    pass
+            if ini_path:
+                try:
+                    os.unlink(ini_path)
+                except OSError:
+                    pass
+        text = sanitize(bytes(out))
+        needles = [
+            "simh-ng OpenVBIOS - S3 Trio64V+ (86C765) Compatible V1.0",
+            "16384 KB DRAM Installed",
+            "simh-ng Clean-Room BIOS V1.0 (440FX / PIIX3)",
+            "(C) 2026 rumblesnort (github.com/rumblesnort/simh-ng)",
+            expected_cpu,
+        ]
+        missing = [s for s in needles if s not in text]
+        if ncpus == 1 and "CPU: Dual Pentium Pro 200" in text:
+            missing.append("unexpected 'CPU: Dual' on NCPUS=1")
+        if exit_rc != 0:
+            missing.append(f"clean exit (got rc={exit_rc})")
+        if missing:
+            return False, f"BIOS POST (NCPUS={ncpus}): FAIL (missing: {', '.join(missing)})"
+    elapsed = time.monotonic() - t0
+    return True, f"BIOS POST (NCPUS=2/1 + OpenVBIOS + PASTE): PASS ({elapsed:.2f}s)"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Headless CI smoke test for BIN/x86")
     ap.add_argument("--bin", default="BIN/x86", help="Path to x86 simulator binary")
@@ -264,6 +356,13 @@ def main() -> int:
     try:
         for mode_cmd in ("SET CPU JIT", "SET CPU NOJIT"):
             ok, msg = run_mode(args.bin, rom_path, mode_cmd, args.timeout)
+            print(msg)
+            if not ok:
+                ok_all = False
+        bios_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                 "..", "BIOS", "build", "bios_simh.bin")
+        if os.path.isfile(bios_path):
+            ok, msg = run_bios_banner_check(args.bin, bios_path, args.timeout)
             print(msg)
             if not ok:
                 ok_all = False

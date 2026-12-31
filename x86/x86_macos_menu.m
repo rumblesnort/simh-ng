@@ -14,8 +14,10 @@
 #import <AppKit/AppKit.h>
 #include "sim_defs.h"
 #include "sim_video.h"
+#include "x86_icon_32bit.h"
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -31,6 +33,7 @@ static X86MenuEvent g_menu_q[X86_MENU_QSIZE];
 static unsigned g_menu_head = 0;
 static unsigned g_menu_tail = 0;
 static BOOL g_menu_installed = NO;
+static atomic_int g_menu_ready = 0;
 static char g_png_name[128] = "simh-x86-screenshot.png";
 static char g_cd_label[64] = "IDE1";
 static char g_fd_label[64] = "FD0";
@@ -82,6 +85,7 @@ int x86_macos_menu_pop (X86MenuAction *act, char *path_out, size_t path_sz)
 - (void)onSendCtrlEsc:(id)sender;
 - (void)onToggleFullscreen:(id)sender;
 - (void)onToggleStretch:(id)sender;
+- (void)onPaste:(id)sender;
 - (void)onMountCD:(id)sender;
 - (void)onEjectCD:(id)sender;
 - (void)onMountFD0:(id)sender;
@@ -117,6 +121,12 @@ int x86_macos_menu_pop (X86MenuAction *act, char *path_out, size_t path_sz)
 {
     (void)sender;
     menu_enqueue (X86_MENU_TOGGLE_STRETCH, NULL);
+}
+
+- (void)onPaste:(id)sender
+{
+    (void)sender;
+    menu_enqueue (X86_MENU_PASTE, NULL);
 }
 
 - (void)onSendCAD:(id)sender
@@ -250,6 +260,25 @@ static void install_on_main_thread (void)
     if (!g_menu_target)
         g_menu_target = [[X86MenuTarget alloc] init];
 
+    /* Edit menu (inserted at index 1 per macOS HIG / STYLE_GUIDE.md §4) */
+    @autoreleasepool {
+        NSMenuItem *editTop = [[NSMenuItem alloc] initWithTitle:@"Edit" action:nil keyEquivalent:@""];
+        NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+        NSMenuItem *pasteItem = make_item (@"Paste", @selector(onPaste:), @"v",
+                                           NSEventModifierFlagCommand);
+        [editMenu addItem:pasteItem];
+        editTop.submenu = editMenu;
+        if (mainMenu.numberOfItems > 1)
+            [mainMenu insertItem:editTop atIndex:1];
+        else
+            [mainMenu addItem:editTop];
+#if !__has_feature(objc_arc)
+        [pasteItem release];
+        [editMenu release];
+        [editTop release];
+#endif
+    }
+
     /* Keys menu */
     if (g_has_cad || g_has_ctrl_esc) {
         NSMenuItem *keysTop = [[NSMenuItem alloc] initWithTitle:@"Keys" action:nil keyEquivalent:@""];
@@ -322,6 +351,23 @@ static void install_on_main_thread (void)
     [mainMenu addItem:machTop];
 
     g_menu_installed = YES;
+
+    /* Set 32-bit Interlocking S-Diamond Dock / Cmd+Tab icon (STYLE_GUIDE.md §4). */
+    @autoreleasepool {
+        NSData *iconData = [NSData dataWithBytesNoCopy:(void *)x86_icon_32bit_png
+                                                length:(NSUInteger)X86_ICON_32BIT_PNG_LEN
+                                          freeWhenDone:NO];
+        if (iconData) {
+            NSImage *iconImg = [[NSImage alloc] initWithData:iconData];
+            if (iconImg) {
+                [app setApplicationIconImage:iconImg];
+#if !__has_feature(objc_arc)
+                [iconImg release];
+#endif
+            }
+        }
+    }
+    atomic_store_explicit (&g_menu_ready, 1, memory_order_release);
 }
 
 void x86_macos_menu_install (const X86MenuConfig *cfg)
@@ -396,6 +442,67 @@ int x86_macos_save_png (const char *path, const uint32_t *argb, uint32_t w, uint
     }
     free (rgb);
     return rc;
+}
+
+static char *clip_get_on_main (void)
+{
+    char *result = NULL;
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSString *s = pb ? [pb stringForType:NSPasteboardTypeString] : nil;
+        if (s) {
+            const char *utf8 = [s UTF8String];
+            if (utf8)
+                result = strdup (utf8);
+        }
+    }
+    return result;
+}
+
+char *x86_macos_clip_get (void)
+{
+    if (!atomic_load_explicit (&g_menu_ready, memory_order_acquire))
+        return NULL;
+    if ([NSThread isMainThread])
+        return clip_get_on_main ();
+    __block char *out = NULL;
+    dispatch_sync (dispatch_get_main_queue (), ^{
+        out = clip_get_on_main ();
+    });
+    return out;
+}
+
+void x86_macos_clip_set (const char *utf8)
+{
+    if (!atomic_load_explicit (&g_menu_ready, memory_order_acquire))
+        return;
+    if (!utf8)
+        utf8 = "";
+    if ([NSThread isMainThread]) {
+        @autoreleasepool {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            NSString *s = [NSString stringWithUTF8String:utf8];
+            if (pb && s) {
+                [pb clearContents];
+                [pb setString:s forType:NSPasteboardTypeString];
+            }
+        }
+        return;
+    }
+    char *copy = strdup (utf8);
+    if (!copy)
+        return;
+    dispatch_async (dispatch_get_main_queue (), ^{
+        @autoreleasepool {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            NSString *s = [NSString stringWithUTF8String:copy];
+            if (pb && s) {
+                [pb clearContents];
+                [pb setString:s forType:NSPasteboardTypeString];
+            }
+        }
+        free (copy);
+    });
 }
 
 #endif /* __APPLE__ && USE_SIM_VIDEO && HAVE_LIBSDL */

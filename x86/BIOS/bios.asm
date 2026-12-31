@@ -257,7 +257,7 @@ scan_roms:
 no_rom:
 	mov ax, 0x40
 	mov ds, ax
-	mov ax, 0x1000
+	mov ax, 0x0080			; 2 KB stride (0x80 paragraphs) per PCI Firmware Spec
 	add [bios_temp + 2], ax
 	cmp word [bios_temp + 2], 0xF000
 	jnz scan_roms
@@ -283,9 +283,8 @@ no_rom:
 	mov al, 10
 	out DEBUG_UART, al
 
-	; Display welcome message
-	mov si, msg_reset
-	call putsv
+	; Display clean-room OpenVBIOS + 6-line ASCII S-Diamond BIOS POST banner
+	call print_post_banner
 
 	; Enable A31..A20 lines
 	call a20_enable
@@ -764,9 +763,75 @@ int76_hdd:
 
 %include "drivers/i8042.asm"
 
+; Clean-room POST banner: dynamic OpenVBIOS VRAM (KB) + 6-line S-Diamond + live CPU count
+print_post_banner:
+	push ax
+	push bx
+	push cx
+	push dx
+	push si
+
+	mov si, msg_vbios_1
+	call putsv
+	mov dx, 0x01CE
+	mov ax, 0x000A			; VBE_DISPI_INDEX_VIDEO_MEMORY_64K
+	out dx, ax
+	mov dx, 0x01CF
+	in ax, dx
+	test ax, ax
+	jnz .vram_ok
+	mov ax, 256			; Fallback: 16384 KB (256 x 64 KB)
+.vram_ok:
+	mov cl, 6
+	shl ax, cl			; 64 KB blocks -> KB
+	call print_u16v
+	mov si, msg_vbios_2
+	call putsv
+
+	mov si, msg_reset
+	call putsv
+
+	; Dynamic CPU topology from CMOS 0x5F (extra CPUs = NCPUS - 1)
+	mov al, 0x5F
+	out 0x70, al
+	in al, 0x71
+	or al, al
+	jz .cpu_up
+	mov si, msg_cpu_dual
+	jmp .cpu_print
+.cpu_up:
+	mov si, msg_cpu_single
+.cpu_print:
+	call putsv
+
+	pop si
+	pop dx
+	pop cx
+	pop bx
+	pop ax
+	ret
+
 ; BIOS messages
+msg_vbios_1:
+	db "simh-ng OpenVBIOS - S3 Trio64V+ (86C765) Compatible V1.0", 13, 10
+	db "VBE 2.0 Compliant  --  ", 0
+
+msg_vbios_2:
+	db " KB DRAM Installed", 13, 10, 13, 10, 0
+
 msg_reset:
-	db "simh-ng x86 Clean-Room BIOS", 13, 10, "Dual Pentium Pro 200 (440FX / PIIX3)", 13, 10, 0
+	db "     ______     simh-ng Clean-Room BIOS V1.0 (440FX / PIIX3)", 13, 10
+	db "   /###/\###\   (C) 2026 rumblesnort (github.com/rumblesnort/simh-ng)", 13, 10
+	db "  |###|\_ \##|  Licensed under the BSD 3-Clause License", 13, 10
+	db "  |###\ _\/##|  SPDX-License-Identifier: BSD-3-Clause", 13, 10
+	db "   \###\/###/   Upstream SIMH components MIT licensed.", 13, 10
+	db "     ------     CPU: ", 0
+
+msg_cpu_dual:
+	db "Dual Pentium Pro 200 (P6)", 13, 10, 0
+
+msg_cpu_single:
+	db "Pentium Pro 200 (P6)", 13, 10, 0
 
 msg_ok:
 	db "OK", 13, 10, 0

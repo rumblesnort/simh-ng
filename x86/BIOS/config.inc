@@ -20,7 +20,7 @@
 %define EXT_RAM_SIZE		64512
 
 ; Set to 1 if you have OEM video BIOS or ROM BIOS extension chips
-%define USE_ADDON_ROMS		0
+%define USE_ADDON_ROMS		1
 
 ; Set to 1 to enable RAM test
 %define RAM_TEST		0
