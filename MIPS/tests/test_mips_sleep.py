@@ -49,7 +49,7 @@ def _read_text(rel_path: str) -> str:
 
 
 def test_source_contracts() -> None:
-    print("  [1/5] Source contract checks (helper, audio, FB, NIC, serial, MSER)...", end=" ", flush=True)
+    print("  [1/7] Source contract checks (helper, audio, FB, NIC, serial, MSER, FB-029b)...", end=" ", flush=True)
 
     sleep_h = _read_text("mips_sleep.h")
     assert "SIMH_PERIPH_SLEEP" in sleep_h
@@ -101,6 +101,12 @@ def test_source_contracts() -> None:
 
     mser = _read_text("magnum/magnum_mser.c")
     assert "UNIT_IDLE" in mser and "sim_cancel(&mser_unit[i])" in mser
+
+    cpu_c = _read_text("mips_cpu.c")
+    assert "mips_idle_observe(" in cpu_c and "MIPS_IDLE_SET_MAX" not in cpu_c or "mips_idle_state_hash(" in cpu_c
+    assert "IDLEWAITS" in cpu_c and "mips_idle_eligible(" in cpu_c
+    cpu_h = _read_text("mips_defs.h")
+    assert "MIPS_IDLE_SET_MAX" in cpu_h and "idle_warm_pcs" in cpu_h
     print("PASS")
 
 
@@ -222,8 +228,92 @@ def _run_pty_ram_idle(sim_name: str, setup_cmds: list[str], sleep_env: str,
     return err_buf.decode("utf-8", errors="replace"), ctrl_e_dt
 
 
+def _run_idle_waits(sim_name: str, cmds: list[str], run_s: float = 1.2) -> int:
+    import fcntl
+    import pty
+    import re
+    import termios
+
+    simh = os.path.join(REPO_ROOT, "BIN", sim_name + EXE)
+    env = os.environ.copy()
+    env["SDL_VIDEODRIVER"] = "dummy"
+    master_fd, slave_fd = pty.openpty()
+
+    def _setup_ctty() -> None:
+        os.setsid()
+        try:
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        except OSError:
+            pass
+
+    proc = subprocess.Popen(
+        [simh], stdin=slave_fd, stdout=slave_fd, stderr=subprocess.PIPE,
+        env=env, preexec_fn=_setup_ctty,
+    )
+    os.close(slave_fd)
+    out_buf = bytearray()
+
+    def pump(dur: float) -> None:
+        end = time.monotonic() + dur
+        while time.monotonic() < end:
+            r, _, _ = select.select([master_fd], [], [], min(0.05, max(0.001, end - time.monotonic())))
+            if master_fd in r:
+                try:
+                    d = os.read(master_fd, 4096)
+                    if d:
+                        out_buf.extend(d)
+                except OSError:
+                    pass
+
+    def wait_prompt(timeout: float = 10.0) -> None:
+        dl = time.monotonic() + timeout
+        while time.monotonic() < dl:
+            pump(0.05)
+            if b"sim> " in out_buf:
+                return
+        raise RuntimeError(f"{sim_name}: timed out waiting for sim>: {out_buf[-300:]!r}")
+
+    try:
+        wait_prompt(10.0)
+        for cmd in cmds:
+            out_buf.clear()
+            os.write(master_fd, (cmd + "\r").encode("ascii"))
+            wait_prompt(10.0)
+        out_buf.clear()
+        os.write(master_fd, b"go\r")
+        pump(run_s)
+        out_buf.clear()
+        os.write(master_fd, b"\x05")
+        wait_prompt(3.0)
+        out_buf.clear()
+        os.write(master_fd, b"ex idlewaits\r")
+        wait_prompt(3.0)
+        txt = out_buf.decode("utf-8", errors="replace")
+        m = re.search(r"IDLEWAITS:\s*(\d+)", txt)
+        assert m, f"Missing IDLEWAITS in output: {txt!r}"
+        waits = int(m.group(1))
+        os.write(master_fd, b"quit\r")
+        end_q = time.monotonic() + 5.0
+        while time.monotonic() < end_q and proc.poll() is None:
+            pump(0.05)
+        return waits
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+        os.close(master_fd)
+        if proc.stderr:
+            proc.stderr.close()
+
+
 def test_windows_cli_smoke() -> None:
-    print("  [2/5] CLI smoke (SIMH_PERIPH_SLEEP=0/1)...", end=" ", flush=True)
+    print("  [2/7] CLI smoke (SIMH_PERIPH_SLEEP=0/1)...", end=" ", flush=True)
     for sim_name in ("ds5900", "magnum", "ip22"):
         simh = os.path.join(REPO_ROOT, "BIN", sim_name + EXE)
         for val in ("0", "1"):
@@ -245,9 +335,9 @@ def test_windows_cli_smoke() -> None:
 
 def test_ds5900_sleep_and_wake() -> None:
     if os.name == "nt":
-        print("  [3/5] ds5900 PTY sleep/wake... SKIP (POSIX PTY)")
+        print("  [3/7] ds5900 PTY sleep/wake... SKIP (POSIX PTY)")
         return
-    print("  [3/5] ds5900 SCC + TCFB sleep/wake + Ctrl-E...", end=" ", flush=True)
+    print("  [3/7] ds5900 SCC + TCFB sleep/wake + Ctrl-E...", end=" ", flush=True)
     err_s, ce_dt = _run_pty_ram_idle("ds5900", ["set fb disable"], sleep_env="1", idle_wait_s=2.6)
     assert "[SLEEP] SCC active -> idle (50000us)" in err_s, f"Missing SCC idle trace:\n{err_s}"
     assert "[SLEEP] SCC idle -> active (16667us)" in err_s, f"Missing SCC wake trace:\n{err_s}"
@@ -257,9 +347,9 @@ def test_ds5900_sleep_and_wake() -> None:
 
 def test_magnum_sleep_and_mser() -> None:
     if os.name == "nt":
-        print("  [4/5] magnum PTY sleep/wake + MSER quiet... SKIP (POSIX PTY)")
+        print("  [4/7] magnum PTY sleep/wake + MSER quiet... SKIP (POSIX PTY)")
         return
-    print("  [4/5] magnum COM + G364 sleep/wake + MSER detached quiet...", end=" ", flush=True)
+    print("  [4/7] magnum COM + G364 sleep/wake + MSER detached quiet...", end=" ", flush=True)
     err_s, ce_dt = _run_pty_ram_idle("magnum", [], sleep_env="1", idle_wait_s=2.6)
     assert "[SLEEP] COM active -> idle (50000us)" in err_s, f"Missing COM idle trace:\n{err_s}"
     assert "[SLEEP] COM idle -> active (16667us)" in err_s, f"Missing COM wake trace:\n{err_s}"
@@ -271,23 +361,92 @@ def test_magnum_sleep_and_mser() -> None:
 
 def test_kill_switch_override() -> None:
     if os.name == "nt":
-        print("  [5/5] SIMH_PERIPH_SLEEP=0 PTY override... SKIP (POSIX PTY)")
+        print("  [5/7] SIMH_PERIPH_SLEEP=0 PTY override... SKIP (POSIX PTY)")
         return
-    print("  [5/5] SIMH_PERIPH_SLEEP=0 legacy polling override...", end=" ", flush=True)
+    print("  [5/7] SIMH_PERIPH_SLEEP=0 legacy polling override...", end=" ", flush=True)
     err_s, ce_dt = _run_pty_ram_idle("magnum", [], sleep_env="0", idle_wait_s=2.6)
     assert "[SLEEP]" not in err_s, f"Unexpected sleep trace when SIMH_PERIPH_SLEEP=0:\n{err_s}"
     assert ce_dt <= 2.0, f"Ctrl-E took too long: {ce_dt:.2f}s"
     print(f"PASS (0 sleep transitions, Ctrl-E {ce_dt*1000:.0f}ms)")
 
 
+def test_fb029b_multiblock_idle() -> None:
+    if os.name == "nt":
+        print("  [6/7] FB-029b multi-block CPU idle (JIT+NOJIT)... SKIP (POSIX PTY)")
+        return
+    print("  [6/7] FB-029b multi-block CPU idle (JIT+NOJIT)...", end=" ", flush=True)
+    # Two blocks 0x400 bytes apart (> legacy 0x200 window):
+    #   0x80100000: j 0x80100400 ; nop
+    #   0x80100400: j 0x80100000 ; nop
+    base = [
+        "set cpu idle",
+        "set fb disable",
+        "dep status ff01",
+        "dep cause 0",
+        "dep 100000 08040100",
+        "dep 100004 00000000",
+        "dep 100400 08040000",
+        "dep 100404 00000000",
+        "dep pc ffffffff80100000",
+    ]
+    w_jit = _run_idle_waits("ds5900", base, run_s=1.0)
+    assert w_jit > 0, f"Expected IDLEWAITS > 0 in JIT mode, got {w_jit}"
+    w_nojit = _run_idle_waits("ds5900", ["set cpu nojit", *base], run_s=1.0)
+    assert w_nojit > 0, f"Expected IDLEWAITS > 0 in NOJIT mode, got {w_nojit}"
+    print(f"PASS (jit={w_jit}, nojit={w_nojit})")
+
+
+def test_fb029b_negative_guards() -> None:
+    if os.name == "nt":
+        print("  [7/7] FB-029b negative guards (compute/user/IE=0)... SKIP (POSIX PTY)")
+        return
+    print("  [7/7] FB-029b negative guards (compute/user/IE=0)...", end=" ", flush=True)
+    # 1) Progressing compute loop: b . ; addiu $t0, $t0, 1
+    w_cmp = _run_idle_waits("ds5900", [
+        "set cpu idle",
+        "set fb disable",
+        "dep status ff01",
+        "dep cause 0",
+        "dep 100000 1000ffff",
+        "dep 100004 25080001",
+        "dep pc ffffffff80100000",
+    ], run_s=0.6)
+    assert w_cmp == 0, f"Compute loop false-parked: IDLEWAITS={w_cmp}"
+    # 2) User mode (KSU=2, STATUS=0xFF11)
+    w_usr = _run_idle_waits("ds5900", [
+        "set cpu idle",
+        "set fb disable",
+        "dep status ff11",
+        "dep cause 0",
+        "dep 100000 1000ffff",
+        "dep 100004 00000000",
+        "dep pc ffffffff80100000",
+    ], run_s=0.6)
+    assert w_usr == 0, f"User-mode loop false-parked: IDLEWAITS={w_usr}"
+    # 3) Interrupts masked (IE=0, STATUS=0xFF00)
+    w_ie0 = _run_idle_waits("ds5900", [
+        "set cpu idle",
+        "set fb disable",
+        "dep status ff00",
+        "dep cause 0",
+        "dep 100000 1000ffff",
+        "dep 100004 00000000",
+        "dep pc ffffffff80100000",
+    ], run_s=0.6)
+    assert w_ie0 == 0, f"IE=0 loop false-parked: IDLEWAITS={w_ie0}"
+    print("PASS (compute=0, user=0, ie0=0)")
+
+
 def main() -> int:
-    print("Testing FB-029 demand-driven peripheral sleep across MIPS boards...")
+    print("Testing FB-029 / FB-029b sleep across MIPS boards...")
     test_source_contracts()
     test_windows_cli_smoke()
     test_ds5900_sleep_and_wake()
     test_magnum_sleep_and_mser()
     test_kill_switch_override()
-    print("ALL 5/5 FB-029 MIPS SLEEP TESTS PASSED")
+    test_fb029b_multiblock_idle()
+    test_fb029b_negative_guards()
+    print("ALL 7/7 FB-029 / FB-029b MIPS SLEEP TESTS PASSED")
     return 0
 
 

@@ -246,6 +246,26 @@ typedef struct {
     t_uint64 ll_addr;
     uint32 hw_irq;
     uint32 idle_dirty;
+    /* Multi-block fixed-point idle detection state (FB-029b) */
+#define MIPS_IDLE_SET_MAX        64u
+#define MIPS_IDLE_WARM_MAX       8u
+#define MIPS_IDLE_PC_HASH_MAX    8u
+#define MIPS_IDLE_SAMPLE_INSNS   2048u
+#define MIPS_IDLE_ENTER_INSNS    8192u
+#define MIPS_IDLE_WARM_INSNS     2048u
+#define MIPS_IDLE_RECHECK_INSNS  128u
+    uint8    idle_in_loop;
+    uint8    idle_set_cnt;
+    uint8    idle_warm_cnt;
+    uint32   idle_mmio_seq;
+    uint32   idle_last_mmio_seq;
+    uint32   idle_match_insns;
+    uint32   idle_sample_accum;
+    t_uint64 idle_waits;
+    t_uint64 idle_pcs[MIPS_IDLE_SET_MAX];
+    t_uint64 idle_hashes[MIPS_IDLE_SET_MAX];
+    t_uint64 idle_warm_pcs[MIPS_IDLE_WARM_MAX];
+    t_uint64 idle_warm_hashes[MIPS_IDLE_WARM_MAX];
 #if MIPS_HAS_PTHREAD
     _Atomic uint32 ext_irq_mask;
 #endif
