@@ -123,15 +123,19 @@ static uint32_t run_cmd(SIMH_53C8XX *hba, uint32_t tid,
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 3);
+    assert(argc == 5);
     const char *disk_path = argv[1];
     const char *tape_path = argv[2];
+    const char *disk_high_path = argv[3];
+    const char *tape_low_path = argv[4];
     const uint32_t data_pa = 0x10000u;
-    SIMH_SCSI_DEV disk, tape;
+    SIMH_SCSI_DEV disk, tape, disk_high, tape_low;
     SIMH_53C8XX hba;
     SIMH_53C8XX_BUS bus;
     uint32_t disk_id = SIMH_BLKIO_INVALID_ID;
     uint32_t tape_id = SIMH_BLKIO_INVALID_ID;
+    uint32_t disk_high_id = SIMH_BLKIO_INVALID_ID;
+    uint32_t tape_low_id = SIMH_BLKIO_INVALID_ID;
     bool is_zblk = false;
     char serial[17];
     uint8_t cdb[10];
@@ -139,9 +143,11 @@ int main(int argc, char **argv) {
     uint8_t dstat;
     uint32_t i;
 
-    assert(simh_blkio_init(2u) == 0);
+    assert(simh_blkio_init(4u) == 0);
     assert(simh_zblk_create_disk(disk_path, 4u * 1024u * 1024u) == 0);
     assert(simh_zblk_create_tape(tape_path, 0x1Bu) == 0);
+    assert(simh_zblk_create_disk(disk_high_path, 4u * 1024u * 1024u) == 0);
+    assert(simh_zblk_create_tape(tape_low_path, 0x1Bu) == 0);
 
     int dfd = open(disk_path, O_RDWR | O_BINARY);
     assert(dfd >= 0);
@@ -154,6 +160,18 @@ int main(int argc, char **argv) {
     assert(simh_zblk_open_auto_fd(tfd, 0u, true, false, &tape_id, &is_zblk) == 0);
     assert(is_zblk);
 
+    int dhfd = open(disk_high_path, O_RDWR | O_BINARY);
+    assert(dhfd >= 0);
+    is_zblk = false;
+    assert(simh_zblk_open_auto_fd(dhfd, 0u, false, false, &disk_high_id, &is_zblk) == 0);
+    assert(is_zblk);
+
+    int tlfd = open(tape_low_path, O_RDWR | O_BINARY);
+    assert(tlfd >= 0);
+    is_zblk = false;
+    assert(simh_zblk_open_auto_fd(tlfd, 0u, true, false, &tape_low_id, &is_zblk) == 0);
+    assert(is_zblk);
+
     simh_proto_scsi_format_serial(serial, sizeof(serial), "PC", 5u, 0u, (uint32_t)SIMH_SCSI_PC_9G);
     assert(strncmp(serial, "SNPC-0500-", 10) == 0);
     simh_proto_scsi_init_dev(&disk, SIMH_SCSI_PC_9G, disk_id, simh_blkio_get_capacity(disk_id), false, serial);
@@ -163,12 +181,24 @@ int main(int argc, char **argv) {
     simh_proto_scsi_init_dev(&tape, SIMH_SCSI_PC_DLT7000, tape_id, 0u, false, serial);
     assert(strstr(tape.product, "DLT7000") != NULL);
 
+    /* High Wide target 12: disk (pc_scsi_9g) */
+    simh_proto_scsi_format_serial(serial, sizeof(serial), "PC", 5u, 12u, (uint32_t)SIMH_SCSI_PC_9G);
+    simh_proto_scsi_init_dev(&disk_high, SIMH_SCSI_PC_9G, disk_high_id, simh_blkio_get_capacity(disk_high_id), false, serial);
+    assert(strstr(disk_high.product, "DDRS-39130W") != NULL);
+
+    /* Low narrow target 3: tape (DLT7000) */
+    simh_proto_scsi_format_serial(serial, sizeof(serial), "PC", 5u, 3u, (uint32_t)SIMH_SCSI_PC_DLT7000);
+    simh_proto_scsi_init_dev(&tape_low, SIMH_SCSI_PC_DLT7000, tape_low_id, 0u, false, serial);
+    assert(strstr(tape_low.product, "DLT7000") != NULL);
+
     memset(&bus, 0, sizeof(bus));
     bus.dma_read = cb_dma_rd;
     bus.dma_write = cb_dma_wr;
     bus.set_irq = cb_irq;
     bus.targets[0] = &disk;
+    bus.targets[3] = &tape_low;
     bus.targets[8] = &tape;
+    bus.targets[12] = &disk_high;
     assert(simh_53c8xx_init(&hba, &bus, 0) == 0);
 
     /* INQUIRY disk target 0 */
@@ -199,13 +229,53 @@ int main(int argc, char **argv) {
     dstat = run_cmd(&hba, 8u, cdb, 6u, 0u, 0u, false, &st);
     assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x00u);
 
-    /* Drain, close, reopen both disk & tape to verify persistence */
+    /* INQUIRY + WRITE(10) on high Wide target 12 disk */
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x12u; cdb[4] = 36u;
+    memset(g_ram + data_pa, 0, 64u);
+    dstat = run_cmd(&hba, 12u, cdb, 6u, data_pa, 36u, false, &st);
+    assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x00u);
+    assert(g_ram[data_pa] == 0x00u);
+    assert(memcmp(g_ram + data_pa + 16, "DDRS-39130W", 11) == 0);
+
+    for (i = 0u; i < 4096u; i++) g_ram[data_pa + i] = (uint8_t)((i * 3u) ^ 0xA5u);
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x2Au; cdb[5] = 12u; cdb[8] = 8u;
+    dstat = run_cmd(&hba, 12u, cdb, 10u, data_pa, 4096u, true, &st);
+    assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x00u);
+
+    /* INQUIRY + WRITE(6) + WRITE FILEMARKS(6) on low narrow target 3 tape */
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x12u; cdb[4] = 36u;
+    memset(g_ram + data_pa, 0, 64u);
+    dstat = run_cmd(&hba, 3u, cdb, 6u, data_pa, 36u, false, &st);
+    assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x00u);
+    assert(g_ram[data_pa] == 0x01u);
+
+    for (i = 0u; i < 512u; i++) g_ram[data_pa + i] = (uint8_t)(0x3Cu ^ (i * 5u));
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x0Au; cdb[1] = 0x01u; cdb[4] = 1u;
+    dstat = run_cmd(&hba, 3u, cdb, 6u, data_pa, 512u, true, &st);
+    assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x00u);
+
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x10u; cdb[4] = 1u;
+    dstat = run_cmd(&hba, 3u, cdb, 6u, 0u, 0u, false, &st);
+    assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x00u);
+
+    /* Drain, close, reopen all disks & tapes to verify persistence */
     assert(simh_blkio_drain_target(disk_id) == 0);
     assert(simh_blkio_drain_target(tape_id) == 0);
+    assert(simh_blkio_drain_target(disk_high_id) == 0);
+    assert(simh_blkio_drain_target(tape_low_id) == 0);
     simh_blkio_close(disk_id);
     simh_blkio_close(tape_id);
+    simh_blkio_close(disk_high_id);
+    simh_blkio_close(tape_low_id);
     close(dfd);
     close(tfd);
+    close(dhfd);
+    close(tlfd);
 
     dfd = open(disk_path, O_RDWR | O_BINARY);
     assert(dfd >= 0);
@@ -220,6 +290,20 @@ int main(int argc, char **argv) {
     assert(simh_zblk_open_auto_fd(tfd, 0u, true, false, &tape_id, &is_zblk) == 0);
     assert(is_zblk);
     tape.blk_id = tape_id;
+
+    dhfd = open(disk_high_path, O_RDWR | O_BINARY);
+    assert(dhfd >= 0);
+    is_zblk = false;
+    assert(simh_zblk_open_auto_fd(dhfd, 0u, false, false, &disk_high_id, &is_zblk) == 0);
+    assert(is_zblk);
+    disk_high.blk_id = disk_high_id;
+
+    tlfd = open(tape_low_path, O_RDWR | O_BINARY);
+    assert(tlfd >= 0);
+    is_zblk = false;
+    assert(simh_zblk_open_auto_fd(tlfd, 0u, true, false, &tape_low_id, &is_zblk) == 0);
+    assert(is_zblk);
+    tape_low.blk_id = tape_low_id;
 
     /* READ(10) verify disk after reopen */
     memset(g_ram + data_pa, 0, 4096u);
@@ -247,12 +331,42 @@ int main(int argc, char **argv) {
     dstat = run_cmd(&hba, 8u, cdb, 6u, data_pa, 0u, false, &st);
     assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x02u);
 
+    /* Verify high Wide target 12 disk after reopen */
+    memset(g_ram + data_pa, 0, 4096u);
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x28u; cdb[5] = 12u; cdb[8] = 8u;
+    dstat = run_cmd(&hba, 12u, cdb, 10u, data_pa, 4096u, false, &st);
+    assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x00u);
+    for (i = 0u; i < 4096u; i++) assert(g_ram[data_pa + i] == (uint8_t)((i * 3u) ^ 0xA5u));
+
+    /* Verify low narrow target 3 tape after reopen */
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x01u;
+    dstat = run_cmd(&hba, 3u, cdb, 6u, 0u, 0u, false, &st);
+    assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x00u);
+
+    memset(g_ram + data_pa, 0, 512u);
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x08u; cdb[1] = 0x01u; cdb[4] = 1u;
+    dstat = run_cmd(&hba, 3u, cdb, 6u, data_pa, 512u, false, &st);
+    assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x00u);
+    for (i = 0u; i < 512u; i++) assert(g_ram[data_pa + i] == (uint8_t)(0x3Cu ^ (i * 5u)));
+
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x08u; cdb[1] = 0x01u; cdb[4] = 1u;
+    dstat = run_cmd(&hba, 3u, cdb, 6u, data_pa, 0u, false, &st);
+    assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x02u);
+
     assert(g_irq_edges > 0);
     simh_53c8xx_destroy(&hba);
     simh_blkio_close(disk_id);
     simh_blkio_close(tape_id);
+    simh_blkio_close(disk_high_id);
+    simh_blkio_close(tape_low_id);
     close(dfd);
     close(tfd);
+    close(dhfd);
+    close(tlfd);
     simh_blkio_shutdown();
     printf("X86_53C875_UNIT_PASS irq_edges=%d\n", g_irq_edges);
     return 0;
@@ -310,8 +424,10 @@ class TestX8653C875(unittest.TestCase):
                 env["SIMH_SYNC_IO"] = sync_mode
                 disk = os.path.join(td, f"disk_{sync_mode}.zblk")
                 tape = os.path.join(td, f"tape_{sync_mode}.zblk")
+                disk_high = os.path.join(td, f"disk_high_{sync_mode}.zblk")
+                tape_low = os.path.join(td, f"tape_low_{sync_mode}.zblk")
                 run = subprocess.run(
-                    [exe, disk, tape],
+                    [exe, disk, tape, disk_high, tape_low],
                     env=env,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
@@ -325,32 +441,86 @@ class TestX8653C875(unittest.TestCase):
         out_dis = run_x86(["SHOW SYM SLOT"])
         self.assertIn("disabled slot=0:5", out_dis)
 
-        out_en = run_x86([
-            "SET SYM ENABLE",
-            "SET SYM0 MODEL=pc_scsi_9g",
-            "SET SYM1 MODEL=pc_scsi_4g",
-            "SET SYM2 MODEL=pc_scsi_18g",
-            "SET SYM6 MODEL=XM6201",
-            "SET SYMT0 MODEL=DLT7000",
-            "SET SYMT1 MODEL=DDS4",
-            "SHOW SYM SLOT",
-            "SHOW SYM0 MODEL",
-            "SHOW SYM1 MODEL",
-            "SHOW SYM2 MODEL",
-            "SHOW SYM6 MODEL",
-            "SHOW SYMT0 MODEL",
-            "SHOW SYMT1 MODEL",
-            "SET SYM SLOT=0:8",
-            "SHOW SYM SLOT",
-        ])
-        self.assertIn("enabled slot=0:5", out_en)
-        self.assertIn("model=pc_scsi_9g", out_en)
-        self.assertIn("model=pc_scsi_4g", out_en)
-        self.assertIn("model=pc_scsi_18g", out_en)
-        self.assertIn("model=XM6201", out_en)
-        self.assertIn("model=DLT7000", out_en)
-        self.assertIn("model=DDS4", out_en)
-        self.assertIn("enabled slot=0:8", out_en)
+        scratch_base = os.environ.get("SIMH_IMG_DIR", "")
+        if scratch_base and os.path.isdir(os.path.join(scratch_base, "x86")):
+            td_parent = os.path.join(scratch_base, "x86")
+        else:
+            td_parent = None
+        with tempfile.TemporaryDirectory(prefix="x86_sym_cli_", dir=td_parent) as td:
+            tape3 = os.path.join(td, "sym3_tape.dsk")
+            disk12 = os.path.join(td, "sym12_disk.dsk")
+            disk8 = os.path.join(td, "sym8_disk.dsk")
+            tape8 = os.path.join(td, "symt0_tape.dsk")
+            for p in (tape3, tape8):
+                open(p, "wb").close()
+            for p in (disk12, disk8):
+                with open(p, "wb") as f:
+                    f.write(b"\x00" * 65536)
+
+            out_en = run_x86([
+                "SET SYM ENABLE",
+                "SET SYM0 MODEL=pc_scsi_9g",
+                "SET SYM1 MODEL=pc_scsi_4g",
+                "SET SYM2 MODEL=pc_scsi_18g",
+                "SET SYM3 MODEL=DLT7000",
+                "SET SYM6 MODEL=XM6201",
+                "SET SYM12 MODEL=pc_scsi_9g",
+                "SET SYMT0 MODEL=DLT7000",
+                "SET SYMT1 MODEL=DDS4",
+                f"ATTACH SYM3 {tape3}",
+                f"ATTACH SYM12 {disk12}",
+                "SHOW SYM SLOT",
+                "SHOW SYM0 MODEL",
+                "SHOW SYM1 MODEL",
+                "SHOW SYM2 MODEL",
+                "SHOW SYM3 MODEL",
+                "SHOW SYM6 MODEL",
+                "SHOW SYM7 MODEL",
+                "SHOW SYM12 MODEL",
+                "SHOW SYMT0 MODEL",
+                "SHOW SYMT1 MODEL",
+                "SHOW SYM3",
+                "SHOW SYM12",
+                "SET SYM SLOT=0:8",
+                "SHOW SYM SLOT",
+            ])
+            self.assertIn("enabled slot=0:5", out_en)
+            self.assertIn("model=pc_scsi_9g", out_en)
+            self.assertIn("model=pc_scsi_4g", out_en)
+            self.assertIn("model=pc_scsi_18g", out_en)
+            self.assertIn("model=XM6201", out_en)
+            self.assertIn("model=DLT7000", out_en)
+            self.assertIn("model=DDS4", out_en)
+            self.assertIn("initiator (ID 7 - reserved)", out_en)
+            self.assertIn("SYM3", out_en)
+            self.assertIn("SYM12", out_en)
+            self.assertIn("enabled slot=0:8", out_en)
+
+            out_id7_att = run_x86([
+                "SET SYM ENABLE",
+                f"ATTACH SYM7 {disk8}",
+            ])
+            self.assertIn("SYM7 is reserved for the SCSI initiator ID 7", out_id7_att)
+
+            out_id7_mod = run_x86([
+                "SET SYM ENABLE",
+                "SET SYM7 MODEL=pc_scsi_9g",
+            ])
+            self.assertIn("SYM7 is reserved for the SCSI initiator ID 7", out_id7_mod)
+
+            out_conflict1 = run_x86([
+                "SET SYM ENABLE",
+                f"ATTACH SYM8 {disk8}",
+                f"ATTACH SYMT0 {tape8}",
+            ])
+            self.assertIn("SYMT0 conflicts with attached SYM8", out_conflict1)
+
+            out_conflict2 = run_x86([
+                "SET SYM ENABLE",
+                f"ATTACH SYMT0 {tape8}",
+                f"ATTACH SYM8 {disk8}",
+            ])
+            self.assertIn("SYM8 conflicts with attached SYMT0", out_conflict2)
 
 
 if __name__ == "__main__":
