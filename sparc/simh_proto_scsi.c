@@ -71,7 +71,9 @@ static const SCSI_PRESET_INFO g_presets[] = {
     /* SIMH_SCSI_SUN_18G (FB-030) */
     { 0x00u, false, 512u,  0x00u, "SUN18G",    "SEAGATE ", "ST318203LSUN18G ", "034A" },
     /* SIMH_SCSI_SUN_XM6201 (FB-030) */
-    { 0x05u, true,  2048u, 0x00u, "XM6201",    "TOSHIBA ", "XM6201TASUN32XCD", "1103" }
+    { 0x05u, true,  2048u, 0x00u, "XM6201",    "TOSHIBA ", "XM6201TASUN32XCD", "1103" },
+    /* SIMH_SCSI_SUN_36G (Sun X6728A / Enterprise 450 36.4 GB Ultra-160 SCA) */
+    { 0x00u, false, 512u,  0x00u, "SUN36G",    "SEAGATE ", "ST336704LSUN36G ", "0326" }
 };
 
 static void copy_fixed(char *dst, size_t dst_sz, const char *src)
@@ -168,6 +170,7 @@ bool simh_proto_scsi_preset_by_name(const char *name, SIMH_SCSI_PRESET *out)
     if (ascii_ieq(name, "SUN_SCSI_4G"))   { *out = SIMH_SCSI_SUN_4_2G;  return true; }
     if (ascii_ieq(name, "SUN_SCSI_9G"))   { *out = SIMH_SCSI_SUN_9_0G;  return true; }
     if (ascii_ieq(name, "SUN_SCSI_18G"))  { *out = SIMH_SCSI_SUN_18G;   return true; }
+    if (ascii_ieq(name, "SUN_SCSI_36G"))  { *out = SIMH_SCSI_SUN_36G;   return true; }
     if (ascii_ieq(name, "SUN_SCSI_CD"))   { *out = SIMH_SCSI_SUN_XM6201; return true; }
     if (ascii_ieq(name, "SUN_DDS3"))      { *out = SIMH_SCSI_TAPE_DDS3; return true; }
     if (ascii_ieq(name, "SUN_DDS4"))      { *out = SIMH_SCSI_TAPE_DDS4; return true; }

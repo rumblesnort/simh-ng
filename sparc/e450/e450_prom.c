@@ -41,6 +41,7 @@
 #include "e450_defs.h"
 #include "sparc_hostfs.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define OF_MAX_NODES    32u
@@ -85,6 +86,8 @@
 #define OF_SRAM_GLM_BAR2_0  (U5_PROM_SCRATCH_OFF + 0xFE94u)
 #define OF_SRAM_GLM_BAR1_1  (U5_PROM_SCRATCH_OFF + 0xFE98u)
 #define OF_SRAM_GLM_BAR2_1  (U5_PROM_SCRATCH_OFF + 0xFE9Cu)
+#define OF_SRAM_GLM_BOOT_CH (U5_PROM_SCRATCH_OFF + 0xFEF0u)
+#define OF_SRAM_GLM_BOOT_TID (U5_PROM_SCRATCH_OFF + 0xFEF4u)
 
 typedef struct {
     char   name[32];
@@ -457,6 +460,11 @@ void ultra5_prom_init_tree(void)
         of_set_u32_arr(pcib, "available", pbmb_avail, 10u);
         of_set_u32_arr(pcib, "interrupt-map-mask", imap_mask, 4u);
         of_set_u32_arr(pcib, "interrupt-map", pbmb_imap, 24u);
+        {
+            /* [PSYCHO]/[E450SM] Mondo error/power INOs (IGN 0x1F = 0x7C0 | ino). */
+            static const uint32 pbmb_ints[4] = { 0x7EEu, 0x7EFu, 0x7E5u, 0x7F3u };
+            of_set_u32_arr(pcib, "interrupts", pbmb_ints, 4u);
+        }
 
         ebus_n = of_add_node(pcib, "ebus", "/pci@1f,4000/ebus@1");
         of_set_str(ebus_n, "name", "ebus");
@@ -501,6 +509,9 @@ void ultra5_prom_init_tree(void)
             eep_n = of_add_node(ebus_n, "eeprom", "/pci@1f,4000/ebus@1/eeprom@14,0");
             of_set_str(eep_n, "name", "eeprom");
             of_set_str(eep_n, "model", "mk48t59");
+            /* [OBP3]/[M48T59]/[E450SM] Publish pre-mapped OBP VA (locked dTLB[47])
+               so Solaris 9 clock calibration reads M48T59 +0x1FF9 instead of VA 0x1FF9. */
+            of_set_u32(eep_n, "address", 0xF0800000u);
             of_set_u32_arr(eep_n, "reg", eep_reg, 3u);
 
             se_n = of_add_node(ebus_n, "se", "/pci@1f,4000/ebus@1/se@14,400000");
@@ -528,6 +539,9 @@ void ultra5_prom_init_tree(void)
         of_set_u32(hme_n, "device-id", U5_PCI_DID_HME);
         of_set_u32(hme_n, "class-code", 0x020000u);
         of_set_u32(hme_n, "interrupts", 1u);
+        of_set_u32(hme_n, "hm-rev", 0xC1u);
+        of_set_u32(hme_n, "address-bits", 48u);
+        of_set_u32(hme_n, "max-frame-size", 1518u);
         {
             uint32 hme_reg[10] = {
                 0x00010900u, 0u, 0u, 0u, 0u,
@@ -663,6 +677,11 @@ void ultra5_prom_init_tree(void)
         of_set_u32_arr(pcia, "available", pbma_avail, 10u);
         of_set_u32_arr(pcia, "interrupt-map-mask", imap_mask, 4u);
         of_set_u32_arr(pcia, "interrupt-map", pbma_imap, 6u);
+        {
+            /* [PSYCHO]/[E450SM] Distinct PBM A error mondo (avoid colliding with PBM B 0x7EE/0x7EF/0x7E5). */
+            static const uint32 pcia_ints[1] = { 0x7F2u };
+            of_set_u32_arr(pcia, "interrupts", pcia_ints, 1u);
+        }
     }
 
     if (ultra5_m64_screen_console() || ultra5_m64_window_open()) {
@@ -790,6 +809,28 @@ t_stat ultra5_prom_boot_device(int unit)
     ultra5_prom_patch_u32(OF_SRAM_BOOT_GO, 1u);
     sparc_cpu.pc = U5_PHYS_PROM + 0x2080ULL;
     sparc_cpu.npc = sparc_cpu.pc + 4ULL;
+    return SCPE_OK;
+}
+
+t_stat ultra5_prom_boot_scsi(uint32 ch, uint32 tid, t_bool is_cdrom)
+{
+    const char *ba;
+    ultra5_prom_init_tree();
+    ultra5_prom_write_bytes(OF_SRAM_BOOT_PATH, NULL, 208u);
+    ba = getenv("SPARC_BOOTARGS");
+    if (ba && ba[0]) {
+        size_t len = strlen(ba);
+        if (len > 207u) len = 207u;
+        ultra5_prom_write_bytes(OF_SRAM_BOOT_PATH, ba, (uint32)len);
+    }
+    ultra5_prom_patch_u32(OF_SRAM_BOOT_MODE, 3u);
+    ultra5_prom_patch_u32(OF_SRAM_BOOT_UNIT, is_cdrom ? 2u : 0u);
+    ultra5_prom_patch_u32(OF_SRAM_BOOT_GO, 1u);
+    ultra5_prom_patch_u32(OF_SRAM_GLM_BOOT_CH, ch);
+    ultra5_prom_patch_u32(OF_SRAM_GLM_BOOT_TID, tid);
+    sparc_cpu.pc = U5_PHYS_PROM + 0x2080ULL;
+    sparc_cpu.npc = sparc_cpu.pc + 4ULL;
+    sparc_halt_req = FALSE;
     return SCPE_OK;
 }
 

@@ -50,6 +50,7 @@ import sparc_asm
 
 C_HARNESS = r"""
 #include "simh_hba_53c8xx.h"
+#include "simh_zblk.h"
 
 #include <assert.h>
 #include <fcntl.h>
@@ -394,6 +395,32 @@ static void run_suite(const char *dir, bool sync_mode)
 
 int main(int argc, char **argv)
 {
+    if (argc == 4 && strcmp(argv[1], "--mkzblk") == 0) {
+        FILE *fp = fopen(argv[2], "rb");
+        uint8_t *buf;
+        long sz;
+        uint32_t blk_id = SIMH_BLKIO_INVALID_ID;
+        uint64_t vsz;
+        assert(fp != NULL);
+        fseek(fp, 0, SEEK_END);
+        sz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        assert(sz > 0);
+        buf = (uint8_t *)malloc((size_t)sz);
+        assert(buf != NULL);
+        assert(fread(buf, 1, (size_t)sz, fp) == (size_t)sz);
+        fclose(fp);
+        vsz = ((uint64_t)sz + 65535ULL) & ~65535ULL;
+        if (vsz < 1024ULL * 1024ULL) vsz = 1024ULL * 1024ULL;
+        assert(simh_blkio_init(2u) == 0);
+        assert(simh_zblk_create_disk(argv[3], vsz) == 0);
+        assert(simh_zblk_open_disk(argv[3], false, &blk_id) == 0);
+        assert(simh_blkio_write_sync(blk_id, 0ULL, (uint32_t)sz, buf) == 0);
+        assert(simh_blkio_flush_sync(blk_id) == 0);
+        simh_blkio_close(blk_id);
+        free(buf);
+        return 0;
+    }
     assert(argc == 2);
     run_suite(argv[1], false);
     run_suite(argv[1], true);
@@ -626,6 +653,8 @@ def main() -> int:
             os.path.join(SPARC_DIR, "simh_hba_53c8xx.c"),
             os.path.join(SPARC_DIR, "simh_proto_scsi.c"),
             os.path.join(SPARC_DIR, "simh_blkio.c"),
+            os.path.join(SPARC_DIR, "simh_zblk.c"),
+            "-lz",
             "-o", c_bin,
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0)
@@ -708,6 +737,109 @@ def main() -> int:
         ban_mv = _run_banner(args.simh, args.prom_bin, mv_cmds)
         assert "scsi@2,0" in ban_mv and "scsi@2,1" in ban_mv and "scsi@1,0" not in ban_mv
         print("PASS: OFW GLM slot-move @ 2:2 (relocated nodes, zero trace of 2:1)")
+
+        # 5. Stage 4b: 15-target Wide SCSI, ID 7 reserved, any-device-any-ID, SUN36G, ST/GLMB conflict guard
+        rc_id7, out_id7, err_id7 = _run_simh(args.simh, [
+            "set glm enable",
+            "show glm7 model",
+            "show glmb7 model",
+            f"attach glm7 {dsk}",
+            f"attach glmb7 {dsk}",
+            "set glm7 model=SUN9.0G",
+            "set glmb7 model=SUN9.0G",
+            "quit",
+        ], timeout=15.0)
+        comb_id7 = out_id7 + err_id7
+        assert comb_id7.count("initiator (ID 7)") >= 2, f"Missing ID 7 initiator show:\n{comb_id7}"
+        assert "GLM7 is reserved as SCSI initiator ID 7" in comb_id7, f"GLM7 not rejected:\n{comb_id7}"
+        assert "GLMB7 is reserved as SCSI initiator ID 7" in comb_id7, f"GLMB7 not rejected:\n{comb_id7}"
+
+        dsk2 = os.path.join(work, "glm12.dsk")
+        dsk3 = os.path.join(work, "glm15.dsk")
+        dsk4 = os.path.join(work, "glmb2.dsk")
+        tap2 = os.path.join(work, "glmb4.tap")
+        for pth in (dsk2, dsk3, dsk4):
+            with open(pth, "wb") as f:
+                f.truncate(16 * 1024 * 1024)
+        with open(tap2, "wb") as f:
+            f.truncate(1024 * 1024)
+
+        rc_cf, out_cf, err_cf = _run_simh(args.simh, [
+            "set glm enable",
+            f"attach st0 {tap}",
+            f"attach glmb4 {tap2}",
+            f"attach glmb5 {tap2}",
+            f"attach st1 {tap}",
+            "quit",
+        ], timeout=15.0)
+        comb_cf = out_cf + err_cf
+        assert "GLMB4 conflict" in comb_cf, f"Expected ST0->GLMB4 conflict:\n{comb_cf}"
+        assert "ST1 conflict" in comb_cf, f"Expected GLMB5->ST1 conflict:\n{comb_cf}"
+
+        wide_cmds = [
+            "set glm enable",
+            "set glm3 model=DDS3",
+            f"attach glm3 {tap}",
+            "set glm12 model=SUN18G",
+            f"attach glm12 {dsk2}",
+            "set glm15 model=SUN36G",
+            f"attach glm15 {dsk3}",
+            "set glmb2 model=SUN9.0G",
+            f"attach glmb2 {dsk4}",
+        ]
+        ban_wide = _run_banner(args.simh, args.prom_bin, wide_cmds)
+        for needle in ("SDT-9000", "ST318203LSUN18G", "ST336704LSUN36G", "ST39102LCSUN9.0G"):
+            assert needle in ban_wide, f"Missing {needle} in wide SCSI banner:\n{ban_wide}"
+        print("PASS: Dual-channel 15-target Wide SCSI (ID 7 reserved, tape/SUN18G/SUN36G any-ID, ST/GLMB conflict guard)")
+
+        # 6. Stage 4b: Bootable X6540A on ultra5 (zero IDE disks, SIMH-ZBLK via pure-ASM 53C875, JIT == NOJIT)
+        import struct as _st
+        aout_src = """
+    setx    0x1FFF1400000, %g1, %o5
+p_ref:
+    rd      %pc, %o0
+    set     s_ok - p_ref, %o1
+    add     %o0, %o1, %o1
+loop:
+    ldub    [%o1], %o2
+    brz     %o2, done
+    add     %o1, 1, %o1
+    stba    %o2, [%o5 + %g0] 0x15
+    ba,a    loop
+done:
+    hcall   2
+    .align 4
+s_ok:
+    .asciz "ULTRA5_GLM_BOOT_OK"
+"""
+        code = sparc_asm.assemble(aout_src.splitlines(), base_addr=0x4000)
+        hdr = _st.pack(">IIIIIIII", 0x01030107, len(code), 0, 0, 0, 0x4000, 0, 0)
+        raw_boot = os.path.join(work, "glm_boot.raw")
+        zblk_boot = os.path.join(work, "glm_boot.zblk")
+        with open(raw_boot, "wb") as f:
+            f.write(b"\x00" * 512)
+            f.write(hdr + code)
+            pad = (512 - ((len(hdr) + len(code)) % 512)) % 512
+            f.write(b"\x00" * pad)
+            f.write(b"\x00" * (16 * 512))
+        mkz = subprocess.run([c_bin, "--mkzblk", raw_boot, zblk_boot],
+                             capture_output=True, text=True, timeout=30.0)
+        assert mkz.returncode == 0, f"mkzblk failed: {mkz.stderr}"
+
+        for mode_label, mode_cmd in (("JIT", "set cpu jit"), ("NOJIT", "set cpu nojit")):
+            rc_b, out_b, err_b = _run_simh(args.simh, [
+                mode_cmd,
+                f"attach -r rom {args.prom_bin}",
+                "set glm enable",
+                f"attach glm0 {zblk_boot}",
+                "boot glm0",
+                "quit",
+            ], timeout=25.0)
+            comb_b = out_b + err_b
+            assert rc_b == 0 and "ULTRA5_GLM_BOOT_OK" in comb_b, (
+                f"ultra5 BOOT GLM0 ({mode_label}) failed rc={rc_b}:\n{comb_b[-1200:]}"
+            )
+        print("PASS: ultra5 bootable X6540A (zero IDE disks, SIMH-ZBLK, pure-ASM 53C875, JIT == NOJIT)")
         return 0
     finally:
         shutil.rmtree(work, ignore_errors=True)

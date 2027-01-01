@@ -211,6 +211,11 @@ ofw_blk_read_multi_pa:
     cmp     %o4, 1
     be      %xcc, blk_sbus_esp_read
     nop
+    mov     0x624, %g1
+    lduwa   [%o5 + %g1] 0x14, %g1           ! boot_mode (3 = SYM53C875 GLM/GLMB)
+    cmp     %g1, 3
+    be      %xcc, blk_psycho_glm_read
+    nop
     cmp     %o4, 4
     be      %xcc, blk_psycho_glm_read
     nop
@@ -1045,6 +1050,8 @@ vtoc_fail_fast:
     .equ GLM_SAVE_BAR2,     0xFEA8
     .equ GLM_SAVE_LEN,      0xFEB0
     .equ GLM_SAVE_CDBLEN,   0xFEB4
+    .equ GLM_BOOT_CH_OFF,   0xFEF0
+    .equ GLM_BOOT_TID_OFF,  0xFEF4
 
 ! glm_put_le32_pa(%o1 = addr_pa, %o2 = uint32_val)
 ! Writes a 32-bit little-endian word byte-by-byte via ASI 0x15 (PCI MMIO safe).
@@ -1315,6 +1322,8 @@ ofw_glm_read10:
     stxa    %o7, [%o5 + %g1] 0x14
     mov     BLK_TMP0, %g1
     stxa    %o3, [%o5 + %g1] 0x14           ! save LBA
+    mov     BLK_TMP1, %g1
+    stxa    %o4, [%o5 + %g1] 0x14           ! save blk_sz
     setx    GLM_DMA_BASE, %g1, %o3
     mov     0x28, %g1                       ! [SBC-2] READ(10)
     stba    %g1, [%o3 + %g0] 0x14
@@ -1342,18 +1351,12 @@ ofw_glm_read10:
     stba    %g1, [%o3 + %o4] 0x14
     mov     9, %o4
     stba    %g0, [%o3 + %o4] 0x14
-    mov     512, %o4
-    cmp     %o1, 1
-    bne     %xcc, 1f
+    setx    BLK_SRAM_PA, %g1, %o5
+    mov     BLK_TMP1, %g1
+    ldxa    [%o5 + %g1] 0x14, %o4           ! restore blk_sz
+    brnz    %o4, 3f
     nop
-    cmp     %o2, 6
-    be      %xcc, 2f
-    nop
-1:
-    ba      3f
     mov     512, %o4
-2:
-    mov     2048, %o4
 3:
     mov     10, %o3                         ! cdb_len = 10
     call    ofw_glm_exec_cdb
@@ -1386,15 +1389,32 @@ blk_psycho_glm_read:
     cmp     %o1, 2
     be      %xcc, 1f
     nop
-    mov     0, %o1                          ! ch 0
-    mov     0, %o2                          ! tid 0
-    ba      2f
-    mov     512, %o4                        ! blk_sz = 512
+    mov     512, %o4                        ! blk_sz = 512 (disk)
+    ba,a    2f
 1:
-    mov     1, %o1                          ! ch 1
-    mov     6, %o2                          ! tid 6 (CD-ROM)
-    mov     2048, %o4                       ! blk_sz = 2048
+    mov     2048, %o4                       ! blk_sz = 2048 (cdrom)
 2:
+    ! Use explicit SRAM boot SCSI (ch, tid) when boot_mode == 3; else legacy (0,0)/(1,6)
+    mov     0x624, %g1
+    lduwa   [%o5 + %g1] 0x14, %g1
+    cmp     %g1, 3
+    bne     %xcc, 21f
+    nop
+    set     GLM_BOOT_CH_OFF, %g1
+    lduwa   [%o5 + %g1] 0x14, %o1
+    set     GLM_BOOT_TID_OFF, %g1
+    ba      22f
+    lduwa   [%o5 + %g1] 0x14, %o2
+21:
+    cmp     %o4, 2048
+    be      %xcc, 211f
+    mov     0, %o1
+    ba      22f
+    mov     0, %o2
+211:
+    mov     1, %o1
+    mov     6, %o2
+22:
     set     GLM_RD_BLKSZ, %g1
     stxa    %o4, [%o5 + %g1] 0x14           ! save blk_sz
     set     GLM_RD_CH, %g1

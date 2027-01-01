@@ -1017,10 +1017,13 @@ e450_cmd_probe_scsi:
     nop
     call    ofw_uart_putc
     mov     0x0A, %o1
-    mov     0, %g3                          ! tid = 0
+    mov     0, %g3                          ! tid = 0..6, 8..15
 11:
-    cmp     %g3, 7
+    cmp     %g3, 16
     bgeu    %xcc, 14f
+    nop
+    cmp     %g3, 7
+    be      %xcc, 13f
     nop
     mov     %g2, %o1
     call    ofw_glm_inquiry
@@ -1034,8 +1037,8 @@ e450_cmd_probe_scsi:
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
     mov     %g3, %o1
-    call    ofw_uart_putc
-    add     %o1, 0x30, %o1
+    call    ban_put_dec
+    nop
     call    ofw_uart_putc
     mov     0x20, %o1
     ! Print INQUIRY vendor+product bytes 8..31 from GLM_DMA_DATA (0x00010200)
@@ -1101,7 +1104,7 @@ e450_cmd_read:
     setx    BOOT_SRAM_PA, %g1, %o5
     set     BAN_SAVE_TMP0, %g1
     stxa    %o4, [%o5 + %g1] 0x14
-    ! "read-disk" -> glm0 tid 0 lba 0; "read-cd" -> glm1 tid 6 lba 0
+    ! "read-disk" -> glm0 tid 0 lba 0; "read-cd" -> try glm0 tid 6 then glm1 tid 6
     mov     5, %g1
     lduba   [%g6 + %g1] 0x14, %o2
     cmp     %o2, 0x63                       ! 'c' -> read-cd
@@ -1114,6 +1117,13 @@ e450_cmd_read:
     mov     512, %o4
     ba,a    31f
 30:
+    mov     0, %o1
+    mov     6, %o2
+    mov     0, %o3
+    call    ofw_glm_read10
+    mov     2048, %o4
+    brnz    %o1, 31f
+    nop
     mov     1, %o1
     mov     6, %o2
     mov     0, %o3
@@ -1175,8 +1185,11 @@ ofw_boot_entry:
     wrpr    %g1, 0, %tba
     setx    BOOT_SRAM_PA, %g1, %o5
     mov     0x624, %g1
-    lduwa   [%o5 + %g1] 0x14, %o2           ! boot_mode (1=hostfs, 2=device)
+    lduwa   [%o5 + %g1] 0x14, %o2           ! boot_mode (1=hostfs, 2=device, 3=scsi-glm)
     cmp     %o2, 2
+    be      %xcc, 1f
+    nop
+    cmp     %o2, 3
     be      %xcc, 1f
     nop
     cmp     %o2, 1

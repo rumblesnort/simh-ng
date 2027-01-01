@@ -115,7 +115,38 @@ static t_bool e450_nvram_inited = FALSE;
 
 static uint8 to_bcd(int v)
 {
+    if (v < 0) v = 0;
+    if (v > 99) v = 99;
     return (uint8)(((v / 10) << 4) | (v % 10));
+}
+
+static int from_bcd(uint8 b)
+{
+    return (int)(((b >> 4) & 0x0Fu) * 10u + (b & 0x0Fu));
+}
+
+/* Portable C99 UTC epoch calculation (avoids non-standard timegm()). */
+static time_t e450_rtc_utc_epoch(int year, int mon, int mday, int hour, int min, int sec)
+{
+    int y = year - (mon <= 2 ? 1 : 0);
+    int era = (y >= 0 ? y : y - 399) / 400;
+    int yoe = y - era * 400;
+    int doy = (153 * (mon + (mon > 2 ? -3 : 9)) + 2) / 5 + mday - 1;
+    int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    t_int64 days = (t_int64)era * 146097 + (t_int64)doe - 719468;
+    return (time_t)(days * 86400 + (t_int64)hour * 3600 + (t_int64)min * 60 + (t_int64)sec);
+}
+
+static time_t e450_rtc_boot_epoch = 0;
+static time_t e450_rtc_latched_time = 0;
+static time_t e450_rtc_cached_now = (time_t)-1;
+static struct tm e450_rtc_cached_tm;
+static t_bool e450_rtc_read_locked = FALSE;
+static t_bool e450_rtc_write_mode = FALSE;
+
+static time_t e450_rtc_current_time(void)
+{
+    return e450_rtc_boot_epoch + (time_t)(sparc_cpu.tick / (t_uint64)SPARC_MACH_CLOCK_HZ);
 }
 
 static void e450_nvram_init(void)
@@ -125,6 +156,13 @@ static void e450_nvram_init(void)
     if (e450_nvram_inited)
         return;
     memset(e450_nvram, 0, sizeof(e450_nvram));
+    e450_rtc_boot_epoch = time(NULL);
+    if (e450_rtc_boot_epoch <= 0)
+        e450_rtc_boot_epoch = (time_t)946684800;
+    e450_rtc_latched_time = e450_rtc_boot_epoch;
+    e450_rtc_cached_now = (time_t)-1;
+    e450_rtc_read_locked = FALSE;
+    e450_rtc_write_mode = FALSE;
     /* [M48T59] sun4u IDPROM at 0x1FD8..0x1FF7 */
     e450_nvram[0x1FD8] = 0x01u; /* format version 1 */
     e450_nvram[0x1FD9] = 0x80u; /* sun4u machine type */
@@ -165,20 +203,32 @@ static uint8 e450_rtc_read_byte(uint32 off)
 {
     e450_nvram_init();
     off &= (M48T59_SIZE - 1u);
-    if (off >= 0x1FF9u && off <= 0x1FFFu) {
-        time_t now = time(NULL);
-        struct tm *tm = gmtime(&now);
-        if (tm) {
-            switch (off) {
-            case 0x1FF9u: return to_bcd(tm->tm_sec);
-            case 0x1FFAu: return to_bcd(tm->tm_min);
-            case 0x1FFBu: return to_bcd(tm->tm_hour);
-            case 0x1FFCu: return to_bcd(tm->tm_wday + 1);
-            case 0x1FFDu: return to_bcd(tm->tm_mday);
-            case 0x1FFEu: return to_bcd(tm->tm_mon + 1);
-            case 0x1FFFu: return to_bcd(tm->tm_year % 100);
-            default: break;
-            }
+    if (off >= 0x1FF9u) {
+        /* [M48T59] Drive TOD from guest TICK so calibration loops match clock-frequency. */
+        time_t now = e450_rtc_read_locked ? e450_rtc_latched_time : e450_rtc_current_time();
+        struct tm *tm = &e450_rtc_cached_tm;
+        if (now != e450_rtc_cached_now) {
+#if defined(_WIN32)
+            struct tm *tmp = gmtime(&now);
+            if (tmp)
+                e450_rtc_cached_tm = *tmp;
+#else
+            struct tm tmp;
+            if (gmtime_r(&now, &tmp) != NULL)
+                e450_rtc_cached_tm = tmp;
+#endif
+            e450_rtc_cached_now = now;
+        }
+        switch (off) {
+        case 0x1FF9u: return to_bcd(tm->tm_sec);
+        case 0x1FFAu: return to_bcd(tm->tm_min);
+        case 0x1FFBu: return to_bcd(tm->tm_hour);
+        case 0x1FFCu: return (uint8)(tm->tm_wday + 1);
+        case 0x1FFDu: return to_bcd(tm->tm_mday);
+        case 0x1FFEu: return to_bcd(tm->tm_mon + 1);
+        /* Sun sun4u M48T59 YRBASE=1968 (matches Solaris todm48t59 / ultra5_io.c). */
+        case 0x1FFFu: return to_bcd((tm->tm_year >= 68) ? (tm->tm_year - 68) : 0);
+        default: break;
         }
     }
     return e450_nvram[off];
@@ -191,6 +241,34 @@ static void e450_rtc_write_byte(uint32 off, uint8 val)
     if (off >= 0x1FD8u && off <= 0x1FE7u)
         return; /* protect IDPROM */
     e450_nvram[off] = val;
+    if (off == 0x1FF8u) {
+        if ((val & 0x40u) && !e450_rtc_read_locked) {
+            e450_rtc_latched_time = e450_rtc_current_time();
+            e450_rtc_read_locked = TRUE;
+        } else if (!(val & 0x40u)) {
+            e450_rtc_read_locked = FALSE;
+        }
+        /* [M48T59] Table 7: Control bit 7 (W) latches written TOD on 1->0. */
+        if (val & 0x80u) {
+            e450_rtc_write_mode = TRUE;
+        } else if (e450_rtc_write_mode) {
+            int sec  = from_bcd(e450_nvram[0x1FF9u] & 0x7Fu);
+            int min  = from_bcd(e450_nvram[0x1FFAu] & 0x7Fu);
+            int hour = from_bcd(e450_nvram[0x1FFBu] & 0x3Fu);
+            int mday = from_bcd(e450_nvram[0x1FFDu] & 0x3Fu);
+            int mon  = from_bcd(e450_nvram[0x1FFEu] & 0x1Fu);
+            int yr   = from_bcd(e450_nvram[0x1FFFu]);
+            e450_rtc_write_mode = FALSE;
+            if (mon >= 1 && mon <= 12 && mday >= 1 && mday <= 31 &&
+                hour >= 0 && hour <= 23 && min >= 0 && min <= 59 &&
+                sec >= 0 && sec <= 59) {
+                time_t new_ep = e450_rtc_utc_epoch(1968 + yr, mon, mday, hour, min, sec);
+                e450_rtc_boot_epoch = new_ep - (time_t)(sparc_cpu.tick / (t_uint64)SPARC_MACH_CLOCK_HZ);
+                e450_rtc_latched_time = new_ep;
+                e450_rtc_cached_now = (time_t)-1;
+            }
+        }
+    }
 }
 
 /* ==================== PCF8584 I2C Environmental Controller Stub ==================== */
@@ -897,6 +975,7 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
             return FALSE;
         for (i = 0u; i < size; i++)
             sparc_mem[pa + i] = (uint8)((val >> ((size - 1u - i) * 8u)) & 0xFFu);
+        sparc_jit_invalidate_phys(pa, size);
         return TRUE;
     }
 

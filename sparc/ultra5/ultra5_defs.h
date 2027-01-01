@@ -115,6 +115,7 @@ extern DEVICE hme_dev;
 extern DEVICE m64_dev;
 extern DEVICE mser_dev;
 extern DEVICE glm_dev;
+extern DEVICE glmb_dev;
 extern DEVICE st_dev;
 
 /* Board helpers */
@@ -187,5 +188,6 @@ uint32 ultra5_prom_read_u32(uint32 off);
 void ultra5_prom_write_bytes(uint32 off, const void *src, uint32 len);
 void ultra5_prom_zero_scratch(void);
 t_stat ultra5_prom_boot_device(int ide_unit);
+t_stat ultra5_prom_boot_scsi(uint32 ch, uint32 tid, t_bool is_cdrom);
 
 #endif /* _ULTRA5_DEFS_H_ */

@@ -1017,11 +1017,13 @@ ofw_boot_device_asm:
 db_pc_ref:
     rd      %pc, %l6                        ! %l6 = db_pc_ref (all ROM strings relative to %l6)
 
-    ! ---- Set /chosen "bootpath" based on board_id, board_flags & unit ----
+    ! ---- Set /chosen "bootpath" based on board_id, board_flags, boot_mode & unit ----
     mov     0x64, %g1
-    lduwa   [%l0 + %g1] 0x14, %o0           ! board_id (1=SBUS, 2=SABRE, 3=HUMMINGBIRD)
+    lduwa   [%l0 + %g1] 0x14, %o0           ! board_id (1=SBUS, 2=SABRE, 3=HUMMINGBIRD, 4=PSYCHO)
     mov     0x600, %g1
     lduwa   [%l0 + %g1] 0x14, %o1           ! board_flags
+    mov     0x624, %g1
+    lduwa   [%l0 + %g1] 0x14, %o3           ! boot_mode (3=SYM53C875 GLM/GLMB)
     cmp     %l3, 2
     be      %xcc, db_bp_cd
     nop
@@ -1035,7 +1037,13 @@ db_pc_ref:
     cmp     %o0, 4
     be      %xcc, 16f
     nop
+    cmp     %o3, 3
+    be      %xcc, 18f
+    nop
     set     s_bp_u5_disk - db_pc_ref, %o2
+    ba,a    db_bp_set
+18:
+    set     s_bp_u5_glm_disk - db_pc_ref, %o2
     ba,a    db_bp_set
 16:
     set     s_bp_psy_disk - db_pc_ref, %o2
@@ -1064,7 +1072,13 @@ db_bp_cd:
     cmp     %o0, 4
     be      %xcc, 17f
     nop
+    cmp     %o3, 3
+    be      %xcc, 19f
+    nop
     set     s_bp_u5_cd - db_pc_ref, %o2
+    ba,a    db_bp_set
+19:
+    set     s_bp_u5_glm_cd - db_pc_ref, %o2
     ba,a    db_bp_set
 17:
     set     s_bp_psy_cd - db_pc_ref, %o2
@@ -2111,6 +2125,8 @@ s_val_rdroot:    .asciz "/ramdisk-root"
 
 s_bp_u5_disk:    .asciz "/pci@1f,0/pci@1,1/ide@3/disk@0,0:a"
 s_bp_u5_cd:      .asciz "/pci@1f,0/pci@1,1/ide@3/cdrom@2,0:f"
+s_bp_u5_glm_disk: .asciz "/pci@1f,0/pci@1,0/scsi@1,0/disk@0,0:a"
+s_bp_u5_glm_cd:   .asciz "/pci@1f,0/pci@1,0/scsi@1,1/disk@6,0:f"
 s_bp_hb_disk:    .asciz "/pci@1f,0/ide@d/disk@0,0:a"
 s_bp_hb_cd:      .asciz "/pci@1f,0/ide@d/cdrom@2,0:f"
 s_bp_esp_disk:   .asciz "/sbus@1f,0/espdma@e,8400000/esp@e,8800000/sd@0,0:a"

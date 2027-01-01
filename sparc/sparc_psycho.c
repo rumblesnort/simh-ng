@@ -187,8 +187,20 @@ void sparc_psycho_pbm_write(SPARC_PSYCHO *p, uint32 off, uint32 size, t_uint64 v
         return;
     }
     if (off == PSYCHO_REG_STC_FLUSH ||
-        off == PSYCHO_REG_PBMA_STC_FLUSH || off == PSYCHO_REG_PBMA_STC_SYNC ||
-        off == PSYCHO_REG_PBMB_STC_FLUSH || off == PSYCHO_REG_PBMB_STC_SYNC) {
+        off == PSYCHO_REG_PBMA_STC_FLUSH || off == PSYCHO_REG_PBMB_STC_FLUSH) {
+        return;
+    }
+    if (off == PSYCHO_REG_PBMA_STC_SYNC || off == PSYCHO_REG_PBMB_STC_SYNC ||
+        off == 0x2818u || off == 0x4818u) {
+        /* [PSYCHO] Write completion word to guest sync PA (matches ultra5_io.c Sabre). */
+        t_uint64 sync_pa = val & ~0x7ULL;
+        if (sparc_mem != NULL && sync_pa <= sparc_mem_size && 8ULL <= sparc_mem_size - sync_pa) {
+            sparc_mem[sync_pa + 0u] = 0u; sparc_mem[sync_pa + 1u] = 0u;
+            sparc_mem[sync_pa + 2u] = 0u; sparc_mem[sync_pa + 3u] = 0u;
+            sparc_mem[sync_pa + 4u] = 0u; sparc_mem[sync_pa + 5u] = 0u;
+            sparc_mem[sync_pa + 6u] = 0u; sparc_mem[sync_pa + 7u] = 1u;
+            sparc_jit_invalidate_phys(sync_pa, 8u);
+        }
         return;
     }
     if (off == PSYCHO_REG_PBMA_BASE) {

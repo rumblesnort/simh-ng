@@ -149,6 +149,12 @@ static OF_IDE_PROBE_INFO of_ide_info[4];
 #define OF_SRAM_GLM_TBL     (U5_PROM_SCRATCH_OFF + 0xFC08u)
 #define OF_SRAM_GLM_STRIDE  64u
 #define OF_SRAM_GLM_MAX     10u
+#define OF_SRAM_GLM_BAR1_0  (U5_PROM_SCRATCH_OFF + 0xFE90u)
+#define OF_SRAM_GLM_BAR2_0  (U5_PROM_SCRATCH_OFF + 0xFE94u)
+#define OF_SRAM_GLM_BAR1_1  (U5_PROM_SCRATCH_OFF + 0xFE98u)
+#define OF_SRAM_GLM_BAR2_1  (U5_PROM_SCRATCH_OFF + 0xFE9Cu)
+#define OF_SRAM_GLM_BOOT_CH (U5_PROM_SCRATCH_OFF + 0xFEF0u)
+#define OF_SRAM_GLM_BOOT_TID (U5_PROM_SCRATCH_OFF + 0xFEF4u)
 
 void ultra5_prom_get_ide_info(int unit, t_bool *present_out, t_bool *atapi_out,
                               uint32 *sectors_out, char *model_out, uint32 model_sz)
@@ -227,6 +233,13 @@ static void of_sram_refresh_board_header(void)
     ultra5_prom_patch_u32(OF_SRAM_IDE_TYPES,   ide_types);
     {
         uint32 glm_cnt = 0u, ch, tid;
+        uint32 b1_0 = 0u, b2_0 = 0u, b1_1 = 0u, b2_1 = 0u;
+        ultra5_glm_get_bars(0u, NULL, &b1_0, &b2_0);
+        ultra5_glm_get_bars(1u, NULL, &b1_1, &b2_1);
+        ultra5_prom_patch_u32(OF_SRAM_GLM_BAR1_0, b1_0);
+        ultra5_prom_patch_u32(OF_SRAM_GLM_BAR2_0, b2_0);
+        ultra5_prom_patch_u32(OF_SRAM_GLM_BAR1_1, b1_1);
+        ultra5_prom_patch_u32(OF_SRAM_GLM_BAR2_1, b2_1);
         ultra5_prom_patch_u32(OF_SRAM_GLM_CNT, 0u);
         if (ultra5_glm_is_enabled()) {
             for (ch = 0u; ch < 2u && glm_cnt < OF_SRAM_GLM_MAX; ch++) {
@@ -2046,6 +2059,51 @@ t_stat ultra5_prom_boot_device(int ide_unit)
     ultra5_prom_patch_u32(OF_SRAM_BOOT_MODE, 2u);
     ultra5_prom_patch_u32(OF_SRAM_BOOT_UNIT, (uint32)ide_unit);
     ultra5_prom_patch_u32(OF_SRAM_BOOT_GO,   1u);
+
+    sparc_cpu.lsu_ctrl = 0ULL;
+    sparc_cpu.tba = U5_PHYS_PROM;
+    sparc_cpu.pstate = PSTATE_PRIV | PSTATE_PEF;
+    sparc_cpu.tl = 0;
+    sparc_cpu.cwp = 0;
+    sparc_cpu.cansave = 6;
+    sparc_cpu.canrestore = 0;
+    sparc_cpu.cleanwin = 7;
+    sparc_cpu.otherwin = 0;
+    sparc_cpu.wstate = 0;
+    sparc_cpu.pc = U5_PHYS_PROM + 0x2080ULL;
+    sparc_cpu.npc = sparc_cpu.pc + 4ULL;
+    sparc_halt_req = FALSE;
+    return SCPE_OK;
+}
+
+t_stat ultra5_prom_boot_scsi(uint32 ch, uint32 tid, t_bool is_cdrom)
+{
+    const char *ba;
+    if (!ultra5_glm_is_enabled())
+        return SCPE_NOFNC;
+    if (!sparc_mem)
+        cpu_dev.reset(&cpu_dev);
+    if (sparc_mem && sparc_mem_size > 0) {
+        memset(sparc_mem, 0, (size_t)sparc_mem_size);
+        sparc_jit_invalidate_all(&sparc_cpu);
+    }
+    cpu_dev.reset(&cpu_dev);
+    of_want_rd_node = is_cdrom;
+    of_build_tree();
+    of_sram_refresh_board_header();
+
+    ultra5_prom_write_bytes(OF_SRAM_BOOT_PATH, NULL, 208u);
+    ba = getenv("SPARC_BOOTARGS");
+    if (ba && ba[0]) {
+        size_t len = strlen(ba);
+        if (len > 207u) len = 207u;
+        ultra5_prom_write_bytes(OF_SRAM_BOOT_PATH, ba, (uint32)len);
+    }
+    ultra5_prom_patch_u32(OF_SRAM_BOOT_MODE, 3u);
+    ultra5_prom_patch_u32(OF_SRAM_BOOT_UNIT, is_cdrom ? 2u : 0u);
+    ultra5_prom_patch_u32(OF_SRAM_BOOT_GO,   1u);
+    ultra5_prom_patch_u32(OF_SRAM_GLM_BOOT_CH,  ch);
+    ultra5_prom_patch_u32(OF_SRAM_GLM_BOOT_TID, tid);
 
     sparc_cpu.lsu_ctrl = 0ULL;
     sparc_cpu.tba = U5_PHYS_PROM;

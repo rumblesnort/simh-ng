@@ -59,7 +59,7 @@ extern "C" {
 #define SIMH_53C8XX_REG_SIZE      256u
 #define SIMH_53C8XX_RAM_SIZE      4096u
 #define SIMH_53C8XX_MAX_TARGETS   16u
-#define SIMH_53C8XX_DATA_BUF_SZ   (256u * 1024u)
+#define SIMH_53C8XX_DATA_BUF_SZ   (2u * 1024u * 1024u) /* Solaris glm issues up to 1 MB transfers */
 #define SIMH_53C8XX_MSG_BUF_SZ    64u
 #define SIMH_53C8XX_CDB_BUF_SZ    16u
 #define SIMH_53C8XX_MAX_STEPS     512u

@@ -46,6 +46,7 @@ DEVICE *sim_devices[] = {
     &m64_dev,
     &mser_dev,
     &glm_dev,
+    &glmb_dev,
     &st_dev,
     &hostfs_dev,
     NULL

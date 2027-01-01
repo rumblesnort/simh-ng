@@ -32,13 +32,15 @@
      [SIMBA]     SME2411BGA-66 Advanced PCI Bridge (APB) User's Manual
      [IEEE1275]  IEEE Std 1275-1994 PCI Bus Binding
 
-   PCI Topology (Sun X6540A Dual-Channel UltraSCSI, disabled by default):
+   PCI Topology (Sun X6540A Dual-Channel UltraSCSI, disabled by default on Ultra 5):
      fn 0 (Channel A, glm0/siop0): BAR0 256B I/O, BAR1 256B MMIO, BAR2 4KB RAM
-       - GLM0..GLM6 -> targets 0..6 (disks / CD-ROM; initiator ID 7)
+       - GLM0..GLM6, GLM8..GLM15 -> Channel A targets 0..6, 8..15 (any disk/CD/tape)
+       - GLM7                    -> reserved as HBA Initiator ID 7
      fn 1 (Channel B, glm1/siop1): BAR0 256B I/O, BAR1 256B MMIO, BAR2 4KB RAM
-       - GLM7       -> target 0 (disk / CD-ROM; initiator ID 7)
-       - ST0        -> target 4 (SCSI tape, default DDS3)
-       - ST1        -> target 5 (SCSI tape, default DLT7000)
+       - GLMB0..GLMB6, GLMB8..GLMB15 -> Channel B targets 0..6, 8..15 (any disk/CD/tape)
+       - GLMB7                       -> reserved as HBA Initiator ID 7
+       - ST0                         -> Channel B target 4 (alias w/ conflict guard vs GLMB4)
+       - ST1                         -> Channel B target 5 (alias w/ conflict guard vs GLMB5)
 */
 
 #include "ultra5_defs.h"
@@ -57,7 +59,8 @@
 #endif
 
 #define GLM_NUM_CHANNELS   2u
-#define GLM_NUM_DISKS      8u
+#define GLM_INITIATOR_ID   7u
+#define GLM_NUM_TARGETS    SIMH_53C8XX_MAX_TARGETS /* 16 */
 #define GLM_NUM_TAPES      2u
 
 typedef struct GLM_CH_STATE {
@@ -84,9 +87,20 @@ static uint32 g_glm_bus = 2u;        /* Default Simba A (pci@1,0) */
 static uint32 g_glm_dev = 1u;        /* Default slot 2:1 */
 #endif
 
-static SIMH_SCSI_PRESET g_disk_presets[GLM_NUM_DISKS] = {
-    SIMH_SCSI_SUN_9_0G, SIMH_SCSI_SUN_4_2G, SIMH_SCSI_SUN_4_2G, SIMH_SCSI_SUN_4_2G,
-    SIMH_SCSI_SUN_4_2G, SIMH_SCSI_SUN_4_2G, SIMH_SCSI_SUN_XM6201, SIMH_SCSI_SUN_9_0G
+/* Channel A (GLM0..GLM15) and Channel B (GLMB0..GLMB15) per-target presets */
+static SIMH_SCSI_PRESET g_presets[GLM_NUM_CHANNELS][GLM_NUM_TARGETS] = {
+    {
+        SIMH_SCSI_SUN_9_0G,   SIMH_SCSI_SUN_4_2G,   SIMH_SCSI_SUN_4_2G,   SIMH_SCSI_SUN_4_2G,
+        SIMH_SCSI_SUN_4_2G,   SIMH_SCSI_SUN_4_2G,   SIMH_SCSI_SUN_XM6201, SIMH_SCSI_SUN_4_2G,
+        SIMH_SCSI_SUN_4_2G,   SIMH_SCSI_SUN_4_2G,   SIMH_SCSI_SUN_4_2G,   SIMH_SCSI_SUN_4_2G,
+        SIMH_SCSI_SUN_4_2G,   SIMH_SCSI_SUN_4_2G,   SIMH_SCSI_SUN_4_2G,   SIMH_SCSI_SUN_4_2G
+    },
+    {
+        SIMH_SCSI_SUN_9_0G,   SIMH_SCSI_SUN_4_2G,   SIMH_SCSI_SUN_4_2G,   SIMH_SCSI_SUN_4_2G,
+        SIMH_SCSI_TAPE_DDS3,  SIMH_SCSI_TAPE_DLT7000, SIMH_SCSI_SUN_XM6201, SIMH_SCSI_SUN_4_2G,
+        SIMH_SCSI_SUN_4_2G,   SIMH_SCSI_SUN_4_2G,   SIMH_SCSI_SUN_4_2G,   SIMH_SCSI_SUN_4_2G,
+        SIMH_SCSI_SUN_4_2G,   SIMH_SCSI_SUN_4_2G,   SIMH_SCSI_SUN_4_2G,   SIMH_SCSI_SUN_4_2G
+    }
 };
 
 static SIMH_SCSI_PRESET g_tape_presets[GLM_NUM_TAPES] = {
@@ -104,31 +118,15 @@ static void glm_ensure_blkio(void)
     }
 }
 
-/* ==================== Unit -> (Channel, Target) Mapping ==================== */
-
-static void glm_disk_map(uint32 unit_idx, uint32 *ch_out, uint32 *tid_out)
+static bool preset_is_tape(SIMH_SCSI_PRESET p)
 {
-#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
-    /* [E450SM] glm0 targets 0..5 = internal/backplane; glm1 target 6 = removable CD-ROM. */
-    if (unit_idx < 6u) {
-        *ch_out = 0u;
-        *tid_out = unit_idx;
-    } else if (unit_idx == 6u) {
-        *ch_out = 1u;
-        *tid_out = 6u;
-    } else {
-        *ch_out = 1u;
-        *tid_out = 0u;
-    }
-#else
-    if (unit_idx < 7u) {
-        *ch_out = 0u;
-        *tid_out = unit_idx;
-    } else {
-        *ch_out = 1u;
-        *tid_out = 0u;
-    }
-#endif
+    return (p == SIMH_SCSI_TAPE_DDS3 || p == SIMH_SCSI_TAPE_DDS4 ||
+            p == SIMH_SCSI_TAPE_EXB8505 || p == SIMH_SCSI_TAPE_DLT7000);
+}
+
+static bool preset_is_cdrom(SIMH_SCSI_PRESET p)
+{
+    return (p == SIMH_SCSI_SUN_XM6201 || p == SIMH_SCSI_CDROM_SUN);
 }
 
 static void glm_tape_map(uint32 unit_idx, uint32 *ch_out, uint32 *tid_out)
@@ -408,9 +406,8 @@ static t_stat glm_attach_common(UNIT *uptr, CONST char *cptr,
     r = attach_unit(uptr, cptr);
     if (r != SCPE_OK)
         return r;
-    ro = ((uptr->flags & UNIT_RO) != 0) || (preset == SIMH_SCSI_SUN_XM6201) || (preset == SIMH_SCSI_CDROM_SUN);
-    is_tape = (preset == SIMH_SCSI_TAPE_DDS3 || preset == SIMH_SCSI_TAPE_DDS4 ||
-               preset == SIMH_SCSI_TAPE_EXB8505 || preset == SIMH_SCSI_TAPE_DLT7000);
+    ro = ((uptr->flags & UNIT_RO) != 0) || preset_is_cdrom(preset);
+    is_tape = preset_is_tape(preset);
     fd = fileno(uptr->fileref);
     if (fd < 0) {
         detach_unit(uptr);
@@ -445,12 +442,14 @@ static t_stat glm_attach_common(UNIT *uptr, CONST char *cptr,
     uptr->capac = (t_addr)size_bytes;
     simh_proto_scsi_format_serial(serial, sizeof(serial), "SP", ch, tid, (uint32_t)preset);
     simh_proto_scsi_init_dev(&g_glm[ch].devs[tid], preset, blk_id, size_bytes, ro, serial);
-    /* Auto-enable X6540A card? No: keep explicit SET GLM ENABLE so IDE-only .ini files stay untouched. */
+    if (g_glm_enabled)
+        ultra5_prom_refresh_sram();
     return SCPE_OK;
 }
 
 static t_stat glm_detach_common(UNIT *uptr, uint32 ch, uint32 tid)
 {
+    t_stat r;
     if (!uptr)
         return SCPE_ARG;
     if (g_glm[ch].devs[tid].present && g_glm[ch].devs[tid].blk_id != SIMH_BLKIO_INVALID_ID) {
@@ -458,27 +457,58 @@ static t_stat glm_detach_common(UNIT *uptr, uint32 ch, uint32 tid)
         simh_blkio_close(g_glm[ch].devs[tid].blk_id);
         memset(&g_glm[ch].devs[tid], 0, sizeof(g_glm[ch].devs[tid]));
     }
-    return detach_unit(uptr);
+    r = detach_unit(uptr);
+    if (g_glm_enabled)
+        ultra5_prom_refresh_sram();
+    return r;
+}
+
+static t_stat glm_attach_ch(UNIT *uptr, CONST char *cptr, uint32 ch, uint32 tid)
+{
+    if (tid >= GLM_NUM_TARGETS)
+        return SCPE_ARG;
+    if (tid == GLM_INITIATOR_ID) {
+        sim_printf("%s%u is reserved as SCSI initiator ID 7\n",
+                   (ch == 0u) ? "GLM" : "GLMB", tid);
+        return SCPE_NOATT;
+    }
+    if (ch == 1u && (tid == 4u || tid == 5u)) {
+        uint32 st_idx = tid - 4u;
+        if (st_dev.units[st_idx].flags & UNIT_ATT) {
+            sim_printf("GLMB%u conflict: Channel B target %u is already attached via ST%u\n",
+                       tid, tid, st_idx);
+            return SCPE_ARG;
+        }
+    }
+    return glm_attach_common(uptr, cptr, ch, tid, g_presets[ch][tid]);
 }
 
 static t_stat glm_attach(UNIT *uptr, CONST char *cptr)
 {
-    uint32 idx = (uint32)(uptr - glm_dev.units);
-    uint32 ch = 0u, tid = 0u;
-    if (idx >= GLM_NUM_DISKS)
-        return SCPE_ARG;
-    glm_disk_map(idx, &ch, &tid);
-    return glm_attach_common(uptr, cptr, ch, tid, g_disk_presets[idx]);
+    uint32 tid = (uint32)(uptr - glm_dev.units);
+    return glm_attach_ch(uptr, cptr, 0u, tid);
 }
 
 static t_stat glm_detach(UNIT *uptr)
 {
-    uint32 idx = (uint32)(uptr - glm_dev.units);
-    uint32 ch = 0u, tid = 0u;
-    if (idx >= GLM_NUM_DISKS)
+    uint32 tid = (uint32)(uptr - glm_dev.units);
+    if (tid >= GLM_NUM_TARGETS)
         return SCPE_ARG;
-    glm_disk_map(idx, &ch, &tid);
-    return glm_detach_common(uptr, ch, tid);
+    return glm_detach_common(uptr, 0u, tid);
+}
+
+static t_stat glmb_attach(UNIT *uptr, CONST char *cptr)
+{
+    uint32 tid = (uint32)(uptr - glmb_dev.units);
+    return glm_attach_ch(uptr, cptr, 1u, tid);
+}
+
+static t_stat glmb_detach(UNIT *uptr)
+{
+    uint32 tid = (uint32)(uptr - glmb_dev.units);
+    if (tid >= GLM_NUM_TARGETS)
+        return SCPE_ARG;
+    return glm_detach_common(uptr, 1u, tid);
 }
 
 static t_stat st_attach(UNIT *uptr, CONST char *cptr)
@@ -488,6 +518,11 @@ static t_stat st_attach(UNIT *uptr, CONST char *cptr)
     if (idx >= GLM_NUM_TAPES)
         return SCPE_ARG;
     glm_tape_map(idx, &ch, &tid);
+    if (glmb_dev.units[tid].flags & UNIT_ATT) {
+        sim_printf("ST%u conflict: Channel B target %u is already attached via GLMB%u\n",
+                   idx, tid, tid);
+        return SCPE_ARG;
+    }
     return glm_attach_common(uptr, cptr, ch, tid, g_tape_presets[idx]);
 }
 
@@ -526,7 +561,7 @@ static t_stat st_reset(DEVICE *dptr)
     for (i = 0u; i < GLM_NUM_TAPES; i++) {
         uint32 ch = 0u, tid = 0u;
         glm_tape_map(i, &ch, &tid);
-        if (g_glm[ch].devs[tid].present) {
+        if (g_glm[ch].devs[tid].present && g_glm[ch].devs[tid].dev_type == 0x01u) {
             void *tctx = NULL;
             const SIMH_BLKIO_TAPE_OPS *tops =
                 simh_blkio_get_tape_ops(g_glm[ch].devs[tid].blk_id, &tctx);
@@ -601,36 +636,70 @@ static t_stat glm_show_slot(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
     return SCPE_OK;
 }
 
-static t_stat glm_set_model(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+static t_stat glm_set_model_ch(UNIT *uptr, uint32 ch, uint32 tid, CONST char *cptr)
 {
-    uint32 idx = (uint32)(uptr - glm_dev.units);
-    uint32 ch = 0u, tid = 0u;
     SIMH_SCSI_PRESET preset;
-    (void)val; (void)desc;
-    if (idx >= GLM_NUM_DISKS || !cptr || !simh_proto_scsi_preset_by_name(cptr, &preset))
+    if (tid >= GLM_NUM_TARGETS)
         return SCPE_ARG;
-    g_disk_presets[idx] = preset;
-    glm_disk_map(idx, &ch, &tid);
+    if (tid == GLM_INITIATOR_ID) {
+        sim_printf("%s%u is reserved as SCSI initiator ID 7\n",
+                   (ch == 0u) ? "GLM" : "GLMB", tid);
+        return SCPE_NOATT;
+    }
+    if (!cptr || !simh_proto_scsi_preset_by_name(cptr, &preset))
+        return SCPE_ARG;
+    g_presets[ch][tid] = preset;
     if (g_glm[ch].devs[tid].present) {
         char serial[17];
-        bool ro = ((uptr->flags & UNIT_RO) != 0) || (preset == SIMH_SCSI_SUN_XM6201) || (preset == SIMH_SCSI_CDROM_SUN);
+        bool ro = ((uptr->flags & UNIT_RO) != 0) || preset_is_cdrom(preset);
         uint32_t blk_id = g_glm[ch].devs[tid].blk_id;
         uint64_t size_bytes = simh_blkio_get_capacity(blk_id);
         simh_proto_scsi_format_serial(serial, sizeof(serial), "SP", ch, tid, (uint32_t)preset);
         simh_proto_scsi_init_dev(&g_glm[ch].devs[tid], preset, blk_id, size_bytes, ro, serial);
     }
-    ultra5_prom_init_tree();
+    if (g_glm_enabled)
+        ultra5_prom_init_tree();
+    return SCPE_OK;
+}
+
+static t_stat glm_set_model(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    uint32 tid = (uint32)(uptr - glm_dev.units);
+    (void)val; (void)desc;
+    return glm_set_model_ch(uptr, 0u, tid, cptr);
+}
+
+static t_stat glmb_set_model(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    uint32 tid = (uint32)(uptr - glmb_dev.units);
+    (void)val; (void)desc;
+    return glm_set_model_ch(uptr, 1u, tid, cptr);
+}
+
+static t_stat glm_show_model_ch(FILE *st, uint32 ch, uint32 tid)
+{
+    if (tid >= GLM_NUM_TARGETS)
+        return SCPE_ARG;
+    if (tid == GLM_INITIATOR_ID) {
+        fprintf(st, "initiator (ID 7)");
+        return SCPE_OK;
+    }
+    fprintf(st, "model=%s", simh_proto_scsi_preset_name(g_presets[ch][tid]));
     return SCPE_OK;
 }
 
 static t_stat glm_show_model(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
-    uint32 idx = (uint32)(uptr - glm_dev.units);
+    uint32 tid = (uint32)(uptr - glm_dev.units);
     (void)val; (void)desc;
-    if (idx >= GLM_NUM_DISKS)
-        return SCPE_ARG;
-    fprintf(st, "model=%s", simh_proto_scsi_preset_name(g_disk_presets[idx]));
-    return SCPE_OK;
+    return glm_show_model_ch(st, 0u, tid);
+}
+
+static t_stat glmb_show_model(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    uint32 tid = (uint32)(uptr - glmb_dev.units);
+    (void)val; (void)desc;
+    return glm_show_model_ch(st, 1u, tid);
 }
 
 static t_stat st_set_model(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
@@ -641,12 +710,11 @@ static t_stat st_set_model(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
     (void)val; (void)desc;
     if (idx >= GLM_NUM_TAPES || !cptr || !simh_proto_scsi_preset_by_name(cptr, &preset))
         return SCPE_ARG;
-    if (preset != SIMH_SCSI_TAPE_DDS3 && preset != SIMH_SCSI_TAPE_DDS4 &&
-        preset != SIMH_SCSI_TAPE_EXB8505 && preset != SIMH_SCSI_TAPE_DLT7000)
+    if (!preset_is_tape(preset))
         return SCPE_ARG;
     g_tape_presets[idx] = preset;
     glm_tape_map(idx, &ch, &tid);
-    if (g_glm[ch].devs[tid].present) {
+    if ((uptr->flags & UNIT_ATT) && g_glm[ch].devs[tid].present) {
         char serial[17];
         bool ro = ((uptr->flags & UNIT_RO) != 0);
         uint32_t blk_id = g_glm[ch].devs[tid].blk_id;
@@ -654,7 +722,8 @@ static t_stat st_set_model(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
         simh_proto_scsi_format_serial(serial, sizeof(serial), "SP", ch, tid, (uint32_t)preset);
         simh_proto_scsi_init_dev(&g_glm[ch].devs[tid], preset, blk_id, size_bytes, ro, serial);
     }
-    ultra5_prom_init_tree();
+    if (g_glm_enabled)
+        ultra5_prom_init_tree();
     return SCPE_OK;
 }
 
@@ -671,20 +740,31 @@ static t_stat st_show_model(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 static const char *glm_description(DEVICE *dptr)
 {
     (void)dptr;
-    return "Sun X6540A Dual-Channel Symbios 53C875 UltraSCSI HBA (PCI 1000:000F)";
+    return "Sun X6540A Dual-Channel Symbios 53C875 UltraSCSI HBA Channel A (GLM0..15, ID 7 initiator)";
+}
+
+static const char *glmb_description(DEVICE *dptr)
+{
+    (void)dptr;
+    return "Sun X6540A Dual-Channel Symbios 53C875 UltraSCSI HBA Channel B (GLMB0..15, ID 7 initiator)";
 }
 
 static const char *st_description(DEVICE *dptr)
 {
     (void)dptr;
-    return "SCSI-2 Sequential Tape Drives (X6540A Channel B targets 4..5)";
+    return "SCSI-2 Sequential Tape Drives (Channel B targets 4..5 alias for GLMB4..GLMB5)";
 }
 
 static MTAB glm_mod[] = {
     { MTAB_XTD | MTAB_VDV, 1, NULL, "ENABLE",  &glm_set_enable, NULL, NULL, "Enable X6540A dual-channel PCI SCSI card" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "DISABLE", &glm_set_enable, NULL, NULL, "Disable X6540A dual-channel PCI SCSI card" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, "SLOT", "SLOT", &glm_set_slot, &glm_show_slot, NULL, "Set PCI slot <bus>:<dev> (default 2:1)" },
-    { MTAB_XTD | MTAB_VUN | MTAB_VALR | MTAB_NC, 0, "MODEL", "MODEL", &glm_set_model, &glm_show_model, NULL, "Set SCSI identity preset (SUN4.2G/SUN9.0G/SUN18G/XM6201)" },
+    { MTAB_XTD | MTAB_VUN | MTAB_VALR | MTAB_NC, 0, "MODEL", "MODEL", &glm_set_model, &glm_show_model, NULL, "Set SCSI preset (SUN4.2G/SUN9.0G/SUN18G/SUN36G/XM6201/DDS3/DDS4/EXB8505/DLT7000)" },
+    { 0 }
+};
+
+static MTAB glmb_mod[] = {
+    { MTAB_XTD | MTAB_VUN | MTAB_VALR | MTAB_NC, 0, "MODEL", "MODEL", &glmb_set_model, &glmb_show_model, NULL, "Set SCSI preset (SUN4.2G/SUN9.0G/SUN18G/SUN36G/XM6201/DDS3/DDS4/EXB8505/DLT7000)" },
     { 0 }
 };
 
@@ -693,7 +773,34 @@ static MTAB st_mod[] = {
     { 0 }
 };
 
-static UNIT glm_units[GLM_NUM_DISKS] = {
+static UNIT glm_units[GLM_NUM_TARGETS] = {
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) }, /* ID 7 initiator */
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) }
+};
+
+static UNIT glmb_units[GLM_NUM_TARGETS] = {
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) }, /* ID 7 initiator */
     { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
     { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
     { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
@@ -709,18 +816,49 @@ static UNIT st_units[GLM_NUM_TAPES] = {
     { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE, 0) }
 };
 
+static t_stat glm_boot_ch(uint32 ch, int32 unitno)
+{
+    uint32 tid;
+    if (!g_glm_enabled)
+        return SCPE_NOFNC;
+    if (unitno < 0 || (uint32)unitno >= GLM_NUM_TARGETS)
+        return SCPE_ARG;
+    tid = (uint32)unitno;
+    if (tid == GLM_INITIATOR_ID) {
+        sim_printf("%s%u is reserved as SCSI initiator ID 7\n",
+                   (ch == 0u) ? "GLM" : "GLMB", tid);
+        return SCPE_NOATT;
+    }
+#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+    /* Backwards compatibility: if BOOT GLM6 is run with GLMB6 attached instead of GLM6, use Ch B tid 6. */
+    if (ch == 0u && tid == 6u && !(glm_dev.units[6].flags & UNIT_ATT) &&
+        (glmb_dev.units[6].flags & UNIT_ATT)) {
+        ch = 1u;
+    }
+#endif
+    if (!g_glm[ch].devs[tid].present)
+        return SCPE_UNATT;
+    if (g_glm[ch].devs[tid].dev_type == 0x01u)
+        return SCPE_NOFNC; /* cannot boot directly from sequential tape */
+    return ultra5_prom_boot_scsi(ch, tid,
+                                 preset_is_cdrom(g_presets[ch][tid]) ? TRUE : FALSE);
+}
+
 static t_stat glm_boot(int32 unitno, DEVICE *dptr)
 {
     (void)dptr;
-    if (!g_glm_enabled)
-        return SCPE_NOFNC;
-    /* [E450SM] Unit 6 maps to removable CD-ROM (glm1:6 -> OFW unit 2); disks map to glm0:0 -> unit 0. */
-    return ultra5_prom_boot_device((unitno == 6) ? 2 : 0);
+    return glm_boot_ch(0u, unitno);
+}
+
+static t_stat glmb_boot(int32 unitno, DEVICE *dptr)
+{
+    (void)dptr;
+    return glm_boot_ch(1u, unitno);
 }
 
 DEVICE glm_dev = {
     "GLM", glm_units, NULL, glm_mod,
-    GLM_NUM_DISKS, 16, 32, 4, 16, 32,
+    GLM_NUM_TARGETS, 16, 32, 4, 16, 32,
     NULL, NULL, &glm_reset,
     &glm_boot, &glm_attach, &glm_detach,
 #if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
@@ -729,6 +867,16 @@ DEVICE glm_dev = {
     NULL, DEV_DISABLE | DEV_DIS, 0, NULL,
 #endif
     NULL, NULL, NULL, NULL, NULL, &glm_description
+};
+
+/* Companion Channel B device: NO DEV_DIS; gated on parent glm_dev enable. */
+DEVICE glmb_dev = {
+    "GLMB", glmb_units, NULL, glmb_mod,
+    GLM_NUM_TARGETS, 16, 32, 4, 16, 32,
+    NULL, NULL, NULL,
+    &glmb_boot, &glmb_attach, &glmb_detach,
+    NULL, 0, 0, NULL,
+    NULL, NULL, NULL, NULL, NULL, &glmb_description
 };
 
 DEVICE st_dev = {

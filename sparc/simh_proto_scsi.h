@@ -49,7 +49,8 @@ typedef enum SIMH_SCSI_PRESET {
     SIMH_SCSI_SUN_4_2G       = 7,
     SIMH_SCSI_SUN_9_0G       = 8,
     SIMH_SCSI_SUN_18G        = 9,
-    SIMH_SCSI_SUN_XM6201     = 10
+    SIMH_SCSI_SUN_XM6201     = 10,
+    SIMH_SCSI_SUN_36G        = 11
 } SIMH_SCSI_PRESET;
 
 typedef enum SIMH_SCSI_DIR {

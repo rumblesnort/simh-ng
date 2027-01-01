@@ -71,7 +71,7 @@
 #define E450_INO_M64            0x22u
 #define E450_INO_MSER           0x1Du
 #define E450_INO_SE             0x2Bu
-#define E450_INO_ENV            0x2Cu
+#define E450_INO_ENV            0x29u /* [PSYCHO] Valid OBIO INO for EBus envctrl (no su kbd on e450) */
 
 /* External E450 SIMH devices */
 extern DEVICE psycho_dev;

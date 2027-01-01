@@ -134,6 +134,17 @@ int main(void)
         assert(!sparc_psycho_iommu_translate(p, 0x00030000ULL, &pa));
     }
 
+    /* 4b. STC_SYNC (0x2810 / 0x4810) writes completion word 1ULL to guest sync PA */
+    {
+        uint32 sync_a = 0x18000u, sync_b = 0x18040u;
+        memset(ram + sync_a, 0, 8u);
+        memset(ram + sync_b, 0, 8u);
+        sparc_psycho_pbm_write(p, PSYCHO_REG_PBMA_STC_SYNC, 8u, sync_a);
+        sparc_psycho_pbm_write(p, PSYCHO_REG_PBMB_STC_SYNC, 8u, sync_b);
+        assert(ram[sync_a + 7u] == 1u);
+        assert(ram[sync_b + 7u] == 1u);
+    }
+
     /* 5. IMR/ICR routing + BUSY handshake */
     sparc_psycho_reset(&bus);
     sparc_psycho_pbm_write(p, PSYCHO_REG_PCI_IMR_BASE + 0x30u, 8u,
