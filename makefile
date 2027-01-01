@@ -2241,7 +2241,7 @@ X86_WIN32_CCDEFS =
 X86_WIN32_LD     = -lpthread -lws2_32 -lwinmm -liphlpapi
 endif
 endif
-X86 = ${X86D}/x86_cpu.c ${X86D}/x86_jit.c ${X86D}/x86_chipset.c ${X86D}/x86_ne2000.c ${X86D}/x86_rtl8139.c ${X86D}/x86_mser.c ${X86D}/x86_vga.c ${X86D}/x86_sb16.c ${X86D}/x86_hostfs.c ${X86D}/x86_clip.c ${X86D}/x86_sys.c ${X86D}/simh_blkio.c ${X86D}/simh_zblk.c
+X86 = ${X86D}/x86_cpu.c ${X86D}/x86_jit.c ${X86D}/x86_chipset.c ${X86D}/x86_ne2000.c ${X86D}/x86_rtl8139.c ${X86D}/x86_mser.c ${X86D}/x86_sym.c ${X86D}/x86_vga.c ${X86D}/x86_sb16.c ${X86D}/x86_hostfs.c ${X86D}/x86_clip.c ${X86D}/x86_sys.c ${X86D}/simh_blkio.c ${X86D}/simh_zblk.c ${X86D}/simh_proto_scsi.c ${X86D}/simh_hba_53c8xx.c
 X86_OPT = -I ${X86D} -DUSE_INT64 ${NETWORK_OPT} ${VIDEO_CCDEFS} ${X86_WIN32_CCDEFS} ${VIDEO_LDFLAGS} ${X86_WIN32_LD} ${AIO_CCDEFS}
 ifeq (${WIN32},)
   X86_OPT += -lz

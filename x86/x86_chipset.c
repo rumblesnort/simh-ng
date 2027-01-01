@@ -3347,14 +3347,20 @@ void x86_mp_build_tables (void)
     }
 
     /* I/O Interrupt Assignment entries (Type 3, 8 bytes each) [MP14] §4.3.4:
-     * ISA IRQs 0..15 on Bus 1, reserving INTIN 9 (MSER) and INTIN 11 (RTL8139)
-     * for level-triggered PCI INTA# entries on Bus 0 when present. */
+     * ISA IRQs 0..15 on Bus 1, reserving INTINs used by enabled PCI devices
+     * (RTL8139, MSER, SYM) for level-triggered PCI INTA# entries on Bus 0. */
     t_bool has_mser = x86_mser_is_enabled ();
     t_bool has_rl   = x86_rtl8139_is_attached ();
+    t_bool has_sym  = x86_sym_is_enabled ();
+    uint32 mser_slot = x86_mser_get_slot ();
+    uint32 sym_slot  = x86_sym_get_slot ();
+    uint32 rl_irq   = has_rl   ? x86_pci_route_irq (3u, 1u)        : 0u;
+    uint32 mser_irq = has_mser ? x86_pci_route_irq (mser_slot, 1u) : 0u;
+    uint32 sym_irq  = has_sym  ? x86_pci_route_irq (sym_slot, 1u)  : 0u;
     for (uint8 irq = 0; irq < 16; irq++) {
-        if (has_mser && irq == 9)
-            continue;
-        if (has_rl && irq == 11)
+        if ((has_rl && irq == rl_irq) ||
+            (has_mser && irq == mser_irq) ||
+            (has_sym && irq == sym_irq))
             continue;
         uint8 *e = ct + off;
         e[0] = 3;                               /* Entry type: I/O Interrupt Assignment */
@@ -3378,7 +3384,7 @@ void x86_mp_build_tables (void)
         e[4] = 0;                               /* Source bus: PCI (Bus ID 0) */
         e[5] = (uint8)((3u << 2) | 0u);         /* PCI 00:03.0 INTA# (RTL8139) */
         e[6] = 2;                               /* Destination I/O APIC ID = 2 */
-        e[7] = 11;                              /* Destination I/O APIC INTIN 11 */
+        e[7] = (uint8)rl_irq;                   /* Destination I/O APIC INTIN */
         off += 8;
         entries++;
     }
@@ -3388,9 +3394,21 @@ void x86_mp_build_tables (void)
         e[1] = 0;                               /* INT (vectored) */
         wr_le16 (e + 2, 0x000Fu);               /* Active-low, level-triggered */
         e[4] = 0;                               /* Source bus: PCI (Bus ID 0) */
-        e[5] = (uint8)((4u << 2) | 0u);         /* PCI 00:04.0 INTA# (OX16PCI954 MSER) */
+        e[5] = (uint8)((mser_slot << 2) | 0u);  /* Dynamic PCI MSER slot INTA# */
         e[6] = 2;                               /* Destination I/O APIC ID = 2 */
-        e[7] = 9;                               /* Destination I/O APIC INTIN 9 */
+        e[7] = (uint8)mser_irq;                 /* Destination I/O APIC INTIN */
+        off += 8;
+        entries++;
+    }
+    if (has_sym) {
+        uint8 *e = ct + off;
+        e[0] = 3;                               /* Entry type: I/O Interrupt Assignment */
+        e[1] = 0;                               /* INT (vectored) */
+        wr_le16 (e + 2, 0x000Fu);               /* Active-low, level-triggered */
+        e[4] = 0;                               /* Source bus: PCI (Bus ID 0) */
+        e[5] = (uint8)((sym_slot << 2) | 0u);   /* Dynamic PCI SYM 53C875 slot INTA# */
+        e[6] = 2;                               /* Destination I/O APIC ID = 2 */
+        e[7] = (uint8)sym_irq;                  /* Destination I/O APIC INTIN */
         off += 8;
         entries++;
     }
@@ -3869,6 +3887,38 @@ static uint16 pci_vga_cmd  = 0x0003u;                  /* I/O + Memory space ena
 static uint32 pci_piix3_pirqrc = 0x80808080u;          /* PIIX3 00:01.0 regs 0x60..0x63 */
 static uint8  pci_int_line[3] = { 0, 0, 0 };           /* 01.0, 01.1, 02.0 reg 0x3C */
 
+uint32 x86_pci_route_irq (uint32 dev, uint32 pin)
+{
+    static const uint8 def_pirq[4] = { 9u, 10u, 9u, 11u };
+    uint32 pirq = (dev + (pin ? (pin - 1u) : 0u)) & 3u;
+    uint32 cfg = (pci_piix3_pirqrc >> (pirq * 8u)) & 0xFFu;
+    if ((cfg & 0x80u) == 0u && cfg >= 1u && cfg <= 15u)
+        return cfg;
+    return (uint32)def_pirq[pirq];
+}
+
+t_bool x86_pci_slot_in_use (uint32 dev, const char *self_name)
+{
+    if (dev <= 2u || dev >= 32u)
+        return TRUE;
+    if (dev == 3u && x86_rtl8139_is_attached () &&
+        (!self_name || strcmp (self_name, "RL") != 0))
+        return TRUE;
+    if (dev == x86_mser_get_slot () && x86_mser_is_enabled () &&
+        (!self_name || strcmp (self_name, "MSER") != 0))
+        return TRUE;
+    if (dev == x86_sym_get_slot () && x86_sym_is_enabled () &&
+        (!self_name || strcmp (self_name, "SYM") != 0))
+        return TRUE;
+    return FALSE;
+}
+
+void x86_mp_rebuild (void)
+{
+    if (x86_sys.mem != NULL)
+        x86_mp_build_tables ();
+}
+
 static uint32 pci_cfg_rd32 (uint32 addr)
 {
     if (!(addr & 0x80000000u))
@@ -3912,8 +3962,10 @@ static uint32 pci_cfg_rd32 (uint32 addr)
     }
     if (dev == 3 && fn == 0 && x86_rtl8139_is_attached ())
         return x86_rtl8139_pci_rd (reg);
-    if (dev == 4 && fn == 0 && x86_mser_is_enabled ())
+    if (dev == x86_mser_get_slot () && fn == 0 && x86_mser_is_enabled ())
         return x86_mser_pci_rd (reg);
+    if (dev == x86_sym_get_slot () && fn == 0 && x86_sym_is_enabled ())
+        return x86_sym_pci_rd (reg);
     return 0xFFFFFFFFu;
 }
 
@@ -3969,8 +4021,12 @@ static void pci_cfg_wr32 (uint32 addr, uint32 val)
         x86_rtl8139_pci_wr (reg, val);
         return;
     }
-    if (dev == 4 && fn == 0 && x86_mser_is_enabled ()) {
+    if (dev == x86_mser_get_slot () && fn == 0 && x86_mser_is_enabled ()) {
         x86_mser_pci_wr (reg, val);
+        return;
+    }
+    if (dev == x86_sym_get_slot () && fn == 0 && x86_sym_is_enabled ()) {
+        x86_sym_pci_wr (reg, val);
         return;
     }
 }
@@ -4309,6 +4365,7 @@ t_stat x86_chipset_init (void)
         x86_ne2000_register ();
         x86_rtl8139_register ();
         x86_mser_register ();
+        x86_sym_register ();
         x86_sb16_register ();
         x86_hostfs_register ();
     }

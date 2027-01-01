@@ -99,6 +99,9 @@ All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_ji
 24. **`[RFC1950]`, `[RFC1951]`, & `[SSC-2]` — _ZLIB v3.3_, _DEFLATE v1.3_, & _INCITS 380-2003 SCSI Stream Commands - 2_**
     - Used for: Layer 1 `simh_blkio.{h,c}` threaded block/tape I/O core and `simh_zblk.{h,c}` `SMHZBLK1` v1 sparse 64 KiB compressed disk + variable-record framed tape containers (`MENUCONFIG_DIST_SPEC.md` §3.6), `DEMAND_DRIVEN_PERIPHERAL_SLEEP_SPEC.md` (`FB-029`, `x86/x86_sleep.h`), and authentic 1996–2000 PC IDE/ATAPI identity presets (`PERIPHERAL_IDENTITY_CATALOG.md` §2.4, `FB-030`, `SET IDE0..3 MODEL=<preset>`).
 
+25. **`[SYM53C875]`, `[SPC-3]`, & `[SBC-2]` — _Symbios Logic SYM53C875 PCI-SCSI I/O Processor Data Manual_, _INCITS 408-2005 SCSI Primary Commands - 3_, & _INCITS 405-2005 SCSI Block Commands - 2_**
+    - Used for: Architecture-neutral Layer 2 `x86/simh_proto_scsi.{h,c}` (1996–2000 PC SCSI presets `pc_scsi_4g`/`pc_scsi_9g`/`pc_scsi_18g`/`XM6201`/`DDS3`/`DDS4`/`DLT7000`, `SNPC-` deterministic serials), Layer 3 `x86/simh_hba_53c8xx.{h,c}` (`53C875` SCRIPTS engine), and optional Intel PR440FX `SYM` PCI UltraSCSI HBA (`1000:000F`, disabled by default, dynamic `SET SYM SLOT=0:<dev>`, `x86/x86_sym.c`) + `FB-025` dynamic `SET MSER SLOT=0:<dev>` (`x86/x86_mser.c`, `x86/x86_chipset.c`).
+
 ## 2. Vendored Permissive BIOS (`x86/BIOS/`, MIT License)
 
 - **Origin**: Vendored from MIT-licensed `b-dmitry1/BIOS` (`Copyright (c) 2025 b-dmitry1`, license preserved verbatim in `x86/BIOS/LICENSE`). Unused upstream FPGA hardware drivers (`chipselect`, `spi`, `pll`, `cache`, `compact_fpga_*`, `usb`, `sdcard`, `hdd_hyper`) and `_make.bat` were pruned in favor of a clean-room BSD-3-Clause `x86/BIOS/Makefile` (`NASM -f bin -Werror`, exact 65,536-byte assertion).

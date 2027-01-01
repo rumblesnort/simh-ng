@@ -23,6 +23,7 @@
 #include <string.h>
 
 #define MSER_NUM_PORTS      4u
+#define MSER_DEFAULT_SLOT   4u          /* Default PCI slot 00:04.0 */
 #define MSER_DEFAULT_BAR0   0xC201u     /* 32-byte I/O: 4x 8-byte 16550A UARTs */
 #define MSER_DEFAULT_BAR1   0xC221u     /* 32-byte I/O: GIS at +0x00 */
 #define MSER_DEFAULT_IRQ    9u          /* Unused PCI IRQ on 440FX/PIIX3 */
@@ -137,6 +138,7 @@ typedef struct {
     t_bool enabled;
 
     /* PCI config state */
+    uint32 pci_dev;
     uint32 bar0;
     uint32 bar1;
     uint32 bar_port[MSER_NUM_PORTS];    /* BAR2..BAR5: per-port 8B I/O aliases for Win2K mf.sys */
@@ -772,7 +774,7 @@ static void mser_reset (const X86_BUS_CB *cb)
         mser.bar_port_probe[i] = FALSE;
     }
     mser.pci_cmd = 0x0001u; /* I/O space enabled */
-    mser.irq_line = MSER_DEFAULT_IRQ;
+    mser.irq_line = (uint8)x86_pci_route_irq (mser.pci_dev, 1u);
     mser.irq_asserted = FALSE;
     for (uint32 i = 0; i < MSER_NUM_PORTS; i++) {
         MSER_PORT *p = &mser.port[i];
@@ -789,6 +791,11 @@ static void mser_reset (const X86_BUS_CB *cb)
 t_bool x86_mser_is_enabled (void)
 {
     return mser.enabled && !(mser_dev.flags & DEV_DIS);
+}
+
+uint32 x86_mser_get_slot (void)
+{
+    return mser.pci_dev ? mser.pci_dev : MSER_DEFAULT_SLOT;
 }
 
 uint32 x86_mser_pci_rd (uint32 reg)
@@ -983,6 +990,7 @@ static const X86_PERIPH_OPS mser_ops = {
 void x86_mser_register (void)
 {
     mser.enabled = TRUE;
+    mser.pci_dev = MSER_DEFAULT_SLOT;
     for (uint32 i = 0; i < MSER_NUM_PORTS; i++)
         mser.port[i].modem_enabled = TRUE;
     mser_reset (NULL);
@@ -1007,13 +1015,45 @@ static t_stat mser_detach (UNIT *uptr)
     return tmxr_detach (&mser_desc_tmxr, uptr);
 }
 
+static t_stat mser_set_slot (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    unsigned int bus = 0u, dev = 0u;
+    (void)uptr;
+    (void)val;
+    (void)desc;
+    if (!cptr || sscanf (cptr, "%u:%u", &bus, &dev) != 2)
+        return SCPE_ARG;
+    if (bus != 0u || dev >= 32u)
+        return SCPE_ARG;
+    if (x86_pci_slot_in_use ((uint32)dev, "MSER"))
+        return SCPE_ARG;
+    mser.pci_dev = (uint32)dev;
+    mser.irq_line = (uint8)x86_pci_route_irq (mser.pci_dev, 1u);
+    x86_mp_rebuild ();
+    return SCPE_OK;
+}
+
+static t_stat mser_show_slot (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr;
+    (void)val;
+    (void)desc;
+    fprintf (st, "%s slot=0:%u (BAR0=0x%04X BAR1=0x%04X IRQ=%u)",
+             x86_mser_is_enabled () ? "enabled" : "disabled",
+             x86_mser_get_slot (),
+             mser.bar0 & 0xFFE0u, mser.bar1 & 0xFFE0u,
+             mser.irq_line);
+    return SCPE_OK;
+}
+
 static t_stat mser_show_state (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
     (void)uptr;
     (void)val;
     (void)desc;
-    fprintf (st, "MSER: %s | PCI 00:04.0 (1415:9501) BAR0=0x%04X BAR1=0x%04X IRQ=%u GIS=0x%02X\n",
+    fprintf (st, "MSER: %s | PCI 00:%02X.0 (1415:9501) BAR0=0x%04X BAR1=0x%04X IRQ=%u GIS=0x%02X\n",
              x86_mser_is_enabled () ? "ENABLED" : "DISABLED",
+             x86_mser_get_slot (),
              mser.bar0 & 0xFFE0u, mser.bar1 & 0xFFE0u,
              mser.irq_line, mser_compute_gis ());
     for (uint32 i = 0; i < MSER_NUM_PORTS; i++) {
@@ -1039,7 +1079,8 @@ static DEBTAB mser_debug[] = {
 };
 
 static MTAB mser_mod[] = {
-    { MTAB_XTD | MTAB_VDV | MTAB_NMO, 0, "STATE", NULL, NULL, &mser_show_state, NULL, "Show MSER PCI & port state" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, "SLOT",  "SLOT=<bus>:<dev>", &mser_set_slot, &mser_show_slot, NULL, "Set PCI slot <bus>:<dev> (default 0:4)" },
+    { MTAB_XTD | MTAB_VDV | MTAB_NMO,            0, "STATE", NULL,               NULL,           &mser_show_state, NULL, "Show MSER PCI & port state" },
     { 0 }
 };
 

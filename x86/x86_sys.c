@@ -19,6 +19,8 @@ DEVICE *sim_devices[] = {
     &ne_dev,
     &rl_dev,
     &mser_dev,
+    &sym_dev,
+    &symt_dev,
     &tti_dev,
     &vga_dev,
     &sb16_dev,
