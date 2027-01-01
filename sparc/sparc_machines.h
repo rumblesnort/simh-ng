@@ -43,6 +43,7 @@
 #define SPARC_BUS_SBUS          1
 #define SPARC_BUS_SABRE         2
 #define SPARC_BUS_HUMMINGBIRD   3
+#define SPARC_BUS_PSYCHO        4
 
 /* Machine profile IDs (exposed to clean-room ASM PROM via OF_SRAM_BOARD_FLAGS) */
 #define SPARC_MACH_ID_ULTRA1    0u
@@ -51,6 +52,7 @@
 #define SPARC_MACH_ID_ULTRA5    3u
 #define SPARC_MACH_ID_BLADE100  4u
 #define SPARC_MACH_ID_BLADE150  5u
+#define SPARC_MACH_ID_E450      6u
 
 /* UltraSPARC VER register values: Mfg=0x17 (Sun), MaxTL=5, MaxWin=7 */
 #define US1_VER_VAL     ((0x0017ULL << 48) | (0x0010ULL << 32) | (0x22ULL << 24) | (5ULL << 8) | 7ULL)
@@ -177,6 +179,30 @@
 #define SPARC_MACH_SER_DESC     "NS16550D Serial UART on ALi M1535D+ (su@0,3f8, ttya console)"
 #define SPARC_MACH_STOR_DESC    "ALi M5229 (10b9:5229) Dual-Channel PCI IDE/ATAPI (PCI 0:13.0)"
 #define SPARC_MACH_NET_DESC     "Sun RIO ERI 10/100 Ethernet (108e:1101, SUNW,eri, PCI 0:12.1)"
+
+#elif defined(SPARC_MACH_E450)
+#define SPARC_MACH_ID           SPARC_MACH_ID_E450
+#define SPARC_MACH_SIM_NAME     "E450"
+#define SPARC_MACH_BANNER       "Sun Enterprise 450 (sun4u)"
+#define SPARC_MACH_OFW_NAME     "SUNW,Ultra-4"
+#define SPARC_MACH_OFW_MODEL    "SUNW,501-4362"
+#define SPARC_MACH_CPU_NAME     "SUNW,UltraSPARC-II"
+#define SPARC_MACH_BOARD_PN     "501-4362"
+#define SPARC_MACH_SERIAL       "S/N 912F4500"
+#define SPARC_MACH_VER          US2_VER_VAL
+#define SPARC_MACH_CLOCK_HZ     400000000u
+#define SPARC_MACH_BUS          SPARC_BUS_PSYCHO
+#define SPARC_MACH_HAS_FAS      0
+#define SPARC_MACH_HAS_HME      1
+#define SPARC_MACH_HAS_ERI      0
+#define SPARC_MACH_IDPROM_MAC5  0x45u
+#define SPARC_MACH_CPU_DESC     "Sun Enterprise 450 (Tazmo, P/N 501-4362, S/N 912F4500) UltraSPARC-II @ 400 MHz, 4 MB E-cache, 64-bit SPARC v9"
+#define SPARC_MACH_BUS_DESC     "Sun Psycho (108e:8000) Dual-PBM UPA-to-PCI Bridge (pci@1f,2000 66 MHz, pci@1f,4000 33 MHz)"
+#define SPARC_MACH_EBUS_DESC    "Sun PCIO EBus2 STP2003QFP (108e:1000, pci@1f,4000/ebus@1) + PCF8584 I2C envctrl"
+#define SPARC_MACH_RTC_DESC     "ST M48T59 P/N 525-1430 Timekeeper SRAM & IDPROM (MAC 08:00:20:AA:55:45, HostID 80AA5545)"
+#define SPARC_MACH_SER_DESC     "Siemens SAB 82532 Dual ESCC (se@14,400000, ttya/ttyb console)"
+#define SPARC_MACH_STOR_DESC    "Dual Onboard Symbios SYM53C875 (1000:000f) UltraSCSI (scsi@2 glm0, scsi@3 glm1)"
+#define SPARC_MACH_NET_DESC     "Sun PCIO Happy Meal Ethernet STP2003QFP (108e:1001, SUNW,hme, pci@1f,4000/network@1,1)"
 
 #else /* SPARC_MACH_ULTRA5 (default) */
 #define SPARC_MACH_ID           SPARC_MACH_ID_ULTRA5

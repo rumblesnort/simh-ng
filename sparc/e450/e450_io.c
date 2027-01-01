@@ -1,0 +1,1082 @@
+/* e450_io.c: Sun Enterprise 450 (SUNW,Ultra-4) physical bus, Psycho, EBus2,
+              M48T59 NVRAM/RTC, SAB82532 dual serial, PCF8584 I2C envctrl stub,
+              and PCI routing to shared HME / GLM / M64 / MSER devices.
+
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
+   SPDX-License-Identifier: BSD-3-Clause
+
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are met:
+
+   1. Redistributions of source code must retain the above copyright notice,
+      this list of conditions and the following disclaimer.
+   2. Redistributions in binary form must reproduce the above copyright notice,
+      this list of conditions and the following disclaimer in the documentation
+      and/or other materials provided with the distribution.
+   3. Neither the name of the copyright holder nor the names of its
+      contributors may be used to endorse or promote products derived from
+      this software without specific prior written permission.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+   AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+   ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+   LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+   CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+   SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+   INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+   CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+   ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+   POSSIBILITY OF SUCH DAMAGE.
+
+   Clean-Room Sources Cited:
+     [E450OG]   Sun Enterprise 450 Server Owner's Guide (Part No. 805-0429-12)
+     [E450SM]   Sun Enterprise 450 Server Service Manual (Part No. 805-0430-11)
+     [PSYCHO]   Sun Psycho (108e:8000) UPA-to-PCI Bridge Programmer's Reference
+     [PCF8584]  Philips PCF8584 I2C-Bus Controller Data Sheet
+     [PCIO]     STP2003QFP PCI Input Output Controller (PCIO) User's Manual
+     [M48T59]   STMicroelectronics M48T59 Timekeeper SRAM Data Sheet
+     [SAB82532] Siemens SAB 82532 Dual ESCC User's Manual
+     [SYM53C875] Symbios Logic SYM53C875 PCI-SCSI I/O Processor Data Manual
+*/
+
+#include "e450_defs.h"
+#include "sparc_hostfs.h"
+#include "sparc_jit.h"
+#include "sim_tmxr.h"
+#include "simh_blkio.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* ==================== ROM / PROM Backing Store ==================== */
+
+static uint8 e450_prom[U5_PROM_SIZE];
+static t_bool e450_prom_loaded = FALSE;
+
+static void e450_prom_ensure_size(void)
+{
+    if (!e450_prom_loaded) {
+        memset(e450_prom, 0, sizeof(e450_prom));
+    }
+}
+
+void ultra5_prom_patch_u32(uint32 off, uint32 val)
+{
+    if (off + 4u > U5_PROM_SIZE)
+        return;
+    e450_prom[off + 0u] = (uint8)((val >> 24) & 0xFFu);
+    e450_prom[off + 1u] = (uint8)((val >> 16) & 0xFFu);
+    e450_prom[off + 2u] = (uint8)((val >>  8) & 0xFFu);
+    e450_prom[off + 3u] = (uint8)(val & 0xFFu);
+}
+
+void ultra5_prom_patch_u64(uint32 off, t_uint64 val)
+{
+    if (off + 8u > U5_PROM_SIZE)
+        return;
+    ultra5_prom_patch_u32(off, (uint32)(val >> 32));
+    ultra5_prom_patch_u32(off + 4u, (uint32)(val & 0xFFFFFFFFULL));
+}
+
+uint32 ultra5_prom_read_u32(uint32 off)
+{
+    if (off + 4u > U5_PROM_SIZE)
+        return 0u;
+    return ((uint32)e450_prom[off + 0u] << 24) |
+           ((uint32)e450_prom[off + 1u] << 16) |
+           ((uint32)e450_prom[off + 2u] <<  8) |
+           ((uint32)e450_prom[off + 3u]);
+}
+
+void ultra5_prom_write_bytes(uint32 off, const void *src, uint32 len)
+{
+    if (!src || off >= U5_PROM_SIZE || len > U5_PROM_SIZE - off)
+        return;
+    memcpy(e450_prom + off, src, len);
+}
+
+void ultra5_prom_zero_scratch(void)
+{
+    if (U5_PROM_SCRATCH_OFF < U5_PROM_SIZE)
+        memset(e450_prom + U5_PROM_SCRATCH_OFF, 0, U5_PROM_SIZE - U5_PROM_SCRATCH_OFF);
+}
+
+/* ==================== Shared Psycho Bridge State ==================== */
+
+SPARC_PSYCHO_BUS e450_psycho;
+
+/* ==================== M48T59 NVRAM / IDPROM / RTC ==================== */
+
+#define M48T59_SIZE 8192u
+static uint8 e450_nvram[M48T59_SIZE];
+static t_bool e450_nvram_inited = FALSE;
+
+static uint8 to_bcd(int v)
+{
+    return (uint8)(((v / 10) << 4) | (v % 10));
+}
+
+static void e450_nvram_init(void)
+{
+    uint8 csum = 0u;
+    uint32 i;
+    if (e450_nvram_inited)
+        return;
+    memset(e450_nvram, 0, sizeof(e450_nvram));
+    /* [M48T59] sun4u IDPROM at 0x1FD8..0x1FF7 */
+    e450_nvram[0x1FD8] = 0x01u; /* format version 1 */
+    e450_nvram[0x1FD9] = 0x80u; /* sun4u machine type */
+    e450_nvram[0x1FDA] = 0x08u; /* MAC 08:00:20:AA:55:45 */
+    e450_nvram[0x1FDB] = 0x00u;
+    e450_nvram[0x1FDC] = 0x20u;
+    e450_nvram[0x1FDD] = 0xAAu;
+    e450_nvram[0x1FDE] = 0x55u;
+    e450_nvram[0x1FDF] = SPARC_MACH_IDPROM_MAC5;
+    /* HostID 80AA5545 */
+    e450_nvram[0x1FE4] = 0xAAu;
+    e450_nvram[0x1FE5] = 0x55u;
+    e450_nvram[0x1FE6] = SPARC_MACH_IDPROM_MAC5;
+    for (i = 0u; i < 15u; i++)
+        csum ^= e450_nvram[0x1FD8u + i];
+    e450_nvram[0x1FE7] = csum;
+    e450_nvram_inited = TRUE;
+}
+
+void ultra5_get_nvram_mac(uint8 mac_out[6])
+{
+    uint32 i;
+    e450_nvram_init();
+    for (i = 0u; i < 6u; i++)
+        mac_out[i] = e450_nvram[0x1FDAu + i];
+}
+
+uint32 ultra5_get_hostid(void)
+{
+    e450_nvram_init();
+    return ((uint32)e450_nvram[0x1FD9] << 24) |
+           ((uint32)e450_nvram[0x1FE4] << 16) |
+           ((uint32)e450_nvram[0x1FE5] <<  8) |
+           ((uint32)e450_nvram[0x1FE6]);
+}
+
+static uint8 e450_rtc_read_byte(uint32 off)
+{
+    e450_nvram_init();
+    off &= (M48T59_SIZE - 1u);
+    if (off >= 0x1FF9u && off <= 0x1FFFu) {
+        time_t now = time(NULL);
+        struct tm *tm = gmtime(&now);
+        if (tm) {
+            switch (off) {
+            case 0x1FF9u: return to_bcd(tm->tm_sec);
+            case 0x1FFAu: return to_bcd(tm->tm_min);
+            case 0x1FFBu: return to_bcd(tm->tm_hour);
+            case 0x1FFCu: return to_bcd(tm->tm_wday + 1);
+            case 0x1FFDu: return to_bcd(tm->tm_mday);
+            case 0x1FFEu: return to_bcd(tm->tm_mon + 1);
+            case 0x1FFFu: return to_bcd(tm->tm_year % 100);
+            default: break;
+            }
+        }
+    }
+    return e450_nvram[off];
+}
+
+static void e450_rtc_write_byte(uint32 off, uint8 val)
+{
+    e450_nvram_init();
+    off &= (M48T59_SIZE - 1u);
+    if (off >= 0x1FD8u && off <= 0x1FE7u)
+        return; /* protect IDPROM */
+    e450_nvram[off] = val;
+}
+
+/* ==================== PCF8584 I2C Environmental Controller Stub ==================== */
+/* [PCF8584] / [E450SM] Minimal clean-room stub so Solaris prtdiag/envctrl probes cleanly. */
+
+typedef struct {
+    uint8 s0;
+    uint8 s1;
+    uint8 own;
+    uint8 clk;
+} E450_ENV_STATE;
+
+static E450_ENV_STATE e450_env = { 0x00u, 0x81u, 0x00u, 0x00u };
+
+static uint8 e450_env_read_byte(uint32 off)
+{
+    switch (off & 1u) {
+    case 0u: return e450_env.s0;
+    case 1u: return (uint8)(e450_env.s1 | 0x01u); /* BB=1 (bus idle/not busy) */
+    default: return 0u;
+    }
+}
+
+static void e450_env_write_byte(uint32 off, uint8 val)
+{
+    if ((off & 1u) == 0u) {
+        if (e450_env.s1 & 0x20u)
+            e450_env.clk = val;
+        else if (e450_env.s1 & 0x10u)
+            e450_env.own = val;
+        else
+            e450_env.s0 = val;
+    } else {
+        e450_env.s1 = (uint8)(val & 0xDFu);
+    }
+}
+
+static t_stat env_reset(DEVICE *dptr)
+{
+    (void)dptr;
+    e450_env.s0 = 0x00u;
+    e450_env.s1 = 0x81u;
+    e450_env.own = 0x00u;
+    e450_env.clk = 0x00u;
+    return SCPE_OK;
+}
+
+static const char *env_description(DEVICE *dptr)
+{
+    (void)dptr;
+    return "Philips PCF8584 I2C Environmental Controller (envctrl, EBus 0x14,600000)";
+}
+
+UNIT env_unit = { UDATA(NULL, 0, 0) };
+DEVICE env_dev = {
+    "ENV", &env_unit, NULL, NULL,
+    1, 16, 16, 1, 16, 8,
+    NULL, NULL, &env_reset,
+    NULL, NULL, NULL, NULL, 0, 0, NULL,
+    NULL, NULL, NULL, NULL, NULL, &env_description
+};
+
+/* ==================== SAB82532 Dual Serial (ttya / ttyb) ==================== */
+
+#define SE_RX_SIZE 1024u
+typedef struct {
+    uint8  rx_buf[SE_RX_SIZE];
+    uint32 rx_head;
+    uint32 rx_tail;
+    uint8  imr0;
+    uint8  imr1;
+    uint8  ccr0;
+    uint8  mode;
+} E450_SE_CH;
+
+static E450_SE_CH e450_se[2];
+
+static void e450_se_push_rx(uint32 ch, uint8 c)
+{
+    E450_SE_CH *s = &e450_se[ch & 1u];
+    uint32 next = (s->rx_head + 1u) % SE_RX_SIZE;
+    if (next != s->rx_tail) {
+        s->rx_buf[s->rx_head] = c;
+        s->rx_head = next;
+        sparc_vcpu_wake(&sparc_cpu);
+    }
+}
+
+void ultra5_se_inject_rx(uint8 c)
+{
+    e450_se_push_rx(0u, c);
+}
+
+void ultra5_kbd_event(uint8 sun_code, t_bool down)
+{
+    (void)sun_code;
+    (void)down;
+}
+
+void ultra5_mse_event(int32 dx, int32 dy, uint8 buttons)
+{
+    (void)dx;
+    (void)dy;
+    (void)buttons;
+}
+
+static t_stat se_svc(UNIT *uptr)
+{
+    int32 c = sim_poll_kbd();
+    if (c >= SCPE_KFLAG) {
+        uint8 ch = (uint8)(c & 0xFF);
+        e450_se_push_rx(0u, ch);
+    }
+    sim_activate_after_abs(uptr, 5000u);
+    return SCPE_OK;
+}
+
+static uint8 e450_se_read_byte(uint32 off)
+{
+    uint32 ch = (off >= 0x40u) ? 1u : 0u;
+    uint32 reg = off & 0x3Fu;
+    E450_SE_CH *s = &e450_se[ch];
+    if (reg == 0x00u) { /* RFIFO */
+        if (s->rx_tail != s->rx_head) {
+            uint8 v = s->rx_buf[s->rx_tail];
+            s->rx_tail = (s->rx_tail + 1u) % SE_RX_SIZE;
+            return v;
+        }
+        return 0u;
+    }
+    if (reg == 0x20u) { /* [SAB82532] STAR */
+        uint8 star = 0x40u; /* XFW=1 (TX ready) */
+        if (s->rx_tail != s->rx_head)
+            star |= 0x20u; /* RFNE=1 */
+        return star;
+    }
+    if (reg == 0x25u) /* RBCL */
+        return (s->rx_tail != s->rx_head) ? 1u : 0u;
+    if (reg == 0x28u) /* RFC */
+        return 0u;
+    if (reg == 0x2Eu) /* VSTR */
+        return 0x82u;
+    return 0u;
+}
+
+static void e450_se_write_byte(uint32 off, uint8 val)
+{
+    uint32 ch = (off >= 0x40u) ? 1u : 0u;
+    uint32 reg = off & 0x3Fu;
+    E450_SE_CH *s = &e450_se[ch];
+    if (reg == 0x00u) { /* XFIFO */
+        if (ch == 0u) {
+            sim_putchar((int32)val);
+            fflush(stdout);
+        }
+        return;
+    }
+    if (reg == 0x22u) s->mode = val;
+    if (reg == 0x20u) s->ccr0 = val;
+    if (reg == 0x3Cu) s->imr0 = val;
+    if (reg == 0x3Du) s->imr1 = val;
+}
+
+UNIT se_unit = { UDATA(&se_svc, 0, 0) };
+static const char *se_description(DEVICE *dptr)
+{
+    (void)dptr;
+    return SPARC_MACH_SER_DESC;
+}
+
+DEVICE se_dev = {
+    "SE", &se_unit, NULL, NULL,
+    1, 16, 16, 1, 16, 8,
+    NULL, NULL, NULL,
+    NULL, NULL, NULL, NULL, 0, 0, NULL,
+    NULL, NULL, NULL, NULL, NULL, &se_description
+};
+
+/* ==================== PCI Config Space Table ==================== */
+
+enum {
+    PCI_FN_EBUS = 0,
+    PCI_FN_HME,
+    PCI_FN_GLM0,
+    PCI_FN_GLM1,
+    PCI_FN_M64,
+    PCI_FN_MSER,
+    PCI_FN_COUNT
+};
+
+static SPARC_PSYCHO_PCI_FN e450_pci_fn[PCI_FN_COUNT];
+static uint32 e450_ebus_bar0 = E450_EBUS_BAR0_BASE;
+static uint32 e450_ebus_bar1 = E450_EBUS_BAR1_BASE;
+static uint32 e450_hme_bar0  = E450_HME_BAR0_BASE;
+static uint32 e450_m64_bar0  = U5_M64_BAR0_BASE;
+
+static void cfg_set16(uint8 cfg[256], uint32 off, uint16 v)
+{
+    cfg[off] = (uint8)(v & 0xFFu);
+    cfg[off + 1u] = (uint8)((v >> 8) & 0xFFu);
+}
+
+static void cfg_set32(uint8 cfg[256], uint32 off, uint32 v)
+{
+    cfg[off] = (uint8)(v & 0xFFu);
+    cfg[off + 1u] = (uint8)((v >> 8) & 0xFFu);
+    cfg[off + 2u] = (uint8)((v >> 16) & 0xFFu);
+    cfg[off + 3u] = (uint8)((v >> 24) & 0xFFu);
+}
+
+static void e450_sync_glm_bars(void)
+{
+    uint32 bar0, bar1, bar2;
+    uint8 cmd;
+
+    bar0 = sparc_psycho_cfg_rd(e450_pci_fn[PCI_FN_GLM0].cfg, 0x10u, 4u) & ~0x3u;
+    bar1 = sparc_psycho_cfg_rd(e450_pci_fn[PCI_FN_GLM0].cfg, 0x14u, 4u) & ~0xFu;
+    bar2 = sparc_psycho_cfg_rd(e450_pci_fn[PCI_FN_GLM0].cfg, 0x18u, 4u) & ~0xFu;
+    cmd  = e450_pci_fn[PCI_FN_GLM0].cfg[0x04u];
+    ultra5_glm_set_bars(0u, bar0, bar1, bar2, cmd);
+
+    bar0 = sparc_psycho_cfg_rd(e450_pci_fn[PCI_FN_GLM1].cfg, 0x10u, 4u) & ~0x3u;
+    bar1 = sparc_psycho_cfg_rd(e450_pci_fn[PCI_FN_GLM1].cfg, 0x14u, 4u) & ~0xFu;
+    bar2 = sparc_psycho_cfg_rd(e450_pci_fn[PCI_FN_GLM1].cfg, 0x18u, 4u) & ~0xFu;
+    cmd  = e450_pci_fn[PCI_FN_GLM1].cfg[0x04u];
+    ultra5_glm_set_bars(1u, bar0, bar1, bar2, cmd);
+}
+
+uint32 e450_glm_get_bar0(uint32 ch)
+{
+    uint32 b0 = 0u;
+    ultra5_glm_get_bars(ch, &b0, NULL, NULL);
+    return b0;
+}
+
+uint32 e450_glm_get_bar1(uint32 ch)
+{
+    uint32 b1 = 0u;
+    ultra5_glm_get_bars(ch, NULL, &b1, NULL);
+    return b1;
+}
+
+uint32 e450_glm_get_bar2(uint32 ch)
+{
+    uint32 b2 = 0u;
+    ultra5_glm_get_bars(ch, NULL, NULL, &b2);
+    return b2;
+}
+
+void ultra5_pci_reinit_cfg(void)
+{
+    uint32 i;
+    for (i = 0u; i < PCI_FN_COUNT; i++)
+        memset(&e450_pci_fn[i], 0, sizeof(e450_pci_fn[i]));
+
+    /* 1:1.0 EBus2 (108e:1000) */
+    cfg_set16(e450_pci_fn[PCI_FN_EBUS].cfg, 0x00u, U5_PCI_VID_SUN);
+    cfg_set16(e450_pci_fn[PCI_FN_EBUS].cfg, 0x02u, U5_PCI_DID_EBUS2);
+    cfg_set16(e450_pci_fn[PCI_FN_EBUS].cfg, 0x04u, 0x0007u);
+    cfg_set32(e450_pci_fn[PCI_FN_EBUS].cfg, 0x08u, 0x06800001u);
+    e450_pci_fn[PCI_FN_EBUS].cfg[0x0Eu] = 0x80u;
+    cfg_set32(e450_pci_fn[PCI_FN_EBUS].cfg, 0x10u, e450_ebus_bar0);
+    cfg_set32(e450_pci_fn[PCI_FN_EBUS].cfg, 0x14u, e450_ebus_bar1);
+    e450_pci_fn[PCI_FN_EBUS].bar_mask[0] = 0xFF000000ULL;
+    e450_pci_fn[PCI_FN_EBUS].bar_mask[1] = 0xFF000000ULL;
+
+    /* 1:1.1 HME (108e:1001) */
+    cfg_set16(e450_pci_fn[PCI_FN_HME].cfg, 0x00u, U5_PCI_VID_SUN);
+    cfg_set16(e450_pci_fn[PCI_FN_HME].cfg, 0x02u, U5_PCI_DID_HME);
+    cfg_set16(e450_pci_fn[PCI_FN_HME].cfg, 0x04u, 0x0006u);
+    cfg_set32(e450_pci_fn[PCI_FN_HME].cfg, 0x08u, 0x02000001u);
+    cfg_set32(e450_pci_fn[PCI_FN_HME].cfg, 0x10u, e450_hme_bar0);
+    e450_pci_fn[PCI_FN_HME].bar_mask[0] = 0xFFFF8000ULL;
+    e450_pci_fn[PCI_FN_HME].cfg[0x3Cu] = (uint8)E450_INO_HME;
+    e450_pci_fn[PCI_FN_HME].cfg[0x3Du] = 0x01u;
+
+    /* 1:2.0 Onboard SYM53C875 #0 (glm0: internal 4-bay) */
+    cfg_set16(e450_pci_fn[PCI_FN_GLM0].cfg, 0x00u, U5_PCI_VID_SYMBIOS);
+    cfg_set16(e450_pci_fn[PCI_FN_GLM0].cfg, 0x02u, U5_PCI_DID_53C875);
+    cfg_set16(e450_pci_fn[PCI_FN_GLM0].cfg, 0x04u, 0x0007u);
+    cfg_set32(e450_pci_fn[PCI_FN_GLM0].cfg, 0x08u, 0x01000004u);
+    cfg_set32(e450_pci_fn[PCI_FN_GLM0].cfg, 0x10u, E450_GLM0_IO_BASE | 1u);
+    cfg_set32(e450_pci_fn[PCI_FN_GLM0].cfg, 0x14u, E450_GLM0_MEM_BASE);
+    cfg_set32(e450_pci_fn[PCI_FN_GLM0].cfg, 0x18u, E450_GLM0_RAM_BASE);
+    e450_pci_fn[PCI_FN_GLM0].bar_mask[0] = 0xFFFFFF01ULL;
+    e450_pci_fn[PCI_FN_GLM0].bar_mask[1] = 0xFFFFFF00ULL;
+    e450_pci_fn[PCI_FN_GLM0].bar_mask[2] = 0xFFFFF000ULL;
+    e450_pci_fn[PCI_FN_GLM0].cfg[0x3Cu] = (uint8)ultra5_glm_get_ino(0u);
+    e450_pci_fn[PCI_FN_GLM0].cfg[0x3Du] = 0x01u;
+
+    /* 1:3.0 Onboard SYM53C875 #1 (glm1: removable CD-ROM/tape/ext) */
+    cfg_set16(e450_pci_fn[PCI_FN_GLM1].cfg, 0x00u, U5_PCI_VID_SYMBIOS);
+    cfg_set16(e450_pci_fn[PCI_FN_GLM1].cfg, 0x02u, U5_PCI_DID_53C875);
+    cfg_set16(e450_pci_fn[PCI_FN_GLM1].cfg, 0x04u, 0x0007u);
+    cfg_set32(e450_pci_fn[PCI_FN_GLM1].cfg, 0x08u, 0x01000004u);
+    cfg_set32(e450_pci_fn[PCI_FN_GLM1].cfg, 0x10u, E450_GLM1_IO_BASE | 1u);
+    cfg_set32(e450_pci_fn[PCI_FN_GLM1].cfg, 0x14u, E450_GLM1_MEM_BASE);
+    cfg_set32(e450_pci_fn[PCI_FN_GLM1].cfg, 0x18u, E450_GLM1_RAM_BASE);
+    e450_pci_fn[PCI_FN_GLM1].bar_mask[0] = 0xFFFFFF01ULL;
+    e450_pci_fn[PCI_FN_GLM1].bar_mask[1] = 0xFFFFFF00ULL;
+    e450_pci_fn[PCI_FN_GLM1].bar_mask[2] = 0xFFFFF000ULL;
+    e450_pci_fn[PCI_FN_GLM1].cfg[0x3Cu] = (uint8)ultra5_glm_get_ino(1u);
+    e450_pci_fn[PCI_FN_GLM1].cfg[0x3Du] = 0x01u;
+
+    /* 2:1.0 Optional PGX24 / SUNW,m64B (ATI Mach64 1002:4754) */
+    cfg_set16(e450_pci_fn[PCI_FN_M64].cfg, 0x00u, U5_PCI_VID_ATI);
+    cfg_set16(e450_pci_fn[PCI_FN_M64].cfg, 0x02u, U5_PCI_DID_M64);
+    cfg_set16(e450_pci_fn[PCI_FN_M64].cfg, 0x04u, 0x0002u);
+    cfg_set32(e450_pci_fn[PCI_FN_M64].cfg, 0x08u, 0x0300005Cu);
+    cfg_set32(e450_pci_fn[PCI_FN_M64].cfg, 0x10u, e450_m64_bar0);
+    e450_pci_fn[PCI_FN_M64].bar_mask[0] = 0xFF000000ULL;
+    e450_pci_fn[PCI_FN_M64].cfg[0x3Cu] = (uint8)E450_INO_M64;
+    e450_pci_fn[PCI_FN_M64].cfg[0x3Du] = 0x01u;
+
+    /* Dynamic optional MSER (Oxford OX16PCI954 1415:9501) */
+    if (ultra5_mser_is_enabled()) {
+        uint32 b0 = 0u, b1 = 0u;
+        ultra5_mser_get_bars(&b0, &b1);
+        cfg_set16(e450_pci_fn[PCI_FN_MSER].cfg, 0x00u, U5_PCI_VID_OXFORD);
+        cfg_set16(e450_pci_fn[PCI_FN_MSER].cfg, 0x02u, U5_PCI_DID_OX954);
+        cfg_set16(e450_pci_fn[PCI_FN_MSER].cfg, 0x04u, 0x0001u);
+        cfg_set32(e450_pci_fn[PCI_FN_MSER].cfg, 0x08u, 0x07000201u);
+        cfg_set32(e450_pci_fn[PCI_FN_MSER].cfg, 0x10u, b0 | 1u);
+        cfg_set32(e450_pci_fn[PCI_FN_MSER].cfg, 0x14u, b1 | 1u);
+        e450_pci_fn[PCI_FN_MSER].bar_mask[0] = 0xFFFFFFE1ULL;
+        e450_pci_fn[PCI_FN_MSER].bar_mask[1] = 0xFFFFFFE1ULL;
+        e450_pci_fn[PCI_FN_MSER].cfg[0x3Cu] = (uint8)ultra5_mser_get_ino();
+        e450_pci_fn[PCI_FN_MSER].cfg[0x3Du] = 0x01u;
+    }
+
+    e450_sync_glm_bars();
+}
+
+static SPARC_PSYCHO_PCI_FN *e450_cfg_lookup(uint32 bus, uint32 dev, uint32 fn)
+{
+    uint32 mb = 0u, md = 0u;
+    if (bus == PSYCHO_BUS_PBMB && dev == E450_DEV_EBUS_HME && fn == 0u)
+        return &e450_pci_fn[PCI_FN_EBUS];
+    if (bus == PSYCHO_BUS_PBMB && dev == E450_DEV_EBUS_HME && fn == 1u)
+        return &e450_pci_fn[PCI_FN_HME];
+    if (bus == PSYCHO_BUS_PBMB && dev == E450_DEV_GLM0 && fn == 0u)
+        return ultra5_glm_is_enabled() ? &e450_pci_fn[PCI_FN_GLM0] : NULL;
+    if (bus == PSYCHO_BUS_PBMB && dev == E450_DEV_GLM1 && fn == 0u)
+        return ultra5_glm_is_enabled() ? &e450_pci_fn[PCI_FN_GLM1] : NULL;
+    if (bus == PSYCHO_BUS_PBMA && dev == 1u && fn == 0u)
+        return (ultra5_m64_screen_console() || ultra5_m64_window_open()) ? &e450_pci_fn[PCI_FN_M64] : NULL;
+    if (ultra5_mser_is_enabled()) {
+        ultra5_mser_get_slot(&mb, &md);
+        if (bus == mb && dev == md && fn == 0u)
+            return &e450_pci_fn[PCI_FN_MSER];
+    }
+    return NULL;
+}
+
+static t_uint64 e450_pci_cfg_read(uint32 off, uint32 size)
+{
+    uint32 bus = (off >> 16) & 0xFFu;
+    uint32 dev = (off >> 11) & 0x1Fu;
+    uint32 fn  = (off >> 8) & 0x07u;
+    uint32 reg = off & 0xFFu;
+    SPARC_PSYCHO_PCI_FN *pfn;
+    uint32 v = 0u, i;
+
+    /* Root Psycho host bridge (0:0.0) — raw PCI byte order (BE-packed for SPARC) */
+    if (bus == 0u && dev == 0u && fn == 0u) {
+        static const uint8 host_cfg[16] = {
+            0x8Eu, 0x10u, 0x00u, 0x80u, 0x06u, 0x00u, 0x00u, 0x00u,
+            0x01u, 0x00u, 0x00u, 0x06u, 0x00u, 0x00u, 0x00u, 0x00u
+        };
+        if (reg < 16u) {
+            for (i = 0u; i < size && reg + i < 16u; i++)
+                v = (v << 8) | (uint32)host_cfg[reg + i];
+            return (t_uint64)v;
+        }
+        return 0ULL;
+    }
+
+    pfn = e450_cfg_lookup(bus, dev, fn);
+    if (!pfn) {
+        return (size == 1u) ? 0xFFULL :
+               (size == 2u) ? 0xFFFFULL : 0xFFFFFFFFULL;
+    }
+    /* Return raw PCI bytes packed BE (matches ultra5_io.c / SPARC ASI 0x14 view) */
+    for (i = 0u; i < size && (reg + i) < 256u; i++)
+        v = (v << 8) | (uint32)pfn->cfg[reg + i];
+    return (t_uint64)v;
+}
+
+static void e450_pci_cfg_write(uint32 off, uint32 size, t_uint64 val)
+{
+    uint32 bus = (off >> 16) & 0xFFu;
+    uint32 dev = (off >> 11) & 0x1Fu;
+    uint32 fn  = (off >> 8) & 0x07u;
+    uint32 reg = off & 0xFFu;
+    SPARC_PSYCHO_PCI_FN *pfn = e450_cfg_lookup(bus, dev, fn);
+    t_bool bar_changed = FALSE;
+    uint32 i;
+
+    if (!pfn)
+        return;
+
+    if (reg >= 0x10u && reg < 0x28u && size == 4u) {
+        /* Convert SPARC BE-packed raw PCI word into LE uint32 for BAR sizing */
+        uint32 le_val = (((uint32)val & 0x000000FFu) << 24) |
+                        (((uint32)val & 0x0000FF00u) <<  8) |
+                        (((uint32)val & 0x00FF0000u) >>  8) |
+                        (((uint32)val & 0xFF000000u) >> 24);
+        sparc_psycho_cfg_wr_bar(pfn, reg, size, le_val, &bar_changed);
+        if (bar_changed) {
+            if (pfn == &e450_pci_fn[PCI_FN_EBUS]) {
+                e450_ebus_bar0 = sparc_psycho_cfg_rd(pfn->cfg, 0x10u, 4u) & ~0xFu;
+                e450_ebus_bar1 = sparc_psycho_cfg_rd(pfn->cfg, 0x14u, 4u) & ~0xFu;
+            } else if (pfn == &e450_pci_fn[PCI_FN_HME]) {
+                e450_hme_bar0 = sparc_psycho_cfg_rd(pfn->cfg, 0x10u, 4u) & ~0xFu;
+            } else if (pfn == &e450_pci_fn[PCI_FN_M64]) {
+                e450_m64_bar0 = sparc_psycho_cfg_rd(pfn->cfg, 0x10u, 4u) & ~0xFu;
+            } else if (pfn == &e450_pci_fn[PCI_FN_GLM0] || pfn == &e450_pci_fn[PCI_FN_GLM1]) {
+                e450_sync_glm_bars();
+            } else if (pfn == &e450_pci_fn[PCI_FN_MSER]) {
+                uint32 b0 = sparc_psycho_cfg_rd(pfn->cfg, 0x10u, 4u) & ~0x3u;
+                uint32 b1 = sparc_psycho_cfg_rd(pfn->cfg, 0x14u, 4u) & ~0x3u;
+                ultra5_mser_set_bars(b0, b1);
+            }
+        }
+        return;
+    }
+
+    for (i = 0u; i < size && (reg + i) < 256u; i++) {
+        uint32 r = reg + i;
+        if (r < 0x04u || (r >= 0x08u && r < 0x10u))
+            continue;
+        pfn->cfg[r] = (uint8)((val >> ((size - 1u - i) * 8u)) & 0xFFu);
+    }
+    if (pfn == &e450_pci_fn[PCI_FN_GLM0] || pfn == &e450_pci_fn[PCI_FN_GLM1])
+        e450_sync_glm_bars();
+}
+
+/* ==================== Board Physical Address Dispatch ==================== */
+
+static t_bool e450_ebus_mem_read(uint32 off, uint32 size, t_uint64 *val)
+{
+    uint32 i;
+    t_uint64 v = 0ULL;
+    if (off >= 0x400000u && off < 0x400100u) {
+        for (i = 0u; i < size; i++)
+            v = (v << 8) | (t_uint64)e450_se_read_byte((off - 0x400000u) + i);
+        *val = v;
+        return TRUE;
+    }
+    if (off >= E450_EBUS_ENV_OFF && off < E450_EBUS_ENV_OFF + E450_EBUS_ENV_SIZE) {
+        for (i = 0u; i < size; i++)
+            v = (v << 8) | (t_uint64)e450_env_read_byte((off - E450_EBUS_ENV_OFF) + i);
+        *val = v;
+        return TRUE;
+    }
+    if (off < M48T59_SIZE) {
+        for (i = 0u; i < size; i++)
+            v = (v << 8) | (t_uint64)e450_rtc_read_byte(off + i);
+        *val = v;
+        return TRUE;
+    }
+    *val = 0ULL;
+    return TRUE;
+}
+
+static t_bool e450_ebus_mem_write(uint32 off, uint32 size, t_uint64 val)
+{
+    uint32 i;
+    if (off >= 0x400000u && off < 0x400100u) {
+        for (i = 0u; i < size; i++) {
+            uint8 b = (uint8)((val >> ((size - 1u - i) * 8u)) & 0xFFu);
+            e450_se_write_byte((off - 0x400000u) + i, b);
+        }
+        return TRUE;
+    }
+    if (off >= E450_EBUS_ENV_OFF && off < E450_EBUS_ENV_OFF + E450_EBUS_ENV_SIZE) {
+        for (i = 0u; i < size; i++) {
+            uint8 b = (uint8)((val >> ((size - 1u - i) * 8u)) & 0xFFu);
+            e450_env_write_byte((off - E450_EBUS_ENV_OFF) + i, b);
+        }
+        return TRUE;
+    }
+    if (off < M48T59_SIZE) {
+        for (i = 0u; i < size; i++) {
+            uint8 b = (uint8)((val >> ((size - 1u - i) * 8u)) & 0xFFu);
+            e450_rtc_write_byte(off + i, b);
+        }
+        return TRUE;
+    }
+    return TRUE;
+}
+
+t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
+{
+    uint32 i;
+    t_uint64 v = 0ULL;
+
+    if (!val)
+        return FALSE;
+
+    /* Guest RAM */
+    if (sparc_mem && pa < sparc_mem_size) {
+        if (size > sparc_mem_size - pa)
+            return FALSE;
+        for (i = 0u; i < size; i++)
+            v = (v << 8) | (t_uint64)sparc_mem[pa + i];
+        *val = v;
+        return TRUE;
+    }
+
+    /* Clean-room PROM / OFWT / Scratch SRAM */
+    if (pa >= U5_PHYS_PROM && pa <= U5_PHYS_PROM_END) {
+        uint32 off = (uint32)(pa - U5_PHYS_PROM);
+        if (off + size > U5_PROM_SIZE)
+            return FALSE;
+        e450_prom_ensure_size();
+        for (i = 0u; i < size; i++)
+            v = (v << 8) | (t_uint64)e450_prom[off + i];
+        *val = v;
+        return TRUE;
+    }
+
+    /* Tier 1 HostFS MMIO Doorbell (0x1FFF1500000) */
+    if (pa >= SPARC_HOSTFS_PA && pa < SPARC_HOSTFS_PA + SPARC_HOSTFS_SIZE) {
+        *val = sparc_hostfs_read((uint32)(pa - SPARC_HOSTFS_PA), size);
+        return TRUE;
+    }
+
+    /* Fixed OBP polled UART / RTC aliases (0x1FFF1400000) */
+    if (pa >= 0x1FFF1400000ULL && pa < 0x1FFF1400100ULL) {
+        return e450_ebus_mem_read(0x400000u + (uint32)(pa - 0x1FFF1400000ULL), size, val);
+    }
+
+    /* Psycho 0 PBM control / IOMMU / IMR / ICR */
+    if (pa >= PSYCHO_PHYS_PBM_BASE && pa <= PSYCHO_PHYS_PBM_END) {
+        *val = sparc_psycho_pbm_read(&e450_psycho.ctrl[0],
+                                     (uint32)(pa - PSYCHO_PHYS_PBM_BASE), size);
+        return TRUE;
+    }
+
+    /* PCI Configuration Space */
+    if (pa >= PSYCHO_PHYS_PCI_CFG && pa <= PSYCHO_PHYS_PCI_CFG_END) {
+        *val = e450_pci_cfg_read((uint32)(pa - PSYCHO_PHYS_PCI_CFG), size);
+        return TRUE;
+    }
+
+    /* PCI I/O Space (PBM A + PBM B) */
+    if (pa >= PSYCHO_PHYS_PBMA_IO && pa <= PSYCHO_PHYS_PBMB_IO_END) {
+        uint32 port = (uint32)(pa - PSYCHO_PHYS_PBMA_IO);
+        if (ultra5_glm_io_read(port, size, val))
+            return TRUE;
+        if (ultra5_mser_io_read(port, size, val))
+            return TRUE;
+        *val = 0xFFFFFFFFULL;
+        return TRUE;
+    }
+
+    /* PCI Memory Space (PBM A + PBM B) */
+    if (pa >= PSYCHO_PHYS_PBMA_MEM && pa <= PSYCHO_PHYS_PBMB_MEM_END) {
+        uint32 maddr = (uint32)(pa & 0xFFFFFFFFULL);
+        if (ultra5_glm_mem_read(maddr, size, val))
+            return TRUE;
+        if (maddr >= e450_ebus_bar1 && maddr < e450_ebus_bar1 + 0x01000000u)
+            return e450_ebus_mem_read(maddr - e450_ebus_bar1, size, val);
+        if (maddr >= e450_hme_bar0 && maddr < e450_hme_bar0 + 0x8000u) {
+            *val = ultra5_hme_read(maddr - e450_hme_bar0, size);
+            return TRUE;
+        }
+        if (maddr >= e450_m64_bar0 && maddr < e450_m64_bar0 + U5_M64_BAR0_SIZE) {
+            *val = ultra5_m64_read(maddr - e450_m64_bar0, size);
+            return TRUE;
+        }
+        *val = 0ULL;
+        return TRUE;
+    }
+
+    *val = 0ULL;
+    return TRUE;
+}
+
+t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
+{
+    uint32 i;
+
+    /* Guest RAM */
+    if (sparc_mem && pa < sparc_mem_size) {
+        if (size > sparc_mem_size - pa)
+            return FALSE;
+        for (i = 0u; i < size; i++)
+            sparc_mem[pa + i] = (uint8)((val >> ((size - 1u - i) * 8u)) & 0xFFu);
+        return TRUE;
+    }
+
+    /* PROM scratch SRAM (top 64 KB writable to OFW ASM) */
+    if (pa >= U5_PHYS_PROM + U5_PROM_SCRATCH_OFF && pa <= U5_PHYS_PROM_END) {
+        uint32 off = (uint32)(pa - U5_PHYS_PROM);
+        if (off + size > U5_PROM_SIZE)
+            return FALSE;
+        for (i = 0u; i < size; i++)
+            e450_prom[off + i] = (uint8)((val >> ((size - 1u - i) * 8u)) & 0xFFu);
+        return TRUE;
+    }
+
+    /* Tier 1 HostFS MMIO Doorbell */
+    if (pa >= SPARC_HOSTFS_PA && pa < SPARC_HOSTFS_PA + SPARC_HOSTFS_SIZE) {
+        sparc_hostfs_write((uint32)(pa - SPARC_HOSTFS_PA), size, val);
+        return TRUE;
+    }
+
+    /* Fixed OBP polled UART alias */
+    if (pa >= 0x1FFF1400000ULL && pa < 0x1FFF1400100ULL) {
+        return e450_ebus_mem_write(0x400000u + (uint32)(pa - 0x1FFF1400000ULL), size, val);
+    }
+
+    /* Psycho 0 PBM control / IOMMU / IMR / ICR */
+    if (pa >= PSYCHO_PHYS_PBM_BASE && pa <= PSYCHO_PHYS_PBM_END) {
+        sparc_psycho_pbm_write(&e450_psycho.ctrl[0],
+                               (uint32)(pa - PSYCHO_PHYS_PBM_BASE), size, val);
+        return TRUE;
+    }
+
+    /* PCI Configuration Space */
+    if (pa >= PSYCHO_PHYS_PCI_CFG && pa <= PSYCHO_PHYS_PCI_CFG_END) {
+        e450_pci_cfg_write((uint32)(pa - PSYCHO_PHYS_PCI_CFG), size, val);
+        return TRUE;
+    }
+
+    /* PCI I/O Space (PBM A + PBM B) */
+    if (pa >= PSYCHO_PHYS_PBMA_IO && pa <= PSYCHO_PHYS_PBMB_IO_END) {
+        uint32 port = (uint32)(pa - PSYCHO_PHYS_PBMA_IO);
+        if (ultra5_glm_io_write(port, size, val))
+            return TRUE;
+        if (ultra5_mser_io_write(port, size, val))
+            return TRUE;
+        return TRUE;
+    }
+
+    /* PCI Memory Space (PBM A + PBM B) */
+    if (pa >= PSYCHO_PHYS_PBMA_MEM && pa <= PSYCHO_PHYS_PBMB_MEM_END) {
+        uint32 maddr = (uint32)(pa & 0xFFFFFFFFULL);
+        if (ultra5_glm_mem_write(maddr, size, val))
+            return TRUE;
+        if (maddr >= e450_ebus_bar1 && maddr < e450_ebus_bar1 + 0x01000000u)
+            return e450_ebus_mem_write(maddr - e450_ebus_bar1, size, val);
+        if (maddr >= e450_hme_bar0 && maddr < e450_hme_bar0 + 0x8000u) {
+            ultra5_hme_write(maddr - e450_hme_bar0, size, val);
+            return TRUE;
+        }
+        if (maddr >= e450_m64_bar0 && maddr < e450_m64_bar0 + U5_M64_BAR0_SIZE) {
+            ultra5_m64_write(maddr - e450_m64_bar0, size, val);
+            return TRUE;
+        }
+        return TRUE;
+    }
+
+    return TRUE;
+}
+
+const uint8 *sparc_phys_host_ptr(t_uint64 pa_page)
+{
+    if (sparc_mem && pa_page < sparc_mem_size && SPARC_PAGE_SIZE <= sparc_mem_size - pa_page)
+        return sparc_mem + pa_page;
+    if (pa_page >= U5_PHYS_PROM && pa_page <= U5_PHYS_PROM_END) {
+        uint32 off = (uint32)(pa_page - U5_PHYS_PROM);
+        if (off <= U5_PROM_SIZE && SPARC_PAGE_SIZE <= U5_PROM_SIZE - off) {
+            e450_prom_ensure_size();
+            return e450_prom + off;
+        }
+    }
+    return NULL;
+}
+
+/* ==================== Shared Board Hook Contract ==================== */
+
+void ultra5_set_irq(uint32 ino, t_bool level)
+{
+    sparc_psycho_set_irq(&e450_psycho.ctrl[0], ino, level);
+}
+
+uint32 ultra5_pci_route_ino(uint32 bus, uint32 dev, uint32 pin)
+{
+    if (bus == PSYCHO_BUS_PBMB && dev == E450_DEV_GLM0)
+        return E450_INO_GLM0;
+    if (bus == PSYCHO_BUS_PBMB && dev == E450_DEV_GLM1)
+        return E450_INO_GLM1;
+    return sparc_psycho_route_ino(bus, dev, pin);
+}
+
+t_bool ultra5_iommu_translate(t_uint64 dma_addr, t_uint64 *pa)
+{
+    return sparc_psycho_iommu_translate(&e450_psycho.ctrl[0], dma_addr, pa);
+}
+
+t_bool ultra5_dma_copy_to_guest(uint32 dma_addr, const uint8 *src, uint32 len)
+{
+    return sparc_psycho_dma_copy_to_guest(&e450_psycho.ctrl[0], dma_addr, src, len);
+}
+
+t_bool ultra5_dma_copy_from_guest(uint32 dma_addr, uint8 *dst, uint32 len)
+{
+    return sparc_psycho_dma_copy_from_guest(&e450_psycho.ctrl[0], dma_addr, dst, len);
+}
+
+void sparc_check_irqs(SPARC_CPU *cpu)
+{
+    if (!cpu)
+        return;
+    if (!(cpu->pstate & PSTATE_IE))
+        return;
+    (void)sparc_psycho_deliver_pending(&e450_psycho.ctrl[0], cpu);
+}
+
+t_bool sparc_has_pending_ext_irq(void)
+{
+    return sparc_psycho_has_pending_irq(&e450_psycho.ctrl[0]);
+}
+
+void sparc_board_poll(void)
+{
+}
+
+void ultra5_io_quiesce(void)
+{
+    ultra5_glm_quiesce();
+}
+
+t_bool ultra5_io_has_active_cmd(void)
+{
+    return (simh_blkio_pending_count() != 0u) ? TRUE : FALSE;
+}
+
+void ultra5_io_poll_done(void)
+{
+}
+
+t_bool ultra5_periph_sleep_enabled(void)
+{
+    return TRUE;
+}
+
+t_bool ultra5_sleep_trace_enabled(void)
+{
+    return FALSE;
+}
+
+t_bool ultra5_cs4231_is_active(void)
+{
+    return FALSE;
+}
+
+void ultra5_cs4231_tick(void)
+{
+}
+
+/* Enterprise 450 is 100% pure UltraSCSI: zero IDE drives */
+t_bool ultra5_ide_read_sectors(int unit, t_uint64 lba, uint32 count, uint8 *buf)
+{
+    (void)unit; (void)lba; (void)count; (void)buf;
+    return FALSE;
+}
+
+t_bool ultra5_ide_write_sectors(int unit, t_uint64 lba, uint32 count, const uint8 *buf)
+{
+    (void)unit; (void)lba; (void)count; (void)buf;
+    return FALSE;
+}
+
+t_bool ultra5_ide_is_attached(int unit)
+{
+    (void)unit;
+    return FALSE;
+}
+
+t_bool ultra5_ide_is_cdrom(int unit)
+{
+    (void)unit;
+    return FALSE;
+}
+
+uint32 ultra5_ide_sector_count(int unit)
+{
+    (void)unit;
+    return 0u;
+}
+
+/* ==================== ROM / Psycho / EBus2 / RTC Devices ==================== */
+
+static t_stat rom_attach(UNIT *uptr, CONST char *cptr)
+{
+    FILE *fp;
+    size_t n;
+    t_stat r = attach_unit(uptr, cptr);
+    if (r != SCPE_OK)
+        return r;
+    fp = uptr->fileref;
+    if (!fp)
+        return SCPE_IOERR;
+    fseek(fp, 0, SEEK_SET);
+    memset(e450_prom, 0, sizeof(e450_prom));
+    n = fread(e450_prom, 1, U5_PROM_SIZE, fp);
+    if (n == 0u)
+        return SCPE_IOERR;
+    e450_prom_loaded = TRUE;
+    ultra5_pci_reinit_cfg();
+    ultra5_prom_init_tree();
+    return SCPE_OK;
+}
+
+static t_stat rom_reset(DEVICE *dptr)
+{
+    (void)dptr;
+    e450_prom_ensure_size();
+    ultra5_prom_patch_u32(0x2020u, 1u); /* cif_asm_enable = 1 */
+    ultra5_pci_reinit_cfg();
+    ultra5_prom_init_tree();
+    return SCPE_OK;
+}
+
+UNIT rom_unit = { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_RO, U5_PROM_SIZE) };
+static const char *rom_description(DEVICE *dptr)
+{
+    (void)dptr;
+    return "Clean-room SPARC v9 Open Firmware PROM (512 KB, PA 0x1FFF0000000)";
+}
+
+DEVICE rom_dev = {
+    "ROM", &rom_unit, NULL, NULL,
+    1, 16, 20, 1, 16, 8,
+    NULL, NULL, &rom_reset,
+    NULL, &rom_attach, NULL, NULL, 0, 0, NULL,
+    NULL, NULL, NULL, NULL, NULL, &rom_description
+};
+
+static t_stat psycho_reset(DEVICE *dptr)
+{
+    (void)dptr;
+    if (!e450_psycho.ctrl[0].present)
+        sparc_psycho_init(&e450_psycho);
+    else
+        sparc_psycho_reset(&e450_psycho);
+    ultra5_pci_reinit_cfg();
+    sim_activate_after_abs(&se_unit, 5000u);
+    return SCPE_OK;
+}
+
+static const char *psycho_description(DEVICE *dptr)
+{
+    (void)dptr;
+    return SPARC_MACH_BUS_DESC;
+}
+
+UNIT psycho_unit = { UDATA(NULL, 0, 0) };
+DEVICE psycho_dev = {
+    "PSYCHO", &psycho_unit, NULL, NULL,
+    1, 16, 20, 1, 16, 64,
+    NULL, NULL, &psycho_reset,
+    NULL, NULL, NULL, NULL, 0, 0, NULL,
+    NULL, NULL, NULL, NULL, NULL, &psycho_description
+};
+
+static const char *ebus_description(DEVICE *dptr)
+{
+    (void)dptr;
+    return SPARC_MACH_EBUS_DESC;
+}
+
+UNIT ebus_unit = { UDATA(NULL, 0, 0) };
+DEVICE ebus_dev = {
+    "EBUS", &ebus_unit, NULL, NULL,
+    1, 16, 24, 1, 16, 8,
+    NULL, NULL, NULL,
+    NULL, NULL, NULL, NULL, 0, 0, NULL,
+    NULL, NULL, NULL, NULL, NULL, &ebus_description
+};
+
+static const char *rtc_description(DEVICE *dptr)
+{
+    (void)dptr;
+    return SPARC_MACH_RTC_DESC;
+}
+
+UNIT rtc_unit = { UDATA(NULL, 0, M48T59_SIZE) };
+DEVICE rtc_dev = {
+    "RTC", &rtc_unit, NULL, NULL,
+    1, 16, 16, 1, 16, 8,
+    NULL, NULL, NULL,
+    NULL, NULL, NULL, NULL, 0, 0, NULL,
+    NULL, NULL, NULL, NULL, NULL, &rtc_description
+};

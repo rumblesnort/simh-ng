@@ -108,6 +108,18 @@ All source files, definitions, Open Firmware PROM, assembler tooling, and tests 
 29. **`[RFC768]` — _User Datagram Protocol (UDP)_**
     - J. Postel (August 1980) — IPv4 UDP datagram framing and checksum handling used by `sparc/ultra5/ultra5_nfsd.inc`.
 
+30. **`[E450OG]` — _Sun Enterprise 450 Server Owner's Guide_**
+    - Sun Microsystems, Inc. (Part No. `805-0429-12`) — Chassis layout, 1–4 UltraSPARC-II CPU modules, 16-DIMM memory banks, 10 PCI slots, 4–20 hot-plug UltraSCSI bays.
+
+31. **`[E450SM]` — _Sun Enterprise 450 Server Service Manual_**
+    - Sun Microsystems, Inc. (Part No. `805-0430-11`) — Psycho UPA-to-PCI bridge topology (`UPA_MID` `0x1f`/`0x04`/`0x06`), onboard PCIO/HME/dual-53C875 (`glm`), I2C/PCF8584 environmental bus (`envctrl` / `prtdiag`).
+
+32. **`[PSYCHO]` — _Sun Psycho (STP2223 / `108e:8000`) UPA-to-PCI Bridge Programmer's Reference_**
+    - Sun Microsystems, Inc. — Dual PBM A/B control/status, IOMMU (`0x0200..0x0210`), STC flush (`0x0218`), PCI IMR (`0x0C00..0x0DF8`), OBIO IMR (`0x1000..0x10F8`), ICR (`0x1400..0x18F8`), PCI config/IO/mem apertures, and INO mapping used in `sparc/sparc_psycho.{h,c}` and `sparc/e450/`.
+
+33. **`[PCF8584]` — _Philips PCF8584 I2C-Bus Controller Data Sheet_**
+    - Philips Semiconductors — Register interface (`S0`/`S1`/`S2`/`S3`) used for the clean-room `env_dev` stub in `sparc/e450/e450_io.c`.
+
 ## Clean-Room SPARC v9 Assembler Firmware (`sparc/ultra5/firmware/`)
 
 - **`src/ultra5_prom.S`**, **`src/ofw_cif.S`**, **`src/ofw_tree.S`**, **`src/ofw_hostfs.S`**, **`src/ofw_blk.S`**, **`src/ofw_fs.S`**, **`src/ofw_boot.S`**, **`src/ofw_devboot.S`**, **`src/ofw_inflate.S`**, **`src/ofw_bootfs.S`**, assembled by **`tools/sparc_asm.py`** into **`build/ultra5_prom.bin`**:

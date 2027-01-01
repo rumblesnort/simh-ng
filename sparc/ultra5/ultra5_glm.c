@@ -73,9 +73,16 @@ typedef struct GLM_CH_STATE {
 } GLM_CH_STATE;
 
 static GLM_CH_STATE g_glm[GLM_NUM_CHANNELS];
+#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+/* [E450SM] Onboard dual SYM53C875 UltraSCSI (scsi@2 glm0, scsi@3 glm1) on PBM B. */
+static t_bool g_glm_enabled = TRUE;
+static uint32 g_glm_bus = 1u;
+static uint32 g_glm_dev = 2u;
+#else
 static t_bool g_glm_enabled = FALSE; /* DISABLED by default for zero IDE-only regression */
 static uint32 g_glm_bus = 2u;        /* Default Simba A (pci@1,0) */
 static uint32 g_glm_dev = 1u;        /* Default slot 2:1 */
+#endif
 
 static SIMH_SCSI_PRESET g_disk_presets[GLM_NUM_DISKS] = {
     SIMH_SCSI_SUN_9_0G, SIMH_SCSI_SUN_4_2G, SIMH_SCSI_SUN_4_2G, SIMH_SCSI_SUN_4_2G,
@@ -101,6 +108,19 @@ static void glm_ensure_blkio(void)
 
 static void glm_disk_map(uint32 unit_idx, uint32 *ch_out, uint32 *tid_out)
 {
+#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+    /* [E450SM] glm0 targets 0..5 = internal/backplane; glm1 target 6 = removable CD-ROM. */
+    if (unit_idx < 6u) {
+        *ch_out = 0u;
+        *tid_out = unit_idx;
+    } else if (unit_idx == 6u) {
+        *ch_out = 1u;
+        *tid_out = 6u;
+    } else {
+        *ch_out = 1u;
+        *tid_out = 0u;
+    }
+#else
     if (unit_idx < 7u) {
         *ch_out = 0u;
         *tid_out = unit_idx;
@@ -108,6 +128,7 @@ static void glm_disk_map(uint32 unit_idx, uint32 *ch_out, uint32 *tid_out)
         *ch_out = 1u;
         *tid_out = 0u;
     }
+#endif
 }
 
 static void glm_tape_map(uint32 unit_idx, uint32 *ch_out, uint32 *tid_out)
@@ -162,7 +183,11 @@ static void glm_ensure_init(void)
             bus.targets[t] = &g_glm[c].devs[t];
         (void)simh_53c8xx_init(&g_glm[c].hba, &bus, (int)c);
         simh_53c8xx_set_trace(&g_glm[c].hba, trace_on);
+#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+        g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev + c, 1u);
+#else
         g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev, c + 1u);
+#endif
         g_glm[c].inited = TRUE;
     }
 }
@@ -209,7 +234,11 @@ uint32 ultra5_glm_get_ino(uint32 fn)
 {
     if (fn >= GLM_NUM_CHANNELS)
         return 0u;
+#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+    return ultra5_pci_route_ino(g_glm_bus, g_glm_dev + fn, 1u);
+#else
     return ultra5_pci_route_ino(g_glm_bus, g_glm_dev, fn + 1u);
+#endif
 }
 
 void ultra5_glm_quiesce(void)
@@ -479,7 +508,11 @@ static t_stat glm_reset(DEVICE *dptr)
     glm_ensure_init();
     ultra5_glm_quiesce();
     for (c = 0u; c < GLM_NUM_CHANNELS; c++) {
+#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+        g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev + c, 1u);
+#else
         g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev, c + 1u);
+#endif
         simh_53c8xx_reset(&g_glm[c].hba);
     }
     return SCPE_OK;
@@ -523,7 +556,11 @@ static t_stat glm_set_enable(UNIT *uptr, int32 val, CONST char *cptr, void *desc
         glm_dev.flags |= DEV_DIS;
     glm_ensure_init();
     for (c = 0u; c < GLM_NUM_CHANNELS; c++)
+#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+        g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev + c, 1u);
+#else
         g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev, c + 1u);
+#endif
     ultra5_pci_reinit_cfg();
     ultra5_prom_init_tree();
     return SCPE_OK;
@@ -544,7 +581,11 @@ static t_stat glm_set_slot(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
     g_glm_dev = (uint32)dev;
     glm_ensure_init();
     for (c = 0u; c < GLM_NUM_CHANNELS; c++)
+#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+        g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev + c, 1u);
+#else
         g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev, c + 1u);
+#endif
     ultra5_pci_reinit_cfg();
     ultra5_prom_init_tree();
     return SCPE_OK;
@@ -673,7 +714,11 @@ DEVICE glm_dev = {
     GLM_NUM_DISKS, 16, 32, 4, 16, 32,
     NULL, NULL, &glm_reset,
     NULL, &glm_attach, &glm_detach,
+#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+    NULL, DEV_DISABLE, 0, NULL,
+#else
     NULL, DEV_DISABLE | DEV_DIS, 0, NULL,
+#endif
     NULL, NULL, NULL, NULL, NULL, &glm_description
 };
 

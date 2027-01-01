@@ -1208,6 +1208,9 @@ void ultra5_m64_handle_close(void)
 #elif SPARC_MACH_ID == SPARC_MACH_ID_BLADE150
 #define M64_WIN_TITLE   "simh-ng: Sun Blade 150 (Open Firmware / m64B)"
 #define M64_PNG_DEFAULT "blade150-screenshot.png"
+#elif SPARC_MACH_ID == SPARC_MACH_ID_E450
+#define M64_WIN_TITLE   "simh-ng: Sun Enterprise 450 (PGX24 / Open Firmware)"
+#define M64_PNG_DEFAULT "e450-screenshot.png"
 #else
 #define M64_WIN_TITLE   "simh-ng: Sun Ultra 5 (Open Firmware / m64B)"
 #define M64_PNG_DEFAULT "ultra5-screenshot.png"
@@ -1340,6 +1343,19 @@ static void m64_poll_menu(void)
                        m64.screen_cons ? "SCREENCONS" : "SERIALCONS");
             break;
         case SPARC_MENU_MOUNT_CD: {
+#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+            /* [E450SM] Pure UltraSCSI: CD-ROM is GLM6 (glm1 target 6). */
+            UNIT *cd = &glm_dev.units[6];
+            t_stat st;
+            ultra5_io_quiesce();
+            if (cd->flags & UNIT_ATT)
+                detach_unit(cd);
+            st = glm_dev.attach ? glm_dev.attach(cd, path) : attach_unit(cd, path);
+            if (st == SCPE_OK)
+                sim_printf("\nM64: Mounted CD-ROM (GLM6): %s\n", path);
+            else
+                sim_printf("\nM64: Failed to mount CD-ROM (GLM6): %s (status %d)\n", path, st);
+#else
             UNIT *cd = &ide_dev.units[2];
             t_stat st;
             ultra5_io_quiesce();
@@ -1350,15 +1366,25 @@ static void m64_poll_menu(void)
                 sim_printf("\nM64: Mounted CD-ROM (IDE2): %s\n", path);
             else
                 sim_printf("\nM64: Failed to mount CD-ROM (IDE2): %s (status %d)\n", path, st);
+#endif
             break;
         }
         case SPARC_MENU_EJECT_CD: {
+#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+            UNIT *cd = &glm_dev.units[6];
+            if (cd->flags & UNIT_ATT) {
+                ultra5_io_quiesce();
+                detach_unit(cd);
+                sim_printf("\nM64: Ejected CD-ROM (GLM6)\n");
+            }
+#else
             UNIT *cd = &ide_dev.units[2];
             if (cd->flags & UNIT_ATT) {
                 ultra5_io_quiesce();
                 detach_unit(cd);
                 sim_printf("\nM64: Ejected CD-ROM (IDE2)\n");
             }
+#endif
             break;
         }
         case SPARC_MENU_SET_HOSTFS: {

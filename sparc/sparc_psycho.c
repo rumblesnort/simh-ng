@@ -1,0 +1,391 @@
+/* sparc_psycho.c: Shared Sun Psycho (108e:8000) UPA-to-PCI bridge core
+
+   Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
+   SPDX-License-Identifier: BSD-3-Clause
+
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are met:
+
+   1. Redistributions of source code must retain the above copyright notice,
+      this list of conditions and the following disclaimer.
+   2. Redistributions in binary form must reproduce the above copyright notice,
+      this list of conditions and the following disclaimer in the documentation
+      and/or other materials provided with the distribution.
+   3. Neither the name of the copyright holder nor the names of its
+      contributors may be used to endorse or promote products derived from
+      this software without specific prior written permission.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+   AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+   ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+   LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+   CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+   SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+   INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+   CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+   ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+   POSSIBILITY OF SUCH DAMAGE.
+
+   Clean-Room Sources Cited:
+     [PSYCHO] UltraSPARC-IIi / UPA-to-PCI (Psycho / STP2223) Programmer's Reference
+     [E450SM] Sun Enterprise 450 Server Service Manual (Part No. 805-0430-11)
+     [US12]   UltraSPARC User's Manual (Part No. 802-7220-02)
+     [IEEE1275] IEEE Std 1275-1994 PCI Bus Binding
+*/
+
+#include "sparc_psycho.h"
+#include "sparc_jit.h"
+#include <string.h>
+
+static uint64_t rd_be64_ram(t_uint64 pa)
+{
+    uint64_t v = 0ULL;
+    uint32 i;
+    if (!sparc_mem || pa > sparc_mem_size || 8u > sparc_mem_size - pa)
+        return 0ULL;
+    for (i = 0u; i < 8u; i++)
+        v = (v << 8) | (uint64_t)sparc_mem[pa + i];
+    return v;
+}
+
+void sparc_psycho_init(SPARC_PSYCHO_BUS *bus)
+{
+    static const uint8 mids[PSYCHO_MAX_CONTROLLERS] = {
+        PSYCHO_MID_0, PSYCHO_MID_1, PSYCHO_MID_2
+    };
+    uint32 i;
+
+    if (!bus)
+        return;
+    memset(bus, 0, sizeof(*bus));
+    bus->num_active = 1u; /* Psycho 0 (UPA MID 0x1f) active by default; 1/2 scaffolded */
+    for (i = 0u; i < PSYCHO_MAX_CONTROLLERS; i++) {
+        SPARC_PSYCHO *p = &bus->ctrl[i];
+        p->present = (i == 0u) ? TRUE : FALSE;
+        p->mid = mids[i];
+        p->ino_base = (uint32)mids[i] << 6;
+        if (i == 0u) {
+            p->pbm_base = PSYCHO_PHYS_PBM_BASE;
+            p->cfg_base = PSYCHO_PHYS_PCI_CFG;
+            p->io_base[0] = PSYCHO_PHYS_PBMA_IO;
+            p->io_base[1] = PSYCHO_PHYS_PBMB_IO;
+            p->mem_base[0] = PSYCHO_PHYS_PBMA_MEM;
+            p->mem_base[1] = PSYCHO_PHYS_PBMB_MEM;
+        }
+        p->ctrl = ((t_uint64)mids[i] << 17);
+        p->pbma_ctrl = 0x0000000000000001ULL;
+        p->pbmb_ctrl = 0x0000000000000001ULL;
+    }
+}
+
+void sparc_psycho_reset(SPARC_PSYCHO_BUS *bus)
+{
+    uint32 i;
+    if (!bus)
+        return;
+    for (i = 0u; i < PSYCHO_MAX_CONTROLLERS; i++) {
+        SPARC_PSYCHO *p = &bus->ctrl[i];
+        p->iommu_ctrl = 0ULL;
+        p->iommu_tsb = 0ULL;
+        memset(p->imr, 0, sizeof(p->imr));
+        memset(p->icr, 0, sizeof(p->icr));
+        p->irq_level_mask = 0ULL;
+        memset(p->irq_pending, 0, sizeof(p->irq_pending));
+        p->ctrl = ((t_uint64)p->mid << 17);
+        p->pbma_ctrl = 0x0000000000000001ULL;
+        p->pbmb_ctrl = 0x0000000000000001ULL;
+    }
+}
+
+t_uint64 sparc_psycho_pbm_read(SPARC_PSYCHO *p, uint32 off, uint32 size)
+{
+    (void)size;
+    if (!p)
+        return 0ULL;
+
+    /* [PSYCHO] Control / IOMMU / STC registers */
+    if (off == PSYCHO_REG_CTRL)
+        return p->ctrl;
+    if (off == PSYCHO_REG_IOMMU_CTRL)
+        return p->iommu_ctrl;
+    if (off == PSYCHO_REG_IOMMU_TSB)
+        return p->iommu_tsb;
+    if (off == PSYCHO_REG_IOMMU_FLUSH || off == PSYCHO_REG_STC_FLUSH)
+        return 0ULL;
+    if (off == PSYCHO_REG_PBMA_BASE)
+        return p->pbma_ctrl;
+    if (off == PSYCHO_REG_PBMB_BASE)
+        return p->pbmb_ctrl;
+
+    /* [PSYCHO] PCI IMR (0x0C00..0x0DF8) -> slots 0..31 */
+    if (off >= PSYCHO_REG_PCI_IMR_BASE && off < PSYCHO_REG_PCI_IMR_END) {
+        uint32 idx = (off - PSYCHO_REG_PCI_IMR_BASE) >> 3;
+        return p->imr[idx];
+    }
+    /* [PSYCHO] OBIO IMR (0x1000..0x10F8) -> slots 32..63 */
+    if (off >= PSYCHO_REG_OBIO_IMR_BASE && off < PSYCHO_REG_OBIO_IMR_END) {
+        uint32 idx = PSYCHO_PCI_IMR_SLOTS + ((off - PSYCHO_REG_OBIO_IMR_BASE) >> 3);
+        return p->imr[idx];
+    }
+    /* [PSYCHO] PCI ICR (0x1400..0x15F8) -> slots 0..31 */
+    if (off >= PSYCHO_REG_PCI_ICR_BASE && off < PSYCHO_REG_PCI_ICR_END) {
+        uint32 idx = (off - PSYCHO_REG_PCI_ICR_BASE) >> 3;
+        return (t_uint64)p->icr[idx];
+    }
+    /* [PSYCHO] OBIO ICR (0x1800..0x18F8) -> slots 32..63 */
+    if (off >= PSYCHO_REG_OBIO_ICR_BASE && off < PSYCHO_REG_OBIO_ICR_END) {
+        uint32 idx = PSYCHO_PCI_IMR_SLOTS + ((off - PSYCHO_REG_OBIO_ICR_BASE) >> 3);
+        return (t_uint64)p->icr[idx];
+    }
+    return 0ULL;
+}
+
+void sparc_psycho_pbm_write(SPARC_PSYCHO *p, uint32 off, uint32 size, t_uint64 val)
+{
+    (void)size;
+    if (!p)
+        return;
+
+    if (off == PSYCHO_REG_CTRL) {
+        p->ctrl = val;
+        return;
+    }
+    if (off == PSYCHO_REG_IOMMU_CTRL) {
+        p->iommu_ctrl = val;
+        return;
+    }
+    if (off == PSYCHO_REG_IOMMU_TSB) {
+        p->iommu_tsb = val;
+        return;
+    }
+    if (off == PSYCHO_REG_IOMMU_FLUSH || off == PSYCHO_REG_STC_FLUSH) {
+        return;
+    }
+    if (off == PSYCHO_REG_PBMA_BASE) {
+        p->pbma_ctrl = val;
+        return;
+    }
+    if (off == PSYCHO_REG_PBMB_BASE) {
+        p->pbmb_ctrl = val;
+        return;
+    }
+
+    if (off >= PSYCHO_REG_PCI_IMR_BASE && off < PSYCHO_REG_PCI_IMR_END) {
+        uint32 idx = (off - PSYCHO_REG_PCI_IMR_BASE) >> 3;
+        p->imr[idx] = val;
+        if ((val & PSYCHO_IMR_VALID) && ((p->irq_level_mask >> idx) & 1ULL)) {
+            p->irq_pending[idx] = TRUE;
+            sparc_irq_dirty = 1u;
+        }
+        return;
+    }
+    if (off >= PSYCHO_REG_OBIO_IMR_BASE && off < PSYCHO_REG_OBIO_IMR_END) {
+        uint32 idx = PSYCHO_PCI_IMR_SLOTS + ((off - PSYCHO_REG_OBIO_IMR_BASE) >> 3);
+        p->imr[idx] = val;
+        if ((val & PSYCHO_IMR_VALID) && ((p->irq_level_mask >> idx) & 1ULL)) {
+            p->irq_pending[idx] = TRUE;
+            sparc_irq_dirty = 1u;
+        }
+        return;
+    }
+    if (off >= PSYCHO_REG_PCI_ICR_BASE && off < PSYCHO_REG_PCI_ICR_END) {
+        uint32 idx = (off - PSYCHO_REG_PCI_ICR_BASE) >> 3;
+        if ((val & 3ULL) == 0ULL) {
+            p->icr[idx] = PSYCHO_ICR_IDLE;
+            p->irq_pending[idx] = FALSE;
+            if ((p->irq_level_mask >> idx) & 1ULL) {
+                p->irq_pending[idx] = TRUE;
+                sparc_irq_dirty = 1u;
+            }
+        }
+        return;
+    }
+    if (off >= PSYCHO_REG_OBIO_ICR_BASE && off < PSYCHO_REG_OBIO_ICR_END) {
+        uint32 idx = PSYCHO_PCI_IMR_SLOTS + ((off - PSYCHO_REG_OBIO_ICR_BASE) >> 3);
+        if ((val & 3ULL) == 0ULL) {
+            p->icr[idx] = PSYCHO_ICR_IDLE;
+            p->irq_pending[idx] = FALSE;
+            if ((p->irq_level_mask >> idx) & 1ULL) {
+                p->irq_pending[idx] = TRUE;
+                sparc_irq_dirty = 1u;
+            }
+        }
+        return;
+    }
+}
+
+uint32 sparc_psycho_route_ino(uint32 pci_bus, uint32 pci_dev, uint32 pin)
+{
+    uint32 p0 = (pin >= 1u && pin <= 4u) ? (pin - 1u) : 0u;
+    /* [PSYCHO] / [E450SM] Swizzle PCI INTA..INTD into Psycho 0 INOs 0x00..0x1F */
+    if (pci_bus == PSYCHO_BUS_PBMA)
+        return ((pci_dev * 4u) + p0) & 0x0Fu;
+    return (0x10u + (((pci_dev * 4u) + p0) & 0x0Fu));
+}
+
+void sparc_psycho_set_irq(SPARC_PSYCHO *p, uint32 ino, t_bool level)
+{
+    uint32 idx = ino & 0x3Fu;
+    if (!p)
+        return;
+    if (level) {
+        p->irq_level_mask |= (1ULL << idx);
+        if ((p->imr[idx] & PSYCHO_IMR_VALID) && p->icr[idx] == PSYCHO_ICR_IDLE) {
+            p->irq_pending[idx] = TRUE;
+            sparc_irq_dirty = 1u;
+            sparc_vcpu_wake(&sparc_cpu);
+        }
+    } else {
+        p->irq_level_mask &= ~(1ULL << idx);
+        p->irq_pending[idx] = FALSE;
+    }
+}
+
+t_bool sparc_psycho_has_pending_irq(const SPARC_PSYCHO *p)
+{
+    uint32 i;
+    if (!p)
+        return FALSE;
+    for (i = 0u; i < PSYCHO_IMR_SLOTS; i++) {
+        if (p->irq_pending[i] && (p->imr[i] & PSYCHO_IMR_VALID) && p->icr[i] == PSYCHO_ICR_IDLE)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+t_bool sparc_psycho_deliver_pending(SPARC_PSYCHO *p, SPARC_CPU *cpu)
+{
+    uint32 i;
+    if (!p || !cpu)
+        return FALSE;
+    for (i = 0u; i < PSYCHO_IMR_SLOTS; i++) {
+        if (!p->irq_pending[i])
+            continue;
+        if (!(p->imr[i] & PSYCHO_IMR_VALID) || p->icr[i] != PSYCHO_ICR_IDLE)
+            continue;
+        p->irq_pending[i] = FALSE;
+        p->icr[i] = PSYCHO_ICR_PENDING;
+        cpu->intr_data[0] = (t_uint64)(p->ino_base | i);
+        cpu->intr_data[1] = 0ULL;
+        cpu->intr_data[2] = 0ULL;
+        cpu->intr_rx_reg |= (1ULL << 5); /* [US12] BUSY */
+        sparc_trap(cpu, TT_INT_VEC);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+t_bool sparc_psycho_iommu_translate(const SPARC_PSYCHO *p, t_uint64 dma_addr, t_uint64 *pa_out)
+{
+    t_uint64 tsb_base, tsb_idx, tte, page_pa;
+    uint32 tsb_size, iommu_en;
+
+    if (!p || !pa_out)
+        return FALSE;
+    iommu_en = (uint32)(p->iommu_ctrl & 1ULL);
+    if (!iommu_en) {
+        if (dma_addr >= sparc_mem_size)
+            return FALSE;
+        *pa_out = dma_addr;
+        return TRUE;
+    }
+    tsb_size = (uint32)((p->iommu_ctrl >> 16) & 7u);
+    tsb_base = p->iommu_tsb & ~0x1FFFULL;
+    {
+        t_uint64 entries = 1024ULL << tsb_size;
+        t_uint64 page_off = dma_addr & 0x1FFFULL;
+        t_uint64 dva_base = (p->iommu_ctrl & (1ULL << 19)) ? 0xC0000000ULL : 0xE0000000ULL;
+        if (dma_addr < dva_base)
+            return FALSE;
+        tsb_idx = (dma_addr - dva_base) >> 13;
+        if (tsb_idx >= entries)
+            return FALSE;
+        tte = rd_be64_ram(tsb_base + tsb_idx * 8ULL);
+        if (!(tte & (1ULL << 63)))
+            return FALSE;
+        page_pa = tte & 0x000001FFFFFFE000ULL;
+        if (page_pa + page_off >= sparc_mem_size)
+            return FALSE;
+        *pa_out = page_pa + page_off;
+        return TRUE;
+    }
+}
+
+t_bool sparc_psycho_dma_copy_to_guest(const SPARC_PSYCHO *p, uint32 dma_addr,
+                                      const uint8 *src, uint32 len)
+{
+    uint32 done = 0u;
+    if (!src || !sparc_mem)
+        return FALSE;
+    while (done < len) {
+        t_uint64 cur_dva = (t_uint64)dma_addr + (t_uint64)done;
+        t_uint64 pa = 0ULL;
+        uint32 chunk = 8192u - (uint32)(cur_dva & 0x1FFFULL);
+        if (chunk > len - done)
+            chunk = len - done;
+        if (!sparc_psycho_iommu_translate(p, cur_dva, &pa))
+            return FALSE;
+        if (pa > sparc_mem_size || (t_uint64)chunk > sparc_mem_size - pa)
+            return FALSE;
+        memcpy(sparc_mem + pa, src + done, chunk);
+        sparc_jit_invalidate_phys(pa, chunk);
+        done += chunk;
+    }
+    return TRUE;
+}
+
+t_bool sparc_psycho_dma_copy_from_guest(const SPARC_PSYCHO *p, uint32 dma_addr,
+                                        uint8 *dst, uint32 len)
+{
+    uint32 done = 0u;
+    if (!dst || !sparc_mem)
+        return FALSE;
+    while (done < len) {
+        t_uint64 cur_dva = (t_uint64)dma_addr + (t_uint64)done;
+        t_uint64 pa = 0ULL;
+        uint32 chunk = 8192u - (uint32)(cur_dva & 0x1FFFULL);
+        if (chunk > len - done)
+            chunk = len - done;
+        if (!sparc_psycho_iommu_translate(p, cur_dva, &pa))
+            return FALSE;
+        if (pa > sparc_mem_size || (t_uint64)chunk > sparc_mem_size - pa)
+            return FALSE;
+        memcpy(dst + done, sparc_mem + pa, chunk);
+        done += chunk;
+    }
+    return TRUE;
+}
+
+uint32 sparc_psycho_cfg_rd(const uint8 cfg[256], uint32 reg, uint32 size)
+{
+    uint32 v = 0u, i;
+    if (!cfg || reg >= 256u)
+        return 0u;
+    for (i = 0u; i < size && (reg + i) < 256u; i++)
+        v |= ((uint32)cfg[reg + i]) << (i * 8u);
+    return v;
+}
+
+void sparc_psycho_cfg_wr_bar(SPARC_PSYCHO_PCI_FN *fn, uint32 reg, uint32 size,
+                             uint32 val, t_bool *bar_changed_out)
+{
+    uint32 bar_idx, old_v, new_v, i;
+    t_uint64 mask, flags;
+
+    if (bar_changed_out)
+        *bar_changed_out = FALSE;
+    if (!fn || reg < 0x10u || reg >= 0x28u || size != 4u)
+        return;
+    bar_idx = (reg - 0x10u) >> 2;
+    mask = fn->bar_mask[bar_idx];
+    if (mask == 0ULL)
+        return;
+    flags = mask & 0xFu;
+    old_v = sparc_psycho_cfg_rd(fn->cfg, reg, 4u);
+    new_v = (val & (uint32)(mask & ~0xFULL)) | (uint32)flags;
+    for (i = 0u; i < 4u; i++)
+        fn->cfg[reg + i] = (uint8)((new_v >> (i * 8u)) & 0xFFu);
+    if (new_v != old_v && bar_changed_out)
+        *bar_changed_out = TRUE;
+}

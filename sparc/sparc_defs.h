@@ -49,9 +49,15 @@
 #define STOP_MCHECK     5
 
 /* Configuration */
+#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+#define SPARC_INITMEMSIZE   (512u * 1024u * 1024u)
+#define SPARC_MINMEMSIZE    (64u * 1024u * 1024u)
+#define SPARC_MAXMEMSIZE    (4096ULL * 1024ULL * 1024ULL)
+#else
 #define SPARC_INITMEMSIZE   (256u * 1024u * 1024u)
 #define SPARC_MINMEMSIZE    (64u * 1024u * 1024u)
 #define SPARC_MAXMEMSIZE    (1024u * 1024u * 1024u)
+#endif
 #define SPARC_NWINDOWS      8
 #define SPARC_MAXWIN        (SPARC_NWINDOWS - 1)
 #define SPARC_MAXTL         5

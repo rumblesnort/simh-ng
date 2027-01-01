@@ -190,7 +190,7 @@ ifneq (,$(findstring pdp8,${MAKECMDGOALS}))
   VIDEO_USEFUL = true
 endif
 # building miata (DEC 21143 Tulip NIC + PCI VGA), pdp11, any pdp10, any 3b2, or any vax simulator could use networking support
-ifneq (,$(findstring miata,${MAKECMDGOALS})$(findstring clipper,${MAKECMDGOALS})$(findstring alcor,${MAKECMDGOALS})$(findstring dec3000,${MAKECMDGOALS})$(findstring alpha,${MAKECMDGOALS})$(findstring ds5900,${MAKECMDGOALS})$(findstring kn05,${MAKECMDGOALS})$(findstring pmax,${MAKECMDGOALS})$(findstring maxine,${MAKECMDGOALS})$(findstring 3min,${MAKECMDGOALS})$(findstring 3max,${MAKECMDGOALS})$(findstring 3maxplus,${MAKECMDGOALS})$(findstring mipsmate,${MAKECMDGOALS})$(findstring mipsfair,${MAKECMDGOALS})$(findstring isis,${MAKECMDGOALS})$(findstring news5000,${MAKECMDGOALS})$(findstring ip22,${MAKECMDGOALS})$(findstring mips,${MAKECMDGOALS})$(findstring ultra1,${MAKECMDGOALS})$(findstring ultra1e,${MAKECMDGOALS})$(findstring ultra2,${MAKECMDGOALS})$(findstring ultra5,${MAKECMDGOALS})$(findstring blade100,${MAKECMDGOALS})$(findstring blade150,${MAKECMDGOALS})$(findstring sparc,${MAKECMDGOALS})$(findstring pdp11,${MAKECMDGOALS})$(findstring pdp10,${MAKECMDGOALS})$(findstring vax,${MAKECMDGOALS})$(findstring infoserver,${MAKECMDGOALS})$(findstring 3b2,${MAKECMDGOALS})$(findstring all,${MAKECMDGOALS}))
+ifneq (,$(findstring miata,${MAKECMDGOALS})$(findstring clipper,${MAKECMDGOALS})$(findstring alcor,${MAKECMDGOALS})$(findstring dec3000,${MAKECMDGOALS})$(findstring alpha,${MAKECMDGOALS})$(findstring ds5900,${MAKECMDGOALS})$(findstring kn05,${MAKECMDGOALS})$(findstring pmax,${MAKECMDGOALS})$(findstring maxine,${MAKECMDGOALS})$(findstring 3min,${MAKECMDGOALS})$(findstring 3max,${MAKECMDGOALS})$(findstring 3maxplus,${MAKECMDGOALS})$(findstring mipsmate,${MAKECMDGOALS})$(findstring mipsfair,${MAKECMDGOALS})$(findstring isis,${MAKECMDGOALS})$(findstring news5000,${MAKECMDGOALS})$(findstring ip22,${MAKECMDGOALS})$(findstring mips,${MAKECMDGOALS})$(findstring ultra1,${MAKECMDGOALS})$(findstring ultra1e,${MAKECMDGOALS})$(findstring ultra2,${MAKECMDGOALS})$(findstring ultra5,${MAKECMDGOALS})$(findstring e450,${MAKECMDGOALS})$(findstring blade100,${MAKECMDGOALS})$(findstring blade150,${MAKECMDGOALS})$(findstring sparc,${MAKECMDGOALS})$(findstring pdp11,${MAKECMDGOALS})$(findstring pdp10,${MAKECMDGOALS})$(findstring vax,${MAKECMDGOALS})$(findstring infoserver,${MAKECMDGOALS})$(findstring 3b2,${MAKECMDGOALS})$(findstring all,${MAKECMDGOALS}))
   NETWORK_USEFUL = true
   ifneq (,$(findstring miata,${MAKECMDGOALS})$(findstring clipper,${MAKECMDGOALS})$(findstring alcor,${MAKECMDGOALS})$(findstring alpha,${MAKECMDGOALS})$(findstring ds5900,${MAKECMDGOALS})$(findstring kn05,${MAKECMDGOALS})$(findstring pmax,${MAKECMDGOALS})$(findstring maxine,${MAKECMDGOALS})$(findstring 3min,${MAKECMDGOALS})$(findstring 3max,${MAKECMDGOALS})$(findstring 3maxplus,${MAKECMDGOALS})$(findstring mipsmate,${MAKECMDGOALS})$(findstring mipsfair,${MAKECMDGOALS})$(findstring isis,${MAKECMDGOALS})$(findstring news5000,${MAKECMDGOALS})$(findstring ip22,${MAKECMDGOALS})$(findstring mips,${MAKECMDGOALS}))
     VIDEO_USEFUL = true
@@ -2314,9 +2314,14 @@ ULTRA5D = ${SPARCD}/ultra5
 ULTRA5 = ${ULTRA5D}/ultra5_syslist.c ${ULTRA5D}/ultra5_io.c ${ULTRA5D}/ultra5_prom.c ${ULTRA5D}/ultra5_hme.c ${ULTRA5D}/ultra5_m64.c ${ULTRA5D}/ultra5_mser.c ${ULTRA5D}/ultra5_glm.c ${SPARC_CORE}
 ULTRA5_INCS = ${ULTRA5D}/ultra5_sbus.inc ${ULTRA5D}/ultra5_cs4231.inc ${ULTRA5D}/ultra5_nfsd.inc
 ULTRA5_OPT = -I ${ULTRA5D} -I ${SPARCD} -DUSE_ADDR64 -DUSE_INT64 ${NETWORK_OPT} ${VIDEO_CCDEFS} ${SPARC_WIN32_CCDEFS} ${VIDEO_LDFLAGS} ${SPARC_WIN32_LD} ${AIO_CCDEFS} $(if $(SPARC_JIT_ENABLE),-DSPARC_JIT_ENABLE=$(SPARC_JIT_ENABLE),)
+E450D = ${SPARCD}/e450
+E450 = ${E450D}/e450_syslist.c ${E450D}/e450_io.c ${E450D}/e450_prom.c ${SPARCD}/sparc_psycho.c ${ULTRA5D}/ultra5_hme.c ${ULTRA5D}/ultra5_m64.c ${ULTRA5D}/ultra5_mser.c ${ULTRA5D}/ultra5_glm.c ${SPARC_CORE}
+E450_OPT = -I ${E450D} ${ULTRA5_OPT}
 ifeq (Darwin,$(OSTYPE))
 ULTRA5 += ${SPARCD}/sparc_macos_menu.m
 ULTRA5_OPT += -framework AppKit
+E450 += ${SPARCD}/sparc_macos_menu.m
+E450_OPT += -framework AppKit
 endif
 
 SAGED = ${SIMHD}/SAGE
@@ -3136,7 +3141,14 @@ ${BIN}blade150${EXE} : ${ULTRA5} ${SIM}
 	${MKDIRBIN}
 	${CC} ${ULTRA5} ${SIM} ${ULTRA5_OPT} -DSPARC_MACH_BLADE150 ${CC_OUTSPEC} ${LDFLAGS}
 
-sparc : ultra5
+# Sun Enterprise 450 (sun4u / UltraSPARC-II, Psycho dual-PBM, pure UltraSCSI)
+e450 : ${BIN}e450${EXE}
+
+${BIN}e450${EXE} : ${E450} ${ULTRA5D}/ultra5_nfsd.inc ${SIM}
+	${MKDIRBIN}
+	${CC} ${E450} ${SIM} ${E450_OPT} -DSPARC_MACH_E450 ${CC_OUTSPEC} ${LDFLAGS}
+
+sparc : ultra5 e450
 
 sage : ${BIN}sage${EXE}
 

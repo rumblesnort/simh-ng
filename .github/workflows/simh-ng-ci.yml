@@ -45,7 +45,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential gcc make libsdl2-dev libpng-dev zlib1g-dev \
             libpcap-dev libedit-dev libpcre2-dev python3
-      - name: Build SPARC ultra5 and clean-room OFW (-Werror)
+      - name: Build SPARC ultra5, e450 and clean-room OFW (-Werror)
         run: |
           mkdir -p BIN
           make sparc CFLAGS_G="-Werror"
@@ -69,7 +69,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential gcc make libsdl2-dev libpng-dev zlib1g-dev \
             libpcap-dev libedit-dev libpcre2-dev python3
-      - name: Build SPARC ultra5 and clean-room OFW (-fPIC -Werror)
+      - name: Build SPARC ultra5, e450 and clean-room OFW (-fPIC -Werror)
         run: |
           mkdir -p BIN
           make sparc CFLAGS_G="-fPIC -Werror"
@@ -106,21 +106,23 @@ jobs:
             mingw-w64-ucrt-x86_64-zlib
             mingw-w64-ucrt-x86_64-python
             zip
-      - name: Build SPARC ultra5.exe standalone static target (-Werror)
+      - name: Build SPARC ultra5.exe & e450.exe standalone static targets (-Werror)
         run: |
           mkdir -p BIN
           mingw32-make sparc WIN32=1 SIMH_WIN32_STATIC=1 CFLAGS_G="-Werror"
           mingw32-make -C sparc/ultra5/firmware all PYTHON=python3
-          ls -la BIN/ultra5.exe sparc/ultra5/firmware/build/ultra5_prom.bin
+          ls -la BIN/ultra5.exe BIN/e450.exe sparc/ultra5/firmware/build/ultra5_prom.bin
       - name: Verify zero non-inbox DLL imports
         run: |
-          echo "=== DLL imports: BIN/ultra5.exe ==="
-          dlls=$(objdump -p BIN/ultra5.exe | grep "DLL Name:" | awk '{print $3}' | sort -u)
-          echo "$dlls"
-          if echo "$dlls" | grep -iE '(SDL2\.dll|libwinpthread|libgcc|libstdc\+\+|libssp|libpng|zlib|msys-|libc\+\+|libunwind)'; then
-            echo "ERROR: non-inbox DLL dependency detected in BIN/ultra5.exe" >&2
-            exit 1
-          fi
+          for bin in BIN/ultra5.exe BIN/e450.exe; do
+            echo "=== DLL imports: $bin ==="
+            dlls=$(objdump -p "$bin" | grep "DLL Name:" | awk '{print $3}' | sort -u)
+            echo "$dlls"
+            if echo "$dlls" | grep -iE '(SDL2\.dll|libwinpthread|libgcc|libstdc\+\+|libssp|libpng|zlib|msys-|libc\+\+|libunwind)'; then
+              echo "ERROR: non-inbox DLL dependency detected in $bin" >&2
+              exit 1
+            fi
+          done
       - name: Run Windows amd64 CLI smoke & 12/12 regression suites
         run: |
           echo "=== SHOW VERSION: ultra5 ==="
@@ -171,22 +173,24 @@ jobs:
             mingw-w64-clang-aarch64-zlib
             mingw-w64-clang-aarch64-python
             zip
-      - name: Build SPARC ultra5.exe standalone static target (CLANGARM64, -Werror)
+      - name: Build SPARC ultra5.exe & e450.exe standalone static targets (CLANGARM64, -Werror)
         run: |
           mkdir -p BIN
           mingw32-make sparc GCC=clang WIN32=1 SIMH_WIN32_STATIC=1 CFLAGS_G="-DSPARC_JIT_ENABLE=0 -Werror"
           mingw32-make -C sparc/ultra5/firmware all PYTHON=python3
-          ls -la BIN/ultra5.exe sparc/ultra5/firmware/build/ultra5_prom.bin
+          ls -la BIN/ultra5.exe BIN/e450.exe sparc/ultra5/firmware/build/ultra5_prom.bin
       - name: Verify zero non-inbox DLL imports
         run: |
           OBJDUMP=$(command -v llvm-objdump || command -v objdump)
-          echo "=== DLL imports: BIN/ultra5.exe ==="
-          dlls=$("$OBJDUMP" -p BIN/ultra5.exe | grep "DLL Name:" | awk '{print $3}' | sort -u)
-          echo "$dlls"
-          if echo "$dlls" | grep -iE '(SDL2\.dll|libwinpthread|libgcc|libstdc\+\+|libssp|libpng|zlib|msys-|libc\+\+|libunwind)'; then
-            echo "ERROR: non-inbox DLL dependency detected in BIN/ultra5.exe" >&2
-            exit 1
-          fi
+          for bin in BIN/ultra5.exe BIN/e450.exe; do
+            echo "=== DLL imports: $bin ==="
+            dlls=$("$OBJDUMP" -p "$bin" | grep "DLL Name:" | awk '{print $3}' | sort -u)
+            echo "$dlls"
+            if echo "$dlls" | grep -iE '(SDL2\.dll|libwinpthread|libgcc|libstdc\+\+|libssp|libpng|zlib|msys-|libc\+\+|libunwind)'; then
+              echo "ERROR: non-inbox DLL dependency detected in $bin" >&2
+              exit 1
+            fi
+          done
       - name: Run Windows ARM64 CLI smoke & 12/12 regression suites
         run: |
           echo "=== SHOW VERSION: ultra5 ==="

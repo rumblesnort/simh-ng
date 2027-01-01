@@ -211,6 +211,9 @@ ofw_blk_read_multi_pa:
     cmp     %o4, 1
     be      %xcc, blk_sbus_esp_read
     nop
+    cmp     %o4, 4
+    be      %xcc, blk_psycho_glm_read
+    nop
 
     ! ---- PCI0646 IDE / ATAPI [CMD646, ATA4] ----
     cmp     %o1, 2
@@ -1019,3 +1022,422 @@ vtoc_fail_fast:
     clr     %o2
     retl
     clr     %o1
+
+! ==================== Clean-Room SYM53C875 Polled SCRIPTS SCSI Driver ====================
+! [SYM53C875] Ch. 4 SCRIPTS & Ch. 5 Register Set (used on Sun E450 / Psycho).
+! Low-RAM DMA workspace (free during OFW probe/boot, well below 4 MB kernel load):
+!   0x00010000 : CDB (16 B)
+!   0x00010020 : STATUS byte (1 B)
+!   0x00010024 : MSG_IN byte (1 B)
+!   0x00010200 : DATA_IN buffer (up to 4096 B)
+    .equ GLM_DMA_BASE,      0x00010000
+    .equ GLM_DMA_STAT,      0x00010020
+    .equ GLM_DMA_MSG,       0x00010024
+    .equ GLM_DMA_DATA,      0x00010200
+    .equ GLM_BAR1_0_OFF,    0xFE90
+    .equ GLM_BAR2_0_OFF,    0xFE94
+    .equ GLM_BAR1_1_OFF,    0xFE98
+    .equ GLM_BAR2_1_OFF,    0xFE9C
+    .equ GLM_SAVE_O7,       0xFE80
+    .equ GLM_SAVE_CH,       0xFE88
+    .equ GLM_SAVE_TID,      0xFE8C
+    .equ GLM_SAVE_BAR1,     0xFEA0
+    .equ GLM_SAVE_BAR2,     0xFEA8
+    .equ GLM_SAVE_LEN,      0xFEB0
+    .equ GLM_SAVE_CDBLEN,   0xFEB4
+
+! glm_put_le32_pa(%o1 = addr_pa, %o2 = uint32_val)
+! Writes a 32-bit little-endian word byte-by-byte via ASI 0x15 (PCI MMIO safe).
+! Clobbers %g1, %o3.
+glm_put_le32_pa:
+    and     %o2, 0xFF, %o3
+    stba    %o3, [%o1 + %g0] 0x15
+    srlx    %o2, 8, %o3
+    and     %o3, 0xFF, %o3
+    mov     1, %g1
+    stba    %o3, [%o1 + %g1] 0x15
+    srlx    %o2, 16, %o3
+    and     %o3, 0xFF, %o3
+    mov     2, %g1
+    stba    %o3, [%o1 + %g1] 0x15
+    srlx    %o2, 24, %o3
+    and     %o3, 0xFF, %o3
+    mov     3, %g1
+    retl
+    stba    %o3, [%o1 + %g1] 0x15
+
+! glm_get_le32_pa(%o1 = addr_pa) -> %o2 = uint32_val
+! Clobbers %g1, %o3.
+glm_get_le32_pa:
+    lduba   [%o1 + %g0] 0x15, %o2
+    mov     1, %g1
+    lduba   [%o1 + %g1] 0x15, %o3
+    sllx    %o3, 8, %o3
+    or      %o2, %o3, %o2
+    mov     2, %g1
+    lduba   [%o1 + %g1] 0x15, %o3
+    sllx    %o3, 16, %o3
+    or      %o2, %o3, %o2
+    mov     3, %g1
+    lduba   [%o1 + %g1] 0x15, %o3
+    sllx    %o3, 24, %o3
+    retl
+    or      %o2, %o3, %o2
+
+! ofw_glm_exec_cdb(%o1 = ch [0..1], %o2 = tid [0..15], %o3 = cdb_len, %o4 = data_len)
+! Assumes CDB bytes are already stored at PA GLM_DMA_BASE (0x00010000).
+! Builds a 7-instruction [SYM53C875] SCRIPTS program in BAR2 RAM, writes DSP
+! byte-by-byte (firing synchronously), and checks DSTAT.SIR / DSPS==0xAA / STAT==0.
+! Returns %o1 = 1 on success, 0 on failure.
+! Preserves %o0, %g2..%g7, %sp, %fp, %l*, %i*.
+ofw_glm_exec_cdb:
+    setx    BLK_SRAM_PA, %g1, %o5
+    set     GLM_SAVE_O7, %g1
+    stxa    %o7, [%o5 + %g1] 0x14
+    set     GLM_SAVE_CH, %g1
+    stwa    %o1, [%o5 + %g1] 0x14
+    set     GLM_SAVE_TID, %g1
+    stwa    %o2, [%o5 + %g1] 0x14
+    set     GLM_SAVE_CDBLEN, %g1
+    stwa    %o3, [%o5 + %g1] 0x14
+    set     GLM_SAVE_LEN, %g1
+    stwa    %o4, [%o5 + %g1] 0x14
+
+    ! Load BAR1 (MMIO) and BAR2 (SCRIPTS RAM) from SRAM
+    brz     %o1, 1f
+    nop
+    set     GLM_BAR1_1_OFF, %g1
+    lduwa   [%o5 + %g1] 0x14, %o2           ! bar1_32 (ch 1)
+    set     GLM_BAR2_1_OFF, %g1
+    ba      2f
+    lduwa   [%o5 + %g1] 0x14, %o3           ! bar2_32 (ch 1)
+1:
+    set     GLM_BAR1_0_OFF, %g1
+    lduwa   [%o5 + %g1] 0x14, %o2           ! bar1_32 (ch 0)
+    set     GLM_BAR2_0_OFF, %g1
+    lduwa   [%o5 + %g1] 0x14, %o3           ! bar2_32 (ch 0)
+2:
+    brz     %o2, glm_fail
+    nop
+    brz     %o3, glm_fail
+    nop
+    set     GLM_SAVE_BAR1, %g1
+    stwa    %o2, [%o5 + %g1] 0x14
+    set     GLM_SAVE_BAR2, %g1
+    stwa    %o3, [%o5 + %g1] 0x14
+
+    ! Clear status & msg bytes in low RAM
+    setx    GLM_DMA_STAT, %g1, %o1
+    stba    %g0, [%o1 + %g0] 0x14
+    setx    GLM_DMA_MSG, %g1, %o1
+    stba    %g0, [%o1 + %g0] 0x14
+
+    ! Build 7 SCRIPTS instructions (56 B) in BAR2 on-chip RAM (PA 0x1FF00000000 | bar2)
+    setx    0x1FF00000000, %g1, %o1
+    or      %o1, %o3, %o1                   ! %o1 = BAR2 PA
+
+    ! [0] SELECT tid, 0 -> 0x40000000 | (tid << 16), 0
+    set     GLM_SAVE_TID, %g1
+    lduwa   [%o5 + %g1] 0x14, %o2
+    sllx    %o2, 16, %o2
+    set     0x40000000, %g1
+    call    glm_put_le32_pa
+    or      %o2, %g1, %o2
+    add     %o1, 4, %o1
+    call    glm_put_le32_pa
+    clr     %o2
+    add     %o1, 4, %o1
+
+    ! [1] MOVE cdb_len, GLM_DMA_BASE, WHEN CMD (0x02000000 | cdb_len)
+    set     GLM_SAVE_CDBLEN, %g1
+    lduwa   [%o5 + %g1] 0x14, %o2
+    set     0x02000000, %g1
+    call    glm_put_le32_pa
+    or      %o2, %g1, %o2
+    add     %o1, 4, %o1
+    set     GLM_DMA_BASE, %o2
+    call    glm_put_le32_pa
+    nop
+    add     %o1, 4, %o1
+
+    ! [2] MOVE data_len, GLM_DMA_DATA, WHEN DATA_IN (or JUMP +0 if data_len==0)
+    set     GLM_SAVE_LEN, %g1
+    lduwa   [%o5 + %g1] 0x14, %o2
+    brz     %o2, 3f
+    nop
+    set     0x01000000, %g1
+    call    glm_put_le32_pa
+    or      %o2, %g1, %o2
+    add     %o1, 4, %o1
+    set     GLM_DMA_DATA, %o2
+    call    glm_put_le32_pa
+    nop
+    ba      4f
+    add     %o1, 4, %o1
+3:
+    set     0x80880000, %o2                 ! JUMP REL(0) -> nop to [3]
+    call    glm_put_le32_pa
+    nop
+    add     %o1, 4, %o1
+    call    glm_put_le32_pa
+    clr     %o2
+    add     %o1, 4, %o1
+4:
+    ! [3] MOVE 1, GLM_DMA_STAT, WHEN STATUS (0x03000001)
+    set     0x03000001, %o2
+    call    glm_put_le32_pa
+    nop
+    add     %o1, 4, %o1
+    set     GLM_DMA_STAT, %o2
+    call    glm_put_le32_pa
+    nop
+    add     %o1, 4, %o1
+
+    ! [4] MOVE 1, GLM_DMA_MSG, WHEN MSG_IN (0x07000001)
+    set     0x07000001, %o2
+    call    glm_put_le32_pa
+    nop
+    add     %o1, 4, %o1
+    set     GLM_DMA_MSG, %o2
+    call    glm_put_le32_pa
+    nop
+    add     %o1, 4, %o1
+
+    ! [5] WAIT DISCONNECT (0x48000000, 0)
+    set     0x48000000, %o2
+    call    glm_put_le32_pa
+    nop
+    add     %o1, 4, %o1
+    call    glm_put_le32_pa
+    clr     %o2
+    add     %o1, 4, %o1
+
+    ! [6] INT 0x000000AA (0x98080000, 0xAA)
+    set     0x98080000, %o2
+    call    glm_put_le32_pa
+    nop
+    add     %o1, 4, %o1
+    call    glm_put_le32_pa
+    mov     0xAA, %o2
+
+    ! Prepare 53C875 registers: soft-reset, set initiator ID 7, clear DMODE.MAN
+    set     GLM_SAVE_BAR1, %g1
+    lduwa   [%o5 + %g1] 0x14, %o2
+    setx    0x1FF00000000, %g1, %o1
+    or      %o1, %o2, %o1                   ! %o1 = BAR1 PA
+    mov     0x14, %g1                       ! N8XX_ISTAT
+    mov     0x40, %o3                       ! SRST
+    stba    %o3, [%o1 + %g1] 0x15
+    stba    %g0, [%o1 + %g1] 0x15
+    mov     0x04, %g1                       ! N8XX_SCID
+    mov     0x07, %o3                       ! Initiator ID 7
+    stba    %o3, [%o1 + %g1] 0x15
+    mov     0x38, %g1                       ! N8XX_DMODE
+    stba    %g0, [%o1 + %g1] 0x15
+
+    ! Write DSP = BAR2_32 byte-by-byte LE (writing +0x2F fires SCRIPTS!)
+    set     GLM_SAVE_BAR2, %g1
+    lduwa   [%o5 + %g1] 0x14, %o2
+    add     %o1, 0x2C, %o1                  ! %o1 = BAR1 + N8XX_DSP
+    call    glm_put_le32_pa
+    nop
+
+    ! Read DSTAT (+0x0C) and verify SIR (bit 2 = 0x04)
+    set     GLM_SAVE_BAR1, %g1
+    lduwa   [%o5 + %g1] 0x14, %o2
+    setx    0x1FF00000000, %g1, %o1
+    or      %o1, %o2, %o1                   ! %o1 = BAR1 PA
+    mov     0x0C, %g1
+    lduba   [%o1 + %g1] 0x15, %o3           ! DSTAT
+    andcc   %o3, 0x04, %g0                  ! SIR?
+    be      %xcc, glm_fail
+    nop
+    ! Check DSPS (+0x30) == 0x000000AA
+    add     %o1, 0x30, %o1
+    call    glm_get_le32_pa
+    nop
+    cmp     %o2, 0xAA
+    bne     %xcc, glm_fail
+    nop
+    ! Check SCSI STATUS == 0x00 (GOOD)
+    setx    GLM_DMA_STAT, %g1, %o1
+    lduba   [%o1 + %g0] 0x14, %o3
+    brnz    %o3, glm_fail
+    nop
+
+    setx    BLK_SRAM_PA, %g1, %o5
+    set     GLM_SAVE_O7, %g1
+    ldxa    [%o5 + %g1] 0x14, %o7
+    retl
+    mov     1, %o1
+
+glm_fail:
+    setx    BLK_SRAM_PA, %g1, %o5
+    set     GLM_SAVE_O7, %g1
+    ldxa    [%o5 + %g1] 0x14, %o7
+    retl
+    clr     %o1
+
+! ofw_glm_inquiry(%o1 = ch, %o2 = tid) -> %o1 = 1 ok (36 B at GLM_DMA_DATA), 0 fail
+ofw_glm_inquiry:
+    setx    BLK_SRAM_PA, %g1, %o5
+    mov     BLK_SAVE_O7_B, %g1
+    stxa    %o7, [%o5 + %g1] 0x14
+    setx    GLM_DMA_BASE, %g1, %o5
+    mov     0x12, %o3                       ! [SPC-3] INQUIRY
+    stba    %o3, [%o5 + %g0] 0x14
+    mov     1, %g1
+    stba    %g0, [%o5 + %g1] 0x14
+    mov     2, %g1
+    stba    %g0, [%o5 + %g1] 0x14
+    mov     3, %g1
+    stba    %g0, [%o5 + %g1] 0x14
+    mov     4, %g1
+    mov     36, %o3
+    stba    %o3, [%o5 + %g1] 0x14
+    mov     5, %g1
+    stba    %g0, [%o5 + %g1] 0x14
+    mov     6, %o3                          ! cdb_len = 6
+    call    ofw_glm_exec_cdb
+    mov     36, %o4                         ! data_len = 36
+    setx    BLK_SRAM_PA, %g1, %o5
+    mov     BLK_SAVE_O7_B, %g1
+    ldxa    [%o5 + %g1] 0x14, %o7
+    retl
+    nop
+
+! ofw_glm_read10(%o1 = ch, %o2 = tid, %o3 = lba, %o4 = blk_sz)
+! Reads 1 block of blk_sz (512 or 2048) to GLM_DMA_DATA (0x00010200).
+! Returns %o1 = 1 ok, 0 fail.
+ofw_glm_read10:
+    setx    BLK_SRAM_PA, %g1, %o5
+    mov     BLK_SAVE_O7_B, %g1
+    stxa    %o7, [%o5 + %g1] 0x14
+    mov     BLK_TMP0, %g1
+    stxa    %o3, [%o5 + %g1] 0x14           ! save LBA
+    setx    GLM_DMA_BASE, %g1, %o3
+    mov     0x28, %g1                       ! [SBC-2] READ(10)
+    stba    %g1, [%o3 + %g0] 0x14
+    mov     1, %g1
+    stba    %g0, [%o3 + %g1] 0x14
+    mov     BLK_TMP0, %g1
+    ldxa    [%o5 + %g1] 0x14, %o5           ! %o5 = lba
+    srlx    %o5, 24, %g1
+    mov     2, %o4
+    stba    %g1, [%o3 + %o4] 0x14
+    srlx    %o5, 16, %g1
+    mov     3, %o4
+    stba    %g1, [%o3 + %o4] 0x14
+    srlx    %o5, 8, %g1
+    mov     4, %o4
+    stba    %g1, [%o3 + %o4] 0x14
+    mov     5, %o4
+    stba    %o5, [%o3 + %o4] 0x14
+    mov     6, %o4
+    stba    %g0, [%o3 + %o4] 0x14
+    mov     7, %o4
+    stba    %g0, [%o3 + %o4] 0x14
+    mov     8, %o4
+    mov     1, %g1
+    stba    %g1, [%o3 + %o4] 0x14
+    mov     9, %o4
+    stba    %g0, [%o3 + %o4] 0x14
+    mov     512, %o4
+    cmp     %o1, 1
+    bne     %xcc, 1f
+    nop
+    cmp     %o2, 6
+    be      %xcc, 2f
+    nop
+1:
+    ba      3f
+    mov     512, %o4
+2:
+    mov     2048, %o4
+3:
+    mov     10, %o3                         ! cdb_len = 10
+    call    ofw_glm_exec_cdb
+    nop
+    setx    BLK_SRAM_PA, %g1, %o5
+    mov     BLK_SAVE_O7_B, %g1
+    ldxa    [%o5 + %g1] 0x14, %o7
+    retl
+    nop
+
+! blk_psycho_glm_read(%o1 = unit [0=glm0:0, 2=glm1:6], %o2 = lba, %o3 = dst_pa)
+! Reads 1 block via clean-room SYM53C875 SCRIPTS and copies into dst_pa.
+blk_psycho_glm_read:
+    setx    BLK_SRAM_PA, %g1, %o5
+    mov     BLK_DST, %g1
+    stxa    %o3, [%o5 + %g1] 0x14
+    mov     BLK_TMP0, %g1
+    stxa    %o2, [%o5 + %g1] 0x14           ! save LBA
+    cmp     %o1, 2
+    be      %xcc, 1f
+    nop
+    mov     0, %o1                          ! ch 0
+    mov     0, %o2                          ! tid 0
+    ba      2f
+    mov     512, %o4                        ! blk_sz = 512
+1:
+    mov     1, %o1                          ! ch 1
+    mov     6, %o2                          ! tid 6 (CD-ROM)
+    mov     2048, %o4                       ! blk_sz = 2048
+2:
+    mov     BLK_TMP1, %g1
+    stxa    %o4, [%o5 + %g1] 0x14           ! save blk_sz
+    ! Write READ(10) CDB cleanly using saved LBA
+    setx    GLM_DMA_BASE, %g1, %o3
+    mov     0x28, %g1
+    stba    %g1, [%o3 + %g0] 0x14
+    mov     1, %g1
+    stba    %g0, [%o3 + %g1] 0x14
+    mov     BLK_TMP0, %g1
+    ldxa    [%o5 + %g1] 0x14, %o5           ! %o5 = lba
+    srlx    %o5, 24, %g1
+    mov     2, %o4
+    stba    %g1, [%o3 + %o4] 0x14
+    srlx    %o5, 16, %g1
+    mov     3, %o4
+    stba    %g1, [%o3 + %o4] 0x14
+    srlx    %o5, 8, %g1
+    mov     4, %o4
+    stba    %g1, [%o3 + %o4] 0x14
+    mov     5, %o4
+    stba    %o5, [%o3 + %o4] 0x14
+    mov     6, %o4
+    stba    %g0, [%o3 + %o4] 0x14
+    mov     7, %o4
+    stba    %g0, [%o3 + %o4] 0x14
+    mov     8, %o4
+    mov     1, %g1
+    stba    %g1, [%o3 + %o4] 0x14
+    mov     9, %o4
+    stba    %g0, [%o3 + %o4] 0x14
+    setx    BLK_SRAM_PA, %g1, %o5
+    mov     BLK_TMP1, %g1
+    ldxa    [%o5 + %g1] 0x14, %o4           ! %o4 = blk_sz
+    mov     10, %o3                         ! cdb_len = 10
+    call    ofw_glm_exec_cdb
+    nop
+    brz     %o1, blk_rd_fail
+    nop
+    ! Copy blk_sz bytes from GLM_DMA_DATA -> saved BLK_DST
+    setx    BLK_SRAM_PA, %g1, %o5
+    mov     BLK_DST, %g1
+    ldxa    [%o5 + %g1] 0x14, %o3           ! dst_pa
+    mov     BLK_TMP1, %g1
+    ldxa    [%o5 + %g1] 0x14, %o4           ! blk_sz
+    setx    GLM_DMA_DATA, %g1, %o2          ! src_pa
+3:
+    brz     %o4, 4f
+    nop
+    lduba   [%o2 + %g0] 0x14, %g1
+    stba    %g1, [%o3 + %g0] 0x14
+    add     %o2, 1, %o2
+    add     %o3, 1, %o3
+    ba      3b
+    sub     %o4, 1, %o4
+4:
+    retl
+    mov     1, %o1

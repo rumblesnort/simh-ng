@@ -424,7 +424,7 @@ boot_pc_ref:
     mov     0x600, %g1
     lduwa   [%o5 + %g1] 0x14, %o2
     and     %o2, 7, %o2
-    cmp     %o2, 6
+    cmp     %o2, 7
     blu     %xcc, 1f
     nop
     mov     3, %o2                          ! default: Sun Ultra 5
@@ -528,7 +528,7 @@ boot_pc_ref:
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
 4:
-    ! Live Bus Probe by board_id (1=SBUS, 2=SABRE, 3=HUMMINGBIRD)
+    ! Live Bus Probe by board_id (1=SBUS, 2=SABRE, 3=HUMMINGBIRD, 4=PSYCHO)
     setx    BOOT_SRAM_PA, %g1, %o5
     mov     0x64, %g1
     lduwa   [%o5 + %g1] 0x14, %g5           ! %g5 = board_id
@@ -538,10 +538,16 @@ boot_pc_ref:
     cmp     %g5, 3
     be      %xcc, 41f
     nop
+    cmp     %g5, 4
+    be      %xcc, 415f
+    nop
     set     s_por_sabre_hdr - boot_pc_ref, %o1
     ba,a    42f
 41:
     set     s_por_hb_hdr - boot_pc_ref, %o1
+    ba,a    42f
+415:
+    set     s_por_psycho_hdr - boot_pc_ref, %o1
 42:
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
@@ -575,7 +581,7 @@ boot_pc_ref:
     nop
     brz     %o3, 57f
     nop
-    ! Skip host/PCI/ISA bridges: 108e:a000, 108e:a001, 108e:5000, 10b9:1533
+    ! Skip host/PCI/ISA bridges: 108e:a000, 108e:a001, 108e:5000, 108e:8000, 10b9:1533
     set     0x8E1000A0, %g1
     cmp     %o3, %g1
     be      %xcc, 57f
@@ -585,6 +591,10 @@ boot_pc_ref:
     be      %xcc, 57f
     nop
     set     0x8E100050, %g1
+    cmp     %o3, %g1
+    be      %xcc, 57f
+    nop
+    set     0x8E100080, %g1
     cmp     %o3, %g1
     be      %xcc, 57f
     nop
@@ -865,6 +875,9 @@ ban_after_probe:
     cmp     %g5, 3
     be      %xcc, 74f
     nop
+    cmp     %g5, 4
+    be      %xcc, 745f
+    nop
     set     s_ban_boot_sabre - boot_pc_ref, %o1
     ba,a    75f
 73:
@@ -872,6 +885,9 @@ ban_after_probe:
     ba,a    75f
 74:
     set     s_ban_boot_hb - boot_pc_ref, %o1
+    ba,a    75f
+745:
+    set     s_ban_boot_psycho - boot_pc_ref, %o1
 75:
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
@@ -891,11 +907,258 @@ ban_after_probe:
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
 
+    ! On Enterprise 450 (SPARC_BUS_PSYCHO == 4), enter clean-room interactive ok prompt
+    cmp     %g5, 4
+    be      %xcc, e450_ok_loop
+    nop
+
     setx    BOOT_SRAM_PA, %g1, %o5
     set     BOOT_SAVE_O7, %g1
     ldxa    [%o5 + %g1] 0x14, %o7
     retl
     nop
+
+! ==================== Clean-Room E450 Interactive ok Prompt ====================
+! Supports: probe-scsi-all, show-devs, devalias, read-disk, read-cd, power-off
+! Line buffer at PA 0x00011000 (256 B) in low RAM.
+    .equ E450_LINE_PA, 0x00011000
+
+e450_ok_loop:
+    setx    E450_LINE_PA, %g1, %g6          ! %g6 = buf cursor
+    clr     %g7                             ! %g7 = buf len
+1:
+    call    ofw_uart_getc
+    nop
+    cmp     %o1, -2
+    be      %xcc, 1b
+    nop
+    cmp     %o1, 0x0D                       ! CR
+    be      %xcc, e450_cmd_exec
+    nop
+    cmp     %o1, 0x0A                       ! LF
+    be      %xcc, e450_cmd_exec
+    nop
+    cmp     %o1, 0x08                       ! BS
+    be      %xcc, 2f
+    nop
+    cmp     %o1, 0x7F                       ! DEL
+    be      %xcc, 2f
+    nop
+    cmp     %g7, 120
+    bgeu    %xcc, 1b
+    nop
+    stba    %o1, [%g6 + %g7] 0x14
+    add     %g7, 1, %g7
+    call    ofw_uart_putc
+    nop
+    ba,a    1b
+2:
+    brz     %g7, 1b
+    nop
+    sub     %g7, 1, %g7
+    call    ofw_uart_putc
+    mov     0x08, %o1
+    ba,a    1b
+
+e450_cmd_exec:
+    stba    %g0, [%g6 + %g7] 0x14
+    call    ofw_uart_putc
+    mov     0x0A, %o1
+    brz     %g7, e450_ok_prompt
+    nop
+    ! Check first character dispatch (compact & deterministic)
+    lduba   [%g6 + %g0] 0x14, %o2
+    cmp     %o2, 0x70                       ! 'p' -> probe-scsi-all or power-off
+    be      %xcc, e450_cmd_p
+    nop
+    cmp     %o2, 0x73                       ! 's' -> show-devs
+    be      %xcc, e450_cmd_show_devs
+    nop
+    cmp     %o2, 0x64                       ! 'd' -> devalias
+    be      %xcc, e450_cmd_devalias
+    nop
+    cmp     %o2, 0x72                       ! 'r' -> read-disk / read-cd
+    be      %xcc, e450_cmd_read
+    nop
+    set     s_e450_unk - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    ba,a    e450_ok_prompt
+
+e450_cmd_p:
+    mov     1, %g1
+    lduba   [%g6 + %g1] 0x14, %o2
+    cmp     %o2, 0x6F                       ! 'o' -> power-off
+    bne     %xcc, e450_cmd_probe_scsi
+    nop
+    hcall   2
+    ba,a    e450_ok_prompt
+
+e450_cmd_probe_scsi:
+    ! Live-probe glm0 targets 0..5 and glm1 targets 0, 6 via ASM SYM53C875 INQUIRY!
+    ! Save boot_pc_ref (%o4) in SRAM across ofw_glm_inquiry calls (which clobber %o4)
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_TMP0, %g1
+    stxa    %o4, [%o5 + %g1] 0x14
+    mov     0, %g2                          ! ch = 0
+10:
+    cmp     %g2, 2
+    bgeu    %xcc, e450_ok_prompt
+    nop
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_TMP0, %g1
+    ldxa    [%o5 + %g1] 0x14, %o4
+    set     s_e450_ps_ch - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    mov     %g2, %o1
+    add     %o1, 0x32, %o1                  ! '2' or '3' (scsi@2 / scsi@3)
+    call    ofw_uart_putc
+    nop
+    call    ofw_uart_putc
+    mov     0x0A, %o1
+    mov     0, %g3                          ! tid = 0
+11:
+    cmp     %g3, 7
+    bgeu    %xcc, 14f
+    nop
+    mov     %g2, %o1
+    call    ofw_glm_inquiry
+    mov     %g3, %o2
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_TMP0, %g1
+    ldxa    [%o5 + %g1] 0x14, %o4
+    brz     %o1, 13f
+    nop
+    set     s_e450_ps_tid - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    mov     %g3, %o1
+    call    ofw_uart_putc
+    add     %o1, 0x30, %o1
+    call    ofw_uart_putc
+    mov     0x20, %o1
+    ! Print INQUIRY vendor+product bytes 8..31 from GLM_DMA_DATA (0x00010200)
+    setx    0x00010208, %g1, %o0
+    mov     24, %g4
+12:
+    brz     %g4, 125f
+    nop
+    lduba   [%o0 + %g0] 0x14, %o1
+    cmp     %o1, 0x20
+    blu     %xcc, 122f
+    nop
+    call    ofw_uart_putc
+    nop
+122:
+    add     %o0, 1, %o0
+    ba      12b
+    sub     %g4, 1, %g4
+125:
+    call    ofw_uart_putc
+    mov     0x0A, %o1
+13:
+    ba      11b
+    add     %g3, 1, %g3
+14:
+    ba      10b
+    add     %g2, 1, %g2
+
+e450_cmd_show_devs:
+    ! Walk live OFWT nodes at 0x1FFF0050000 and print every path
+    setx    0x1FFF0050000, %g1, %g2         ! tree base
+    lduwa   [%g2 + %g0] 0x14, %o1
+    set     0x4F465754, %g1                 ! "OFWT"
+    cmp     %o1, %g1
+    bne     %xcc, e450_ok_prompt
+    nop
+    mov     4, %g1
+    lduwa   [%g2 + %g1] 0x14, %g3           ! nnodes
+    mov     8, %g1
+    lduwa   [%g2 + %g1] 0x14, %g4           ! nodes_off
+    add     %g2, %g4, %g4                   ! cur node ptr
+20:
+    brz     %g3, e450_ok_prompt
+    nop
+    mov     16, %g1
+    lduwa   [%g4 + %g1] 0x14, %o1           ! path_off
+    call    ofw_uart_puts_pa
+    add     %g2, %o1, %o1
+    call    ofw_uart_putc
+    mov     0x0A, %o1
+    add     %g4, 32, %g4
+    ba      20b
+    sub     %g3, 1, %g3
+
+e450_cmd_devalias:
+    set     s_e450_aliases - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    ba,a    e450_ok_prompt
+
+e450_cmd_read:
+    ! Save boot_pc_ref (%o4) across ofw_glm_read10 (which clobbers %o4)
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_TMP0, %g1
+    stxa    %o4, [%o5 + %g1] 0x14
+    ! "read-disk" -> glm0 tid 0 lba 0; "read-cd" -> glm1 tid 6 lba 0
+    mov     5, %g1
+    lduba   [%g6 + %g1] 0x14, %o2
+    cmp     %o2, 0x63                       ! 'c' -> read-cd
+    be      %xcc, 30f
+    nop
+    mov     0, %o1
+    mov     0, %o2
+    mov     0, %o3
+    call    ofw_glm_read10
+    mov     512, %o4
+    ba,a    31f
+30:
+    mov     1, %o1
+    mov     6, %o2
+    mov     0, %o3
+    call    ofw_glm_read10
+    mov     2048, %o4
+31:
+    setx    BOOT_SRAM_PA, %g1, %o5
+    set     BAN_SAVE_TMP0, %g1
+    ldxa    [%o5 + %g1] 0x14, %o4
+    brz     %o1, 33f
+    nop
+    setx    0x00010200, %g1, %o0            ! GLM_DMA_DATA
+    mov     64, %g4
+32:
+    brz     %g4, 325f
+    nop
+    lduba   [%o0 + %g0] 0x14, %o1
+    brz     %o1, 325f
+    nop
+    cmp     %o1, 0x20
+    blu     %xcc, 322f
+    nop
+    cmp     %o1, 0x7F
+    bgeu    %xcc, 322f
+    nop
+    call    ofw_uart_putc
+    nop
+322:
+    add     %o0, 1, %o0
+    ba      32b
+    sub     %g4, 1, %g4
+325:
+    call    ofw_uart_putc
+    mov     0x0A, %o1
+    ba,a    e450_ok_prompt
+33:
+    set     s_e450_rd_err - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+
+e450_ok_prompt:
+    set     s_e450_ok - boot_pc_ref, %o1
+    call    ofw_uart_puts_va
+    add     %o4, %o1, %o1
+    ba,a    e450_ok_loop
 
 ! ==================== PROM Boot Entry Trampoline (PA 0x1FFF0002080) ====================
 ofw_boot_entry:
@@ -1818,6 +2081,7 @@ boot_banner_tbl:
     .word   s_ban_u5 - boot_pc_ref
     .word   s_ban_b100 - boot_pc_ref
     .word   s_ban_b150 - boot_pc_ref
+    .word   s_ban_e450 - boot_pc_ref
 
 s_por_prefix:   .asciz "\nsimh-ng "
 s_por_line1_end:.asciz " Clean-Room Open Firmware\n"
@@ -1841,6 +2105,7 @@ s_por_bank1:    .asciz "  Bank 1: "
 s_por_bank_ok1: .asciz " MB (DIMM 2/3)  OK\n"
 s_por_sabre_hdr:.asciz "\nProbing /pci@1f,0 (Sabre PCI Host Bridge)...\n"
 s_por_hb_hdr:   .asciz "\nProbing /pci@1f,0 (Hummingbird PCI Host Bridge)...\n"
+s_por_psycho_hdr:.asciz "\nProbing /pci@1f,4000 & /pci@1f,2000 (Psycho Dual-PBM PCI Host Bridge)...\n"
 s_por_sbus_hdr: .asciz "\nProbing /sbus@1f,0 (SysIO SBus Host Bridge)...\n"
 s_ban_ebus:
     .ascii "  /pci@1f,0/pci@1,1/ebus@1           (Cheerio EBus / SuperIO)\n"
@@ -1880,6 +2145,7 @@ s_ban_cons_scr_end: .asciz ")\n"
 s_ban_cons_ser: .asciz "ttya (9600,8,n,1)\n"
 s_ban_boot_sabre: .asciz "Boot device: /pci@1f,0/pci@1,1/ide@3/disk@0,0:a  File and args:\n"
 s_ban_boot_hb:    .asciz "Boot device: /pci@1f,0/ide@d/disk@0,0:a  File and args:\n"
+s_ban_boot_psycho:.asciz "Boot device: /pci@1f,4000/scsi@2/disk@0,0:a  File and args:\n"
 s_ban_boot_sbus:  .asciz "Boot device: /sbus@1f,0/SUNW,fas/sd@0,0:a  File and args:\n"
 s_ban_env_hdr:
     .ascii "\nOpen Firmware Environment:\n"
@@ -1896,6 +2162,19 @@ s_ban_u2:       .asciz "Sun Ultra 2 (sun4u)"
 s_ban_u5:       .asciz "Sun Ultra 5 (sun4u)"
 s_ban_b100:     .asciz "Sun Blade 100 (sun4u)"
 s_ban_b150:     .asciz "Sun Blade 150 (sun4u)"
+s_ban_e450:     .asciz "Sun Enterprise 450 (sun4u)"
+s_e450_ok:      .asciz "ok "
+s_e450_unk:     .asciz "?\n"
+s_e450_rd_err:  .asciz "SCSI READ(10) failed\n"
+s_e450_ps_ch:   .asciz "/pci@1f,4000/scsi@"
+s_e450_ps_tid:  .asciz "  Target "
+s_e450_aliases:
+    .ascii "disk   /pci@1f,4000/scsi@2/disk@0,0\n"
+    .ascii "disk0  /pci@1f,4000/scsi@2/disk@0,0\n"
+    .ascii "cdrom  /pci@1f,4000/scsi@3/disk@6,0\n"
+    .ascii "net    /pci@1f,4000/network@1,1\n"
+    .ascii "ttya   /pci@1f,4000/ebus@1/se@14,400000:a\n"
+    .asciz "ttyb   /pci@1f,4000/ebus@1/se@14,400000:b\n"
 
 s_hfs_dir_err:  .asciz "HOSTFS: dir failed\n"
 s_hfs_unatt:    .asciz "HOSTFS: not attached\n"

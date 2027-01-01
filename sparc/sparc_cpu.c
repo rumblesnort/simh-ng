@@ -148,11 +148,15 @@ MTAB cpu_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, "JIT", NULL, NULL, &cpu_show_jit, NULL, "Display ARM64 JIT statistics" },
     { MTAB_XTD | MTAB_VDV, 1, NULL, "IDLE",   &cpu_set_idle, NULL, NULL, "Enable host CPU idle yielding" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOIDLE", &cpu_set_idle, NULL, NULL, "Disable host CPU idle yielding" },
-    { MTAB_XTD | MTAB_VDV, 64u * 1024u * 1024u,  NULL, "64M",  &cpu_set_size },
-    { MTAB_XTD | MTAB_VDV, 128u * 1024u * 1024u, NULL, "128M", &cpu_set_size },
-    { MTAB_XTD | MTAB_VDV, 256u * 1024u * 1024u, NULL, "256M", &cpu_set_size },
-    { MTAB_XTD | MTAB_VDV, 512u * 1024u * 1024u, NULL, "512M", &cpu_set_size },
-    { MTAB_XTD | MTAB_VDV, 1024u * 1024u * 1024u, NULL, "1024M", &cpu_set_size },
+    { MTAB_XTD | MTAB_VDV, 64,   NULL, "64M",   &cpu_set_size },
+    { MTAB_XTD | MTAB_VDV, 128,  NULL, "128M",  &cpu_set_size },
+    { MTAB_XTD | MTAB_VDV, 256,  NULL, "256M",  &cpu_set_size },
+    { MTAB_XTD | MTAB_VDV, 512,  NULL, "512M",  &cpu_set_size },
+    { MTAB_XTD | MTAB_VDV, 1024, NULL, "1024M", &cpu_set_size },
+#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+    { MTAB_XTD | MTAB_VDV, 2048, NULL, "2048M", &cpu_set_size },
+    { MTAB_XTD | MTAB_VDV, 4096, NULL, "4096M", &cpu_set_size },
+#endif
     { 0 }
 };
 
@@ -192,9 +196,9 @@ DEVICE mmu_dev = {
 
 static t_stat cpu_set_size(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 {
-    t_uint64 new_sz = (t_uint64)(uint32)val;
+    t_uint64 new_sz = (t_uint64)(uint32)val * 1024ULL * 1024ULL;
     uint8 *new_mem;
-    if (new_sz < SPARC_MINMEMSIZE || new_sz > SPARC_MAXMEMSIZE)
+    if (new_sz < (t_uint64)SPARC_MINMEMSIZE || new_sz > (t_uint64)SPARC_MAXMEMSIZE)
         return SCPE_ARG;
     ultra5_io_quiesce();
     ultra5_hme_quiesce();
@@ -204,7 +208,7 @@ static t_stat cpu_set_size(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
     free(sparc_mem);
     sparc_mem = new_mem;
     sparc_mem_size = new_sz;
-    uptr->capac = (uint32)new_sz;
+    uptr->capac = (new_sz > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32)new_sz;
     sparc_cpu.ram_host_base = sparc_mem;
     sparc_cpu.ram_size_bytes = sparc_mem_size;
     sparc_utlb_invalidate(&sparc_cpu);
