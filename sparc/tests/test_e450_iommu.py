@@ -29,6 +29,7 @@ HARNESS_C = r"""
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "sparc_defs.h"
 #include "sparc_psycho.h"

@@ -34,6 +34,7 @@
      [IEEE1275] IEEE Std 1275-1994 PCI Bus Binding
 */
 
+#include <time.h>
 #include "sparc_psycho.h"
 #include "sparc_jit.h"
 #include <string.h>
