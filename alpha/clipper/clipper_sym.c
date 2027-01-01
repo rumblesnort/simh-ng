@@ -13,8 +13,8 @@
      BAR1: 256 B MMIO  (default 0x09600000)
      BAR2: 4 KiB SCRIPTS RAM (default 0x09601000)
      Targets:
-       SYM0..SYM6   -> targets 0..6 (disks / CD-ROM; initiator ID 7)
-       SYMT0..SYMT1 -> targets 8..9 (wide SCSI sequential tapes: TZ88, TLZ06)
+       SYM0..SYM6, SYM8..SYM15 -> targets 0..6, 8..15 (any disk/CD-ROM/tape; initiator ID 7)
+       SYMT0..SYMT1             -> backwards-compat aliases for wide tape targets 8..9
 */
 
 #include "alpha_defs.h"
@@ -34,7 +34,8 @@
 #include <unistd.h>
 #endif
 
-#define SYM_NUM_DISKS     7u
+#define SYM_NUM_UNITS     SIMH_53C8XX_MAX_TARGETS
+#define SYM_INITIATOR_ID  7u
 #define SYM_NUM_TAPES     2u
 #define SYM_BAR0_DEF      0x8C00u
 #define SYM_BAR1_DEF      0x09600000u
@@ -49,9 +50,11 @@ static uint32        g_sym_asserted_irq = 64u;
 static t_bool        g_sym_inited = FALSE;
 static t_bool        g_sym_blkio_ready = FALSE;
 
-static SIMH_SCSI_PRESET g_sym_disk_presets[SYM_NUM_DISKS] = {
+static SIMH_SCSI_PRESET g_sym_unit_presets[SYM_NUM_UNITS] = {
     SIMH_SCSI_DEC_RZ1DB, SIMH_SCSI_DEC_RZ1DB, SIMH_SCSI_DEC_RZ28M, SIMH_SCSI_DEC_RZ29B,
-    SIMH_SCSI_DEC_RZ1FB, SIMH_SCSI_DEC_BD036, SIMH_SCSI_DEC_RRD46
+    SIMH_SCSI_DEC_RZ1FB, SIMH_SCSI_DEC_BD036, SIMH_SCSI_DEC_RRD46, SIMH_SCSI_DEC_RZ1DB,
+    SIMH_SCSI_DEC_TZ88,  SIMH_SCSI_DEC_TLZ06, SIMH_SCSI_DEC_RZ1DB, SIMH_SCSI_DEC_RZ28M,
+    SIMH_SCSI_DEC_RZ29B, SIMH_SCSI_DEC_RZ1FB, SIMH_SCSI_DEC_BD036, SIMH_SCSI_DEC_RRD46
 };
 
 static SIMH_SCSI_PRESET g_sym_tape_presets[SYM_NUM_TAPES] = {
@@ -362,6 +365,8 @@ if (simh_zblk_open_auto_fd (fd, size_bytes, is_tape, ro, &blk_id, &is_zblk) != 0
 if (is_zblk && !is_tape)
     size_bytes = simh_blkio_get_capacity (blk_id);
 uptr->capac = (t_addr) size_bytes;
+uptr->u3 = (preset == SIMH_SCSI_DEC_RRD46) ? 1 : 0;
+uptr->u4 = is_tape ? 1 : 0;
 simh_proto_scsi_format_serial (serial, sizeof (serial), "AL", g_sym_dev, tid, (uint32_t) preset);
 simh_proto_scsi_init_dev (&g_sym_devs[tid], preset, blk_id, size_bytes, ro, serial);
 return SCPE_OK;
@@ -376,31 +381,48 @@ if (g_sym_devs[tid].present && g_sym_devs[tid].blk_id != SIMH_BLKIO_INVALID_ID) 
     simh_blkio_close (g_sym_devs[tid].blk_id);
     memset (&g_sym_devs[tid], 0, sizeof (g_sym_devs[tid]));
     }
+uptr->u3 = 0;
+uptr->u4 = 0;
 return detach_unit (uptr);
 }
 
 static t_stat sym_attach (UNIT *uptr, CONST char *cptr)
 {
 uint32 idx = (uint32) (uptr - sym_dev.units);
-if (idx >= SYM_NUM_DISKS)
+if (idx >= SYM_NUM_UNITS)
     return SCPE_ARG;
-return sym_attach_common (uptr, cptr, idx, g_sym_disk_presets[idx]);
+if (idx == SYM_INITIATOR_ID) {
+    sim_printf ("SYM%u is reserved as the 53C875 initiator ID %u\n", idx, SYM_INITIATOR_ID);
+    return SCPE_NOATT;
+    }
+if ((idx == 8u || idx == 9u) && (symt_dev.units[idx - 8u].flags & UNIT_ATT) != 0) {
+    sim_printf ("Target ID %u is already attached on SYMT%u\n", idx, idx - 8u);
+    return SCPE_ARG;
+    }
+return sym_attach_common (uptr, cptr, idx, g_sym_unit_presets[idx]);
 }
 
 static t_stat sym_detach (UNIT *uptr)
 {
 uint32 idx = (uint32) (uptr - sym_dev.units);
-if (idx >= SYM_NUM_DISKS)
+if (idx >= SYM_NUM_UNITS)
     return SCPE_ARG;
+if (idx == SYM_INITIATOR_ID)
+    return SCPE_NOATT;
 return sym_detach_common (uptr, idx);
 }
 
 static t_stat symt_attach (UNIT *uptr, CONST char *cptr)
 {
 uint32 idx = (uint32) (uptr - symt_dev.units);
+uint32 tid = 8u + idx;
 if (idx >= SYM_NUM_TAPES)
     return SCPE_ARG;
-return sym_attach_common (uptr, cptr, 8u + idx, g_sym_tape_presets[idx]);
+if ((sym_dev.units[tid].flags & UNIT_ATT) != 0) {
+    sim_printf ("Target ID %u is already attached on SYM%u\n", tid, tid);
+    return SCPE_ARG;
+    }
+return sym_attach_common (uptr, cptr, tid, g_sym_tape_presets[idx]);
 }
 
 static t_stat symt_detach (UNIT *uptr)
@@ -417,8 +439,19 @@ uint32 t;
 (void) dptr;
 sym_ensure_init ();
 for (t = 0u; t < SIMH_53C8XX_MAX_TARGETS; t++) {
-    if (g_sym_devs[t].present && g_sym_devs[t].blk_id != SIMH_BLKIO_INVALID_ID)
+    if (g_sym_devs[t].present && g_sym_devs[t].blk_id != SIMH_BLKIO_INVALID_ID) {
         (void) simh_blkio_drain_target (g_sym_devs[t].blk_id);
+        if (g_sym_devs[t].dev_type == 0x01u) {
+            void *tctx = NULL;
+            const SIMH_BLKIO_TAPE_OPS *tops = simh_blkio_get_tape_ops (g_sym_devs[t].blk_id, &tctx);
+            if (tops && tops->rewind)
+                (void) tops->rewind (tctx);
+            g_sym_devs[t].tape_pos_bytes = 0u;
+            g_sym_devs[t].tape_file_no = 0u;
+            g_sym_devs[t].tape_eom = false;
+            g_sym_devs[t].sense_filemark = false;
+            }
+        }
     }
 simh_53c8xx_reset (&g_sym_hba);
 sym_init_pci_cfg ();
@@ -434,7 +467,8 @@ uint32 i;
 sym_ensure_init ();
 for (i = 0u; i < SYM_NUM_TAPES; i++) {
     uint32 tid = 8u + i;
-    if (g_sym_devs[tid].present) {
+    if ((symt_dev.units[i].flags & UNIT_ATT) != 0 &&
+        g_sym_devs[tid].present && g_sym_devs[tid].dev_type == 0x01u) {
         void *tctx = NULL;
         const SIMH_BLKIO_TAPE_OPS *tops = simh_blkio_get_tape_ops (g_sym_devs[tid].blk_id, &tctx);
         if (tops && tops->rewind) {
@@ -492,16 +526,23 @@ static t_stat sym_set_model (UNIT *uptr, int32 val, CONST char *cptr, void *desc
 uint32 idx = (uint32) (uptr - sym_dev.units);
 SIMH_SCSI_PRESET preset;
 (void) val; (void) desc;
-if (idx >= SYM_NUM_DISKS || !cptr || !simh_proto_scsi_preset_by_name (cptr, &preset))
+if (idx >= SYM_NUM_UNITS)
     return SCPE_ARG;
-if (preset == SIMH_SCSI_DEC_TZ88 || preset == SIMH_SCSI_DEC_TLZ06)
+if (idx == SYM_INITIATOR_ID) {
+    sim_printf ("SYM%u is reserved as the 53C875 initiator ID %u\n", idx, SYM_INITIATOR_ID);
+    return SCPE_NOATT;
+    }
+if (!cptr || !simh_proto_scsi_preset_by_name (cptr, &preset))
     return SCPE_ARG;
-g_sym_disk_presets[idx] = preset;
-if (g_sym_devs[idx].present) {
+g_sym_unit_presets[idx] = preset;
+if ((uptr->flags & UNIT_ATT) != 0 && g_sym_devs[idx].present) {
     char serial[17];
+    bool is_tape = (preset == SIMH_SCSI_DEC_TZ88 || preset == SIMH_SCSI_DEC_TLZ06);
     bool ro = ((uptr->flags & UNIT_RO) != 0) || (preset == SIMH_SCSI_DEC_RRD46);
     uint32_t blk_id = g_sym_devs[idx].blk_id;
     uint64_t size_bytes = simh_blkio_get_capacity (blk_id);
+    uptr->u3 = (preset == SIMH_SCSI_DEC_RRD46) ? 1 : 0;
+    uptr->u4 = is_tape ? 1 : 0;
     simh_proto_scsi_format_serial (serial, sizeof (serial), "AL", g_sym_dev, idx, (uint32_t) preset);
     simh_proto_scsi_init_dev (&g_sym_devs[idx], preset, blk_id, size_bytes, ro, serial);
     }
@@ -512,9 +553,13 @@ static t_stat sym_show_model (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
 uint32 idx = (uint32) (uptr - sym_dev.units);
 (void) val; (void) desc;
-if (idx >= SYM_NUM_DISKS)
+if (idx >= SYM_NUM_UNITS)
     return SCPE_ARG;
-fprintf (st, "model=%s", simh_proto_scsi_preset_name (g_sym_disk_presets[idx]));
+if (idx == SYM_INITIATOR_ID) {
+    fprintf (st, "initiator (ID %u)", SYM_INITIATOR_ID);
+    return SCPE_OK;
+    }
+fprintf (st, "model=%s", simh_proto_scsi_preset_name (g_sym_unit_presets[idx]));
 return SCPE_OK;
 }
 
@@ -529,7 +574,7 @@ if (idx >= SYM_NUM_TAPES || !cptr || !simh_proto_scsi_preset_by_name (cptr, &pre
 if (preset != SIMH_SCSI_DEC_TZ88 && preset != SIMH_SCSI_DEC_TLZ06)
     return SCPE_ARG;
 g_sym_tape_presets[idx] = preset;
-if (g_sym_devs[tid].present) {
+if ((uptr->flags & UNIT_ATT) != 0 && g_sym_devs[tid].present) {
     char serial[17];
     bool ro = ((uptr->flags & UNIT_RO) != 0);
     uint32_t blk_id = g_sym_devs[tid].blk_id;
@@ -573,7 +618,16 @@ static MTAB symt_mod[] = {
     { 0 }
 };
 
-static UNIT sym_units[SYM_NUM_DISKS] = {
+static UNIT sym_units[SYM_NUM_UNITS] = {
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
     { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
     { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
     { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE | UNIT_FIX, 0) },
@@ -590,7 +644,7 @@ static UNIT symt_units[SYM_NUM_TAPES] = {
 
 DEVICE sym_dev = {
     "SYM", sym_units, NULL, sym_mod,
-    SYM_NUM_DISKS, 16, 32, 4, 16, 32,
+    SYM_NUM_UNITS, 16, 32, 4, 16, 32,
     NULL, NULL, &sym_reset,
     NULL, &sym_attach, &sym_detach,
     NULL, DEV_DISABLE | DEV_DIS, 0, NULL,

@@ -156,13 +156,13 @@ int main(int argc, char **argv) {
     assert(simh_zblk_open_auto_fd(tfd, 0u, true, false, &tape_id, &is_zblk) == 0);
     assert(is_zblk);
 
-    simh_proto_scsi_format_serial(serial, sizeof(serial), "AL", 0u, 0u, (uint32_t)SIMH_SCSI_DEC_RZ1DB);
-    assert(strncmp(serial, "SNAL-0000-", 10) == 0);
+    simh_proto_scsi_format_serial(serial, sizeof(serial), "AL", 0u, 12u, (uint32_t)SIMH_SCSI_DEC_RZ1DB);
+    assert(strncmp(serial, "SNAL-000C-", 10) == 0);
     simh_proto_scsi_init_dev(&disk, SIMH_SCSI_DEC_RZ1DB, disk_id, simh_blkio_get_capacity(disk_id), false, serial);
     assert(strstr(disk.product, "RZ1DB") != NULL);
     assert(strstr(disk.vendor, "(C)") == NULL);
 
-    simh_proto_scsi_format_serial(serial, sizeof(serial), "AL", 0u, 8u, (uint32_t)SIMH_SCSI_DEC_TZ88);
+    simh_proto_scsi_format_serial(serial, sizeof(serial), "AL", 0u, 3u, (uint32_t)SIMH_SCSI_DEC_TZ88);
     simh_proto_scsi_init_dev(&tape, SIMH_SCSI_DEC_TZ88, tape_id, 0u, false, serial);
     assert(strstr(tape.product, "TZ88") != NULL);
 
@@ -170,62 +170,69 @@ int main(int argc, char **argv) {
     bus.dma_read = cb_dma_rd;
     bus.dma_write = cb_dma_wr;
     bus.set_irq = cb_irq;
-    bus.targets[0] = &disk;
-    bus.targets[8] = &tape;
+    bus.targets[12] = &disk;
+    bus.targets[3] = &tape;
     assert(simh_53c8xx_init(&hba, &bus, 0) == 0);
 
-    /* INQUIRY disk target 0 */
+    /* INQUIRY disk on wide high target 12 */
     memset(cdb, 0, sizeof(cdb));
     cdb[0] = 0x12u; cdb[4] = 36u;
     memset(g_ram + data_pa, 0, 64u);
-    dstat = run_cmd(&hba, 0u, cdb, 6u, data_pa, 36u, false, &st);
+    dstat = run_cmd(&hba, 12u, cdb, 6u, data_pa, 36u, false, &st);
     assert((dstat & N8XX_DSTAT_SIR) != 0u);
     assert(st == 0x00u);
     assert(g_ram[data_pa] == 0x00u);
     assert(memcmp(g_ram + data_pa + 16, "RZ1DB-CS", 8) == 0);
 
-    /* WRITE(10) + READ(10) 4 KiB pattern on disk */
+    /* WRITE(10) + READ(10) 4 KiB pattern on wide disk target 12 */
     for (i = 0u; i < 4096u; i++) g_ram[data_pa + i] = (uint8_t)(i ^ 0xA5u);
     memset(cdb, 0, sizeof(cdb));
     cdb[0] = 0x2Au; cdb[5] = 4u; cdb[8] = 8u; /* LBA 4, 8 sectors */
-    dstat = run_cmd(&hba, 0u, cdb, 10u, data_pa, 4096u, true, &st);
+    dstat = run_cmd(&hba, 12u, cdb, 10u, data_pa, 4096u, true, &st);
     assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x00u);
 
     memset(g_ram + data_pa, 0, 4096u);
     memset(cdb, 0, sizeof(cdb));
     cdb[0] = 0x28u; cdb[5] = 4u; cdb[8] = 8u;
-    dstat = run_cmd(&hba, 0u, cdb, 10u, data_pa, 4096u, false, &st);
+    dstat = run_cmd(&hba, 12u, cdb, 10u, data_pa, 4096u, false, &st);
     assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x00u);
     for (i = 0u; i < 4096u; i++) assert(g_ram[data_pa + i] == (uint8_t)(i ^ 0xA5u));
 
-    /* Tape WRITE(6) + WRITE FILEMARKS(6) + REWIND + READ(6) + FILEMARK check on target 8 */
+    /* INQUIRY + WRITE(6) + WRITE FILEMARKS(6) + REWIND + READ(6) + FILEMARK check on narrow tape target 3 */
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x12u; cdb[4] = 36u;
+    memset(g_ram + data_pa, 0, 64u);
+    dstat = run_cmd(&hba, 3u, cdb, 6u, data_pa, 36u, false, &st);
+    assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x00u);
+    assert(g_ram[data_pa] == 0x01u);
+
     for (i = 0u; i < 512u; i++) g_ram[data_pa + i] = (uint8_t)(0x3Cu ^ i);
     memset(cdb, 0, sizeof(cdb));
     cdb[0] = 0x0Au; cdb[1] = 0x01u; cdb[4] = 1u; /* 1 fixed 512B block */
-    dstat = run_cmd(&hba, 8u, cdb, 6u, data_pa, 512u, true, &st);
+    dstat = run_cmd(&hba, 3u, cdb, 6u, data_pa, 512u, true, &st);
     assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x00u);
 
     memset(cdb, 0, sizeof(cdb));
     cdb[0] = 0x10u; cdb[4] = 1u; /* 1 filemark */
-    dstat = run_cmd(&hba, 8u, cdb, 6u, 0u, 0u, false, &st);
+    dstat = run_cmd(&hba, 3u, cdb, 6u, 0u, 0u, false, &st);
     assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x00u);
 
     memset(cdb, 0, sizeof(cdb));
     cdb[0] = 0x01u; /* REWIND */
-    dstat = run_cmd(&hba, 8u, cdb, 6u, 0u, 0u, false, &st);
+    dstat = run_cmd(&hba, 3u, cdb, 6u, 0u, 0u, false, &st);
     assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x00u);
 
     memset(g_ram + data_pa, 0, 512u);
     memset(cdb, 0, sizeof(cdb));
     cdb[0] = 0x08u; cdb[1] = 0x01u; cdb[4] = 1u;
-    dstat = run_cmd(&hba, 8u, cdb, 6u, data_pa, 512u, false, &st);
+    dstat = run_cmd(&hba, 3u, cdb, 6u, data_pa, 512u, false, &st);
     assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x00u);
     for (i = 0u; i < 512u; i++) assert(g_ram[data_pa + i] == (uint8_t)(0x3Cu ^ i));
 
     /* Next read hits filemark -> CHECK CONDITION */
     memset(cdb, 0, sizeof(cdb));
     cdb[0] = 0x08u; cdb[1] = 0x01u; cdb[4] = 1u;
-    dstat = run_cmd(&hba, 8u, cdb, 6u, data_pa, 0u, false, &st);
+    dstat = run_cmd(&hba, 3u, cdb, 6u, data_pa, 0u, false, &st);
     assert((dstat & N8XX_DSTAT_SIR) != 0u && st == 0x02u);
 
     assert(g_irq_edges > 0);
@@ -296,6 +303,60 @@ class TestAlpha53C875(unittest.TestCase):
                 )
                 self.assertEqual(run.returncode, 0, msg=f"sync={sync_mode} failed:\n{run.stdout}")
                 self.assertIn("53C875_UNIT_PASS", run.stdout)
+
+    def test_clipper_cli_15_targets_and_compat(self):
+        with tempfile.TemporaryDirectory(prefix="alpha_sym_cli_") as td:
+            tape_img = os.path.join(td, "sym3_tape.tap")
+            disk_img = os.path.join(td, "sym12_disk.img")
+            id7_img = os.path.join(td, "sym7_bad.img")
+            alt_img = os.path.join(td, "symt0_conflict.tap")
+            with open(tape_img, "wb") as f:
+                f.write(b"\x00" * 4096)
+            with open(disk_img, "wb") as f:
+                f.write(b"\x00" * (1024 * 1024))
+            with open(id7_img, "wb") as f:
+                f.write(b"\x00" * 4096)
+            with open(alt_img, "wb") as f:
+                f.write(b"\x00" * 4096)
+
+            out_wide = run_clipper([
+                "SET CPU ES40",
+                "SET SYM ENABLE",
+                "SET SYM3 MODEL=TZ88",
+                f"ATTACH SYM3 {tape_img}",
+                "SET SYM12 MODEL=RZ1DB",
+                f"ATTACH SYM12 {disk_img}",
+                "SET SYM7 MODEL=RZ1DB",
+                f"ATTACH SYM7 {id7_img}",
+                f"ATTACH SYM8 {alt_img}",
+                f"ATTACH SYMT0 {alt_img}",
+                "SHOW SYM3 MODEL",
+                "SHOW SYM12 MODEL",
+                "SHOW SYM7 MODEL",
+                f"LOAD {FW_ELF}",
+                "DEP PALMODE 1",
+                "DEP PC 10000",
+                'EXPECT ">>> " EXIT',
+                "GO",
+            ])
+            self.assertIn("model=TZ88", out_wide)
+            self.assertIn("model=RZ1DB", out_wide)
+            self.assertIn("SYM7 is reserved as the 53C875 initiator ID 7", out_wide)
+            self.assertIn("Target ID 8 is already attached on SYM8", out_wide)
+            self.assertIn("initiator (ID 7)", out_wide)
+            self.assertIn("sym3.3.0.9.0", out_wide)
+            self.assertIn("SIMH-NG VIRTUAL TAPE", out_wide)
+            self.assertIn("sym12.12.0.9.0", out_wide)
+            self.assertIn("SIMH-NG VIRTUAL DISK", out_wide)
+
+            out_symt_first = run_clipper([
+                "SET CPU ES40",
+                "SET SYM ENABLE",
+                "SET SYMT0 MODEL=TZ88",
+                f"ATTACH SYMT0 {alt_img}",
+                f"ATTACH SYM8 {tape_img}",
+            ])
+            self.assertIn("Target ID 8 is already attached on SYMT0", out_symt_first)
 
     def test_clipper_cli_disabled_enabled_slot_move(self):
         out_dis = run_clipper([

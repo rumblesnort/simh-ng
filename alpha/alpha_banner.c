@@ -233,8 +233,10 @@ if (dptr == NULL || (dptr->flags & DEV_DIS) || dptr->units == NULL)
     return FALSE;
 for (i = 0; i < dptr->numunits; i++) {
     UNIT *uptr = &dptr->units[i];
-    t_bool is_cdrom = (uptr->u3 != 0);
-    const char *kind = is_cdrom ? "SIMH-NG VIRTUAL CDROM" : "SIMH-NG VIRTUAL DISK ";
+    t_bool is_tape = (strcmp (dev_name, "SYM") == 0 && uptr->u4 != 0);
+    t_bool is_cdrom = (!is_tape && uptr->u3 != 0);
+    const char *kind = is_tape ? "SIMH-NG VIRTUAL TAPE " :
+                       (is_cdrom ? "SIMH-NG VIRTUAL CDROM" : "SIMH-NG VIRTUAL DISK ");
     char cap[32];
     char dev_id[64];
     char short_id[32];
@@ -245,7 +247,7 @@ for (i = 0; i < dptr->numunits; i++) {
         sim_printf ("\r\nprobing %s0.0.%s (%s bus 0)\r\n", srm_prefix, bus_suffix, dev_name);
         any = TRUE;
         }
-    format_capacity (uptr->capac, is_cdrom, FALSE, cap, sizeof (cap));
+    format_capacity (uptr->capac, is_cdrom, is_tape, cap, sizeof (cap));
     snprintf (dev_id, sizeof (dev_id), "%s%u.%u.%s", srm_prefix, i, i, bus_suffix);
     snprintf (short_id, sizeof (short_id), "%s%u", short_prefix, i);
     sim_printf ("  %-18s %-7s %s  %s\r\n", dev_id, short_id, kind, cap);
