@@ -53,6 +53,12 @@
 #define PSYCHO_REG_IOMMU_TSB    0x0208u
 #define PSYCHO_REG_IOMMU_FLUSH  0x0210u
 #define PSYCHO_REG_STC_FLUSH    0x0218u
+#define PSYCHO_REG_PBMA_STC_FLUSH 0x2800u
+#define PSYCHO_REG_PBMA_STC_SYNC  0x2818u
+#define PSYCHO_REG_PBMB_STC_FLUSH 0x4800u
+#define PSYCHO_REG_PBMB_STC_SYNC  0x4818u
+#define PSYCHO_IOMMU_TLB_SIZE   16u
+#define PSYCHO_IOMMU_TLB_MASK   (PSYCHO_IOMMU_TLB_SIZE - 1u)
 #define PSYCHO_REG_PCI_IMR_BASE 0x0C00u
 #define PSYCHO_REG_PCI_IMR_END  0x0E00u
 #define PSYCHO_REG_OBIO_IMR_BASE 0x1000u
@@ -99,6 +105,14 @@
 #define PSYCHO_PCI_MAX_SLOTS    32u
 
 typedef struct {
+    t_uint64 vpn;
+    t_uint64 pbase;
+    uint32   gen;
+    uint8    page_shift;
+    uint8    valid;
+} SPARC_PSYCHO_IOTLB;
+
+typedef struct {
     t_bool   present;
     uint8    mid;
     uint32   ino_base;
@@ -111,6 +125,9 @@ typedef struct {
     t_uint64 pbmb_ctrl;
     t_uint64 iommu_ctrl;
     t_uint64 iommu_tsb;
+    uint32   iommu_tlb_gen;
+    uint32   iommu_tlb_rr;
+    SPARC_PSYCHO_IOTLB iommu_tlb[PSYCHO_IOMMU_TLB_SIZE];
     t_uint64 imr[PSYCHO_IMR_SLOTS];
     uint8    icr[PSYCHO_IMR_SLOTS];
     t_uint64 irq_level_mask;
@@ -139,10 +156,10 @@ t_bool sparc_psycho_has_pending_irq(const SPARC_PSYCHO *p);
 t_bool sparc_psycho_deliver_pending(SPARC_PSYCHO *p, SPARC_CPU *cpu);
 
 /* IOMMU VA->PA translation & DMA helpers (atomic SMC invalidation before IRQ) */
-t_bool sparc_psycho_iommu_translate(const SPARC_PSYCHO *p, t_uint64 dma_addr, t_uint64 *pa_out);
-t_bool sparc_psycho_dma_copy_to_guest(const SPARC_PSYCHO *p, uint32 dma_addr,
+t_bool sparc_psycho_iommu_translate(SPARC_PSYCHO *p, t_uint64 dma_addr, t_uint64 *pa_out);
+t_bool sparc_psycho_dma_copy_to_guest(SPARC_PSYCHO *p, uint32 dma_addr,
                                       const uint8 *src, uint32 len);
-t_bool sparc_psycho_dma_copy_from_guest(const SPARC_PSYCHO *p, uint32 dma_addr,
+t_bool sparc_psycho_dma_copy_from_guest(SPARC_PSYCHO *p, uint32 dma_addr,
                                         uint8 *dst, uint32 len);
 
 /* Dynamic PCI BAR sizing / relocation helpers (0xFFFFFFFF probe) */

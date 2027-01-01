@@ -1032,7 +1032,13 @@ db_pc_ref:
     cmp     %o0, 3
     be      %xcc, 11f
     nop
+    cmp     %o0, 4
+    be      %xcc, 16f
+    nop
     set     s_bp_u5_disk - db_pc_ref, %o2
+    ba,a    db_bp_set
+16:
+    set     s_bp_psy_disk - db_pc_ref, %o2
     ba,a    db_bp_set
 11:
     set     s_bp_hb_disk - db_pc_ref, %o2
@@ -1055,7 +1061,13 @@ db_bp_cd:
     cmp     %o0, 3
     be      %xcc, 14f
     nop
+    cmp     %o0, 4
+    be      %xcc, 17f
+    nop
     set     s_bp_u5_cd - db_pc_ref, %o2
+    ba,a    db_bp_set
+17:
+    set     s_bp_psy_cd - db_pc_ref, %o2
     ba,a    db_bp_set
 14:
     set     s_bp_hb_cd - db_pc_ref, %o2
@@ -1183,7 +1195,13 @@ db_try_ufs:
     cmp     %o2, 3
     be      %xcc, 22f
     nop
+    cmp     %o2, 4
+    be      %xcc, 25f
+    nop
     set     s_bp_u5_cd - db_pc_ref, %o1
+    ba,a    24f
+25:
+    set     s_bp_psy_cd - db_pc_ref, %o1
     ba,a    24f
 22:
     set     s_bp_hb_cd - db_pc_ref, %o1
@@ -2099,6 +2117,8 @@ s_bp_esp_disk:   .asciz "/sbus@1f,0/espdma@e,8400000/esp@e,8800000/sd@0,0:a"
 s_bp_esp_cd:     .asciz "/sbus@1f,0/espdma@e,8400000/esp@e,8800000/sd@6,0:f"
 s_bp_fas_disk:   .asciz "/sbus@1f,0/SUNW,fas@e,8800000/sd@0,0:a"
 s_bp_fas_cd:     .asciz "/sbus@1f,0/SUNW,fas@e,8800000/sd@6,0:f"
+s_bp_psy_disk:   .asciz "/pci@1f,4000/scsi@2/disk@0,0:a"
+s_bp_psy_cd:     .asciz "/pci@1f,4000/scsi@3/disk@6,0:f"
 
 s_path_redir:    .asciz "/.SUNW-boot-redirect"
 s_path_ufsboot:  .asciz "/platform/sun4u/ufsboot"

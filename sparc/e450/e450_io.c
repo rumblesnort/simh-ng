@@ -207,9 +207,10 @@ static E450_ENV_STATE e450_env = { 0x00u, 0x81u, 0x00u, 0x00u };
 
 static uint8 e450_env_read_byte(uint32 off)
 {
+    /* [PCF8584] S1 status: bit 7 PIN=1 (not pending), bit 0 BB=1 (bus free/ready). */
     switch (off & 1u) {
     case 0u: return e450_env.s0;
-    case 1u: return (uint8)(e450_env.s1 | 0x01u); /* BB=1 (bus idle/not busy) */
+    case 1u: return (uint8)((e450_env.s1 & 0x7Eu) | 0x81u);
     default: return 0u;
     }
 }
@@ -262,11 +263,29 @@ typedef struct {
     uint32 rx_tail;
     uint8  imr0;
     uint8  imr1;
-    uint8  ccr0;
-    uint8  mode;
+    uint8  isr0;
+    uint8  isr1;
+    uint8  regs[64];
+    t_bool rx_status_phase;
 } E450_SE_CH;
 
-static E450_SE_CH e450_se[2];
+static E450_SE_CH e450_se[2] = {
+    { {0}, 0u, 0u, 0xFFu, 0xFFu, 0u, 0u, {0}, FALSE },
+    { {0}, 0u, 0u, 0xFFu, 0xFFu, 0u, 0u, {0}, FALSE }
+};
+
+static void e450_se_update_irq(void)
+{
+    uint32 c;
+    t_bool assert_irq = FALSE;
+    for (c = 0u; c < 2u; c++) {
+        uint8 m0 = (uint8)(e450_se[c].isr0 & ~e450_se[c].imr0);
+        uint8 m1 = (uint8)(e450_se[c].isr1 & ~e450_se[c].imr1);
+        if (m0 || m1)
+            assert_irq = TRUE;
+    }
+    ultra5_set_irq(E450_INO_SE, assert_irq);
+}
 
 static void e450_se_push_rx(uint32 ch, uint8 c)
 {
@@ -275,6 +294,8 @@ static void e450_se_push_rx(uint32 ch, uint8 c)
     if (next != s->rx_tail) {
         s->rx_buf[s->rx_head] = c;
         s->rx_head = next;
+        s->isr0 |= 0x80u; /* [SAB82532] TCD (matches ultra5_io.c) */
+        e450_se_update_irq();
         sparc_vcpu_wake(&sparc_cpu);
     }
 }
@@ -308,32 +329,90 @@ static t_stat se_svc(UNIT *uptr)
     return SCPE_OK;
 }
 
+static uint8 e450_se_pop_rx(uint32 ch)
+{
+    E450_SE_CH *s = &e450_se[ch & 1u];
+    uint8 v = 0u;
+    if (s->rx_tail != s->rx_head) {
+        v = s->rx_buf[s->rx_tail];
+        s->rx_tail = (s->rx_tail + 1u) % SE_RX_SIZE;
+    }
+    if (s->rx_tail == s->rx_head) {
+        s->isr0 &= ~0x81u;
+        e450_se_update_irq();
+    }
+    return v;
+}
+
+static uint32 e450_se_rx_count(const E450_SE_CH *s)
+{
+    return (s->rx_head + SE_RX_SIZE - s->rx_tail) % SE_RX_SIZE;
+}
+
 static uint8 e450_se_read_byte(uint32 off)
 {
     uint32 ch = (off >= 0x40u) ? 1u : 0u;
     uint32 reg = off & 0x3Fu;
     E450_SE_CH *s = &e450_se[ch];
-    if (reg == 0x00u) { /* RFIFO */
-        if (s->rx_tail != s->rx_head) {
-            uint8 v = s->rx_buf[s->rx_tail];
-            s->rx_tail = (s->rx_tail + 1u) % SE_RX_SIZE;
-            return v;
+    t_bool rfdf_pair = (s->regs[0x28u] & 0x10u) != 0u;
+    uint32 cnt = e450_se_rx_count(s);
+
+    if (reg < 0x20u) { /* [SAB82532] RFIFO (matches ultra5_io.c) */
+        if (ch == 0u && rfdf_pair) {
+            if (!s->rx_status_phase) {
+                uint8 v = e450_se_pop_rx(ch);
+                s->rx_status_phase = TRUE;
+                return v;
+            }
+            s->rx_status_phase = FALSE;
+            return 0x00u; /* clean status */
+        }
+        return (ch == 0u) ? e450_se_pop_rx(ch) : 0u;
+    }
+    switch (reg) {
+    case 0x20u: /* STAR: XFW | CTS | RFNE */
+        return (uint8)(0x42u | ((ch == 0u && (cnt > 0u || s->rx_status_phase)) ? 0x20u : 0x00u));
+    case 0x21u: /* RSTA */
+        return 0u;
+    case 0x2Au: { /* RBCL */
+        if (ch == 0u) {
+            uint32 n = rfdf_pair ? (cnt * 2u + (s->rx_status_phase ? 1u : 0u)) : cnt;
+            if (n >= 32u) n = 30u;
+            return (uint8)(n & 0x1Fu);
         }
         return 0u;
     }
-    if (reg == 0x20u) { /* [SAB82532] STAR */
-        uint8 star = 0x40u; /* XFW=1 (TX ready) */
-        if (s->rx_tail != s->rx_head)
-            star |= 0x20u; /* RFNE=1 */
-        return star;
-    }
-    if (reg == 0x25u) /* RBCL */
-        return (s->rx_tail != s->rx_head) ? 1u : 0u;
-    if (reg == 0x28u) /* RFC */
+    case 0x2Bu: /* RBCH */
         return 0u;
-    if (reg == 0x2Eu) /* VSTR */
-        return 0x82u;
-    return 0u;
+    case 0x34u: /* VSTR: ESCC2 v3.2, CD=0 (Carrier Present) */
+        return 0x02u;
+    case 0x38u: { /* GIS: ISB0=0, ISB1=1, ISA0=2, ISA1=3 */
+        uint8 gis = 0u;
+        if (e450_se[1].isr0 & ~e450_se[1].imr0) gis |= 0x01u;
+        if (e450_se[1].isr1 & ~e450_se[1].imr1) gis |= 0x02u;
+        if (e450_se[0].isr0 & ~e450_se[0].imr0) gis |= 0x04u;
+        if (e450_se[0].isr1 & ~e450_se[0].imr1) gis |= 0x08u;
+        return gis;
+    }
+    case 0x3Au: { /* ISR0 (read clears) */
+        uint8 v = s->isr0;
+        s->isr0 = 0u;
+        e450_se_update_irq();
+        return v;
+    }
+    case 0x3Bu: { /* ISR1 (read clears) */
+        uint8 v = s->isr1;
+        s->isr1 = 0u;
+        e450_se_update_irq();
+        return v;
+    }
+    case 0x3Cu: /* PVR (shared, active-low DSR) */
+        return (uint8)(e450_se[0].regs[0x3Cu] & ~0x0Cu);
+    case 0x3Du: /* PIS */
+        return 0u;
+    default:
+        return s->regs[reg];
+    }
 }
 
 static void e450_se_write_byte(uint32 off, uint8 val)
@@ -341,17 +420,54 @@ static void e450_se_write_byte(uint32 off, uint8 val)
     uint32 ch = (off >= 0x40u) ? 1u : 0u;
     uint32 reg = off & 0x3Fu;
     E450_SE_CH *s = &e450_se[ch];
-    if (reg == 0x00u) { /* XFIFO */
+    if (reg < 0x20u) { /* [SAB82532] XFIFO */
         if (ch == 0u) {
             sim_putchar((int32)val);
             fflush(stdout);
         }
         return;
     }
-    if (reg == 0x22u) s->mode = val;
-    if (reg == 0x20u) s->ccr0 = val;
-    if (reg == 0x3Cu) s->imr0 = val;
-    if (reg == 0x3Du) s->imr1 = val;
+    s->regs[reg] = val;
+    if (reg == 0x20u) { /* CMDR */
+        if (val & 0x80u) { /* RMC */
+            s->rx_status_phase = FALSE;
+            if (ch == 0u && e450_se_rx_count(s) > 0u)
+                s->isr0 |= 0x80u; /* TCD */
+        }
+        if (val & 0x40u) {
+            if (ch == 0u) {
+                s->rx_head = s->rx_tail = 0u;
+                s->rx_status_phase = FALSE;
+            }
+            s->isr0 &= ~0x83u;
+        }
+        if (val & 0x08u) /* XTF */
+            s->isr1 |= 0x21u; /* ALLS | XPR */
+        if (val & 0x01u) /* XRES */
+            s->isr1 |= 0x01u; /* XPR */
+        e450_se_update_irq();
+        return;
+    }
+    if (reg == 0x35u) { /* TIC: Transmit Immediate Character */
+        if (ch == 0u) {
+            sim_putchar((int32)val);
+            fflush(stdout);
+        }
+        s->isr1 |= 0x20u; /* ALLS */
+        e450_se_update_irq();
+        return;
+    }
+    if (reg == 0x3Au) { s->imr0 = val; e450_se_update_irq(); return; }
+    if (reg == 0x3Bu) {
+        /* NetBSD sabtty_start() unmasks XPR (bit 0: 1->0) expecting an immediate XPR IRQ. */
+        uint8 prev = s->imr1;
+        s->imr1 = val;
+        if ((prev & 0x01u) && !(val & 0x01u))
+            s->isr1 |= 0x01u;
+        e450_se_update_irq();
+        return;
+    }
+    if (reg == 0x3Cu) { e450_se[0].regs[0x3Cu] = val; return; }
 }
 
 UNIT se_unit = { UDATA(&se_svc, 0, 0) };
@@ -406,13 +522,13 @@ static void e450_sync_glm_bars(void)
     uint32 bar0, bar1, bar2;
     uint8 cmd;
 
-    bar0 = sparc_psycho_cfg_rd(e450_pci_fn[PCI_FN_GLM0].cfg, 0x10u, 4u) & ~0x3u;
+    bar0 = sparc_psycho_cfg_rd(e450_pci_fn[PCI_FN_GLM0].cfg, 0x10u, 4u);
     bar1 = sparc_psycho_cfg_rd(e450_pci_fn[PCI_FN_GLM0].cfg, 0x14u, 4u) & ~0xFu;
     bar2 = sparc_psycho_cfg_rd(e450_pci_fn[PCI_FN_GLM0].cfg, 0x18u, 4u) & ~0xFu;
     cmd  = e450_pci_fn[PCI_FN_GLM0].cfg[0x04u];
     ultra5_glm_set_bars(0u, bar0, bar1, bar2, cmd);
 
-    bar0 = sparc_psycho_cfg_rd(e450_pci_fn[PCI_FN_GLM1].cfg, 0x10u, 4u) & ~0x3u;
+    bar0 = sparc_psycho_cfg_rd(e450_pci_fn[PCI_FN_GLM1].cfg, 0x10u, 4u);
     bar1 = sparc_psycho_cfg_rd(e450_pci_fn[PCI_FN_GLM1].cfg, 0x14u, 4u) & ~0xFu;
     bar2 = sparc_psycho_cfg_rd(e450_pci_fn[PCI_FN_GLM1].cfg, 0x18u, 4u) & ~0xFu;
     cmd  = e450_pci_fn[PCI_FN_GLM1].cfg[0x04u];

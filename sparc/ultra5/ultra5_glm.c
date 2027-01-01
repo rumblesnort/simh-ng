@@ -709,11 +709,20 @@ static UNIT st_units[GLM_NUM_TAPES] = {
     { UDATA(NULL, UNIT_ATTABLE | UNIT_ROABLE, 0) }
 };
 
+static t_stat glm_boot(int32 unitno, DEVICE *dptr)
+{
+    (void)dptr;
+    if (!g_glm_enabled)
+        return SCPE_NOFNC;
+    /* [E450SM] Unit 6 maps to removable CD-ROM (glm1:6 -> OFW unit 2); disks map to glm0:0 -> unit 0. */
+    return ultra5_prom_boot_device((unitno == 6) ? 2 : 0);
+}
+
 DEVICE glm_dev = {
     "GLM", glm_units, NULL, glm_mod,
     GLM_NUM_DISKS, 16, 32, 4, 16, 32,
     NULL, NULL, &glm_reset,
-    NULL, &glm_attach, &glm_detach,
+    &glm_boot, &glm_attach, &glm_detach,
 #if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
     NULL, DEV_DISABLE, 0, NULL,
 #else

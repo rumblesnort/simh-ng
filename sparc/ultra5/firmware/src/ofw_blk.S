@@ -1365,13 +1365,24 @@ ofw_glm_read10:
     nop
 
 ! blk_psycho_glm_read(%o1 = unit [0=glm0:0, 2=glm1:6], %o2 = lba, %o3 = dst_pa)
-! Reads 1 block via clean-room SYM53C875 SCRIPTS and copies into dst_pa.
+! Reads BLK_MULTI_CNT blocks via clean-room SYM53C875 SCRIPTS and copies into dst_pa.
+! Uses dedicated GLM_RD_* SRAM slots (0xFEB8..0xFEDF) so BLK_SAVE_O7_B / BLK_TMP0 stay
+! intact for caller ofw_blk_read_bytes.
+    .equ GLM_RD_DST,        0xFEB8
+    .equ GLM_RD_LBA,        0xFEC0
+    .equ GLM_RD_BLKSZ,      0xFEC8
+    .equ GLM_RD_CH,         0xFED0
+    .equ GLM_RD_TID,        0xFED8
+    .equ GLM_RD_O7,         0xFEE0
+
 blk_psycho_glm_read:
     setx    BLK_SRAM_PA, %g1, %o5
-    mov     BLK_DST, %g1
+    set     GLM_RD_O7, %g1
+    stxa    %o7, [%o5 + %g1] 0x14           ! preserve caller return address
+    set     GLM_RD_DST, %g1
     stxa    %o3, [%o5 + %g1] 0x14
-    mov     BLK_TMP0, %g1
-    stxa    %o2, [%o5 + %g1] 0x14           ! save LBA
+    set     GLM_RD_LBA, %g1
+    stxa    %o2, [%o5 + %g1] 0x14           ! save current LBA
     cmp     %o1, 2
     be      %xcc, 1f
     nop
@@ -1384,53 +1395,66 @@ blk_psycho_glm_read:
     mov     6, %o2                          ! tid 6 (CD-ROM)
     mov     2048, %o4                       ! blk_sz = 2048
 2:
-    mov     BLK_TMP1, %g1
+    set     GLM_RD_BLKSZ, %g1
     stxa    %o4, [%o5 + %g1] 0x14           ! save blk_sz
+    set     GLM_RD_CH, %g1
+    stxa    %o1, [%o5 + %g1] 0x14           ! save ch
+    set     GLM_RD_TID, %g1
+    stxa    %o2, [%o5 + %g1] 0x14           ! save tid
+blk_psycho_glm_loop:
+    setx    BLK_SRAM_PA, %g1, %o5
+    mov     BLK_MULTI_CNT, %g1
+    ldxa    [%o5 + %g1] 0x14, %o4           ! remaining blocks
+    brz     %o4, 4f
+    nop
     ! Write READ(10) CDB cleanly using saved LBA
     setx    GLM_DMA_BASE, %g1, %o3
     mov     0x28, %g1
     stba    %g1, [%o3 + %g0] 0x14
     mov     1, %g1
     stba    %g0, [%o3 + %g1] 0x14
-    mov     BLK_TMP0, %g1
-    ldxa    [%o5 + %g1] 0x14, %o5           ! %o5 = lba
-    srlx    %o5, 24, %g1
-    mov     2, %o4
-    stba    %g1, [%o3 + %o4] 0x14
-    srlx    %o5, 16, %g1
-    mov     3, %o4
-    stba    %g1, [%o3 + %o4] 0x14
-    srlx    %o5, 8, %g1
-    mov     4, %o4
-    stba    %g1, [%o3 + %o4] 0x14
-    mov     5, %o4
-    stba    %o5, [%o3 + %o4] 0x14
-    mov     6, %o4
-    stba    %g0, [%o3 + %o4] 0x14
-    mov     7, %o4
-    stba    %g0, [%o3 + %o4] 0x14
-    mov     8, %o4
+    set     GLM_RD_LBA, %g1
+    ldxa    [%o5 + %g1] 0x14, %o4           ! %o4 = lba
+    srlx    %o4, 24, %g1
+    mov     2, %o1
+    stba    %g1, [%o3 + %o1] 0x14
+    srlx    %o4, 16, %g1
+    mov     3, %o1
+    stba    %g1, [%o3 + %o1] 0x14
+    srlx    %o4, 8, %g1
+    mov     4, %o1
+    stba    %g1, [%o3 + %o1] 0x14
+    mov     5, %o1
+    stba    %o4, [%o3 + %o1] 0x14
+    mov     6, %o1
+    stba    %g0, [%o3 + %o1] 0x14
+    mov     7, %o1
+    stba    %g0, [%o3 + %o1] 0x14
+    mov     8, %o1
     mov     1, %g1
-    stba    %g1, [%o3 + %o4] 0x14
-    mov     9, %o4
-    stba    %g0, [%o3 + %o4] 0x14
-    setx    BLK_SRAM_PA, %g1, %o5
-    mov     BLK_TMP1, %g1
+    stba    %g1, [%o3 + %o1] 0x14
+    mov     9, %o1
+    stba    %g0, [%o3 + %o1] 0x14
+    set     GLM_RD_CH, %g1
+    ldxa    [%o5 + %g1] 0x14, %o1           ! ch
+    set     GLM_RD_TID, %g1
+    ldxa    [%o5 + %g1] 0x14, %o2           ! tid
+    set     GLM_RD_BLKSZ, %g1
     ldxa    [%o5 + %g1] 0x14, %o4           ! %o4 = blk_sz
     mov     10, %o3                         ! cdb_len = 10
     call    ofw_glm_exec_cdb
     nop
     brz     %o1, blk_rd_fail
     nop
-    ! Copy blk_sz bytes from GLM_DMA_DATA -> saved BLK_DST
+    ! Copy blk_sz bytes from GLM_DMA_DATA -> saved GLM_RD_DST
     setx    BLK_SRAM_PA, %g1, %o5
-    mov     BLK_DST, %g1
+    set     GLM_RD_DST, %g1
     ldxa    [%o5 + %g1] 0x14, %o3           ! dst_pa
-    mov     BLK_TMP1, %g1
+    set     GLM_RD_BLKSZ, %g1
     ldxa    [%o5 + %g1] 0x14, %o4           ! blk_sz
     setx    GLM_DMA_DATA, %g1, %o2          ! src_pa
 3:
-    brz     %o4, 4f
+    brz     %o4, 5f
     nop
     lduba   [%o2 + %g0] 0x14, %g1
     stba    %g1, [%o3 + %g0] 0x14
@@ -1438,6 +1462,21 @@ blk_psycho_glm_read:
     add     %o3, 1, %o3
     ba      3b
     sub     %o4, 1, %o4
+5:
+    set     GLM_RD_DST, %g1
+    stxa    %o3, [%o5 + %g1] 0x14           ! advance dst_pa
+    set     GLM_RD_LBA, %g1
+    ldxa    [%o5 + %g1] 0x14, %o2
+    add     %o2, 1, %o2
+    stxa    %o2, [%o5 + %g1] 0x14           ! lba++
+    mov     BLK_MULTI_CNT, %g1
+    ldxa    [%o5 + %g1] 0x14, %o4
+    sub     %o4, 1, %o4
+    ba      blk_psycho_glm_loop
+    stxa    %o4, [%o5 + %g1] 0x14
 4:
+    setx    BLK_SRAM_PA, %g1, %o5
+    set     GLM_RD_O7, %g1
+    ldxa    [%o5 + %g1] 0x14, %o7
     retl
     mov     1, %o1
