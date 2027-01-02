@@ -572,16 +572,6 @@ tl_show_config:
     bsr     $14, 1f
 1:  lda     $16, (str_cfg_hdr - 1b)($14)
     bsr     $26, tl_puts
-    ; Print chassis model from live SCM_REG_MODEL_ID
-    LI      $11, 0xFFFFFC0000000000 | GBUS_SCM_BASE
-    ldq     $1, 0x0000($11)
-    LI      $2, 0x8200
-    cmpeq   $1, $2, $3
-    bne     $3, 10f
-    lda     $16, (str_as8400 - 1b)($14)
-    br      $31, 11f
-10: lda     $16, (str_as8200 - 1b)($14)
-11: bsr     $26, tl_puts
 
     ; Walk TLSB nodes 0..8
     lda     $9, 0($31)
@@ -593,15 +583,11 @@ tl_show_config:
     ldq     $12, TLSB_REG_TLDEV($11)
     zapnot  $12, 0x03, $13              ; dtype
     beq     $13, 5f
-    lda     $16, (str_tlsb_node - 1b)($14)
-    bsr     $26, tl_puts
     lda     $16, 0($9)
     bsr     $26, tl_print_dec
-    ; Check KN8AE (0x0001 / 0x0002)
-    cmpeq   $13, 1, $1
-    cmpeq   $13, 2, $2
-    bis     $1, $2, $1
-    beq     $1, 3f
+    ; Check KN8AE (TLDEV_ISCPU bit 15 = 0x8000, e.g. 0x8011 / 0x8014)
+    srl     $13, 15, $1
+    blbc    $1, 3f
     lda     $16, (str_kn8ae - 1b)($14)
     bsr     $26, tl_puts
     br      $31, 5f
@@ -609,20 +595,26 @@ tl_show_config:
     LI      $1, 0x5000
     cmpeq   $13, $1, $2
     beq     $2, 4f
-    lda     $16, (str_ms7cc_bank - 1b)($14)
+    lda     $16, (str_ms7cc_pfx - 1b)($14)
+    bsr     $26, tl_puts
+    subq    $9, 4, $16
+    bsr     $26, tl_print_dec
+    lda     $16, (str_ms7cc_mid - 1b)($14)
     bsr     $26, tl_puts
     ldq     $16, TLSB_REG_TLMEMSIZE($11)
     srl     $16, 20, $16
     bsr     $26, tl_print_dec
-    lda     $16, (str_mb_crlf - 1b)($14)
+    lda     $16, (str_ms7cc_sfx - 1b)($14)
     bsr     $26, tl_puts
     br      $31, 5f
 4:  ; Check KFTIA (0x2020)
     LI      $1, 0x2020
     cmpeq   $13, $1, $2
-    beq     $2, 5f
+    beq     $2, 41f
     lda     $16, (str_kftia - 1b)($14)
     bsr     $26, tl_puts
+    br      $31, 5f
+41: bsr     $26, tl_crlf
 5:  addq    $9, 1, $9
     br      $31, 2b
 
@@ -645,7 +637,7 @@ tl_show_config:
     bsr     $26, tl_puts
     lda     $16, 0($9)
     bsr     $26, tl_print_dec
-    lda     $16, (str_colon_sp - 1b)($14)
+    lda     $16, (str_sp2 - 1b)($14)
     bsr     $26, tl_puts
     ; Match known PCI IDs
     LI      $1, 0x10201077
@@ -1264,6 +1256,14 @@ tl_cmd_boot:
     LI      $1, 0xFFFFFC0000000000 | SRM_BOOT_TID_PA
     stq     $14, 0($1)
 
+    ; Print clean-room SRM boot handoff header
+    bsr     $11, 50f
+50: lda     $16, (str_boot_pfx - 50b)($11)
+    bsr     $26, tl_puts
+    bsr     $26, tl_print_boot_dev
+    lda     $16, (str_boot_sfx - 50b)($11)
+    bsr     $26, tl_puts
+
     ; Probe sector size via READ CAPACITY(10) -> $19 (9=512B, 11=2048B)
     bne     $15, 51f
     bsr     $26, tl_isp_read_capacity
@@ -1278,7 +1278,30 @@ tl_cmd_boot:
     LI      $18, SRM_BOOTBLK_PA
     bsr     $26, tl_sym_read_sectors
 
-52: ; Parse SRM bootblock at 0x71000: count at +480, start_lbn at +488
+52: ; Print valid boot block line
+    bsr     $11, 520f
+520: lda    $16, (str_blk0_pfx - 520b)($11)
+    bsr     $26, tl_puts
+    bsr     $26, tl_print_boot_dev
+    lda     $16, (str_blk0_sfx - 520b)($11)
+    bsr     $26, tl_puts
+
+    ; Parse SRM bootblock at 0x71000: count at +480, start_lbn at +488
+    LI      $10, 0xFFFFFC0000000000 | SRM_BOOTBLK_PA
+    ldq     $17, 480($10)
+    ldq     $16, 488($10)
+    lda     $12, 0($31)
+    lda     $13, 0($17)
+    ; Print "reading <count> blocks from <dev>"
+    lda     $16, (str_read_pfx - 520b)($11)
+    bsr     $26, tl_puts
+    lda     $16, 0($13)
+    bsr     $26, tl_print_dec
+    lda     $16, (str_read_mid - 520b)($11)
+    bsr     $26, tl_puts
+    bsr     $26, tl_print_boot_dev
+    bsr     $26, tl_crlf
+    ; Reload $16/$17 after print calls
     LI      $10, 0xFFFFFC0000000000 | SRM_BOOTBLK_PA
     ldq     $17, 480($10)
     ldq     $16, 488($10)
@@ -1308,10 +1331,40 @@ tl_cmd_boot:
     subq    $3, 1, $3
     bne     $3, 81b
 9:
+    ; Print clean-room SRM handoff transcript
+    bsr     $11, 90f
+90: lda     $16, (str_boot_ok1 - 90b)($11)
+    bsr     $26, tl_puts
+    sll     $13, 9, $16
+    lda     $17, 4($31)
+    bsr     $26, tl_print_hex
+    lda     $16, (str_boot_ok2 - 90b)($11)
+    bsr     $26, tl_puts
+
     call_pal 0x86                       ; IMB
     LI      $30, 0x200FFF00
     LI      $1, 0x20000000
     jmp     $31, ($1), 0
+
+; Helper: print "dka<tid>.0.0.1.0" or "dkb<tid>.0.0.3.0" using $15/$14
+tl_print_boot_dev:
+    lda     $22, 0($26)
+    bsr     $20, 1f
+1:  bne     $15, 2f
+    lda     $16, (str_bd_dka - 1b)($20)
+    bsr     $26, tl_puts
+    lda     $16, 0($14)
+    bsr     $26, tl_print_dec
+    lda     $16, (str_bd_s1 - 1b)($20)
+    bsr     $26, tl_puts
+    ret     $31, ($22), 1
+2:  lda     $16, (str_bd_dkb - 1b)($20)
+    bsr     $26, tl_puts
+    lda     $16, 0($14)
+    bsr     $26, tl_print_dec
+    lda     $16, (str_bd_s3 - 1b)($20)
+    bsr     $26, tl_puts
+    ret     $31, ($22), 1
 
 ; ======================================================================
 ; 8. HOSTFS Support (LS HOST:, LOAD HOST:<file>, BOOT HOST:<file>, Pure EV5)
@@ -1558,39 +1611,65 @@ tl_crb_fixup:
 str_srm_banner:
     .asciz  "\r\nsimh-ng DEC AlphaServer 8400 (TurboLaser) Clean-Room SRM Firmware\r\n"
 str_prompt:
-    .asciz  ">>> "
+    .asciz  "P00>>> "
 str_help:
     .asciz  "Commands: SHOW CONFIG | SHOW DEVICE | SHOW MEMORY | SHOW ENVIRONMENT | SHOW VAR | SET <var> <val> | BOOT DKA<n> | BOOT DKB<n> | BOOT HOST:<file> | HALT\r\n"
 str_cfg_hdr:
-    .asciz  "TurboLaser Hardware Configuration:\r\n"
-str_as8400:
-    .asciz  "  Chassis: AlphaServer 8400 (9-slot TLSB)\r\n"
-str_as8200:
-    .asciz  "  Chassis: AlphaServer 8200 (5-slot TLSB)\r\n"
+    .asciz  "Name      Type    Rev   Mnemonic\r\nTLSB\r\n"
+str_kn8ae:
+    .asciz  "+         KN8AE   0002  kn8ae0   (1x EV5/EV56, 4MB B-Cache)\r\n"
+str_ms7cc_pfx:
+    .asciz  "+         MS7CC   0001  ms7cc"
+str_ms7cc_mid:
+    .asciz  "   ("
+str_ms7cc_sfx:
+    .asciz  " MB ECC Memory)\r\n"
 str_tlsb_node:
     .asciz  "  TLSB Node "
-str_kn8ae:
-    .asciz  ": KN8AE EV5/EV56 CPU Module\r\n"
 str_ms7cc_bank:
     .asciz  ": MS7CC ECC DRAM "
 str_kftia:
-    .asciz  ": KFTIA Integrated I/O Adapter (DWLPB Hose 0)\r\n"
+    .asciz  "+         KFTIA   0001  kftia0   (I/O Port Module)\r\n"
 str_pci_hdr:
-    .asciz  "DWLPB Hose 0 PCI Bus:\r\n"
+    .asciz  "  Hose 0  DWLPB   0002  dwlpb0   (PCI Shelf - 12 slots)\r\n"
 str_pci_slot:
-    .asciz  "  Hose 0 Slot "
+    .asciz  "    Slot "
 str_colon_sp:
     .asciz  ": "
 str_pci_isp:
-    .asciz  "QLogic ISP1020 Fast-Wide SCSI (KZPSA/KZPBA)\r\n"
+    .asciz  "ISP1020 0005  pka0     (QLogic Wide SCSI)\r\n"
 str_pci_sym:
-    .asciz  "Symbios 53C875 Wide UltraSCSI (KZPCA)\r\n"
+    .asciz  "53C875  0001  pkb0     (Symbios Wide UltraSCSI)\r\n"
 str_pci_tu:
-    .asciz  "DEC 21143 Fast Ethernet (DE500)\r\n"
+    .asciz  "DECchip 0022  ewa0     (DE500-AA 10/100 Ethernet)\r\n"
 str_pci_mser:
-    .asciz  "Oxford OX16PCI954 4-Port Serial (MSER)\r\n"
+    .asciz  "OX16PCI 0001  mser0    (4-Port Serial)\r\n"
 str_pci_unk:
-    .asciz  "PCI Device "
+    .asciz  "PCI     0000  "
+str_boot_pfx:
+    .asciz  "(boot "
+str_boot_sfx:
+    .asciz  ")\r\n"
+str_blk0_pfx:
+    .asciz  "block 0 of "
+str_blk0_sfx:
+    .asciz  " is a valid boot block\r\n"
+str_read_pfx:
+    .asciz  "reading "
+str_read_mid:
+    .asciz  " blocks from "
+str_boot_ok1:
+    .asciz  "bootstrap code read in\r\nbase = 200000, image_start = 0, image_bytes = "
+str_boot_ok2:
+    .asciz  "\r\ninitializing HWRPB at 2000\r\ninitializing page table at 1ff0000\r\ninitializing machine state\r\nsetting affinity to the primary CPU\r\njumping to bootstrap code\r\n"
+str_bd_dka:
+    .asciz  "dka"
+str_bd_dkb:
+    .asciz  "dkb"
+str_bd_s1:
+    .asciz  ".0.0.1.0"
+str_bd_s3:
+    .asciz  ".0.0.3.0"
 str_mem_hdr:
     .asciz  "TLSB Memory Configuration:\r\n"
 str_mb_ok:

@@ -132,8 +132,8 @@ _resident_srom_entry:
     HW_ST/VQ r2, HWRPB_PA_BITS(r10)     ; pa_bits = 40
     LI      r2, 127
     HW_ST/VQ r2, HWRPB_MAX_ASN(r10)     ; max_asn = 127
-    LI      r2, 22
-    HW_ST/VQ r2, HWRPB_SYSTYPE(r10)     ; sys_type = 22 (ST_DEC_21000 / TurboLaser)
+    LI      r2, 12
+    HW_ST/VQ r2, HWRPB_SYSTYPE(r10)     ; sys_type = 12 (ST_DEC_21000 / TurboLaser)
     ; Look up tl_model_tab[cpu_model] (80 bytes/entry = r15*64 + r15*16) -> r12
     SLL     r15, 6, r12
     SLL     r15, 4, r1

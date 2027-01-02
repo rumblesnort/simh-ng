@@ -227,6 +227,10 @@ switch (off) {
     case TLSB_REG_TLMEMSIZE:
         *val = turbolaser_tlsb_node_mem_bytes (node);
         break;
+    case 0x2A40u:
+        /* KFTIA Hose 0 presence / I/O port CSR (TL_KFT_HOSE0) [NETBSD-ALPHA] */
+        *val = (node == TLSB_NODE_KFTIA) ? 0x00000006ULL : 0ULL;
+        break;
     default:
         *val = 0ULL;
         break;
@@ -352,10 +356,19 @@ if (pa >= ROMBASE && pa < (ROMBASE + ROMSIZE))
     return turbolaser_rom_read (pa - ROMBASE, val, lnt);
 if (pa >= DWLPB_BASE && pa < DWLPB_END)
     return turbolaser_dwlpb_read (pa, val, lnt);
+/* Native DWLPX Node 8 Hose 0 physical window (0xC0_0000_0000..0xC3_FFFF_FFFF) */
+if (pa >= 0x000000C000000000ULL && pa < 0x000000C400000000ULL)
+    return turbolaser_dwlpx_read (pa, val, lnt);
 if (pa >= TLSB_NODE_BASE && pa < TLSB_NODE_END)
     return turbolaser_tlsb_read (pa, val, lnt);
 if (pa >= TLSB_GBUS_BASE && pa < TLSB_GBUS_END)
     return turbolaser_gbus_read (pa, val, lnt);
+/* Real KN8AE GBUS MC146818 TOY/RTC offset (0xFF_9000_0000 + 0x2000_0000) [NETBSD-ALPHA] */
+if (pa >= 0x000000FFB0000000ULL && pa < 0x000000FFB0002000ULL)
+    return turbolaser_gbus_read (TLSB_GBUS_BASE + GBUS_CLOCK_OFF + (pa - 0x000000FFB0000000ULL), val, lnt);
+
+sim_debug (TLSB_DBG_CSR, &tlsb_dev, "TLSB UNMAPPED RD pa=0x%010llX lnt=%u\n",
+           (unsigned long long) pa, lnt);
 
 *val = (lnt == L_BYTE) ? 0xFFULL :
        ((lnt == L_WORD) ? 0xFFFFULL :
@@ -371,10 +384,18 @@ if (pa >= ROMBASE && pa < (ROMBASE + ROMSIZE))
     return turbolaser_rom_write (pa - ROMBASE, dat, lnt);
 if (pa >= DWLPB_BASE && pa < DWLPB_END)
     return turbolaser_dwlpb_write (pa, dat, lnt);
+/* Native DWLPX Node 8 Hose 0 physical window (0xC0_0000_0000..0xC3_FFFF_FFFF) */
+if (pa >= 0x000000C000000000ULL && pa < 0x000000C400000000ULL)
+    return turbolaser_dwlpx_write (pa, dat, lnt);
 if (pa >= TLSB_NODE_BASE && pa < TLSB_NODE_END)
     return turbolaser_tlsb_write (pa, dat, lnt);
 if (pa >= TLSB_GBUS_BASE && pa < TLSB_GBUS_END)
     return turbolaser_gbus_write (pa, dat, lnt);
+/* Real KN8AE GBUS MC146818 TOY/RTC offset (0xFF_9000_0000 + 0x2000_0000) [NETBSD-ALPHA] */
+if (pa >= 0x000000FFB0000000ULL && pa < 0x000000FFB0002000ULL)
+    return turbolaser_gbus_write (TLSB_GBUS_BASE + GBUS_CLOCK_OFF + (pa - 0x000000FFB0000000ULL), dat, lnt);
+sim_debug (TLSB_DBG_CSR, &tlsb_dev, "TLSB UNMAPPED WR pa=0x%010llX dat=0x%llX lnt=%u\n",
+           (unsigned long long) pa, (unsigned long long) dat, lnt);
 return TRUE;
 }
 

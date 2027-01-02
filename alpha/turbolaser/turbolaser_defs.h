@@ -28,8 +28,8 @@
 
 /* TLSB Device Types (TLDEV<15:0>) [TL-TM] [NETBSD-ALPHA] */
 #define TLDEV_DTYPE_NONE        0x0000u
-#define TLDEV_DTYPE_KN8AE_S     0x0001u                 /* Single-CPU KN8AE EV5/EV56 module */
-#define TLDEV_DTYPE_KN8AE_D     0x0002u                 /* Dual-CPU KN8AE EV5/EV56 module */
+#define TLDEV_DTYPE_KN8AE_S     0x8011u                 /* Single-CPU KN8AE EV5/EV56 (4 MB B-cache) [NETBSD-ALPHA] */
+#define TLDEV_DTYPE_KN8AE_D     0x8014u                 /* Dual-CPU KN8AE EV5/EV56 (4 MB B-cache) [NETBSD-ALPHA] */
 #define TLDEV_DTYPE_KFTHA       0x2000u                 /* KFTHA 4-hose High-Perf I/O Adapter */
 #define TLDEV_DTYPE_KFTIA       0x2020u                 /* KFTIA Integrated I/O Adapter */
 #define TLDEV_DTYPE_MS7CC       0x5000u                 /* MS7CC ECC DRAM Memory Module */
@@ -173,6 +173,8 @@ extern DEVICE tti_dev;
 extern DEVICE rom_dev;
 t_bool turbolaser_gbus_read (t_uint64 pa, t_uint64 *val, uint32 lnt);
 t_bool turbolaser_gbus_write (t_uint64 pa, t_uint64 dat, uint32 lnt);
+uint8  turbolaser_gbus_com_rd (uint32 ch, uint32 reg);
+void   turbolaser_gbus_com_wr (uint32 ch, uint32 reg, uint8 val);
 
 /* turbolaser_dwlpb.c */
 extern DEVICE dwlpb_dev;
@@ -182,6 +184,8 @@ extern DEVICE symt_dev;
 extern UNIT   dka_units[];
 t_bool turbolaser_dwlpb_read (t_uint64 pa, t_uint64 *val, uint32 lnt);
 t_bool turbolaser_dwlpb_write (t_uint64 pa, t_uint64 dat, uint32 lnt);
+t_bool turbolaser_dwlpx_read (t_uint64 pa, t_uint64 *val, uint32 lnt);
+t_bool turbolaser_dwlpx_write (t_uint64 pa, t_uint64 dat, uint32 lnt);
 void   turbolaser_dwlpb_set_irq (uint32 hose, uint32 irq_bit, t_bool active);
 t_bool turbolaser_dwlpb_dma_trans (uint32 hose, uint32 pci_addr, t_uint64 *phys_addr);
 t_bool turbolaser_sym_read_bytes (uint32 tid, t_offset byte_off, uint8 *buf, uint32 len, uint32 *bytes_read);

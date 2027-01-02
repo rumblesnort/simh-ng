@@ -190,10 +190,10 @@ msg:
 HW_UNIT_PROBE_ASM = r"""
     .org 0x20000000
 start:
-    ; 1. Verify HWRPB at PA 0x80000: sys_type == 22 (ST_DEC_21000), pa_bits == 40
+    ; 1. Verify HWRPB at PA 0x80000: sys_type == 12 (ST_DEC_21000), pa_bits == 40
     LI      $1, 0xFFFFFC0000080000
     ldq     $2, 0x50($1)                ; HWRPB_SYSTYPE (0x50)
-    cmpeq   $2, 22, $3
+    cmpeq   $2, 12, $3
     beq     $3, fail_hwrpb
     ldq     $2, 0x30($1)                ; HWRPB_PA_BITS (0x30)
     cmpeq   $2, 40, $3
@@ -203,7 +203,8 @@ start:
     LI      $1, 0xFFFFFCFF88000000
     ldq     $2, 0x0000($1)              ; Node 0 TLDEV
     zapnot  $2, 0x03, $2
-    cmpeq   $2, 1, $3                   ; TLDEV_DTYPE_KN8AE_S
+    LI      $3, 0x8011
+    cmpeq   $2, $3, $3                  ; TLDEV_DTYPE_KN8AE_S (0x8011)
     beq     $3, fail_tlsb
     LI      $2, 0x00000003
     stq     $2, 0x0B00($1)              ; TLCPUMASK
@@ -448,24 +449,24 @@ class TestTurboLaserStage3(unittest.TestCase):
             "SET SYM3 MODEL=TZ89",
             f"ATTACH SYM3 {self.tape_img}",
             f"LOAD {FW_ELF}",
-            'EXPECT ">>> "',
+            'EXPECT "P00>>> "',
             "GO",
-            'EXPECT ">>> "',
+            'EXPECT "P00>>> "',
             'SEND "SHOW CONFIG\\r"',
             "CONTINUE",
-            'EXPECT ">>> "',
+            'EXPECT "P00>>> "',
             'SEND "SHOW MEMORY\\r"',
             "CONTINUE",
-            'EXPECT ">>> "',
+            'EXPECT "P00>>> "',
             'SEND "SHOW ENVIRONMENT\\r"',
             "CONTINUE",
-            'EXPECT ">>> "',
+            'EXPECT "P00>>> "',
             'SEND "SHOW DEVICE\\r"',
             "CONTINUE",
-            'EXPECT ">>> "',
+            'EXPECT "P00>>> "',
             'SEND "SET bootdef_dev DKB12\\r"',
             "CONTINUE",
-            'EXPECT ">>> "',
+            'EXPECT "P00>>> "',
             'SEND "SHOW VAR\\r"',
             "CONTINUE",
         ]
@@ -478,13 +479,15 @@ class TestTurboLaserStage3(unittest.TestCase):
         self.assertIn("\\###\\/###/", out)
         self.assertNotIn("\x1b[38;2;", out)
 
-        # Live-probed SHOW CONFIG checks
-        self.assertIn("TLSB Node 0: KN8AE EV5/EV56 CPU Module", out)
-        self.assertIn("TLSB Node 4: MS7CC ECC DRAM 256 MB", out)
-        self.assertIn("TLSB Node 8: KFTIA Integrated I/O Adapter", out)
-        self.assertIn("Hose 0 Slot 1: QLogic ISP1020 Fast-Wide SCSI", out)
-        self.assertIn("Hose 0 Slot 2: DEC 21143 Fast Ethernet (DE500)", out)
-        self.assertIn("Hose 0 Slot 3: Symbios 53C875 Wide UltraSCSI", out)
+        # Live-probed SHOW CONFIG checks (columnar TLSB tree)
+        self.assertIn("Name      Type    Rev   Mnemonic", out)
+        self.assertIn("0+         KN8AE   0002  kn8ae0", out)
+        self.assertIn("4+         MS7CC   0001  ms7cc0   (256 MB ECC Memory)", out)
+        self.assertIn("8+         KFTIA   0001  kftia0", out)
+        self.assertIn("Hose 0  DWLPB   0002  dwlpb0", out)
+        self.assertIn("Slot 1  ISP1020 0005  pka0", out)
+        self.assertIn("Slot 2  DECchip 0022  ewa0", out)
+        self.assertIn("Slot 3  53C875  0001  pkb0", out)
 
         # Live-probed SHOW MEMORY & SHOW ENVIRONMENT checks
         self.assertIn("Total MS7CC Memory: 1024 MB", out)
@@ -517,13 +520,17 @@ class TestTurboLaserStage3(unittest.TestCase):
             "SET SYM12 MODEL=RZ1DB",
             f"ATTACH SYM12 {self.wide_disk}",
             f"LOAD {FW_ELF}",
-            'EXPECT ">>> "',
+            'EXPECT "P00>>> "',
             "GO",
             'EXPECT "TURBOLASER_STAGE3_BOOT_OK"',
             f'SEND "{boot_cmd}\\r"',
             "CONTINUE",
         ]
         out = run_turbolaser(cmds)
+        self.assertIn("is a valid boot block", out)
+        self.assertIn("initializing HWRPB at 2000", out)
+        self.assertIn("setting affinity to the primary CPU", out)
+        self.assertIn("jumping to bootstrap code", out)
         self.assertIn("TURBOLASER_STAGE3_BOOT_OK", out, f"{boot_cmd} failed (nojit={nojit}):\n{out}")
 
     def test_03_bootblock_isp1020_nojit_and_jit(self):
@@ -542,9 +549,9 @@ class TestTurboLaserStage3(unittest.TestCase):
             cmds += [
                 f"ATTACH DKA0 {self.hw_disk}",
                 f"LOAD {FW_ELF}",
-                'EXPECT ">>> "',
+                'EXPECT "P00>>> "',
                 "GO",
-                'EXPECT ">>> "',
+                'EXPECT "P00>>> "',
                 'SEND "BOOT DKA0\\r"',
                 "CONTINUE",
             ]

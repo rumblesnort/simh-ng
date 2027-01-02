@@ -183,7 +183,7 @@ return any;
 static const char *first_attached_bootdev (const char *dev_name, const char *srm_prefix,
                                            const char *bus_suffix)
 {
-static char bootdev[64];
+static char bootdev[160];
 DEVICE *dptr = find_dev (dev_name);
 uint32 i;
 
@@ -372,7 +372,7 @@ uint8 mac[6];
 t_bool has_mac = FALSE;
 const char *bootdev = NULL;
 t_bool gfx = FALSE;
-char title[96];
+char title[160];
 
 #ifdef ALPHA_CLIPPER
 sim_printf ("simh-ng %s  (Clipper HLE)\r\n", m->desc);
@@ -528,7 +528,7 @@ sim_printf ("Probing TLSB backplane nodes 0-8...\r\n");
 for (n = 0u; n < 9u; n++) {
     uint32 tldev = turbolaser_tlsb_read_tldev (n);
     uint32 dtype = tldev & 0xFFFFu;
-    if (dtype == 0x0001u || dtype == 0x0002u) {
+    if (dtype == 0x8011u || dtype == 0x8014u || (dtype & 0x8000u) != 0u) {
         sim_printf ("  TLSB node %u: KN8AE EV5/EV56 CPU module (%u MHz, 4 MB B-cache)\r\n",
                     n, m->mhz);
         }

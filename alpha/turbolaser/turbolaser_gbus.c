@@ -78,6 +78,21 @@ static ALPHA_UART_CTX gbus_uart = {
     NULL
     };
 
+uint8 turbolaser_gbus_com_rd (uint32 ch, uint32 reg)
+{
+uint8 v = alpha_uart_rd (&gbus_uart, ch & 1u, reg & 7u);
+sim_debug (GBUS_DBG_UART, &gbus_dev, "GBUS tty%c(COM) RD reg=%u -> 0x%02X\n",
+           (ch & 1u) ? 'b' : 'a', reg & 7u, v);
+return v;
+}
+
+void turbolaser_gbus_com_wr (uint32 ch, uint32 reg, uint8 val)
+{
+sim_debug (GBUS_DBG_UART, &gbus_dev, "GBUS tty%c(COM) WR reg=%u <- 0x%02X\n",
+           (ch & 1u) ? 'b' : 'a', reg & 7u, val);
+alpha_uart_wr (&gbus_uart, ch & 1u, reg & 7u, val);
+}
+
 static t_stat gbus_tx_svc (UNIT *uptr)
 {
 return alpha_uart_tx_svc (&gbus_uart, (uint32) (uptr - &tti_units[1]));
@@ -641,7 +656,7 @@ else if (ccb_op == 0x22u) {                             /* CCB_GET_ENV */
     uint32 boot_ctrl = (uint32) (ReadPB (0x700F0ULL) & 1u);
     uint32 boot_tid  = (uint32) (ReadPB (0x700F8ULL) & 15u);
     const char *val = NULL;
-    char bootdev[96], srm_dev[32];
+    char bootdev[160], srm_dev[64];
     if (eid == 0x01u) val = "HALT";
     else if (eid == 0x02u || eid == 0x03u) {
         snprintf (srm_dev, sizeof (srm_dev), "%s%u", boot_ctrl ? "DKB" : "DKA", boot_tid);
@@ -653,7 +668,7 @@ else if (ccb_op == 0x22u) {                             /* CCB_GET_ENV */
         val = bootdev;
         }
     else if (eid == 0x05u || eid == 0x06u) {
-        static char bootfile[64];
+        static char bootfile[160];
         char cmd[128];
         uint32 k, fi = 0u;
         bootfile[0] = '\0';

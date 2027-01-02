@@ -1087,6 +1087,12 @@ uint32 v, ib0;
 if (hose != 0u || !dwlpb_hoses[0].present)
     return (lnt == L_BYTE) ? 0xFFu : ((lnt == L_WORD) ? 0xFFFFu : 0xFFFFFFFFu);
 
+/* Legacy KFTIA/EISA COM1 (0x3F8..0x3FF) / COM2 (0x2F8..0x2FF) -> GBUS UARTs */
+if (port >= 0x3F8u && port <= 0x3FFu)
+    return (uint32) turbolaser_gbus_com_rd (0u, port - 0x3F8u);
+if (port >= 0x2F8u && port <= 0x2FFu)
+    return (uint32) turbolaser_gbus_com_rd (1u, port - 0x2F8u);
+
 ib0 = alpha_isp_bar0 (&tl_isp);
 if (ib0 != 0u && port >= ib0 && port < (ib0 + 0x100u)) {
     uint32 off = port - ib0;
@@ -1113,6 +1119,16 @@ t_bool hit = FALSE;
 uint32 ib0;
 if (hose != 0u || !dwlpb_hoses[0].present)
     return;
+
+/* Legacy KFTIA/EISA COM1 (0x3F8..0x3FF) / COM2 (0x2F8..0x2FF) -> GBUS UARTs */
+if (port >= 0x3F8u && port <= 0x3FFu) {
+    turbolaser_gbus_com_wr (0u, port - 0x3F8u, (uint8) (val & 0xFFu));
+    return;
+    }
+if (port >= 0x2F8u && port <= 0x2FFu) {
+    turbolaser_gbus_com_wr (1u, port - 0x2F8u, (uint8) (val & 0xFFu));
+    return;
+    }
 
 ib0 = alpha_isp_bar0 (&tl_isp);
 if (ib0 != 0u && port >= ib0 && port < (ib0 + 0x100u)) {
@@ -1424,6 +1440,139 @@ if (off >= DWLPB_DENSE_CFG_OFF && off < DWLPB_DENSE_CFG_END) {
     }
 if (off >= DWLPB_HPC_CSR_OFF && off < DWLPB_HPC_CSR_END) {
     dwlpb_hpc_csr_wr (hose, off - DWLPB_HPC_CSR_OFF, dat);
+    return TRUE;
+    }
+return TRUE;
+}
+
+/* ======================================================================
+   5b. Native DWLPX Physical Address Window (0xC0_0000_0000..0xC3_FFFF_FFFF)
+       [DWLPB-TM] [NETBSD-ALPHA] Node 8 / Hose 0:
+         0xC0_0000_0000 : Sparse PCI Memory (4 GB)
+         0xC1_0000_0000 : Dense  PCI Memory (4 GB)
+         0xC2_0000_0000 : Sparse PCI I/O    (1 GB)
+         0xC3_0000_0000 : Sparse PCI Type 0 Config (3 HPCs x 4 slots)
+         0xC3_8000_0000 : HPC 0/1/2 CSRs (stride 0x200000)
+         0xC3_8100_0000 : On-board 128 KB Scatter-Gather SRAM (stride 0x80)
+   ====================================================================== */
+
+static uint32 dwlpx_hpc_csr[3][64];
+
+static t_bool dwlpx_decode_cfg (uint32 off, uint32 *slot, uint32 *func, uint32 *reg)
+{
+uint32 hpc = (off >> 22) & 3u;
+uint32 sbits = (off >> 18) & 0x0Fu;
+uint32 sidx;
+if (hpc >= 3u)
+    return FALSE;
+if (sbits == 1u) sidx = 0u;
+else if (sbits == 2u) sidx = 1u;
+else if (sbits == 4u) sidx = 2u;
+else if (sbits == 8u) sidx = 3u;
+else return FALSE;
+*slot = hpc * 4u + sidx;
+*func = (off >> 13) & 7u;
+*reg  = (off >> 5) & 0xFCu;
+return TRUE;
+}
+
+t_bool turbolaser_dwlpx_read (t_uint64 pa, t_uint64 *val, uint32 lnt)
+{
+t_uint64 rel = pa - 0x000000C000000000ULL;
+uint32 region = (uint32) (rel >> 32);
+uint32 off = (uint32) (rel & 0xFFFFFFFFULL);
+
+if (region == 0u) {                                     /* Sparse PCI Mem */
+    uint32 addr, lane, slnt, v;
+    dwlpb_sparse_decode ((t_uint64) off, &addr, &lane, &slnt);
+    v = dwlpb_pci_mem_rd (0u, dwlpb_hoses[0].hae_mem | (addr & 0x00FFFFFFu), slnt);
+    *val = (t_uint64) (v << (lane * 8u));
+    return TRUE;
+    }
+if (region == 1u) {                                     /* Dense PCI Mem */
+    *val = (t_uint64) dwlpb_pci_mem_rd (0u, off, lnt);
+    return TRUE;
+    }
+if (region == 2u) {                                     /* Sparse PCI I/O */
+    uint32 port, lane, slnt, v;
+    dwlpb_sparse_decode ((t_uint64) off, &port, &lane, &slnt);
+    v = dwlpb_pci_io_rd (0u, port & 0x1FFFFu, slnt);
+    *val = (t_uint64) (v << (lane * 8u));
+    return TRUE;
+    }
+/* region == 3: Config / HPC CSRs / SG SRAM */
+if (off < 0x01000000u) {
+    uint32 slot, func, reg, lane, slnt, v;
+    if (!dwlpx_decode_cfg (off, &slot, &func, &reg)) {
+        *val = 0xFFFFFFFFULL;
+        return TRUE;
+        }
+    lane = (off >> 3) & 3u;
+    slnt = (lnt == L_LONG) ? L_LONG : L_LONG;
+    v = turbolaser_pci_cfg_probe (0u, slot, func, reg, slnt);
+    (void) lane;
+    *val = (t_uint64) v;
+    return TRUE;
+    }
+if (off >= 0x80000000u && off < 0x80800000u) {
+    uint32 hpc = (off >> 21) & 3u;
+    uint32 r = (off >> 6) & 0x3Fu;
+    if (hpc < 3u)
+        *val = (t_uint64) dwlpx_hpc_csr[hpc][r];
+    else
+        *val = 0ULL;
+    return TRUE;
+    }
+if (off >= 0x81000000u && off < 0x81200000u) {
+    uint32 idx = (off >> 7) & (DWLPB_SG_SRAM_ENTRIES - 1u);
+    *val = dwlpb_hoses[0].sg_sram[idx];
+    return TRUE;
+    }
+*val = 0ULL;
+return TRUE;
+}
+
+t_bool turbolaser_dwlpx_write (t_uint64 pa, t_uint64 dat, uint32 lnt)
+{
+t_uint64 rel = pa - 0x000000C000000000ULL;
+uint32 region = (uint32) (rel >> 32);
+uint32 off = (uint32) (rel & 0xFFFFFFFFULL);
+
+if (region == 0u) {                                     /* Sparse PCI Mem */
+    uint32 addr, lane, slnt;
+    dwlpb_sparse_decode ((t_uint64) off, &addr, &lane, &slnt);
+    dwlpb_pci_mem_wr (0u, dwlpb_hoses[0].hae_mem | (addr & 0x00FFFFFFu),
+                      (uint32) (dat >> (lane * 8u)), slnt);
+    return TRUE;
+    }
+if (region == 1u) {                                     /* Dense PCI Mem */
+    dwlpb_pci_mem_wr (0u, off, (uint32) dat, lnt);
+    return TRUE;
+    }
+if (region == 2u) {                                     /* Sparse PCI I/O */
+    uint32 port, lane, slnt;
+    dwlpb_sparse_decode ((t_uint64) off, &port, &lane, &slnt);
+    dwlpb_pci_io_wr (0u, port & 0x1FFFFu, (uint32) (dat >> (lane * 8u)), slnt);
+    return TRUE;
+    }
+/* region == 3: Config / HPC CSRs / SG SRAM */
+if (off < 0x01000000u) {
+    uint32 slot, func, reg;
+    if (!dwlpx_decode_cfg (off, &slot, &func, &reg))
+        return TRUE;
+    dwlpb_pci_cfg_wr (0u, slot, func, reg, (uint32) dat, L_LONG);
+    return TRUE;
+    }
+if (off >= 0x80000000u && off < 0x80800000u) {
+    uint32 hpc = (off >> 21) & 3u;
+    uint32 r = (off >> 6) & 0x3Fu;
+    if (hpc < 3u)
+        dwlpx_hpc_csr[hpc][r] = (uint32) dat;
+    return TRUE;
+    }
+if (off >= 0x81000000u && off < 0x81200000u) {
+    uint32 idx = (off >> 7) & (DWLPB_SG_SRAM_ENTRIES - 1u);
+    dwlpb_hoses[0].sg_sram[idx] = dat;
     return TRUE;
     }
 return TRUE;
