@@ -48,7 +48,7 @@ jobs:
       - name: Build Alpha targets (-Werror)
         run: |
           mkdir -p BIN
-          make dec3000 alcor miata clipper CFLAGS_G="-Werror"
+          make dec3000 alcor miata clipper turbolaser CFLAGS_G="-Werror"
       - name: Run Alpha unit & banner tests
         run: |
           for t in \
@@ -63,7 +63,8 @@ jobs:
             alpha/tests/test_alpha_sleep.py \
             alpha/tests/test_alpha_zblk.py \
             alpha/tests/test_alpha_bus_probe.py \
-            alpha/tests/test_alpha_53c8xx.py; do
+            alpha/tests/test_alpha_53c8xx.py \
+            alpha/tests/test_turbolaser_stage3.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done
@@ -85,7 +86,7 @@ jobs:
       - name: Build Alpha targets (-fPIC -Werror)
         run: |
           mkdir -p BIN
-          make dec3000 alcor miata clipper CFLAGS_G="-fPIC -Werror"
+          make dec3000 alcor miata clipper turbolaser CFLAGS_G="-fPIC -Werror"
       - name: Run Alpha unit & banner tests (ARM64 JIT)
         run: |
           for t in \
@@ -100,7 +101,8 @@ jobs:
             alpha/tests/test_alpha_sleep.py \
             alpha/tests/test_alpha_zblk.py \
             alpha/tests/test_alpha_bus_probe.py \
-            alpha/tests/test_alpha_53c8xx.py; do
+            alpha/tests/test_alpha_53c8xx.py \
+            alpha/tests/test_turbolaser_stage3.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done
@@ -135,11 +137,11 @@ jobs:
       - name: Build Alpha standalone static .exe targets (-Werror)
         run: |
           mkdir -p BIN
-          mingw32-make dec3000 alcor miata clipper WIN32=1 SIMH_WIN32_STATIC=1 CFLAGS_G="-Werror"
+          mingw32-make dec3000 alcor miata clipper turbolaser WIN32=1 SIMH_WIN32_STATIC=1 CFLAGS_G="-Werror"
           ls -la BIN/*.exe
       - name: Verify zero non-inbox DLL imports
         run: |
-          for exe in BIN/dec3000.exe BIN/alcor.exe BIN/miata.exe BIN/clipper.exe; do
+          for exe in BIN/dec3000.exe BIN/alcor.exe BIN/miata.exe BIN/clipper.exe BIN/turbolaser.exe; do
             echo "=== DLL imports: $exe ==="
             dlls=$(objdump -p "$exe" | grep "DLL Name:" | awk '{print $3}' | sort -u)
             echo "$dlls"
@@ -150,7 +152,7 @@ jobs:
           done
       - name: Run Windows-safe CLI smoke & unit tests
         run: |
-          for sim in dec3000 alcor miata clipper; do
+          for sim in dec3000 alcor miata clipper turbolaser; do
             echo "=== SHOW VERSION: $sim ==="
             printf "SHOW VERSION\nQUIT\n" | "./BIN/${sim}.exe" | head -n 20
           done
@@ -163,7 +165,8 @@ jobs:
             alpha/tests/test_alpha_sleep.py \
             alpha/tests/test_alpha_zblk.py \
             alpha/tests/test_alpha_bus_probe.py \
-            alpha/tests/test_alpha_53c8xx.py; do
+            alpha/tests/test_alpha_53c8xx.py \
+            alpha/tests/test_turbolaser_stage3.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done
@@ -171,7 +174,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: |
           mkdir -p dist/simh-ng-alpha-win-amd64
-          cp BIN/dec3000.exe BIN/alcor.exe BIN/miata.exe BIN/clipper.exe dist/simh-ng-alpha-win-amd64/
+          cp BIN/dec3000.exe BIN/alcor.exe BIN/miata.exe BIN/clipper.exe BIN/turbolaser.exe dist/simh-ng-alpha-win-amd64/
           cp LICENSE.txt dist/simh-ng-alpha-win-amd64/
           (cd dist/simh-ng-alpha-win-amd64 && sha256sum *.exe LICENSE.txt > SHA256SUMS.txt)
           (cd dist && zip -r simh-ng-alpha-win-amd64.zip simh-ng-alpha-win-amd64)
@@ -216,12 +219,12 @@ jobs:
       - name: Build Alpha standalone static .exe targets (CLANGARM64, -Werror)
         run: |
           mkdir -p BIN
-          mingw32-make dec3000 alcor miata clipper GCC=clang WIN32=1 SIMH_WIN32_STATIC=1 CFLAGS_G="-DALPHA_JIT_ENABLE=0 -Werror"
+          mingw32-make dec3000 alcor miata clipper turbolaser GCC=clang WIN32=1 SIMH_WIN32_STATIC=1 CFLAGS_G="-DALPHA_JIT_ENABLE=0 -Werror"
           ls -la BIN/*.exe
       - name: Verify zero non-inbox DLL imports
         run: |
           OBJDUMP=$(command -v objdump || command -v llvm-objdump)
-          for exe in BIN/dec3000.exe BIN/alcor.exe BIN/miata.exe BIN/clipper.exe; do
+          for exe in BIN/dec3000.exe BIN/alcor.exe BIN/miata.exe BIN/clipper.exe BIN/turbolaser.exe; do
             echo "=== DLL imports: $exe ==="
             dlls=$("$OBJDUMP" -p "$exe" | grep "DLL Name:" | awk '{print $3}' | sort -u)
             echo "$dlls"
@@ -232,7 +235,7 @@ jobs:
           done
       - name: Run Windows ARM64 CLI smoke & unit tests
         run: |
-          for sim in dec3000 alcor miata clipper; do
+          for sim in dec3000 alcor miata clipper turbolaser; do
             echo "=== SHOW VERSION: $sim ==="
             printf "SHOW VERSION\nQUIT\n" | "./BIN/${sim}.exe" | head -n 20
           done
@@ -245,7 +248,8 @@ jobs:
             alpha/tests/test_alpha_sleep.py \
             alpha/tests/test_alpha_zblk.py \
             alpha/tests/test_alpha_bus_probe.py \
-            alpha/tests/test_alpha_53c8xx.py; do
+            alpha/tests/test_alpha_53c8xx.py \
+            alpha/tests/test_turbolaser_stage3.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done
@@ -253,7 +257,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: |
           mkdir -p dist/simh-ng-alpha-win-arm64
-          cp BIN/dec3000.exe BIN/alcor.exe BIN/miata.exe BIN/clipper.exe dist/simh-ng-alpha-win-arm64/
+          cp BIN/dec3000.exe BIN/alcor.exe BIN/miata.exe BIN/clipper.exe BIN/turbolaser.exe dist/simh-ng-alpha-win-arm64/
           cp LICENSE.txt dist/simh-ng-alpha-win-arm64/
           (cd dist/simh-ng-alpha-win-arm64 && sha256sum *.exe LICENSE.txt > SHA256SUMS.txt)
           (cd dist && zip -r simh-ng-alpha-win-arm64.zip simh-ng-alpha-win-arm64)
@@ -277,7 +281,7 @@ jobs:
       - name: Build Alpha targets (-Werror)
         run: |
           mkdir -p BIN
-          make dec3000 alcor miata clipper CFLAGS_G="-Werror"
+          make dec3000 alcor miata clipper turbolaser CFLAGS_G="-Werror"
       - name: Run Alpha unit tests
         run: |
           python3 alpha/PALcode/tests/test_alpha_asm.py

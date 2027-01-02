@@ -45,7 +45,11 @@
 
 /* Configuration */
 
+#ifdef ALPHA_TURBOLASER
+#define INITMEMSIZE     (512ULL << 20)                  /* 512 MB default (AlphaServer 8200/8400) */
+#else
 #define INITMEMSIZE     (1 << 24)                       /* !!debug!! */
+#endif
 #define MEMSIZE         (cpu_unit.capac)
 #define ADDR_IS_MEM(x)  ((x) < MEMSIZE)
 #define DEV_DIB         (1u << (DEV_V_UF + 0))          /* takes a DIB */
@@ -123,6 +127,14 @@ typedef struct {
 #define MOD_ALCOR_500_5_400 3
 #define MOD_ALCOR_500_5_500 4
 #define ALPHA_MOD_MAX       5
+#elif defined(ALPHA_TURBOLASER)
+#define MOD_TL_8400_5_440   0
+#define MOD_TL_8400_5_300   1
+#define MOD_TL_8400_5_350   2
+#define MOD_TL_8400_5_625   3
+#define MOD_TL_8200_5_440   4
+#define MOD_TL_8200_5_625   5
+#define ALPHA_MOD_MAX       6
 #else
 #define MOD_MIATA_433AU     0
 #define MOD_MIATA_433A      1

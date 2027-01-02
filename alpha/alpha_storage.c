@@ -179,7 +179,7 @@ UNIT *u;
 if (ld >= KZ_MAX_LDEVS)
     return 0;
 u = &kz_units[ld];
-if ((u->flags & UNIT_DIS) || !(u->flags & UNIT_ATT) || u->fileref == NULL)
+if ((u->flags & UNIT_DIS) || !(u->flags & UNIT_ATT) || (u->fileref == NULL && u->up7 == NULL))
     return 0;
 return (uint32) ((u->capac > 0xFFFFFFFFULL)? 0xFFFFFFFFu: (uint32) u->capac);
 }
@@ -196,7 +196,7 @@ uint32 total_bytes;
 if (ld >= KZ_MAX_LDEVS)
     return 0x0002u;
 u = &kz_units[ld];
-if ((u->flags & UNIT_DIS) || !(u->flags & UNIT_ATT) || u->fileref == NULL)
+if ((u->flags & UNIT_DIS) || !(u->flags & UNIT_ATT) || (u->fileref == NULL && u->up7 == NULL))
     return 0x0002u;                                     /* Offline / nonexistent */
 if (is_write && (u->flags & UNIT_RO))
     return 0x0104u;                                     /* Write protected */
@@ -814,7 +814,7 @@ void hsz_exec_scsi (const uint8 *iocb, uint32 handle, uint8 lun, const uint8 *cd
 {
 static uint8 hbuf[262144];
 UNIT *u = (lun < HSZ_MAX_LUNS)? &hsz_units[lun]: NULL;
-t_bool lun_ready = (u != NULL && !(u->flags & UNIT_DIS) && (u->flags & UNIT_ATT) && u->fileref != NULL);
+t_bool lun_ready = (u != NULL && !(u->flags & UNIT_DIS) && (u->flags & UNIT_ATT) && (u->fileref != NULL || u->up7 != NULL));
 const char *prod = (hsz_model == HSZ_MODEL_40)? "HSZ40           ": "HSZ50           ";
 const char *rev  = (hsz_model == HSZ_MODEL_40)? "V31Z": "V54Z";
 
@@ -1131,7 +1131,11 @@ static const ALPHA_STORAGE_PRESET alpha_storage_presets[] = {
     { "dec_bd036", "BD036", "COMPAQ  ", "BD0366349B      ", "3B05", FALSE, FALSE },
     { "dec_rrd46", "RRD46", "DEC     ", "RRD46           ", "0557", TRUE,  FALSE },
     { "dec_tlz06", "TLZ06", "DEC     ", "TLZ06           ", "04B1", FALSE, TRUE  },
-    { "dec_tz88",  "TZ88",  "DEC     ", "TZ88            ", "0016", FALSE, TRUE  }
+    { "dec_tz88",  "TZ88",  "DEC     ", "TZ88            ", "0016", FALSE, TRUE  },
+    { "dec_rz28",  "RZ28",  "DEC     ", "RZ28            ", "0442", FALSE, FALSE },
+    { "dec_rz1cb", "RZ1CB", "DEC     ", "RZ1CB-CS        ", "0844", FALSE, FALSE },
+    { "dec_rz1gb", "RZ1GB", "DEC     ", "RZ1GB-CA        ", "0372", FALSE, FALSE },
+    { "dec_tz89",  "TZ89",  "DEC     ", "TZ89            ", "2250", FALSE, TRUE  }
     };
 
 #define ALPHA_NUM_STORAGE_PRESETS ((uint32) (sizeof (alpha_storage_presets) / sizeof (alpha_storage_presets[0])))

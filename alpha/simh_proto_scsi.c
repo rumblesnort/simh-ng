@@ -60,7 +60,11 @@ static const SCSI_PRESET_INFO g_presets[] = {
     { 0x00u, false, 512u,  0x00u, "BD036", "COMPAQ  ", "BD0366349B      ", "3B05" },
     { 0x05u, true,  2048u, 0x00u, "RRD46", "DEC     ", "RRD46           ", "0557" },
     { 0x01u, true,  512u,  0x13u, "TLZ06", "DEC     ", "TLZ06           ", "04B1" },
-    { 0x01u, true,  512u,  0x1Bu, "TZ88",  "DEC     ", "TZ88            ", "0016" }
+    { 0x01u, true,  512u,  0x1Bu, "TZ88",  "DEC     ", "TZ88            ", "0016" },
+    { 0x00u, false, 512u,  0x00u, "RZ28",  "DEC     ", "RZ28            ", "0442" },
+    { 0x00u, false, 512u,  0x00u, "RZ1CB", "DEC     ", "RZ1CB-CS        ", "0844" },
+    { 0x00u, false, 512u,  0x00u, "RZ1GB", "DEC     ", "RZ1GB-CA        ", "0372" },
+    { 0x01u, true,  512u,  0x1Bu, "TZ89",  "DEC     ", "TZ89            ", "2250" }
 };
 
 static void copy_fixed(char *dst, size_t dst_sz, const char *src)
@@ -163,6 +167,10 @@ bool simh_proto_scsi_preset_by_name(const char *name, SIMH_SCSI_PRESET *out)
     if (ascii_ieq(name, "dec_rrd46") || ascii_ieq(name, "CDROM")) { *out = SIMH_SCSI_DEC_RRD46; return true; }
     if (ascii_ieq(name, "dec_tlz06"))  { *out = SIMH_SCSI_DEC_TLZ06; return true; }
     if (ascii_ieq(name, "dec_tz88"))   { *out = SIMH_SCSI_DEC_TZ88;  return true; }
+    if (ascii_ieq(name, "dec_rz28"))   { *out = SIMH_SCSI_DEC_RZ28;  return true; }
+    if (ascii_ieq(name, "dec_rz1cb") || ascii_ieq(name, "RZ1CB-CS")) { *out = SIMH_SCSI_DEC_RZ1CB; return true; }
+    if (ascii_ieq(name, "dec_rz1gb") || ascii_ieq(name, "RZ1GB-CA")) { *out = SIMH_SCSI_DEC_RZ1GB; return true; }
+    if (ascii_ieq(name, "dec_tz89"))   { *out = SIMH_SCSI_DEC_TZ89;  return true; }
     return false;
 }
 

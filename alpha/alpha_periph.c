@@ -40,7 +40,7 @@
 #include "alpha_clip.h"
 #include "alpha_sleep.h"
 #include "alpha_logo_8bit.h"
-#if !defined(ALPHA_CLIPPER) && !defined(ALPHA_ALCOR) && !defined(ALPHA_DEC3000)
+#if !defined(ALPHA_CLIPPER) && !defined(ALPHA_ALCOR) && !defined(ALPHA_DEC3000) && !defined(ALPHA_TURBOLASER)
 #include "alpha_banner.h"
 #endif
 #include <stdatomic.h>
@@ -5339,7 +5339,7 @@ uint32 accent = vid_map_rgb (0x8Au, 0x15u, 0x38u);      /* DEC Burgundy #8A1538 
 uint32 i, lx, ly, tx, ty;
 uint32 npx = w * h;
 const char *hdr = "simh-ng OpenSRM Console V1.0";
-#if !defined(ALPHA_CLIPPER) && !defined(ALPHA_ALCOR) && !defined(ALPHA_DEC3000)
+#if !defined(ALPHA_CLIPPER) && !defined(ALPHA_ALCOR) && !defined(ALPHA_DEC3000) && !defined(ALPHA_TURBOLASER)
 if (alpha_miata_is_arc ())
     hdr = "simh-ng AlphaBIOS V1.0";
 #endif

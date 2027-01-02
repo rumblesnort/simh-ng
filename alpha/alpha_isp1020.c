@@ -244,7 +244,7 @@ if (ctx->ops.exec_ext_scsi) {
         ? (ctx->tid_to_unit ? (int) ctx->tid_to_unit[tid] : (int) tid)
         : -1;
     u = (uidx >= 0 && (uint32) uidx < nunits && ctx->dka_units) ? &ctx->dka_units[uidx] : NULL;
-    if (!u || (u->flags & UNIT_DIS) || !(u->flags & UNIT_ATT) || !u->fileref) {
+    if (!u || (u->flags & UNIT_DIS) || !(u->flags & UNIT_ATT) || (!u->fileref && !u->up7)) {
         isp_push_rsp (ctx, handle, 0, 0x0001u, 0x0100u, 0);
         return;
         }

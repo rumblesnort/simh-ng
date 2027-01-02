@@ -13,4 +13,11 @@
 
 ## PCI UltraSCSI HBA (`FB-025` / `FB-028`)
 
-- **`[SYM53C875]`** — Symbios Logic *SYM53C875 PCI-SCSI I/O Processor Data Manual* (Ch. 4 SCRIPTS instruction set, Ch. 5 register set & interrupt masking, on-chip 4 KiB SCRIPTS RAM). Used by `alpha/simh_hba_53c8xx.{h,c}` and `alpha/clipper/clipper_sym.c`.
+- **`[SYM53C875]`** — Symbios Logic *SYM53C875 PCI-SCSI I/O Processor Data Manual* (Ch. 4 SCRIPTS instruction set, Ch. 5 register set & interrupt masking, on-chip 4 KiB SCRIPTS RAM). Used by `alpha/simh_hba_53c8xx.{h,c}`, `alpha/clipper/clipper_sym.c`, and `alpha/turbolaser/turbolaser_dwlpb.c`.
+
+## DEC AlphaServer 8200 / 8400 *TurboLaser* (`FB-040` / `FB-007`)
+
+- **`[TL-TM]`** — Digital Equipment Corporation, *AlphaServer 8200/8400 System Technical Manual* (`EK-T8030-TM`). Reference for the 9-slot 256-bit coherent TLSB backplane (`0xFF_8800_0000 + (node << 22)`), 40-bit physical address map (`0xFF_8000_0000`–`0xFF_9FFF_FFFF`), `KN8AE` CPU modules, `MS7CC` ECC DRAM modules, `KFTIA`/`KFTHA` I/O adapters, and `SCM`/`OCP` chassis telemetry in `alpha/turbolaser/`.
+- **`[KN8AE-TM]`** — Digital Equipment Corporation, *KN8AE CPU Module Technical Reference* (`EK-KN8AE-TM`). Reference for EV5/EV56 TLSB CSR offsets (`TLDEV`, `TLBER`, `TLVID`, `TLESR0..3`, `TLILID0..3`, `TLCPUMASK`, `TLINTMASK0..3`, `TLINTRSUM`, `TLCPUID`) and `GBUS` (`0xFF_9000_0000`) 64-byte-strided `ttya`/`ttyb` console UARTs, `MC146818` TOY/RTC clock, Flash ROM, and `WHAMI`/`MISC` registers.
+- **`[DWLPB-TM]`** — Digital Equipment Corporation, *DWLPA / DWLPB PCI Bus Adapter Technical Manual* (`EK-DWLPB-TM`). Reference for the Alpha Sparse/Dense PCI Byte-Enable Contract, `HPC` CSRs (`PCIA_PRESENT`, `PCIA_CTL`, `PCIA_ERR`, `PCIA_IMASK`, `PCIA_IRR`, `PCIA_EOI`, `PCIA_HAE_MEM`), `WBASE0..3`/`WMASK0..3`/`TBASE0..3` direct & scatter-gather DMA windows, and on-board 128 KiB scatter-gather page-table SRAM.
+- **`[NETBSD-ALPHA]`** — NetBSD/alpha BSD-licensed platform headers (`arch/alpha/tlsb/{tlsbreg.h,gbusreg.h}`, `arch/alpha/pci/dwlpxreg.h`, `arch/alpha/tlsb/mcclock_tlsb.c`, `arch/alpha/alpha/dec_kn8ae.c`), used strictly as a factual cross-reference for `ST_DEC_21000` (`22`) `HWRPB`, `TLDEV_DTYPE_*`, `GBUS` clock stride, and `DWLPB` register semantics (zero code copied).

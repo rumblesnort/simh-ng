@@ -28,7 +28,7 @@ t_bool alpha_tulip_get_mac (uint8 out[6]);
 t_bool alpha_dec3000_get_ln_mac (uint8 out[6]);
 t_bool alpha_dec3000_cfb_enabled (void);
 #endif
-#if !defined(ALPHA_CLIPPER) && !defined(ALPHA_ALCOR) && !defined(ALPHA_DEC3000)
+#if !defined(ALPHA_CLIPPER) && !defined(ALPHA_ALCOR) && !defined(ALPHA_DEC3000) && !defined(ALPHA_TURBOLASER)
 t_bool alpha_miata_is_arc (void);
 #endif
 

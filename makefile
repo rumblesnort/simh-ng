@@ -190,7 +190,7 @@ ifneq (,$(findstring pdp8,${MAKECMDGOALS}))
   VIDEO_USEFUL = true
 endif
 # building miata (DEC 21143 Tulip NIC + PCI VGA), pdp11, any pdp10, any 3b2, or any vax simulator could use networking support
-ifneq (,$(findstring miata,${MAKECMDGOALS})$(findstring clipper,${MAKECMDGOALS})$(findstring alcor,${MAKECMDGOALS})$(findstring dec3000,${MAKECMDGOALS})$(findstring alpha,${MAKECMDGOALS})$(findstring ds5900,${MAKECMDGOALS})$(findstring kn05,${MAKECMDGOALS})$(findstring pmax,${MAKECMDGOALS})$(findstring maxine,${MAKECMDGOALS})$(findstring 3min,${MAKECMDGOALS})$(findstring 3max,${MAKECMDGOALS})$(findstring 3maxplus,${MAKECMDGOALS})$(findstring mipsmate,${MAKECMDGOALS})$(findstring mipsfair,${MAKECMDGOALS})$(findstring isis,${MAKECMDGOALS})$(findstring news5000,${MAKECMDGOALS})$(findstring ip22,${MAKECMDGOALS})$(findstring mips,${MAKECMDGOALS})$(findstring ultra1,${MAKECMDGOALS})$(findstring ultra1e,${MAKECMDGOALS})$(findstring ultra2,${MAKECMDGOALS})$(findstring ultra5,${MAKECMDGOALS})$(findstring blade100,${MAKECMDGOALS})$(findstring blade150,${MAKECMDGOALS})$(findstring sparc,${MAKECMDGOALS})$(findstring pdp11,${MAKECMDGOALS})$(findstring pdp10,${MAKECMDGOALS})$(findstring vax,${MAKECMDGOALS})$(findstring infoserver,${MAKECMDGOALS})$(findstring 3b2,${MAKECMDGOALS})$(findstring all,${MAKECMDGOALS}))
+ifneq (,$(findstring miata,${MAKECMDGOALS})$(findstring clipper,${MAKECMDGOALS})$(findstring alcor,${MAKECMDGOALS})$(findstring dec3000,${MAKECMDGOALS})$(findstring turbolaser,${MAKECMDGOALS})$(findstring alpha,${MAKECMDGOALS})$(findstring ds5900,${MAKECMDGOALS})$(findstring kn05,${MAKECMDGOALS})$(findstring pmax,${MAKECMDGOALS})$(findstring maxine,${MAKECMDGOALS})$(findstring 3min,${MAKECMDGOALS})$(findstring 3max,${MAKECMDGOALS})$(findstring 3maxplus,${MAKECMDGOALS})$(findstring mipsmate,${MAKECMDGOALS})$(findstring mipsfair,${MAKECMDGOALS})$(findstring isis,${MAKECMDGOALS})$(findstring news5000,${MAKECMDGOALS})$(findstring ip22,${MAKECMDGOALS})$(findstring mips,${MAKECMDGOALS})$(findstring ultra1,${MAKECMDGOALS})$(findstring ultra1e,${MAKECMDGOALS})$(findstring ultra2,${MAKECMDGOALS})$(findstring ultra5,${MAKECMDGOALS})$(findstring blade100,${MAKECMDGOALS})$(findstring blade150,${MAKECMDGOALS})$(findstring sparc,${MAKECMDGOALS})$(findstring pdp11,${MAKECMDGOALS})$(findstring pdp10,${MAKECMDGOALS})$(findstring vax,${MAKECMDGOALS})$(findstring infoserver,${MAKECMDGOALS})$(findstring 3b2,${MAKECMDGOALS})$(findstring all,${MAKECMDGOALS}))
   NETWORK_USEFUL = true
   ifneq (,$(findstring miata,${MAKECMDGOALS})$(findstring clipper,${MAKECMDGOALS})$(findstring alcor,${MAKECMDGOALS})$(findstring alpha,${MAKECMDGOALS})$(findstring ds5900,${MAKECMDGOALS})$(findstring kn05,${MAKECMDGOALS})$(findstring pmax,${MAKECMDGOALS})$(findstring maxine,${MAKECMDGOALS})$(findstring 3min,${MAKECMDGOALS})$(findstring 3max,${MAKECMDGOALS})$(findstring 3maxplus,${MAKECMDGOALS})$(findstring mipsmate,${MAKECMDGOALS})$(findstring mipsfair,${MAKECMDGOALS})$(findstring isis,${MAKECMDGOALS})$(findstring news5000,${MAKECMDGOALS})$(findstring ip22,${MAKECMDGOALS})$(findstring mips,${MAKECMDGOALS}))
     VIDEO_USEFUL = true
@@ -2239,9 +2239,13 @@ ifeq (1,${SIMH_WIN32_STATIC})
 ALPHA_WIN32_CCDEFS = -DHAVE_LIBSDL -DUSE_SIM_VIDEO -DHAVE_LIBPNG -DHAVE_ZLIB $(filter-out -Dmain=SDL_main,$(shell sdl2-config --cflags))
 ALPHA_WIN32_STATIC_GCC = $(if $(findstring clang,${GCC}),,-static-libgcc)
 ALPHA_WIN32_LD     = -static ${ALPHA_WIN32_STATIC_GCC} $(filter-out -mwindows -lSDL2main,$(shell sdl2-config --static-libs)) -lpng -lz -lpthread -lws2_32 -lwinmm -liphlpapi -luser32 -lgdi32 -limm32 -lole32 -loleaut32 -lversion -luuid -ladvapi32 -lsetupapi -lshell32
+ALPHA_WIN32_HEADLESS_CCDEFS = -DHAVE_ZLIB
+ALPHA_WIN32_HEADLESS_LD     = -static ${ALPHA_WIN32_STATIC_GCC} -lz -lpthread -lws2_32 -lwinmm -liphlpapi -luser32 -lgdi32 -ladvapi32 -lshell32
 else
 ALPHA_WIN32_CCDEFS =
 ALPHA_WIN32_LD     = -lz -lpthread -lws2_32 -lwinmm -liphlpapi
+ALPHA_WIN32_HEADLESS_CCDEFS =
+ALPHA_WIN32_HEADLESS_LD     = -lz -lpthread -lws2_32 -lwinmm -liphlpapi
 endif
 endif
 ALPHA_CORE = ${ALPHAD}/alpha_cpu.c ${ALPHAD}/alpha_fpi.c ${ALPHAD}/alpha_fpv.c \
@@ -2249,10 +2253,10 @@ ALPHA_CORE = ${ALPHAD}/alpha_cpu.c ${ALPHAD}/alpha_fpi.c ${ALPHAD}/alpha_fpv.c \
     ${ALPHAD}/alpha_smp.c
 ALPHA_EV5 = ${ALPHAD}/alpha_ev5_cons.c ${ALPHAD}/alpha_ev5_pal.c \
     ${ALPHAD}/alpha_ev5_tlb.c
-ALPHA_DEV = ${ALPHAD}/alpha_tulip.c ${ALPHAD}/alpha_periph.c \
+ALPHA_DEV_COMMON = ${ALPHAD}/alpha_tulip.c ${ALPHAD}/alpha_periph.c \
     ${ALPHAD}/alpha_storage.c ${ALPHAD}/simh_blkio.c ${ALPHAD}/simh_zblk.c ${ALPHAD}/simh_proto_scsi.c ${ALPHAD}/simh_hba_53c8xx.c ${ALPHAD}/alpha_isp1020.c ${ALPHAD}/alpha_isa.c \
-    ${ALPHAD}/alpha_cia.c ${ALPHAD}/alpha_hostfs.c ${ALPHAD}/alpha_nfsd.c ${ALPHAD}/alpha_clip.c ${ALPHAD}/alpha_banner.c ${ALPHAD}/alpha_digi.c ${ALPHAD}/alpha_mser.c \
-    ${ALPHA_MACOS_MENU}
+    ${ALPHAD}/alpha_cia.c ${ALPHAD}/alpha_hostfs.c ${ALPHAD}/alpha_nfsd.c ${ALPHAD}/alpha_clip.c ${ALPHAD}/alpha_banner.c ${ALPHAD}/alpha_digi.c ${ALPHAD}/alpha_mser.c
+ALPHA_DEV = ${ALPHA_DEV_COMMON} ${ALPHA_MACOS_MENU}
 
 MIATAD = ${ALPHAD}/miata
 MIATA = ${MIATAD}/miata_syslist.c ${MIATAD}/miata_io.c \
@@ -2275,6 +2279,12 @@ DEC3000D = ${ALPHAD}/dec3000
 DEC3000 = ${DEC3000D}/dec3000_syslist.c ${DEC3000D}/dec3000_io.c \
     ${ALPHA_CORE} ${ALPHA_EV5} ${ALPHA_DEV}
 DEC3000_OPT = -I ${DEC3000D} -I ${ALPHAD} -DALPHA_DEC3000 -DUSE_ADDR64 -DUSE_INT64 ${NETWORK_OPT} ${VIDEO_CCDEFS} ${ALPHA_WIN32_CCDEFS} ${VIDEO_LDFLAGS} ${ALPHA_MACOS_LD} ${ALPHA_WIN32_LD} ${AIO_CCDEFS} $(if $(ALPHA_JIT_ENABLE),-DALPHA_JIT_ENABLE=$(ALPHA_JIT_ENABLE),)
+
+TURBOLASERD = ${ALPHAD}/turbolaser
+TURBOLASER = ${TURBOLASERD}/turbolaser_syslist.c ${TURBOLASERD}/turbolaser_tlsb.c \
+    ${TURBOLASERD}/turbolaser_gbus.c ${TURBOLASERD}/turbolaser_dwlpb.c \
+    ${ALPHA_CORE} ${ALPHA_EV5} ${ALPHA_DEV_COMMON}
+TURBOLASER_OPT = -I ${TURBOLASERD} -I ${ALPHAD} -DALPHA_TURBOLASER -DUSE_ADDR64 -DUSE_INT64 ${NETWORK_OPT} ${ALPHA_WIN32_HEADLESS_CCDEFS} ${ALPHA_WIN32_HEADLESS_LD} ${AIO_CCDEFS} $(if $(ALPHA_JIT_ENABLE),-DALPHA_JIT_ENABLE=$(ALPHA_JIT_ENABLE),)
 
 MIPSD = ${SIMHD}/MIPS
 MIPS_CPU_CORE = ${MIPSD}/mips_cpu.c ${MIPSD}/mips_mmu.c ${MIPSD}/mips_fpu.c ${MIPSD}/mips_jit.c \
@@ -3013,6 +3023,16 @@ ${BIN}dec3000${EXE} : ${DEC3000} ${SIM}
 	$@ RegisterSanityCheck ${SANITY_CHECK_ARG} </dev/null
 ifneq (,$(call find_test,${DEC3000D},dec3000))
 	$@ $(call find_test,${DEC3000D},dec3000) ${TEST_ARG}
+endif
+
+turbolaser : ${BIN}turbolaser${EXE}
+
+${BIN}turbolaser${EXE} : ${TURBOLASER} ${SIM}
+	${MKDIRBIN}
+	${CC} ${TURBOLASER} ${SIM} ${TURBOLASER_OPT} -o $@ ${LDFLAGS}
+	$@ RegisterSanityCheck ${SANITY_CHECK_ARG} </dev/null
+ifneq (,$(call find_test,${TURBOLASERD},turbolaser))
+	$@ $(call find_test,${TURBOLASERD},turbolaser) ${TEST_ARG}
 endif
 
 ds5900 kn05 : ${BIN}ds5900${EXE}

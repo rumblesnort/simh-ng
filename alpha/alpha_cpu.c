@@ -184,6 +184,9 @@ uint32 impl_ver = IMPLV_EV4;                            /* impl version */
 #elif defined(ALPHA_ALCOR)
 uint32 arch_mask = 0u;                                  /* EV5 (21164): no BWX on default 600 5/333 */
 uint32 impl_ver = IMPLV_EV5;                            /* impl version */
+#elif defined(ALPHA_TURBOLASER)
+uint32 arch_mask = AMASK_BWX;                           /* EV56 (21164A): BWX on default 8400 5/440 */
+uint32 impl_ver = IMPLV_EV5;                            /* impl version */
 #else
 uint32 arch_mask = AMASK_BWX | AMASK_PRC;               /* arch mask */
 uint32 impl_ver = IMPLV_EV5;                            /* impl version */
@@ -433,6 +436,22 @@ const ALPHA_CPUTAB alpha_cpu_tab[ALPHA_MOD_MAX] = {
       15u, 0x05u, 7u, 400u, 400u, 2500u, AMASK_BWX, IMPLV_EV5, FALSE },
     { "500_5_500", "AlphaStation 500 5/500 (Bret) / DEC Alpha 21164A (EV56) 500 MHz",
       15u, 0x05u, 7u, 500u, 500u, 2000u, AMASK_BWX, IMPLV_EV5, FALSE }
+    };
+#elif defined(ALPHA_TURBOLASER)
+uint32 cpu_model = MOD_TL_8400_5_440;
+const ALPHA_CPUTAB alpha_cpu_tab[ALPHA_MOD_MAX] = {
+    { "8400_5_440", "AlphaServer 8400 5/440 (TurboLaser) / DEC Alpha 21164A (EV56) 440 MHz",
+      22u, 0x01u, 7u, 440u, 440u, 2273u, AMASK_BWX, IMPLV_EV5, FALSE },
+    { "8400_5_300", "AlphaServer 8400 5/300 (TurboLaser) / DEC Alpha 21164 (EV5) 300 MHz",
+      22u, 0x01u, 5u, 300u, 300u, 3333u, 0u,        IMPLV_EV5, FALSE },
+    { "8400_5_350", "AlphaServer 8400 5/350 (TurboLaser) / DEC Alpha 21164 (EV5) 350 MHz",
+      22u, 0x01u, 5u, 350u, 350u, 2857u, 0u,        IMPLV_EV5, FALSE },
+    { "8400_5_625", "AlphaServer 8400 5/625 (TurboLaser) / DEC Alpha 21164A (EV56) 625 MHz",
+      22u, 0x01u, 7u, 625u, 625u, 1600u, AMASK_BWX, IMPLV_EV5, FALSE },
+    { "8200_5_440", "AlphaServer 8200 5/440 (TurboLaser) / DEC Alpha 21164A (EV56) 440 MHz",
+      22u, 0x02u, 7u, 440u, 440u, 2273u, AMASK_BWX, IMPLV_EV5, FALSE },
+    { "8200_5_625", "AlphaServer 8200 5/625 (TurboLaser) / DEC Alpha 21164A (EV56) 625 MHz",
+      22u, 0x02u, 7u, 625u, 625u, 1600u, AMASK_BWX, IMPLV_EV5, FALSE }
     };
 #else
 uint32 cpu_model = MOD_MIATA_433AU;
@@ -732,6 +751,19 @@ MTAB cpu_mod[] = {
     { MTAB_XTD|MTAB_VDV, MOD_ALCOR_500_5_333, NULL, "500_5_333", &cpu_set_model, NULL, NULL, "AlphaStation 500 5/333 (EV5 333 MHz)" },
     { MTAB_XTD|MTAB_VDV, MOD_ALCOR_500_5_400, NULL, "500_5_400", &cpu_set_model, NULL, NULL, "AlphaStation 500 5/400 (EV56 400 MHz)" },
     { MTAB_XTD|MTAB_VDV, MOD_ALCOR_500_5_500, NULL, "500_5_500", &cpu_set_model, NULL, NULL, "AlphaStation 500 5/500 (EV56 500 MHz)" },
+#elif defined(ALPHA_TURBOLASER)
+    { MTAB_XTD|MTAB_VDV, MOD_TL_8400_5_440, NULL, "8400_5_440", &cpu_set_model, NULL, NULL, "AlphaServer 8400 5/440 (EV56 440 MHz)" },
+    { MTAB_XTD|MTAB_VDV, MOD_TL_8400_5_300, NULL, "8400_5_300", &cpu_set_model, NULL, NULL, "AlphaServer 8400 5/300 (EV5 300 MHz)" },
+    { MTAB_XTD|MTAB_VDV, MOD_TL_8400_5_350, NULL, "8400_5_350", &cpu_set_model, NULL, NULL, "AlphaServer 8400 5/350 (EV5 350 MHz)" },
+    { MTAB_XTD|MTAB_VDV, MOD_TL_8400_5_625, NULL, "8400_5_625", &cpu_set_model, NULL, NULL, "AlphaServer 8400 5/625 (EV56 625 MHz)" },
+    { MTAB_XTD|MTAB_VDV, MOD_TL_8200_5_440, NULL, "8200_5_440", &cpu_set_model, NULL, NULL, "AlphaServer 8200 5/440 (EV56 440 MHz)" },
+    { MTAB_XTD|MTAB_VDV, MOD_TL_8200_5_625, NULL, "8200_5_625", &cpu_set_model, NULL, NULL, "AlphaServer 8200 5/625 (EV56 625 MHz)" },
+    { MTAB_XTD|MTAB_VDV, MOD_TL_8400_5_300, NULL, "5/300",      &cpu_set_model, NULL, NULL, "Alias for AlphaServer 8400 5/300" },
+    { MTAB_XTD|MTAB_VDV, MOD_TL_8400_5_350, NULL, "5/350",      &cpu_set_model, NULL, NULL, "Alias for AlphaServer 8400 5/350" },
+    { MTAB_XTD|MTAB_VDV, MOD_TL_8400_5_440, NULL, "5/440",      &cpu_set_model, NULL, NULL, "Alias for AlphaServer 8400 5/440" },
+    { MTAB_XTD|MTAB_VDV, MOD_TL_8400_5_625, NULL, "5/625",      &cpu_set_model, NULL, NULL, "Alias for AlphaServer 8400 5/625" },
+    { MTAB_XTD|MTAB_VDV, MOD_TL_8400_5_440, NULL, "8400",       &cpu_set_model, NULL, NULL, "Alias for AlphaServer 8400 5/440" },
+    { MTAB_XTD|MTAB_VDV, MOD_TL_8200_5_440, NULL, "8200",       &cpu_set_model, NULL, NULL, "Alias for AlphaServer 8200 5/440" },
 #else
     { MTAB_XTD|MTAB_VDV, MOD_MIATA_433A,  NULL, "433A",  &cpu_set_model, NULL, NULL, "Digital PWS 433a (EV56 433 MHz)" },
     { MTAB_XTD|MTAB_VDV, MOD_MIATA_433AU, NULL, "433AU", &cpu_set_model, NULL, NULL, "Digital PWS 433au (EV56 433 MHz)" },
@@ -750,6 +782,10 @@ MTAB cpu_mod[] = {
     { UNIT_MSIZE, (1u << 28), NULL, "256M", &cpu_set_size },
     { UNIT_MSIZE, (1u << 29), NULL, "512M", &cpu_set_size },
     { UNIT_MSIZE, (1u << 30), NULL, "1024M", &cpu_set_size },
+#ifdef ALPHA_TURBOLASER
+    { MTAB_XTD|MTAB_VDV, 2048, NULL, "2048M", &cpu_set_size, NULL, NULL, "Set memory size to 2048 MB" },
+    { MTAB_XTD|MTAB_VDV, 4096, NULL, "4096M", &cpu_set_size, NULL, NULL, "Set memory size to 4096 MB" },
+#endif
     { UNIT_CONH, 0, "HALT to SIMH", "SIMHALT", NULL },
     { UNIT_CONH, UNIT_CONH, "HALT to console", "CONHALT", NULL },
     { MTAB_XTD|MTAB_VDV, 0, "IDLE", "IDLE", &sim_set_idle, &sim_show_idle, NULL,
@@ -2377,7 +2413,7 @@ vax_flag = 0;
 lock_flag = 0;
 trap_summ = 0;
 trap_mask = 0;
-if (M == NULL) M = (t_uint64 *) calloc (((uint32) MEMSIZE) >> 3, sizeof (t_uint64));
+if (M == NULL) M = (t_uint64 *) calloc ((size_t) (MEMSIZE >> 3), sizeof (t_uint64));
 if (M == NULL) return SCPE_MEM;
 alpha_smp_stop_secondaries ();
 alpha_aio_drain ();
@@ -2442,21 +2478,28 @@ return SCPE_NXM;
 t_stat cpu_set_size (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 {
 t_uint64 mc = 0;
-uint32 i, clim;
+t_uint64 i, clim;
+t_uint64 new_sz;
 t_uint64 *nM = NULL;
 
-for (i = val; i < MEMSIZE; i = i + 8) mc = mc | M[i >> 3];
+(void) uptr; (void) cptr; (void) desc;
+/* Values <= 16384 encode MiB (for 2048M/4096M+ beyond int32 byte range). */
+new_sz = ((uint32) val <= 16384u) ? (((t_uint64) (uint32) val) << 20)
+                                  : ((t_uint64) (uint32) val);
+if (new_sz == 0ULL)
+    return SCPE_ARG;
+for (i = new_sz; i < (t_uint64) MEMSIZE; i = i + 8ULL) mc = mc | M[i >> 3];
 if ((mc != 0) && !get_yn ("Really truncate memory [N]?", FALSE))
     return SCPE_OK;
 alpha_smp_stop_secondaries ();
 alpha_aio_drain ();
-nM = (t_uint64 *) calloc (val >> 3, sizeof (t_uint64));
+nM = (t_uint64 *) calloc ((size_t) (new_sz >> 3), sizeof (t_uint64));
 if (nM == NULL) return SCPE_MEM;
-clim = (uint32) ((((uint32) val) < MEMSIZE)? val: MEMSIZE);
-for (i = 0; i < clim; i = i + 8) nM[i >> 3] = M[i >>3];
+clim = (new_sz < (t_uint64) MEMSIZE) ? new_sz : (t_uint64) MEMSIZE;
+for (i = 0; i < clim; i = i + 8ULL) nM[i >> 3] = M[i >> 3];
 free (M);
 M = nM;
-MEMSIZE = val;
+MEMSIZE = (t_addr) new_sz;
 alpha_utlb_flush ();
 alpha_jit_invalidate_all ();
 return SCPE_OK;
@@ -2690,10 +2733,13 @@ MTAB *mptr;
 for (mptr = dptr->modifiers; mptr && (mptr->mask != 0); mptr++) {
     if (mptr->valid != &cpu_set_size)
         continue;
-    if ((mptr->match >> 20) < min_mem)
-        min_mem = (mptr->match >> 20);
-    if ((mptr->match >> 20) > max_mem)
-        max_mem = (mptr->match >> 20);
+    {
+        uint32 sz_mb = (mptr->match <= 16384u) ? mptr->match : (mptr->match >> 20);
+        if (sz_mb < min_mem)
+            min_mem = sz_mb;
+        if (sz_mb > max_mem)
+            max_mem = sz_mb;
+    }
     }
 #ifdef ALPHA_EV6
 snprintf (buf, sizeof (buf),
@@ -2706,6 +2752,10 @@ snprintf (buf, sizeof (buf),
 #elif defined(ALPHA_ALCOR)
 snprintf (buf, sizeof (buf),
     "DEC Alpha 21164/21164A (EV5/EV56) CPU on AlphaStation 500/600 (Alcor), %uMB-%uMB memory",
+    min_mem, max_mem);
+#elif defined(ALPHA_TURBOLASER)
+snprintf (buf, sizeof (buf),
+    "DEC Alpha 21164/21164A (EV5/EV56) CPU on AlphaServer 8200/8400 (TurboLaser), %uMB-%uMB memory",
     min_mem, max_mem);
 #else
 snprintf (buf, sizeof (buf),

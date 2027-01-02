@@ -1111,7 +1111,7 @@ return SCPE_OK;
 
 /* EV5 SROM-to-SRM/PALcode handoff initialization */
 
-#ifndef ALPHA_DEC3000
+#if !defined(ALPHA_DEC3000) && !defined(ALPHA_TURBOLASER)
 extern t_bool alpha_vga_console_graphics (void);
 #endif
 
@@ -1144,7 +1144,7 @@ R[18] = m->cycle_ps;                                    /* a2: cycle time (ps) *
 R[19] = SROM_SIG_VALID;                                 /* a3: SROM signature */
 R[20] = 1;                                              /* a4: active CPU mask */
 R[21] = (cpu_model < ALPHA_MOD_MAX) ? cpu_model : 0u;   /* a5: sys context (bits 7:0=model, bit 8=SRM graphics CTB) */
-#ifndef ALPHA_DEC3000
+#if !defined(ALPHA_DEC3000) && !defined(ALPHA_TURBOLASER)
 if (alpha_vga_console_graphics ())
     R[21] |= 0x100ULL;
 #endif

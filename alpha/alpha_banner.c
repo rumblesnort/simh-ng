@@ -310,6 +310,36 @@ if (any_out != NULL) *any_out = any;
 }
 #endif
 
+#ifdef ALPHA_TURBOLASER
+#include "alpha_sys_defs.h"
+static void turbolaser_banner_probe_hose (uint32 bus)
+{
+uint32 slot;
+t_bool any = FALSE;
+for (slot = 0u; slot < 32u; slot++) {
+    uint32 id = turbolaser_pci_cfg_probe (bus, slot, 0u, 0x00u, L_LONG);
+    uint32 vid = id & 0xFFFFu;
+    uint32 did = (id >> 16) & 0xFFFFu;
+    if (id == 0xFFFFFFFFu || id == 0x00000000u || vid == 0xFFFFu)
+        continue;
+    if (!any) {
+        sim_printf ("\r\nprobing KFTIA/DWLPB Hose %u, PCI\r\n", bus);
+        any = TRUE;
+        }
+    if (vid == 0x1077u && did == 0x1020u)
+        sim_printf ("  hose %u, slot %u - QLogic ISP1020 Fast-Wide SCSI (pka0.7.0.%u.%u)\r\n", bus, slot, slot, bus);
+    else if (vid == 0x1000u && did == 0x000Fu)
+        sim_printf ("  hose %u, slot %u - Symbios 53C875 Wide UltraSCSI (pkb0.7.0.%u.%u)\r\n", bus, slot, slot, bus);
+    else if (vid == 0x1011u && (did == 0x0019u || did == 0x0009u || did == 0x0002u))
+        sim_printf ("  hose %u, slot %u - DECchip 21143 Fast Ethernet (ewa0.0.0.%u.%u)\r\n", bus, slot, slot, bus);
+    else if (vid == 0x1415u && did == 0x9501u)
+        sim_printf ("  hose %u, slot %u - Oxford OX16PCI954 4-Port Serial (mser0)\r\n", bus, slot);
+    else
+        sim_printf ("  hose %u, slot %u - PCI Device %04X:%04X\r\n", bus, slot, vid, did);
+    }
+}
+#endif
+
 static void print_palcode_summary (void)
 {
 sim_printf ("Loading clean-room PALcode...\r\n");
@@ -342,7 +372,7 @@ uint8 mac[6];
 t_bool has_mac = FALSE;
 const char *bootdev = NULL;
 t_bool gfx = FALSE;
-char title[76];
+char title[96];
 
 #ifdef ALPHA_CLIPPER
 sim_printf ("simh-ng %s  (Clipper HLE)\r\n", m->desc);
@@ -487,6 +517,69 @@ print_smp_bringup ();
 bootdev = first_attached_bootdev ("DKA", "dka", "0.5.0");
 print_srm_env (bootdev, gfx ? "graphics" : "serial", srm_os_type ());
 
+#elif defined(ALPHA_TURBOLASER)
+{
+uint32 n;
+t_uint64 ms7cc_total = 0ULL;
+t_bool is_8200 = (cpu_model == MOD_TL_8200_5_440 || cpu_model == MOD_TL_8200_5_625);
+sim_printf ("simh-ng DEC AlphaServer %s (TurboLaser)\r\n", is_8200 ? "8200" : "8400");
+sim_printf ("Clean-Room SROM/SRM V1.0  --  %s  CPU0 @ %u MHz\r\n\r\n", m->name, m->mhz);
+sim_printf ("Probing TLSB backplane nodes 0-8...\r\n");
+for (n = 0u; n < 9u; n++) {
+    uint32 tldev = turbolaser_tlsb_read_tldev (n);
+    uint32 dtype = tldev & 0xFFFFu;
+    if (dtype == 0x0001u || dtype == 0x0002u) {
+        sim_printf ("  TLSB node %u: KN8AE EV5/EV56 CPU module (%u MHz, 4 MB B-cache)\r\n",
+                    n, m->mhz);
+        }
+    else if (dtype == 0x5000u) {
+        t_uint64 mb = turbolaser_tlsb_node_mem_bytes (n) >> 20;
+        ms7cc_total += mb;
+        sim_printf ("  TLSB node %u: MS7CC ECC DRAM %llu MB OK\r\n",
+                    n, (unsigned long long) mb);
+        }
+    else if (dtype == 0x2020u) {
+        sim_printf ("  TLSB node %u: KFTIA Integrated I/O Adapter (DWLPB Hose 0)\r\n", n);
+        }
+    }
+sim_printf ("  Total system memory: %llu MB\r\n\r\n",
+            (unsigned long long) (ms7cc_total ? ms7cc_total : (t_uint64) total_mb));
+print_palcode_summary ();
+snprintf (title, sizeof (title), "DEC AlphaServer %s (TurboLaser) -- OpenSRM V1.0",
+          is_8200 ? "8200" : "8400");
+print_bsd_box (title, FALSE);
+
+turbolaser_banner_probe_hose (0u);
+
+sim_printf ("\r\nprobing pka0.7.0.1.0 (ISP1020 SCSI bus 0)\r\n");
+if (!print_attached_units ("DKA", "dka", "0.1.0", FALSE, NULL))
+    sim_printf ("  (no SCSI devices attached)\r\n");
+if (dev_is_enabled ("TZ"))
+    (void) print_attached_units ("TZ", "mka", "0.1.0", TRUE, NULL);
+if (dev_is_enabled ("SYM")) {
+    uint32 sb = 0u, sd = 3u;
+    char sbuf[48];
+    sym_get_slot (&sb, &sd);
+    snprintf (sbuf, sizeof (sbuf), "0.%u.%u", sd, sb);
+    (void) print_h1_attached_units ("SYM", "dkb", "DKB", sbuf);
+    if (dev_is_enabled ("SYMT"))
+        (void) print_attached_units ("SYMT", "mkb", sbuf, TRUE, NULL);
+    }
+if (dev_is_enabled ("TU")) {
+    has_mac = alpha_tulip_get_mac (mac);
+    sim_printf ("\r\nprobing ewa0.0.0.2.0 (DEC 21143 DE500)\r\n");
+    if (has_mac)
+        sim_printf ("  MAC address: %02X-%02X-%02X-%02X-%02X-%02X  |  Mode: Auto-Negotiate (100BaseTX-FD)\r\n",
+                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    else
+        sim_printf ("  (not attached)\r\n");
+    }
+sim_printf ("\r\n");
+print_smp_bringup ();
+bootdev = first_attached_bootdev ("DKA", "dka", "0.1.0");
+print_srm_env (bootdev, "serial", srm_os_type ());
+}
+
 #else /* MIATA */
 if (alpha_miata_is_arc ()) {
     snprintf (title, sizeof (title), "simh-ng AlphaBIOS V1.0 (%s / Miata HLE)", m->name);
@@ -576,7 +669,11 @@ void alpha_banner_maybe_print (void)
 if (banner_printed)
     return;
 /* Print on cold firmware entry (PAL mode at SRM/ROM base). */
+#ifdef ALPHA_TURBOLASER
+if (pal_mode != 0u && ((PC >= 0x10000ULL && PC < 0x40000ULL) || PC >= 0x400000ULL)) {
+#else
 if (pal_mode != 0u && (PC == 0x10000ULL || PC >= 0x400000ULL)) {
+#endif
     banner_printed = TRUE;
     alpha_banner_print ();
     }
