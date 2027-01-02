@@ -1146,7 +1146,7 @@ ao_part_done:
     sll     $t3, $s1, 3
     sll     $t4, $s1, 2
     addu    $t3, $t3, $t4
-    addu    $t0, $t0, $t3
+    daddu   $t0, $t0, $t3
     lwu     $t1, 312($t0)       # blocks
     beqz    $t1, ao_store
     nop
