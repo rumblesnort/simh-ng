@@ -144,7 +144,7 @@ for (i = 0; i < dptr->numunits; i++) {
     const char *kind = is_tape ? "SIMH-NG VIRTUAL TAPE " :
                        (is_cdrom ? "SIMH-NG VIRTUAL CDROM" : "SIMH-NG VIRTUAL DISK ");
     char cap[32];
-    char dev_id[64];
+    char dev_id[128];
     char short_id[32];
 
     if ((uptr->flags & UNIT_ATT) == 0)
@@ -238,7 +238,7 @@ for (i = 0; i < dptr->numunits; i++) {
     const char *kind = is_tape ? "SIMH-NG VIRTUAL TAPE " :
                        (is_cdrom ? "SIMH-NG VIRTUAL CDROM" : "SIMH-NG VIRTUAL DISK ");
     char cap[32];
-    char dev_id[64];
+    char dev_id[128];
     char short_id[32];
 
     if ((uptr->flags & UNIT_ATT) == 0)
