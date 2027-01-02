@@ -75,6 +75,8 @@ static const MIPS_STORAGE_PRESET g_mips_presets[] = {
     { "sgi_4g",    "IBM_DCAS",   SCSI_DISK,  FALSE, 512u,  8399364u,  0x00u, "IBM",     "DCAS-34330",       "S65A" },
     { "sgi_9g",    "ST39173N",   SCSI_DISK,  FALSE, 512u,  17773524u, 0x00u, "SEAGATE", "ST39173N",         "5958" },
     { "sgi_cd",    "XM-5701TA",  SCSI_CDROM, TRUE,  512u,  1160156u,  0x00u, "TOSHIBA", "XM-5701TA",        "0167" },
+    { "ip27_9g",   "ST39102LC",  SCSI_DISK,  FALSE, 512u,  17783240u, 0x00u, "SEAGATE", "ST39102LC",        "0004" },
+    { "ip27_cd",   "XM-6201",    SCSI_CDROM, TRUE,  2048u, 332800u,   0x00u, "TOSHIBA", "XM-6201TA",        "1099" },
     /* MIPS Magnum (magnum) */
     { "magnum_2g", "TM2110S",    SCSI_DISK,  FALSE, 512u,  4101718u,  0x00u, "QUANTUM", "FIREBALL_TM2110S", "300X" },
     /* Sony NEWS (news5000) */
@@ -187,6 +189,91 @@ uint64_t mips_storage_unit_bytes(const UNIT *uptr)
             return (uint64_t)st.st_size;
     }
     return uptr ? ((uint64_t)uptr->capac * 512ULL) : 0ULL;
+}
+
+t_stat mips_storage_read_bytes(UNIT *uptr, uint64_t off, uint8 *buf, uint32 len, uint32 *bytes_read)
+{
+    MIPS_UNIT_STATE *s = mips_ustate_find(uptr);
+    if (bytes_read)
+        *bytes_read = 0u;
+    if (!uptr || !(uptr->flags & UNIT_ATT) || !buf)
+        return SCPE_UNATT;
+    if (len == 0u)
+        return SCPE_OK;
+    if (s && s->is_zblk) {
+        uint64_t avail;
+        uint32 take;
+        if (off >= s->virtual_size)
+            return SCPE_OK;
+        avail = s->virtual_size - off;
+        take = (len > avail) ? (uint32)avail : len;
+        if (simh_blkio_read_sync(s->blk_id, off, take, buf) != 0)
+            return SCPE_IOERR;
+        if (bytes_read)
+            *bytes_read = take;
+        return SCPE_OK;
+    }
+    if (!uptr->fileref)
+        return SCPE_UNATT;
+    if (sim_fseeko(uptr->fileref, (t_offset)off, SEEK_SET) != 0)
+        return SCPE_IOERR;
+    {
+        size_t got = sim_fread(buf, 1, len, uptr->fileref);
+        if (bytes_read)
+            *bytes_read = (uint32)got;
+        return (got > 0 || len == 0u) ? SCPE_OK : SCPE_IOERR;
+    }
+}
+
+t_stat mips_storage_write_bytes(UNIT *uptr, uint64_t off, const uint8 *buf, uint32 len, uint32 *bytes_written)
+{
+    MIPS_UNIT_STATE *s = mips_ustate_find(uptr);
+    if (bytes_written)
+        *bytes_written = 0u;
+    if (!uptr || !(uptr->flags & UNIT_ATT) || !buf)
+        return SCPE_UNATT;
+    if (uptr->flags & UNIT_RO)
+        return SCPE_RO;
+    if (len == 0u)
+        return SCPE_OK;
+    if (s && s->is_zblk) {
+        if (s->read_only)
+            return SCPE_RO;
+        if (off >= s->virtual_size || len > s->virtual_size - off)
+            return SCPE_IOERR;
+        if (simh_blkio_write_sync(s->blk_id, off, len, buf) != 0)
+            return SCPE_IOERR;
+        if (bytes_written)
+            *bytes_written = len;
+        return SCPE_OK;
+    }
+    if (!uptr->fileref)
+        return SCPE_UNATT;
+    if (sim_fseeko(uptr->fileref, (t_offset)off, SEEK_SET) != 0)
+        return SCPE_IOERR;
+    {
+        size_t put = sim_fwrite(buf, 1, len, uptr->fileref);
+        if (bytes_written)
+            *bytes_written = (uint32)put;
+        return (put == len) ? SCPE_OK : SCPE_IOERR;
+    }
+}
+
+void mips_storage_flush(UNIT *uptr)
+{
+    if (!uptr)
+        return;
+    if (uptr->io_flush != NULL) {
+        uptr->io_flush(uptr);
+        return;
+    }
+    {
+        MIPS_UNIT_STATE *s = mips_ustate_find(uptr);
+        if (s && s->is_zblk)
+            (void)simh_blkio_flush_sync(s->blk_id);
+        else if (uptr->fileref != NULL)
+            fflush(uptr->fileref);
+    }
 }
 
 static void mips_make_serial(const char *tag, uint32 unit_idx, char *out, size_t sz)

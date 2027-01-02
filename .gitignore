@@ -73,6 +73,9 @@ SIMH-install
 !alpha/*/firmware/build/*.elf
 !alpha/*/firmware/build/*.map
 !alpha/*/firmware/build/*.lst
+# Clean-room compiled MIPS IP27 firmware output is tracked
+!MIPS/ip27/firmware/build/
+!MIPS/ip27/firmware/build/*.bin
 *.img
 *.iso
 *.dsk

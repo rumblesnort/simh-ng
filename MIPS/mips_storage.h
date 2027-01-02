@@ -79,6 +79,9 @@ t_stat mips_storage_detach(UNIT *uptr);
 void   mips_storage_unit_reset(UNIT *uptr);
 t_bool mips_storage_unit_is_zblk(const UNIT *uptr);
 uint64_t mips_storage_unit_bytes(const UNIT *uptr);
+t_stat mips_storage_read_bytes(UNIT *uptr, uint64_t off, uint8 *buf, uint32 len, uint32 *bytes_read);
+t_stat mips_storage_write_bytes(UNIT *uptr, uint64_t off, const uint8 *buf, uint32 len, uint32 *bytes_written);
+void   mips_storage_flush(UNIT *uptr);
 
 /* Shared SCSI command/data interceptors (strictly inside MIPS/, zero sim_scsi.c edits) */
 uint32 mips_storage_write_cmd(SCSI_BUS *bus, uint8 *data, uint32 len);

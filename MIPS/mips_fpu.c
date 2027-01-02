@@ -157,6 +157,93 @@ static t_uint64 fpu_double_to_l(double r)
     return (t_uint64)(t_int64)r;
 }
 
+t_bool mips_fpu_get_fcc(const MIPS_CPU *c, uint32 cc)
+{
+    /* [R10KUM] §7.1: FCSR FCC[0] = bit 23, FCC[1..7] = bits 25..31 */
+    uint32 bit = (cc == 0u || !c->is_mips4) ? 23u : (24u + (cc & 7u));
+    return (c->fcsr & (1u << bit)) != 0u;
+}
+
+static void fpu_set_fcc(MIPS_CPU *c, uint32 cc, t_bool val)
+{
+    uint32 bit = (cc == 0u || !c->is_mips4) ? 23u : (24u + (cc & 7u));
+    if (val) c->fcsr |= (1u << bit);
+    else     c->fcsr &= ~(1u << bit);
+}
+
+t_bool mips_cop1x_fp_exec(MIPS_CPU *c, uint32 inst)
+{
+    /* [R10KUM] §7.4: MIPS IV COP1X fused multiply-add/sub & PREFX */
+    uint32 fn = MIPS_FN(inst);
+    uint32 fr = MIPS_RS(inst);
+    uint32 ft = MIPS_RT(inst);
+    uint32 fs = MIPS_RD(inst);
+    uint32 fd = MIPS_SA(inst);
+    t_bool changed = FALSE;
+    int old_rnd;
+
+    if (!c->is_mips4) {
+        mips_exception(c, EXC_RI, 0, FALSE, FALSE, 0);
+        return FALSE;
+    }
+    if (!(c->cp0[CP0_STATUS] & ST_CU1)) {
+        mips_exception(c, EXC_CPU, 0, FALSE, FALSE, 1);
+        return FALSE;
+    }
+    if (fn == 0x0Fu) /* PREFX */
+        return TRUE;
+
+    old_rnd = fpu_enter_rm(c->fcsr, &changed);
+    switch (fn) {
+    case 0x20u: { /* MADD.S */
+        float r = fpr_read_f32(c, fr), s = fpr_read_f32(c, fs), t = fpr_read_f32(c, ft);
+        fpr_write_f32(c, fd, (s * t) + r);
+        break;
+    }
+    case 0x21u: { /* MADD.D */
+        double r = fpr_read_f64(c, fr), s = fpr_read_f64(c, fs), t = fpr_read_f64(c, ft);
+        fpr_write_f64(c, fd, (s * t) + r);
+        break;
+    }
+    case 0x28u: { /* MSUB.S */
+        float r = fpr_read_f32(c, fr), s = fpr_read_f32(c, fs), t = fpr_read_f32(c, ft);
+        fpr_write_f32(c, fd, (s * t) - r);
+        break;
+    }
+    case 0x29u: { /* MSUB.D */
+        double r = fpr_read_f64(c, fr), s = fpr_read_f64(c, fs), t = fpr_read_f64(c, ft);
+        fpr_write_f64(c, fd, (s * t) - r);
+        break;
+    }
+    case 0x30u: { /* NMADD.S */
+        float r = fpr_read_f32(c, fr), s = fpr_read_f32(c, fs), t = fpr_read_f32(c, ft);
+        fpr_write_f32(c, fd, -((s * t) + r));
+        break;
+    }
+    case 0x31u: { /* NMADD.D */
+        double r = fpr_read_f64(c, fr), s = fpr_read_f64(c, fs), t = fpr_read_f64(c, ft);
+        fpr_write_f64(c, fd, -((s * t) + r));
+        break;
+    }
+    case 0x38u: { /* NMSUB.S */
+        float r = fpr_read_f32(c, fr), s = fpr_read_f32(c, fs), t = fpr_read_f32(c, ft);
+        fpr_write_f32(c, fd, -((s * t) - r));
+        break;
+    }
+    case 0x39u: { /* NMSUB.D */
+        double r = fpr_read_f64(c, fr), s = fpr_read_f64(c, fs), t = fpr_read_f64(c, ft);
+        fpr_write_f64(c, fd, -((s * t) - r));
+        break;
+    }
+    default:
+        fpu_leave_rm(old_rnd, changed);
+        mips_exception(c, EXC_RI, 0, FALSE, FALSE, 0);
+        return FALSE;
+    }
+    fpu_leave_rm(old_rnd, changed);
+    return TRUE;
+}
+
 t_bool mips_fpu_exec(MIPS_CPU *c, uint32 inst)
 {
     uint32 fmt = MIPS_FMT(inst);
@@ -193,11 +280,14 @@ t_bool mips_fpu_exec(MIPS_CPU *c, uint32 inst)
         fpr_write_u64(c, fs, c->gpr[rt]);
         return TRUE;
     case 6: /* CTC1 */
-        if (fs == 31)
-            c->fcsr = (uint32)c->gpr[rt] & 0x0183FFFFu;
+        if (fs == 31) {
+            uint32 mask = c->is_mips4 ? 0xFE83FFFFu : 0x0183FFFFu;
+            c->fcsr = (uint32)c->gpr[rt] & mask;
+        }
         return TRUE;
     case 8: { /* BC1* */
-        t_bool cond = (c->fcsr & (1u << 23)) != 0;
+        uint32 cc = c->is_mips4 ? ((ft >> 2) & 7u) : 0u;
+        t_bool cond = mips_fpu_get_fcc(c, cc);
         t_bool tf = (ft & 1u) != 0;
         t_bool likely = (ft & 2u) != 0;
         t_bool take = (cond == tf);
@@ -217,12 +307,12 @@ t_bool mips_fpu_exec(MIPS_CPU *c, uint32 inst)
         float s = fpr_read_f32(c, fs);
         if (fn >= 48) {
             float t = fpr_read_f32(c, ft);
+            uint32 cc = c->is_mips4 ? ((inst >> 8) & 7u) : 0u;
             t_bool unord = isnan(s) || isnan(t);
             t_bool eq = !unord && (s == t);
             t_bool lt = !unord && (s < t);
             t_bool res = ((fn & 1u) && unord) || ((fn & 2u) && eq) || ((fn & 4u) && lt);
-            if (res) c->fcsr |= (1u << 23);
-            else     c->fcsr &= ~(1u << 23);
+            fpu_set_fcc(c, cc, res);
             return TRUE;
         }
         switch (fn) {
@@ -237,6 +327,26 @@ t_bool mips_fpu_exec(MIPS_CPU *c, uint32 inst)
         case 13: fpr_write_u32(c, fd, fpu_double_to_w(trunc((double)s))); return TRUE;
         case 14: fpr_write_u32(c, fd, fpu_double_to_w(ceil((double)s))); return TRUE;
         case 15: fpr_write_u32(c, fd, fpu_double_to_w(floor((double)s))); return TRUE;
+        case 17: /* MOVCF (MOVF.S / MOVT.S) [R10KUM] §7.4 */
+            if (c->is_mips4) {
+                t_bool cond = mips_fpu_get_fcc(c, (ft >> 2) & 7u);
+                if (cond == ((ft & 1u) != 0u))
+                    fpr_write_f32(c, fd, s);
+                return TRUE;
+            }
+            break;
+        case 18: /* MOVZ.S */
+            if (c->is_mips4) {
+                if (c->gpr[ft] == 0u) fpr_write_f32(c, fd, s);
+                return TRUE;
+            }
+            break;
+        case 19: /* MOVN.S */
+            if (c->is_mips4) {
+                if (c->gpr[ft] != 0u) fpr_write_f32(c, fd, s);
+                return TRUE;
+            }
+            break;
         case 33: fpr_write_f64(c, fd, (double)s); return TRUE;
         default: break;
         }
@@ -250,6 +360,14 @@ t_bool mips_fpu_exec(MIPS_CPU *c, uint32 inst)
             case 2:  fpr_write_f32(c, fd, s * t); break;
             case 3:  fpr_write_f32(c, fd, s / t); break;
             case 4:  fpr_write_f32(c, fd, sqrtf(s)); break;
+            case 21: /* RECIP.S */
+                if (!c->is_mips4) { fpu_leave_rm(old_rnd, changed); mips_exception(c, EXC_RI, 0, FALSE, FALSE, 0); return FALSE; }
+                fpr_write_f32(c, fd, 1.0f / s);
+                break;
+            case 22: /* RSQRT.S */
+                if (!c->is_mips4) { fpu_leave_rm(old_rnd, changed); mips_exception(c, EXC_RI, 0, FALSE, FALSE, 0); return FALSE; }
+                fpr_write_f32(c, fd, 1.0f / sqrtf(s));
+                break;
             case 36: fpr_write_u32(c, fd, fpu_double_to_w(nearbyint((double)s))); break;
             case 37: fpr_write_u64(c, fd, fpu_double_to_l(nearbyint((double)s))); break;
             default:
@@ -265,12 +383,12 @@ t_bool mips_fpu_exec(MIPS_CPU *c, uint32 inst)
         double s = fpr_read_f64(c, fs);
         if (fn >= 48) {
             double t = fpr_read_f64(c, ft);
+            uint32 cc = c->is_mips4 ? ((inst >> 8) & 7u) : 0u;
             t_bool unord = isnan(s) || isnan(t);
             t_bool eq = !unord && (s == t);
             t_bool lt = !unord && (s < t);
             t_bool res = ((fn & 1u) && unord) || ((fn & 2u) && eq) || ((fn & 4u) && lt);
-            if (res) c->fcsr |= (1u << 23);
-            else     c->fcsr &= ~(1u << 23);
+            fpu_set_fcc(c, cc, res);
             return TRUE;
         }
         switch (fn) {
@@ -285,6 +403,26 @@ t_bool mips_fpu_exec(MIPS_CPU *c, uint32 inst)
         case 13: fpr_write_u32(c, fd, fpu_double_to_w(trunc(s))); return TRUE;
         case 14: fpr_write_u32(c, fd, fpu_double_to_w(ceil(s))); return TRUE;
         case 15: fpr_write_u32(c, fd, fpu_double_to_w(floor(s))); return TRUE;
+        case 17: /* MOVCF (MOVF.D / MOVT.D) [R10KUM] §7.4 */
+            if (c->is_mips4) {
+                t_bool cond = mips_fpu_get_fcc(c, (ft >> 2) & 7u);
+                if (cond == ((ft & 1u) != 0u))
+                    fpr_write_f64(c, fd, s);
+                return TRUE;
+            }
+            break;
+        case 18: /* MOVZ.D */
+            if (c->is_mips4) {
+                if (c->gpr[ft] == 0u) fpr_write_f64(c, fd, s);
+                return TRUE;
+            }
+            break;
+        case 19: /* MOVN.D */
+            if (c->is_mips4) {
+                if (c->gpr[ft] != 0u) fpr_write_f64(c, fd, s);
+                return TRUE;
+            }
+            break;
         default: break;
         }
         {
@@ -297,6 +435,14 @@ t_bool mips_fpu_exec(MIPS_CPU *c, uint32 inst)
             case 2:  fpr_write_f64(c, fd, s * t); break;
             case 3:  fpr_write_f64(c, fd, s / t); break;
             case 4:  fpr_write_f64(c, fd, sqrt(s)); break;
+            case 21: /* RECIP.D */
+                if (!c->is_mips4) { fpu_leave_rm(old_rnd, changed); mips_exception(c, EXC_RI, 0, FALSE, FALSE, 0); return FALSE; }
+                fpr_write_f64(c, fd, 1.0 / s);
+                break;
+            case 22: /* RSQRT.D */
+                if (!c->is_mips4) { fpu_leave_rm(old_rnd, changed); mips_exception(c, EXC_RI, 0, FALSE, FALSE, 0); return FALSE; }
+                fpr_write_f64(c, fd, 1.0 / sqrt(s));
+                break;
             case 32: fpr_write_f32(c, fd, (float)s); break;
             case 36: fpr_write_u32(c, fd, fpu_double_to_w(nearbyint(s))); break;
             case 37: fpr_write_u64(c, fd, fpu_double_to_l(nearbyint(s))); break;

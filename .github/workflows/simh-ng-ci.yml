@@ -50,6 +50,7 @@ jobs:
           mkdir -p BIN
           make mips CFLAGS_G="-Werror"
           make -C MIPS/kn05/firmware all
+          make -C MIPS/ip27/firmware all
       - name: Run MIPS unit & banner tests
         run: |
           for t in \
@@ -62,6 +63,7 @@ jobs:
             MIPS/tests/test_mips_sleep.py \
             MIPS/tests/test_mips_zblk.py \
             MIPS/tests/test_mips_bus_probe.py \
+            MIPS/tests/test_ip27_stage3.py \
             MIPS/tests/test_mips_banners.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
@@ -86,6 +88,7 @@ jobs:
           mkdir -p BIN
           make mips CFLAGS_G="-fPIC -Werror"
           make -C MIPS/kn05/firmware all
+          make -C MIPS/ip27/firmware all
       - name: Run MIPS unit & banner tests (ARM64 JIT)
         run: |
           for t in \
@@ -98,6 +101,7 @@ jobs:
             MIPS/tests/test_mips_sleep.py \
             MIPS/tests/test_mips_zblk.py \
             MIPS/tests/test_mips_bus_probe.py \
+            MIPS/tests/test_ip27_stage3.py \
             MIPS/tests/test_mips_banners.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
@@ -135,7 +139,8 @@ jobs:
           mkdir -p BIN
           mingw32-make mips WIN32=1 SIMH_WIN32_STATIC=1 CFLAGS_G="-Werror"
           mingw32-make -C MIPS/kn05/firmware all PYTHON=python3
-          ls -la BIN/*.exe MIPS/kn05/firmware/build/*.bin
+          mingw32-make -C MIPS/ip27/firmware all PYTHON=python3
+          ls -la BIN/*.exe MIPS/kn05/firmware/build/*.bin MIPS/ip27/firmware/build/*.bin
       - name: Verify zero non-System32 DLL imports
         run: |
           echo "=== DLL imports for BIN/ds5900.exe ==="
@@ -147,7 +152,7 @@ jobs:
           fi
       - name: Run Windows-safe CLI smoke & unit tests
         run: |
-          for sim in ds5900 pmax maxine 3min 3max 3maxplus mipsmate mipsfair isis news5000 ip22 magnum; do
+          for sim in ds5900 pmax maxine 3min 3max 3maxplus mipsmate mipsfair isis news5000 ip22 ip27 magnum; do
             echo "=== SHOW VERSION: $sim ==="
             printf "SHOW VERSION\nQUIT\n" | "./BIN/${sim}.exe" | head -n 20
           done
@@ -159,7 +164,8 @@ jobs:
             MIPS/tests/test_mips_jit_parity.py \
             MIPS/tests/test_mips_sleep.py \
             MIPS/tests/test_mips_zblk.py \
-            MIPS/tests/test_mips_bus_probe.py; do
+            MIPS/tests/test_mips_bus_probe.py \
+            MIPS/tests/test_ip27_stage3.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done
@@ -168,7 +174,7 @@ jobs:
         run: |
           mkdir -p dist/simh-ng-mips-win-amd64
           cp BIN/ds5900.exe BIN/pmax.exe BIN/maxine.exe BIN/3min.exe BIN/3max.exe BIN/3maxplus.exe \
-             BIN/mipsmate.exe BIN/mipsfair.exe BIN/isis.exe BIN/news5000.exe BIN/ip22.exe BIN/magnum.exe \
+             BIN/mipsmate.exe BIN/mipsfair.exe BIN/isis.exe BIN/news5000.exe BIN/ip22.exe BIN/ip27.exe BIN/magnum.exe \
              dist/simh-ng-mips-win-amd64/
           cp MIPS/kn05/firmware/build/*.bin dist/simh-ng-mips-win-amd64/
           cp LICENSE.txt dist/simh-ng-mips-win-amd64/
@@ -217,12 +223,13 @@ jobs:
           mkdir -p BIN
           mingw32-make mips GCC=clang WIN32=1 SIMH_WIN32_STATIC=1 CFLAGS_G="-DMIPS_JIT_ENABLE=0 -Werror"
           mingw32-make -C MIPS/kn05/firmware all PYTHON=python3
-          ls -la BIN/*.exe MIPS/kn05/firmware/build/*.bin
+          mingw32-make -C MIPS/ip27/firmware all PYTHON=python3
+          ls -la BIN/*.exe MIPS/kn05/firmware/build/*.bin MIPS/ip27/firmware/build/*.bin
       - name: Verify zero non-System32 DLL imports
         run: |
           OBJDUMP=$(command -v objdump || command -v llvm-objdump)
           for exe in BIN/ds5900.exe BIN/pmax.exe BIN/maxine.exe BIN/3min.exe BIN/3max.exe BIN/3maxplus.exe \
-                     BIN/mipsmate.exe BIN/mipsfair.exe BIN/isis.exe BIN/news5000.exe BIN/ip22.exe BIN/magnum.exe; do
+                     BIN/mipsmate.exe BIN/mipsfair.exe BIN/isis.exe BIN/news5000.exe BIN/ip22.exe BIN/ip27.exe BIN/magnum.exe; do
             echo "=== DLL imports: $exe ==="
             dlls=$("$OBJDUMP" -p "$exe" | grep "DLL Name:" | awk '{print $3}' | sort -u)
             echo "$dlls"
@@ -233,7 +240,7 @@ jobs:
           done
       - name: Run Windows ARM64 CLI smoke & unit tests
         run: |
-          for sim in ds5900 pmax maxine 3min 3max 3maxplus mipsmate mipsfair isis news5000 ip22 magnum; do
+          for sim in ds5900 pmax maxine 3min 3max 3maxplus mipsmate mipsfair isis news5000 ip22 ip27 magnum; do
             echo "=== SHOW VERSION: $sim ==="
             printf "SHOW VERSION\nQUIT\n" | "./BIN/${sim}.exe" | head -n 20
           done
@@ -245,7 +252,8 @@ jobs:
             MIPS/tests/test_mips_jit_parity.py \
             MIPS/tests/test_mips_sleep.py \
             MIPS/tests/test_mips_zblk.py \
-            MIPS/tests/test_mips_bus_probe.py; do
+            MIPS/tests/test_mips_bus_probe.py \
+            MIPS/tests/test_ip27_stage3.py; do
             echo "=== $t ==="
             timeout 180 python3 "$t"
           done
@@ -254,7 +262,7 @@ jobs:
         run: |
           mkdir -p dist/simh-ng-mips-win-arm64
           cp BIN/ds5900.exe BIN/pmax.exe BIN/maxine.exe BIN/3min.exe BIN/3max.exe BIN/3maxplus.exe \
-             BIN/mipsmate.exe BIN/mipsfair.exe BIN/isis.exe BIN/news5000.exe BIN/ip22.exe BIN/magnum.exe \
+             BIN/mipsmate.exe BIN/mipsfair.exe BIN/isis.exe BIN/news5000.exe BIN/ip22.exe BIN/ip27.exe BIN/magnum.exe \
              dist/simh-ng-mips-win-arm64/
           cp MIPS/kn05/firmware/build/*.bin dist/simh-ng-mips-win-arm64/
           cp LICENSE.txt dist/simh-ng-mips-win-arm64/
@@ -282,6 +290,7 @@ jobs:
           mkdir -p BIN
           make mips CFLAGS_G="-Werror"
           make -C MIPS/kn05/firmware all
+          make -C MIPS/ip27/firmware all
       - name: Run MIPS unit tests
         run: |
           python3 MIPS/kn05/firmware/tests/test_mips_asm.py

@@ -54,6 +54,7 @@
 #define MIPS_MAX_CPUS   4
 #define MIPS_TLB_ENTRIES       64
 #define MIPS_R4400_TLB_ENTRIES 48
+#define MIPS_R10K_TLB_ENTRIES  64
 #define MIPS_R3000_TLB_ENTRIES 64
 #define MIPS_INITMEMSIZE (64u * 1024u * 1024u)
 #define MIPS_MAXMEMSIZE  (480u * 1024u * 1024u)
@@ -98,6 +99,7 @@
 #define CP0_WATCHLO     18
 #define CP0_WATCHHI     19
 #define CP0_XCONTEXT    20
+#define CP0_FRAMEMASK   21      /* [R10KUM] Ch. 4: R10000/R12000 FrameMask */
 #define CP0_ECC         26
 #define CP0_CACHEERR    27
 #define CP0_TAGLO       28
@@ -178,12 +180,16 @@
 #define MIPS_PRID_R4000 0x00000430u
 #define MIPS_PRID_R4400 0x00000450u
 #define MIPS_PRID_R4600 0x00002020u
-#define MIPS_PRID_R5000 0x00002321u
-#define MIPS_FIR_R2010  0x00000200u
-#define MIPS_FIR_R3010  0x00000300u
-#define MIPS_FIR_R4400  0x00000500u
-#define MIPS_FIR_R4600  0x00002020u
-#define MIPS_FIR_R5000  0x00002321u
+#define MIPS_PRID_R5000  0x00002321u
+#define MIPS_PRID_R10000 0x00000926u    /* [R10KUM] §4.1: R10000 rev 2.6 */
+#define MIPS_PRID_R12000 0x00000E23u    /* [R10KUM] R12000 rev 2.3 */
+#define MIPS_FIR_R2010   0x00000200u
+#define MIPS_FIR_R3010   0x00000300u
+#define MIPS_FIR_R4400   0x00000500u
+#define MIPS_FIR_R4600   0x00002020u
+#define MIPS_FIR_R5000   0x00002321u
+#define MIPS_FIR_R10000  0x00000900u    /* [R10KUM] §7.1: R10000 FCR0 */
+#define MIPS_FIR_R12000  0x00000E00u    /* [R10KUM] R12000 FCR0 */
 
 /* Memory access types */
 #define ACC_IFETCH      0
@@ -278,6 +284,8 @@ typedef struct {
     t_bool halted;
     t_bool cpu_active;
     t_bool is_r3000;
+    t_bool is_r10k;             /* [R10KUM] 64-entry TLB, 44-bit XKPHYS */
+    t_bool is_mips4;            /* [R10KUM] MIPS IV ISA (MOVZ/MOVN/COP1X/FCC0-7) */
     uint8 *ram_host_base;
     t_uint64 ram_phys_base;
     t_addr ram_size_bytes;
@@ -346,6 +354,8 @@ void mips_tlbwi(MIPS_CPU *c);
 void mips_tlbwr(MIPS_CPU *c);
 void mips_tlbp(MIPS_CPU *c);
 t_bool mips_fpu_exec(MIPS_CPU *c, uint32 inst);
+t_bool mips_cop1x_fp_exec(MIPS_CPU *c, uint32 inst);
+t_bool mips_fpu_get_fcc(const MIPS_CPU *c, uint32 cc);
 void mips_exception(MIPS_CPU *c, uint32 exc_code, t_uint64 badva,
                     t_bool tlb_refill, t_bool xtlb, uint32 ce);
 

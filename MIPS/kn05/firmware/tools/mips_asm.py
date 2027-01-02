@@ -69,7 +69,7 @@ CP0_MAP: Dict[str, int] = {
     "context": 4, "pagemask": 5, "wired": 6, "badvaddr": 8,
     "count": 9, "entryhi": 10, "compare": 11, "status": 12,
     "cause": 13, "epc": 14, "prid": 15, "config": 16,
-    "lladdr": 17, "watchlo": 18, "watchhi": 19, "xcontext": 20,
+    "lladdr": 17, "watchlo": 18, "watchhi": 19, "xcontext": 20, "framemask": 21,
     "ecc": 26, "cacheerr": 27, "taglo": 28, "taghi": 29, "errorepc": 30,
 }
 
@@ -548,6 +548,7 @@ SPECIAL_R = {
     "and": (0x24, "3"), "or": (0x25, "3"), "xor": (0x26, "3"), "nor": (0x27, "3"),
     "slt": (0x2A, "3"), "sltu": (0x2B, "3"),
     "dadd": (0x2C, "3"), "daddu": (0x2D, "3"), "dsub": (0x2E, "3"), "dsubu": (0x2F, "3"),
+    "movz": (0x0A, "3"), "movn": (0x0B, "3"),
     "dsll": (0x38, "sa"), "dsrl": (0x3A, "sa"), "dsra": (0x3B, "sa"),
     "dsll32": (0x3C, "sa"), "dsrl32": (0x3E, "sa"), "dsra32": (0x3F, "sa"),
 }
@@ -820,6 +821,17 @@ def assemble_insn(
         if not (0 <= cache_op <= 31):
             raise AsmError(f"cache op out of range (0..31): {cache_op}", loc)
         return [enc_i(0x2F, base, cache_op, off, loc, signed=True)]
+
+    if op == "pref":
+        # [R10KUM] §6.5: PREF hint, offset(base) -> opcode 0x33, rs=base, rt=hint (0..31)
+        need_args(op, args, 2, loc)
+        off, base = parse_mem_op(args[1], syms, pc, local_fwd, local_bwd, pass_num, loc)
+        if pass_num == 1:
+            return [0]
+        hint, _ = eval_expr(args[0], syms, pc, local_fwd, local_bwd, allow_unresolved=False, loc=loc)
+        if not (0 <= hint <= 31):
+            raise AsmError(f"pref hint out of range (0..31): {hint}", loc)
+        return [enc_i(0x33, base, hint, off, loc, signed=True)]
 
     if op in ("j", "jal"):
         need_args(op, args, 1, loc)

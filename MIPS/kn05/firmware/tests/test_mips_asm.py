@@ -270,6 +270,30 @@ class TestMipsAsmPositive(unittest.TestCase):
         self.assertEqual(rc, 0, stderr)
         self.assertEqual(struct.unpack(">I", data)[0], 0x24020001)
 
+    def test_mips4_and_r10k_encodings(self):
+        src = (
+            "    movz $t0, $t1, $t2\n"
+            "    movn $t3, $t4, $t5\n"
+            "    pref 0x1E, 64($a0)\n"
+            "    dmfc0 $v0, $framemask\n"
+            "    dmtc0 $v0, $framemask\n"
+            "    dsll32 $a1, $a2, 16\n"
+        )
+        rc, data, _, stderr, _, _ = run_asm(src, extra_args=["--big-endian"])
+        self.assertEqual(rc, 0, stderr)
+        words = struct.unpack(f">{len(data) // 4}I", data)
+        self.assertEqual(words[0], (9 << 21) | (10 << 16) | (8 << 11) | 0x0A)   # movz
+        self.assertEqual(words[1], (12 << 21) | (13 << 16) | (11 << 11) | 0x0B) # movn
+        self.assertEqual(words[2], (0x33 << 26) | (4 << 21) | (0x1E << 16) | 64) # pref
+        self.assertEqual(words[3], (0x10 << 26) | (1 << 21) | (2 << 16) | (21 << 11)) # dmfc0 framemask
+        self.assertEqual(words[4], (0x10 << 26) | (5 << 21) | (2 << 16) | (21 << 11)) # dmtc0 framemask
+        self.assertEqual(words[5], (6 << 16) | (5 << 11) | (16 << 6) | 0x3C) # dsll32
+
+    def test_pref_hint_out_of_range(self):
+        rc, _, _, stderr, _, _ = run_asm("pref 32, 0($a0)\n")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("pref hint out of range", stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

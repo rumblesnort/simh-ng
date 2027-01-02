@@ -160,3 +160,13 @@ All source files, definitions, REX PROM firmware, assembler tooling, and tests u
 - **`MIPS/simh_blkio.{h,c}`**: Architecture-neutral Layer 1 threaded block/tape host I/O core with lock-free atomic pending/done tracking and Windows `OVERLAPPED` / `FlushFileBuffers` support (`MENUCONFIG_DIST_SPEC.md` §3.6).
 - **`MIPS/simh_zblk.{h,c}`**: Architecture-neutral `SIMH-ZBLK` v1 (`SMHZBLK1`) growable 64 KiB sparse compressed disk and variable-record framed tape container over standard `zlib` `Z_BEST_SPEED` (`[RFC1950]`, `[RFC1951]`, `[SSC-2]`, `MENUCONFIG_DIST_SPEC.md` §3.6).
 - **`MIPS/mips_storage.{h,c}`**: MIPS shared `SIMH-ZBLK` SCSI attach/detach/command adapter and `FB-030` neutral era-appropriate storage identity preset table (`PERIPHERAL_IDENTITY_CATALOG.md` §§2.1 & 2.3, `[SBC-3]` §5.21, `[SSC-2]`).
+
+## SGI Origin 200 (`IP27` / *Speedo*) Clean-Room References
+
+- **`[R10KUM]`** — *MIPS R10000 Microprocessor User's Manual*, Version 2.0 (MIPS Technologies / SGI). Used for MIPS IV ISA (`MOVZ`, `MOVN`, `MOVCI`, `PREF`, `COP1X`, `RECIP`, `RSQRT`, `FCC[0..7]`), `PRId` (`R10000` `0x0926`, `R12000` `0x0E23`), `FCR0`/`FIR`, `CP0_FRAMEMASK` (reg 21), 64-entry paired TLB, and 44-bit `XKPHYS` decoding.
+- **`[ORIGIN200]`** — *SGI Origin 200 Server Owner's Guide & Technical Report* (Silicon Graphics). Used for single-node SN0 topology, `Hub`/`Bridge`/`IOC3`/`ISP1040B` layout, and memory sizing (`128 MB–4 GB`).
+- **`[SGI-SN0]`** — *SGI Origin 2000 / SN0 Hub & Bridge ASIC Programmer's Guides*. Used for `Hub` PI/MD/II registers (`0x92000000_00000000`), `XKPHYS` sub-regions (`IO`/`MSPEC`/`HSPEC`), `Bridge` widget (`0xC002`), big-endian PCI byte/halfword lane swizzle contract, DMA ATEs / direct window (`0x80000000`), and `KLCONFIG`/`GDA` headers.
+- **`[ISP1040]`** — *QLogic ISP1040B PCI-to-UltraSCSI Controller Technical Manual*. Used for RISC mailbox commands and Request/Response Queue IOCB layout in `MIPS/ip27/ip27_isp.c` (clean-room architectural sibling of `simh-alpha/alpha/alpha_isp1020.c`, BSD-3-Clause).
+- **`[IOC3]`** — *SGI IOC3 PCI SuperIO Technical Reference* (`10A9:0003`, dual `NS16550A` UARTs, `M48T35` RTC/NVRAM, `ef0` Ethernet register skeleton).
+- **`[ARCS64]`** — *SGI ARCS / 64-Bit Firmware Specification* (`SPB` `0x53435241`, 64-bit vector table, SGI Volume Header `0x0BE5A941`, ELF64 loader contract in `MIPS/ip27/firmware/ip27_prom.S`).
+- **`[OPENBSD-SGI]`** — OpenBSD `arch/sgi` (`xbow`, `ioc`, `qlw`, `ip27_machdep`) — factual register offsets only; zero code copied.

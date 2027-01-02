@@ -635,6 +635,8 @@ void mips_llsc_clear_pa(t_uint64 pa)
 }
 
 static t_bool mips_cfg_r3000 = MIPS_MACH_IS_R3000;
+static t_bool mips_cfg_r10k  = MIPS_MACH_IS_R10K;
+static t_bool mips_cfg_mips4 = MIPS_MACH_IS_MIPS4;
 static uint32 mips_cfg_prid  = MIPS_MACH_PRID;
 static uint32 mips_cfg_fir   = MIPS_MACH_FIR;
 
@@ -734,24 +736,39 @@ extern t_stat ip22_set_model(UNIT *uptr, int32 val, CONST char *cptr, void *desc
 extern t_stat ip22_show_model(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 extern void ip22_cpu_config_init(MIPS_CPU *c);
 #endif
+#if defined(MIPS_MACH_IP27)
+extern void ip27_cpu_config_init(MIPS_CPU *c);
+#endif
 
 static t_stat cpu_set_model(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 {
     (void)uptr; (void)cptr; (void)desc;
     switch (val) {
     case 2000:
-        mips_cfg_r3000 = TRUE;  mips_cfg_prid = MIPS_PRID_R2000; mips_cfg_fir = MIPS_FIR_R2010; break;
+        mips_cfg_r3000 = TRUE;  mips_cfg_r10k = FALSE; mips_cfg_mips4 = FALSE;
+        mips_cfg_prid = MIPS_PRID_R2000; mips_cfg_fir = MIPS_FIR_R2010; break;
     case 3000:
-        mips_cfg_r3000 = TRUE;  mips_cfg_prid = MIPS_PRID_R3000; mips_cfg_fir = MIPS_FIR_R3010; break;
+        mips_cfg_r3000 = TRUE;  mips_cfg_r10k = FALSE; mips_cfg_mips4 = FALSE;
+        mips_cfg_prid = MIPS_PRID_R3000; mips_cfg_fir = MIPS_FIR_R3010; break;
     case 4000:
-        mips_cfg_r3000 = FALSE; mips_cfg_prid = MIPS_PRID_R4000; mips_cfg_fir = MIPS_FIR_R4400; break;
+        mips_cfg_r3000 = FALSE; mips_cfg_r10k = FALSE; mips_cfg_mips4 = FALSE;
+        mips_cfg_prid = MIPS_PRID_R4000; mips_cfg_fir = MIPS_FIR_R4400; break;
     case 4600:
-        mips_cfg_r3000 = FALSE; mips_cfg_prid = MIPS_PRID_R4600; mips_cfg_fir = MIPS_FIR_R4600; break;
+        mips_cfg_r3000 = FALSE; mips_cfg_r10k = FALSE; mips_cfg_mips4 = FALSE;
+        mips_cfg_prid = MIPS_PRID_R4600; mips_cfg_fir = MIPS_FIR_R4600; break;
     case 5000:
-        mips_cfg_r3000 = FALSE; mips_cfg_prid = MIPS_PRID_R5000; mips_cfg_fir = MIPS_FIR_R5000; break;
+        mips_cfg_r3000 = FALSE; mips_cfg_r10k = FALSE; mips_cfg_mips4 = FALSE;
+        mips_cfg_prid = MIPS_PRID_R5000; mips_cfg_fir = MIPS_FIR_R5000; break;
+    case 10000:
+        mips_cfg_r3000 = FALSE; mips_cfg_r10k = TRUE;  mips_cfg_mips4 = TRUE;
+        mips_cfg_prid = MIPS_PRID_R10000; mips_cfg_fir = MIPS_FIR_R10000; break;
+    case 12000:
+        mips_cfg_r3000 = FALSE; mips_cfg_r10k = TRUE;  mips_cfg_mips4 = TRUE;
+        mips_cfg_prid = MIPS_PRID_R12000; mips_cfg_fir = MIPS_FIR_R12000; break;
     case 4400:
     default:
-        mips_cfg_r3000 = FALSE; mips_cfg_prid = MIPS_PRID_R4400; mips_cfg_fir = MIPS_FIR_R4400; break;
+        mips_cfg_r3000 = FALSE; mips_cfg_r10k = FALSE; mips_cfg_mips4 = FALSE;
+        mips_cfg_prid = MIPS_PRID_R4400; mips_cfg_fir = MIPS_FIR_R4400; break;
     }
     return cpu_reset(&cpu_dev);
 }
@@ -789,7 +806,7 @@ static t_stat cpu_show_cfg(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
     (void)uptr; (void)val; (void)desc;
     fprintf(st, "ncpus=%u, %uMB RAM, %s (PRId=0x%08X)",
             mips_ncpus, (uint32)(cpu_unit.capac >> 20),
-            mips_cfg_r3000 ? "MIPS-I" : "MIPS-III", mips_cfg_prid);
+            mips_cfg_r3000 ? "MIPS-I" : (mips_cfg_mips4 ? "MIPS-IV" : "MIPS-III"), mips_cfg_prid);
 #if MIPS_HAS_ARM64_JIT
     {
         t_uint64 bc, be, ie, inv, used, resets;
@@ -824,6 +841,8 @@ static MTAB cpu_mod[] = {
     { MTAB_XTD|MTAB_VDV, 4400, NULL, "R4400", &cpu_set_model, NULL, NULL, "Select MIPS-III R4400 CPU" },
     { MTAB_XTD|MTAB_VDV, 4600, NULL, "R4600", &cpu_set_model, NULL, NULL, "Select MIPS-III R4600 CPU" },
     { MTAB_XTD|MTAB_VDV, 5000, NULL, "R5000", &cpu_set_model, NULL, NULL, "Select MIPS-III R5000 CPU" },
+    { MTAB_XTD|MTAB_VDV, 10000, NULL, "R10000", &cpu_set_model, NULL, NULL, "Select MIPS-IV R10000 CPU" },
+    { MTAB_XTD|MTAB_VDV, 12000, NULL, "R12000", &cpu_set_model, NULL, NULL, "Select MIPS-IV R12000 CPU" },
 #if defined(MIPS_MACH_IP22)
     { MTAB_XTD|MTAB_VDV, 0, "MODEL", NULL, NULL, &ip22_show_model, NULL, "Display SGI IP22/IP24 model" },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "INDY-R4400",       &ip22_set_model, NULL, NULL, "SGI Indy R4400SC 200MHz (IP24)" },
@@ -1057,18 +1076,25 @@ void mips_smp_start_cpu(uint32 cpu_id, t_uint64 start_pc)
     fir = c->fir;
     saved_jit = c->jit;
 
-    memset(c, 0, sizeof(*c));
-    c->cpu_id = cpu_id;
-    c->jit = saved_jit;
-    c->ram_host_base = ram_base;
-    c->ram_phys_base = ram_phys;
-    c->ram_size_bytes = ram_sz;
-    c->is_r3000 = is_r3k;
-    c->pc = start_pc;
-    c->cp0[CP0_STATUS] = 0;
-    c->cp0[CP0_PRID] = prid;
-    c->cp0[CP0_CONFIG] = cfg;
-    c->cp0[CP0_RANDOM] = is_r3k ? (63ULL << 8) : (MIPS_R4400_TLB_ENTRIES - 1);
+    {
+        t_bool is_r10k_saved = c->is_r10k;
+        t_bool is_mips4_saved = c->is_mips4;
+        memset(c, 0, sizeof(*c));
+        c->cpu_id = cpu_id;
+        c->jit = saved_jit;
+        c->ram_host_base = ram_base;
+        c->ram_phys_base = ram_phys;
+        c->ram_size_bytes = ram_sz;
+        c->is_r3000 = is_r3k;
+        c->is_r10k = is_r10k_saved;
+        c->is_mips4 = is_mips4_saved;
+        c->pc = start_pc;
+        c->cp0[CP0_STATUS] = 0;
+        c->cp0[CP0_PRID] = prid;
+        c->cp0[CP0_CONFIG] = cfg;
+        c->cp0[CP0_RANDOM] = is_r3k ? (63ULL << 8)
+                           : ((is_r10k_saved ? MIPS_R10K_TLB_ENTRIES : MIPS_R4400_TLB_ENTRIES) - 1);
+    }
     c->fir = fir;
     c->cpu_active = TRUE;
     mips_tlb_reset(c);
@@ -1687,10 +1713,11 @@ static t_stat mips_cpu_run_loop(MIPS_CPU *c, t_bool is_secondary)
             rnd = (rnd <= 8u) ? 63u : (rnd - 1u);
             c->cp0[CP0_RANDOM] = (t_uint64)(rnd << 8);
         } else {
+            uint32 nent = c->is_r10k ? MIPS_R10K_TLB_ENTRIES : MIPS_R4400_TLB_ENTRIES;
             uint32 wired = (uint32)(c->cp0[CP0_WIRED] & 0x3Fu);
             uint32 rnd = (uint32)c->cp0[CP0_RANDOM];
-            if (rnd <= wired || rnd >= MIPS_R4400_TLB_ENTRIES)
-                c->cp0[CP0_RANDOM] = MIPS_R4400_TLB_ENTRIES - 1;
+            if (rnd <= wired || rnd >= nent)
+                c->cp0[CP0_RANDOM] = nent - 1;
             else
                 c->cp0[CP0_RANDOM] = rnd - 1;
 
@@ -1891,6 +1918,34 @@ fetch_done:;
                 c->gpr[rd] = c->pc + 8;
                 c->delay_pc = c->gpr[rs];
                 set_delay = TRUE;
+                break;
+            case 0x01: /* MOVCI (MOVF / MOVT) [R10KUM] §6.4 */
+                if (c->is_mips4) {
+                    t_bool cond = mips_fpu_get_fcc(c, (rt >> 2) & 7u);
+                    if (cond == ((rt & 1u) != 0u))
+                        c->gpr[rd] = c->gpr[rs];
+                } else {
+                    mips_exception(c, EXC_RI, 0, FALSE, FALSE, 0);
+                    exc_raised = TRUE;
+                }
+                break;
+            case 0x0A: /* MOVZ [R10KUM] §6.4 */
+                if (c->is_mips4) {
+                    if (c->gpr[rt] == 0u)
+                        c->gpr[rd] = c->gpr[rs];
+                } else {
+                    mips_exception(c, EXC_RI, 0, FALSE, FALSE, 0);
+                    exc_raised = TRUE;
+                }
+                break;
+            case 0x0B: /* MOVN [R10KUM] §6.4 */
+                if (c->is_mips4) {
+                    if (c->gpr[rt] != 0u)
+                        c->gpr[rd] = c->gpr[rs];
+                } else {
+                    mips_exception(c, EXC_RI, 0, FALSE, FALSE, 0);
+                    exc_raised = TRUE;
+                }
                 break;
             case 0x0C: /* SYSCALL */
                 mips_exception(c, EXC_SYS, 0, FALSE, FALSE, 0);
@@ -2286,7 +2341,7 @@ fetch_done:;
                         t_uint64 old_val = c->cp0[rd];
                         c->cp0[rd] = c->gpr[rt];
                         if (rd == CP0_WIRED && !c->is_r3000)
-                            c->cp0[CP0_RANDOM] = MIPS_R4400_TLB_ENTRIES - 1;
+                            c->cp0[CP0_RANDOM] = (c->is_r10k ? MIPS_R10K_TLB_ENTRIES : MIPS_R4400_TLB_ENTRIES) - 1;
                         if (rd == CP0_ENTRYHI || rd == CP0_STATUS) {
                             /* asid_ctx tags all uTLB & ifetch_page entries; only flush if R3K IsC/SwC flips. */
                             c->cur_ctx = utlb_ctx(c);
@@ -2325,7 +2380,7 @@ fetch_done:;
                         t_uint64 old_val = c->cp0[rd];
                         c->cp0[rd] = c->gpr[rt];
                         if (rd == CP0_WIRED && !c->is_r3000)
-                            c->cp0[CP0_RANDOM] = MIPS_R4400_TLB_ENTRIES - 1;
+                            c->cp0[CP0_RANDOM] = (c->is_r10k ? MIPS_R10K_TLB_ENTRIES : MIPS_R4400_TLB_ENTRIES) - 1;
                         if (rd == CP0_ENTRYHI || rd == CP0_STATUS) {
                             c->cur_ctx = utlb_ctx(c);
                             if (rd == CP0_STATUS && c->is_r3000 &&
@@ -2427,8 +2482,51 @@ fetch_done:;
                 set_delay = c->in_delay_slot && !was_delay;
             break;
 
-        case 0x13: /* COP3 (R3000 BC3F/BC3T/BC3FL/BC3TL for KN230 wbflush) */
-            if (c->is_r3000 && rs == 0x08u) {
+        case 0x13: /* COP1X (MIPS IV) or COP3 (R3000 BC3* for KN230 wbflush) */
+            if (c->is_mips4) {
+                uint32 fnx = MIPS_FN(inst);
+                if (fnx == 0x00u || fnx == 0x01u || fnx == 0x08u || fnx == 0x09u) {
+                    /* [R10KUM] §7.4: LWXC1 / LDXC1 / SWXC1 / SDXC1 */
+                    uint32 fd = MIPS_SA(inst);
+                    uint32 fs = MIPS_RD(inst);
+                    t_uint64 va = c->gpr[rs] + c->gpr[rt];
+                    t_uint64 v = 0;
+                    if (!(c->cp0[CP0_STATUS] & ST_CU1)) {
+                        mips_exception(c, EXC_CPU, 0, FALSE, FALSE, 1);
+                        exc_raised = TRUE;
+                        break;
+                    }
+                    if (fnx == 0x00u) { /* LWXC1 */
+                        if (!mem_read_v(c, va, 4, &v)) { exc_raised = TRUE; break; }
+                        c->fpr[fd] = (c->cp0[CP0_STATUS] & ST_FR) ? (v & 0xFFFFFFFFULL) :
+                                     ((c->fpr[fd] & 0xFFFFFFFF00000000ULL) | (v & 0xFFFFFFFFULL));
+                    } else if (fnx == 0x01u) { /* LDXC1 */
+                        if (!mem_read_v(c, va, 8, &v)) { exc_raised = TRUE; break; }
+                        if (c->cp0[CP0_STATUS] & ST_FR) {
+                            c->fpr[fd] = v;
+                        } else {
+                            uint32 r = fd & ~1u;
+                            c->fpr[r] = v & 0xFFFFFFFFULL;
+                            c->fpr[r + 1u] = (v >> 32) & 0xFFFFFFFFULL;
+                        }
+                    } else if (fnx == 0x08u) { /* SWXC1 */
+                        v = c->fpr[fs] & 0xFFFFFFFFULL;
+                        if (!mem_write_v(c, va, 4, v)) { exc_raised = TRUE; break; }
+                    } else { /* SDXC1 */
+                        if (c->cp0[CP0_STATUS] & ST_FR) {
+                            v = c->fpr[fs];
+                        } else {
+                            uint32 r = fs & ~1u;
+                            v = (c->fpr[r] & 0xFFFFFFFFULL) |
+                                ((c->fpr[r + 1u] & 0xFFFFFFFFULL) << 32);
+                        }
+                        if (!mem_write_v(c, va, 8, v)) { exc_raised = TRUE; break; }
+                    }
+                } else {
+                    if (!mips_cop1x_fp_exec(c, inst))
+                        exc_raised = TRUE;
+                }
+            } else if (c->is_r3000 && rs == 0x08u) {
                 t_bool cp3_cond = TRUE;
                 t_bool cond = (rt & 1u) ? cp3_cond : !cp3_cond;
                 t_bool likely = (rt & 2u) != 0;
@@ -2691,6 +2789,13 @@ fetch_done:;
                          ((c->fpr[rt] & 0xFFFFFFFF00000000ULL) | (v & 0xFFFFFFFFULL));
             break;
         }
+        case 0x33: /* PREF [R10KUM] §6.5: architectural NOP */
+            if (!c->is_mips4) {
+                mips_exception(c, EXC_RI, 0, FALSE, FALSE, 0);
+                exc_raised = TRUE;
+            }
+            break;
+
         case 0x34: { /* LLD */
             t_uint64 va = c->gpr[rs] + (t_uint64)simm;
             t_uint64 pa, v = 0;
@@ -2967,6 +3072,8 @@ static t_stat cpu_reset(DEVICE *dptr)
         c->cpu_id = i;
         c->jit = saved_jit;
         c->is_r3000 = mips_cfg_r3000;
+        c->is_r10k = mips_cfg_r10k;
+        c->is_mips4 = mips_cfg_mips4;
         c->pc = 0xFFFFFFFFBFC00000ULL;
         c->cp0[CP0_STATUS] = c->is_r3000 ? ST_BEV : (ST_BEV | ST_ERL);
         c->cp0[CP0_PRID] = mips_cfg_prid;
@@ -2975,11 +3082,15 @@ static t_stat cpu_reset(DEVICE *dptr)
 #else
         c->cp0[CP0_CONFIG] = 0x00046463ULL;
 #endif
-        c->cp0[CP0_RANDOM] = c->is_r3000 ? (63ULL << 8) : (MIPS_R4400_TLB_ENTRIES - 1);
+        c->cp0[CP0_RANDOM] = c->is_r3000 ? (63ULL << 8)
+                           : ((c->is_r10k ? MIPS_R10K_TLB_ENTRIES : MIPS_R4400_TLB_ENTRIES) - 1);
         c->fir = mips_cfg_fir;
         c->count_hz = 50000000u;
 #if defined(MIPS_MACH_IP22)
         ip22_cpu_config_init(c);
+#endif
+#if defined(MIPS_MACH_IP27)
+        ip27_cpu_config_init(c);
 #endif
         mips_cp0_count_reanchor(c);
         c->ifetch_page.valid = FALSE;

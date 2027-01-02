@@ -164,6 +164,21 @@
 #define MIPS_MACH_INITMEM       (64u * 1024u * 1024u)
 #define MIPS_MACH_MAXMEM        (512u * 1024u * 1024u)
 
+#elif defined(MIPS_MACH_IP27)
+/* SGI Origin 200 (IP27 / Speedo, 1-2x R10000/R12000 Big-Endian, SN0 Hub/Bridge) */
+#define MIPS_MACH_SIM_NAME      "IP27"
+#define MIPS_MACH_BANNER        "SGI Origin 200 (IP27 / Speedo)"
+#define MIPS_MACH_CPU_BANNER    "MIPS R10000 / R12000 64-bit MIPS IV Big-Endian"
+#define MIPS_MACH_CPU_DESC      "SGI Origin 200 (IP27) MIPS R10000/R12000 64-bit MIPS IV, SN0 Hub, Bridge PCI, IOC3, QLogic ISP1040B"
+#define MIPS_MACH_PRID          0x00000926u
+#define MIPS_MACH_FIR           0x00000900u
+#define MIPS_MACH_IS_R3000      FALSE
+#define MIPS_MACH_IS_R10K       TRUE
+#define MIPS_MACH_IS_MIPS4      TRUE
+#define MIPS_MACH_RAM_BASE      0ULL
+#define MIPS_MACH_INITMEM       (512u * 1024u * 1024u)
+#define MIPS_MACH_MAXMEM        (512u * 1024u * 1024u) /* Stage 1-3 default; Stage 5 scales to 4 GB */
+
 #elif defined(MIPS_MACH_MAGNUM)
 /* MIPS Magnum R4000 (R4030 / Jazz, Little-Endian ARC) */
 #define MIPS_MACH_SIM_NAME      "MAGNUM"
@@ -192,6 +207,14 @@
 
 #ifndef MIPS_MACH_IS_R3000
 #define MIPS_MACH_IS_R3000      TRUE
+#endif
+
+#ifndef MIPS_MACH_IS_R10K
+#define MIPS_MACH_IS_R10K       FALSE
+#endif
+
+#ifndef MIPS_MACH_IS_MIPS4
+#define MIPS_MACH_IS_MIPS4      FALSE
 #endif
 
 #ifndef MIPS_MACH_RAM_BASE

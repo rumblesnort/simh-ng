@@ -190,9 +190,9 @@ ifneq (,$(findstring pdp8,${MAKECMDGOALS}))
   VIDEO_USEFUL = true
 endif
 # building miata (DEC 21143 Tulip NIC + PCI VGA), pdp11, any pdp10, any 3b2, or any vax simulator could use networking support
-ifneq (,$(findstring miata,${MAKECMDGOALS})$(findstring clipper,${MAKECMDGOALS})$(findstring alcor,${MAKECMDGOALS})$(findstring dec3000,${MAKECMDGOALS})$(findstring alpha,${MAKECMDGOALS})$(findstring ds5900,${MAKECMDGOALS})$(findstring kn05,${MAKECMDGOALS})$(findstring pmax,${MAKECMDGOALS})$(findstring maxine,${MAKECMDGOALS})$(findstring 3min,${MAKECMDGOALS})$(findstring 3max,${MAKECMDGOALS})$(findstring 3maxplus,${MAKECMDGOALS})$(findstring mipsmate,${MAKECMDGOALS})$(findstring mipsfair,${MAKECMDGOALS})$(findstring isis,${MAKECMDGOALS})$(findstring news5000,${MAKECMDGOALS})$(findstring ip22,${MAKECMDGOALS})$(findstring magnum,${MAKECMDGOALS})$(findstring mips,${MAKECMDGOALS})$(findstring ultra1,${MAKECMDGOALS})$(findstring ultra1e,${MAKECMDGOALS})$(findstring ultra2,${MAKECMDGOALS})$(findstring ultra5,${MAKECMDGOALS})$(findstring blade100,${MAKECMDGOALS})$(findstring blade150,${MAKECMDGOALS})$(findstring sparc,${MAKECMDGOALS})$(findstring pdp11,${MAKECMDGOALS})$(findstring pdp10,${MAKECMDGOALS})$(findstring vax,${MAKECMDGOALS})$(findstring infoserver,${MAKECMDGOALS})$(findstring 3b2,${MAKECMDGOALS})$(findstring all,${MAKECMDGOALS}))
+ifneq (,$(findstring miata,${MAKECMDGOALS})$(findstring clipper,${MAKECMDGOALS})$(findstring alcor,${MAKECMDGOALS})$(findstring dec3000,${MAKECMDGOALS})$(findstring alpha,${MAKECMDGOALS})$(findstring ds5900,${MAKECMDGOALS})$(findstring kn05,${MAKECMDGOALS})$(findstring pmax,${MAKECMDGOALS})$(findstring maxine,${MAKECMDGOALS})$(findstring 3min,${MAKECMDGOALS})$(findstring 3max,${MAKECMDGOALS})$(findstring 3maxplus,${MAKECMDGOALS})$(findstring mipsmate,${MAKECMDGOALS})$(findstring mipsfair,${MAKECMDGOALS})$(findstring isis,${MAKECMDGOALS})$(findstring news5000,${MAKECMDGOALS})$(findstring ip22,${MAKECMDGOALS})$(findstring ip27,${MAKECMDGOALS})$(findstring magnum,${MAKECMDGOALS})$(findstring mips,${MAKECMDGOALS})$(findstring ultra1,${MAKECMDGOALS})$(findstring ultra1e,${MAKECMDGOALS})$(findstring ultra2,${MAKECMDGOALS})$(findstring ultra5,${MAKECMDGOALS})$(findstring blade100,${MAKECMDGOALS})$(findstring blade150,${MAKECMDGOALS})$(findstring sparc,${MAKECMDGOALS})$(findstring pdp11,${MAKECMDGOALS})$(findstring pdp10,${MAKECMDGOALS})$(findstring vax,${MAKECMDGOALS})$(findstring infoserver,${MAKECMDGOALS})$(findstring 3b2,${MAKECMDGOALS})$(findstring all,${MAKECMDGOALS}))
   NETWORK_USEFUL = true
-  ifneq (,$(findstring miata,${MAKECMDGOALS})$(findstring clipper,${MAKECMDGOALS})$(findstring alcor,${MAKECMDGOALS})$(findstring alpha,${MAKECMDGOALS})$(findstring ds5900,${MAKECMDGOALS})$(findstring kn05,${MAKECMDGOALS})$(findstring pmax,${MAKECMDGOALS})$(findstring maxine,${MAKECMDGOALS})$(findstring 3min,${MAKECMDGOALS})$(findstring 3max,${MAKECMDGOALS})$(findstring 3maxplus,${MAKECMDGOALS})$(findstring mipsmate,${MAKECMDGOALS})$(findstring mipsfair,${MAKECMDGOALS})$(findstring isis,${MAKECMDGOALS})$(findstring news5000,${MAKECMDGOALS})$(findstring ip22,${MAKECMDGOALS})$(findstring magnum,${MAKECMDGOALS})$(findstring mips,${MAKECMDGOALS}))
+  ifneq (,$(findstring miata,${MAKECMDGOALS})$(findstring clipper,${MAKECMDGOALS})$(findstring alcor,${MAKECMDGOALS})$(findstring alpha,${MAKECMDGOALS})$(findstring ds5900,${MAKECMDGOALS})$(findstring kn05,${MAKECMDGOALS})$(findstring pmax,${MAKECMDGOALS})$(findstring maxine,${MAKECMDGOALS})$(findstring 3min,${MAKECMDGOALS})$(findstring 3max,${MAKECMDGOALS})$(findstring 3maxplus,${MAKECMDGOALS})$(findstring mipsmate,${MAKECMDGOALS})$(findstring mipsfair,${MAKECMDGOALS})$(findstring isis,${MAKECMDGOALS})$(findstring news5000,${MAKECMDGOALS})$(findstring ip22,${MAKECMDGOALS})$(findstring ip27,${MAKECMDGOALS})$(findstring magnum,${MAKECMDGOALS})$(findstring mips,${MAKECMDGOALS}))
     VIDEO_USEFUL = true
   endif
   ifneq (,$(findstring all,${MAKECMDGOALS}))
@@ -2315,6 +2315,11 @@ MIPS_IP22_CORE = ${MIPSD}/mips_cpu.c ${MIPSD}/mips_mmu.c ${MIPSD}/mips_fpu.c ${M
 	${MIPSD}/simh_blkio.c ${MIPSD}/simh_zblk.c ${MIPSD}/mips_storage.c \
 	${MIPSD}/mips_sys.c ${MIPSD}/mips_scc.c ${MIPSD}/mips_periph.c ${MIPSD}/mips_hostfs.c ${MIPSD}/mips_nfsd.c ${MIPSD}/mips_clip.c ${MIPSD}/mips_banner.c ${MIPS_MACOS_MENU}
 IP22 = ${KN05D}/kn05_syslist.c ${IP22D}/ip22_io.c ${IP22D}/ip22_wdsc.c ${IP22D}/ip22_sq.c ${IP22D}/ip22_newport.c ${SIMHD}/sim_scsi.c ${MIPS_IP22_CORE}
+IP27D = ${MIPSD}/ip27
+MIPS_IP27_CORE = ${MIPSD}/mips_cpu.c ${MIPSD}/mips_mmu.c ${MIPSD}/mips_fpu.c ${MIPSD}/mips_jit.c ${MIPSD}/mips_async_io.c \
+	${MIPSD}/simh_blkio.c ${MIPSD}/simh_zblk.c ${MIPSD}/mips_storage.c \
+	${MIPSD}/mips_sys.c ${MIPSD}/mips_periph.c ${MIPSD}/mips_hostfs.c ${MIPSD}/mips_nfsd.c ${MIPSD}/mips_clip.c ${MIPSD}/mips_banner.c
+IP27 = ${IP27D}/ip27_syslist.c ${IP27D}/ip27_hub.c ${IP27D}/ip27_bridge.c ${IP27D}/ip27_ioc3.c ${IP27D}/ip27_isp.c ${IP27D}/ip27_prom.c ${SIMHD}/sim_scsi.c ${MIPS_IP27_CORE}
 MAGNUMD = ${MIPSD}/magnum
 MIPS_MAGNUM_CORE = ${MIPSD}/mips_cpu.c ${MIPSD}/mips_mmu.c ${MIPSD}/mips_fpu.c ${MIPSD}/mips_jit.c ${MIPSD}/mips_async_io.c \
 	${MIPSD}/simh_blkio.c ${MIPSD}/simh_zblk.c ${MIPSD}/mips_storage.c \
@@ -3102,6 +3107,13 @@ ${BIN}ip22${EXE} : ${IP22} ${SIM}
 	${MKDIRBIN}
 	${CC} ${IP22} ${SIM} ${DS5900_OPT} -I ${IP22D} -DMIPS_MACH_IP22 -DMIPS_BIG_ENDIAN ${CC_OUTSPEC} ${LDFLAGS}
 
+# SGI Origin 200 (IP27 / Speedo, 64-bit MIPS IV R10000/R12000 Big-Endian, headless serial)
+ip27 : ${BIN}ip27${EXE}
+
+${BIN}ip27${EXE} : ${IP27} ${SIM}
+	${MKDIRBIN}
+	${CC} ${IP27} ${SIM} ${DS5900_OPT} -I ${IP27D} -DMIPS_MACH_IP27 -DMIPS_BIG_ENDIAN ${CC_OUTSPEC} ${LDFLAGS}
+
 # MIPS Magnum R4000 (R4030 / Jazz, Little-Endian ARC)
 magnum : ${BIN}magnum${EXE}
 
@@ -3109,7 +3121,7 @@ ${BIN}magnum${EXE} : ${MAGNUM} ${SIM}
 	${MKDIRBIN}
 	${CC} ${MAGNUM} ${SIM} ${DS5900_OPT} -I ${MAGNUMD} -DMIPS_MACH_MAGNUM ${CC_OUTSPEC} ${LDFLAGS}
 
-mips : ds5900 pmax maxine 3min 3max 3maxplus mipsmate mipsfair isis news5000 ip22 magnum
+mips : ds5900 pmax maxine 3min 3max 3maxplus mipsmate mipsfair isis news5000 ip22 ip27 magnum
 
 # Sun Ultra 1 (sun4u / UltraSPARC-I, SBus)
 ultra1 : ${BIN}ultra1${EXE}
