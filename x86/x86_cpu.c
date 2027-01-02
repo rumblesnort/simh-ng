@@ -92,6 +92,8 @@ void x86_tlb_flush_all (X86_CPU_CTX *ctx)
     uint32 c = ctx ? ctx->apic_id : 0u;
     if (c < X86_MAX_CPUS)
         memset (&x86_tlbs[c], 0, sizeof (x86_tlbs[c]));
+    if (ctx && x86_sys.machine == X86_MACH_K8)
+        x86_lm_tlb_flush_all (ctx);
 }
 
 void x86_tlb_flush_all_cpus (void)
@@ -128,6 +130,8 @@ void x86_tlb_flush_nonglobal (X86_CPU_CTX *ctx)
             x86_tlbs[c].nonglob_wr[w] = 0ull;
         }
     }
+    if (ctx && x86_sys.machine == X86_MACH_K8)
+        x86_lm_tlb_flush_nonglobal (ctx);
 }
 
 void x86_tlb_flush_wr (X86_CPU_CTX *ctx)
@@ -2689,60 +2693,13 @@ static void exec_cpuid (X86_CPU_CTX *ctx)
 {
     uint32 leaf = ctx->er[REG_AX];
     if (x86_sys.machine == X86_MACH_K8) {
-        switch (leaf) {
-        case 0:
-            ctx->er[REG_AX] = 1u;
-            ctx->er[REG_BX] = 0x68747541u; /* "Auth" */
-            ctx->er[REG_DX] = 0x69746E65u; /* "enti" */
-            ctx->er[REG_CX] = 0x444D4163u; /* "cAMD" */
-            return;
-        case 1:
-            ctx->er[REG_AX] = 0x00000F58u; /* AMD Opteron K8 */
-            ctx->er[REG_BX] = (ctx->apic_id << 24) | 0x00000800u;
-            ctx->er[REG_CX] = 0u;
-            ctx->er[REG_DX] = PPRO_CPUID_EDX | PPRO_FEAT_PAE |
-                              (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26);
-            return;
-        case 0x80000000u:
-            ctx->er[REG_AX] = 0x80000008u;
-            ctx->er[REG_BX] = 0x68747541u;
-            ctx->er[REG_DX] = 0x69746E65u;
-            ctx->er[REG_CX] = 0x444D4163u;
-            return;
-        case 0x80000001u:
-            ctx->er[REG_AX] = 0x00000F58u;
-            ctx->er[REG_BX] = 0u;
-            ctx->er[REG_CX] = 1u; /* LAHF/SAHF */
-            ctx->er[REG_DX] = (1u << 11) | (1u << 20) | (1u << 23) | (1u << 24) | (1u << 29);
-            return;
-        case 0x80000002u:
-            memcpy (&ctx->er[REG_AX], "AMD ", 4);
-            memcpy (&ctx->er[REG_BX], "Opte", 4);
-            memcpy (&ctx->er[REG_CX], "ron(", 4);
-            memcpy (&ctx->er[REG_DX], "tm) ", 4);
-            return;
-        case 0x80000003u:
-            memcpy (&ctx->er[REG_AX], "Proc", 4);
-            memcpy (&ctx->er[REG_BX], "esso", 4);
-            memcpy (&ctx->er[REG_CX], "r 24", 4);
-            memcpy (&ctx->er[REG_DX], "6   ", 4);
-            return;
-        case 0x80000004u:
-            memcpy (&ctx->er[REG_AX], "    ", 4);
-            memcpy (&ctx->er[REG_BX], "    ", 4);
-            memcpy (&ctx->er[REG_CX], "    ", 4);
-            memcpy (&ctx->er[REG_DX], "    ", 4);
-            return;
-        case 0x80000008u:
-            ctx->er[REG_AX] = 0x00003028u; /* 48-bit VA, 40-bit PA */
-            ctx->er[REG_BX] = 0u;
-            ctx->er[REG_CX] = 0u;
-            ctx->er[REG_DX] = 0u;
-            return;
-        default:
-            ctx->er[REG_AX] = ctx->er[REG_BX] = ctx->er[REG_CX] = ctx->er[REG_DX] = 0u;
-            return;
-        }
+        uint32 a = 0, b = 0, c = 0, d = 0;
+        x86_k8_cpuid (ctx, leaf, &a, &b, &c, &d);
+        ctx->er[REG_AX] = a;
+        ctx->er[REG_BX] = b;
+        ctx->er[REG_CX] = c;
+        ctx->er[REG_DX] = d;
+        return;
     }
     switch (leaf) {
     case 0:
@@ -2917,12 +2874,14 @@ static t_stat x86_exec_0f (X86_CPU_CTX *ctx)
             ctx->gdtr.limit = x86_lin_rd16 (ctx, ea);
             ctx->gdtr.base  = x86_lin_rd32 (ctx, ea + 2u);
             if (!ctx->op32) ctx->gdtr.base &= 0x00FFFFFFu;
+            ctx->gdtr.base64 = (t_uint64)ctx->gdtr.base;
             break;
         case 3: /* LIDT */
             ea = ea_calc (ctx, modrm, NULL, NULL);
             ctx->idtr.limit = x86_lin_rd16 (ctx, ea);
             ctx->idtr.base  = x86_lin_rd32 (ctx, ea + 2u);
             if (!ctx->op32) ctx->idtr.base &= 0x00FFFFFFu;
+            ctx->idtr.base64 = (t_uint64)ctx->idtr.base;
             break;
         case 4: /* SMSW: zero-extends into r32 on P6 when mod==3 && op32 */
             if ((modrm >> 6) == 3 && ctx->op32) ctx->er[modrm & 7] = ctx->cr0 & 0xFFFFu;
@@ -5399,8 +5358,12 @@ t_stat sim_instr (void)
             had_shadow = TRUE;
         } else if ((ctx->eflags & FL_IF) && x86_pic_has_irq (ctx)) {
             uint8 vec = x86_pic_ack_irq (ctx);
-            if (vec != 0xFFu)
-                x86_intr (ctx, vec);
+            if (vec != 0xFFu) {
+                if ((ctx->efer & EFER_LMA) && ctx->segc[SEG_CS].l)
+                    x86_lm_deliver_irq (ctx, vec);
+                else
+                    x86_intr (ctx, vec);
+            }
         }
 
         if (ctx->halted) {
@@ -5453,7 +5416,8 @@ t_stat sim_instr (void)
         }
         ctx->in_step = FALSE;
         ctx->insn_count++;
-        if (x86_acpi_poweroff_requested ()) {
+        if (x86_sys.machine == X86_MACH_K8 && x86_acpi_poweroff_requested ()) {
+            x86_acpi_clear_poweroff ();
             reason = STOP_POWEROFF;
             break;
         }

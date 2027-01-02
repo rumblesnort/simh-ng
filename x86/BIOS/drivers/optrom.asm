@@ -21,6 +21,7 @@ optrom_scan:
 	push dx
 	push si
 	push di
+	push bp
 	push ds
 	push es
 
@@ -124,13 +125,16 @@ optrom_scan:
 	pop ax
 
 	push bp
+	push word [bios_temp + 2]
 	mov word [bios_temp], 0x0003
 	call far [bios_temp]
+	pop bx
 	pop bp
 
-	; Restore DS = 0x0040 in case Option ROM modified DS
+	; Restore DS = 0x0040 and scan cursor from stack (P1-36)
 	mov ax, 0x0040
 	mov ds, ax
+	mov [bios_temp + 2], bx
 
 	; Advance past rounded-up 2 KB boundary: ((bp + 3) & ~3) << 5 paragraphs
 	add bp, 3
@@ -146,6 +150,7 @@ optrom_scan:
 .scan_done:
 	pop es
 	pop ds
+	pop bp
 	pop di
 	pop si
 	pop dx

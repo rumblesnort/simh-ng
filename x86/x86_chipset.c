@@ -3589,6 +3589,11 @@ static inline t_bool phys_is_direct_ram (uint32 paddr, uint32 size)
             size <= x86_sys.mem_size - paddr);
 }
 
+t_bool x86_phys_is_direct_ram (uint32 paddr, uint32 size)
+{
+    return phys_is_direct_ram (paddr, size);
+}
+
 static t_bool periph_mmio_rd (uint32 addr, uint32 size, uint32 *out_v)
 {
     x86_io_lock_acquire ();

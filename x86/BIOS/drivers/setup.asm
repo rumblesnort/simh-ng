@@ -488,6 +488,7 @@ bios_setup_entry:
 	push dx
 	push si
 	push di
+	push bp
 	push ds
 	push es
 
@@ -755,6 +756,7 @@ bios_setup_entry:
 
 	pop es
 	pop ds
+	pop bp
 	pop di
 	pop si
 	pop dx

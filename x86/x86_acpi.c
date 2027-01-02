@@ -8,13 +8,14 @@
  * Generates valid, 8-bit modular checksummed ACPI 2.0c tables:
  *   - RSDP v2 (at 0xE0000)
  *   - RSDT (32-bit pointers) & XSDT (64-bit pointers)
- *   - FACP / FADT rev 3 (PM1a_EVT/CNT, PM_TMR, GPE0, SCI IRQ 9)
- *   - APIC / MADT (Local APICs, I/O APIC, ISOs)
+ *   - FACS (64-byte aligned firmware ACPI control structure)
+ *   - FACP / FADT rev 3 (PM1a_EVT/CNT, PM_TMR, GPE0, SCI IRQ 9, SCI_EN=1)
+ *   - APIC / MADT (Local APICs, I/O APIC, ISOs, Local APIC NMI)
  *   - SRAT (NUMA CPU & memory affinity, including >4 GB segment)
- *   - DSDT (minimal clean-room AML: \_S5 soft power-off & \_SB.PCI0 + _PRT)
+ *   - DSDT (two-pass AML emitter: \_S5, \_PIC, \_SB.PCI0 + _CRS + _PRT + LPC devs)
  *
  * Architecture references:
- *   - [ACPI20]      ACPI Specification, Revision 2.0c (§5.2, §6.2, §19)
+ *   - [ACPI20]      ACPI Specification, Revision 2.0c (§5.2, §6.2, §6.4, §19)
  *   - [AMD-8111]    AMD-8111 HyperTransport I/O Hub Data Sheet (24674)
  */
 
@@ -77,12 +78,11 @@ static void acpi_fill_hdr (uint8 *h, const char sig[4], uint32 len, uint8 rev,
     memcpy (h + 0, sig, 4);
     wr32 (h + 4, len);
     h[8] = rev;
-    /* h[9] = checksum (filled after body) */
     memcpy (h + 10, "SIMHNG", 6);
     memcpy (h + 16, oem_tbl, 8);
-    wr32 (h + 24, 1u);           /* OEM Revision */
-    memcpy (h + 28, "SMHG", 4);  /* Creator ID */
-    wr32 (h + 32, 1u);           /* Creator Revision */
+    wr32 (h + 24, 1u);
+    memcpy (h + 28, "SMHG", 4);
+    wr32 (h + 32, 1u);
 }
 
 /* [ACPI20] §5.2.3.1 Generic Address Structure (12 bytes) */
@@ -105,117 +105,249 @@ static void acpi_write_guest (uint32 paddr, const uint8 *src, uint32 len)
     memcpy (x86_sys.mem + paddr, src, len);
 }
 
+/* =========================================================================
+ * Minimal robust AML PkgLength builder (P1-29) [ACPI20] §19.2.4
+ * Reserves 2 bytes initially; shifts or compacts cleanly on close.
+ * ========================================================================= */
+typedef struct aml_buf {
+    uint8 *data;
+    uint32 pos;
+    uint32 cap;
+} AML_BUF;
+
+static void aml_b (AML_BUF *b, uint8 v)
+{
+    if (b->pos < b->cap) b->data[b->pos++] = v;
+}
+
+static void aml_bytes (AML_BUF *b, const void *src, uint32 n)
+{
+    if (b->pos + n <= b->cap) {
+        memcpy (b->data + b->pos, src, n);
+        b->pos += n;
+    }
+}
+
+static void aml_w16 (AML_BUF *b, uint16 v)
+{
+    uint8 t[2]; wr16 (t, v); aml_bytes (b, t, 2);
+}
+
+static void aml_w32 (AML_BUF *b, uint32 v)
+{
+    uint8 t[4]; wr32 (t, v); aml_bytes (b, t, 4);
+}
+
+static void aml_name_seg (AML_BUF *b, const char s[4])
+{
+    aml_bytes (b, s, 4);
+}
+
+/* Reserve 4 bytes for PkgLength; aml_end_pkg patches exact 1/2/3-byte encoding */
+static uint32 aml_begin_pkg (AML_BUF *b)
+{
+    uint32 off = b->pos;
+    aml_b (b, 0); aml_b (b, 0); aml_b (b, 0); aml_b (b, 0);
+    return off;
+}
+
+static void aml_end_pkg (AML_BUF *b, uint32 start_off)
+{
+    uint32 body_len = b->pos - (start_off + 4u);
+    uint8 enc[3];
+    uint32 enc_len = 0;
+    if (body_len + 1u < 64u) {
+        enc[0] = (uint8)(body_len + 1u);
+        enc_len = 1u;
+    } else if (body_len + 2u < 4096u) {
+        uint32 tot = body_len + 2u;
+        enc[0] = (uint8)(0x40u | (tot & 0x0Fu));
+        enc[1] = (uint8)((tot >> 4) & 0xFFu);
+        enc_len = 2u;
+    } else {
+        uint32 tot = body_len + 3u;
+        enc[0] = (uint8)(0x80u | (tot & 0x0Fu));
+        enc[1] = (uint8)((tot >> 4) & 0xFFu);
+        enc[2] = (uint8)((tot >> 12) & 0xFFu);
+        enc_len = 3u;
+    }
+    memmove (b->data + start_off + enc_len, b->data + start_off + 4u, body_len);
+    memcpy (b->data + start_off, enc, enc_len);
+    b->pos = start_off + enc_len + body_len;
+}
+
+static void aml_name_eisa (AML_BUF *b, uint32 eisa_id)
+{
+    aml_b (b, 0x08); aml_name_seg (b, "_HID");
+    aml_b (b, 0x0C); aml_w32 (b, eisa_id);
+}
+
+static void aml_io_res (AML_BUF *res, uint16 base, uint16 len)
+{
+    aml_b (res, 0x47); /* IO Resource Descriptor */
+    aml_b (res, 0x01); /* 16-bit decode */
+    aml_w16 (res, base);
+    aml_w16 (res, base);
+    aml_b (res, 0x01); /* alignment */
+    aml_b (res, (uint8)(len & 0xFFu));
+}
+
+static void aml_emit_simple_dev (AML_BUF *b, const char name[4], uint32 eisa_id,
+                                 uint16 io_base, uint16 io_len, uint8 irq)
+{
+    aml_b (b, 0x5B); aml_b (b, 0x82); /* DeviceOp */
+    uint32 p = aml_begin_pkg (b);
+    aml_name_seg (b, name);
+    aml_name_eisa (b, eisa_id);
+    if (io_len > 0u) {
+        uint8 rbuf[32];
+        AML_BUF rb = { rbuf, 0, sizeof (rb) };
+        aml_io_res (&rb, io_base, io_len);
+        if (irq > 0u) {
+            aml_b (&rb, 0x22); /* IRQNoFlags */
+            aml_w16 (&rb, (uint16)(1u << irq));
+        }
+        aml_b (&rb, 0x79); aml_b (&rb, 0x00); /* EndTag */
+        aml_b (b, 0x08); aml_name_seg (b, "_CRS");
+        aml_b (b, 0x11); /* BufferOp */
+        uint32 bp = aml_begin_pkg (b);
+        aml_b (b, 0x0A); aml_b (b, (uint8)rb.pos);
+        aml_bytes (b, rbuf, rb.pos);
+        aml_end_pkg (b, bp);
+    }
+    aml_end_pkg (b, p);
+}
+
 /*
- * Minimal clean-room AML DSDT [ACPI20] §19:
+ * Clean-room AML DSDT [ACPI20] §19:
  *   Name(\_S5_, Package(4) { 5, 5, 0, 0 })
+ *   Method(\_PIC, 1, NotSerialized) { }
  *   Scope(\_SB_) {
- *     Device(PCI0) {
- *       Name(_HID, EisaId("PNP0A03"))
- *       Name(_ADR, 0)
- *       Name(_PRT, Package(4) { ... })
- *     }
+ *     Device(PCI0) { _HID, _ADR, _UID, _BBN, _CRS, _PRT, LPC child devices }
  *   }
  */
-static uint32 acpi_emit_dsdt (uint8 *buf)
+static uint32 acpi_emit_dsdt (uint8 *buf, uint32 cap)
 {
-    uint8 *body = buf + 36;
-    uint32 n = 0;
+    AML_BUF b = { buf + 36u, 0u, cap - 36u };
 
-    /* NameOp(0x08) "\_S5_" PackageOp(0x12) PkgLen NumElements(4) {5, 5, 0, 0} */
-    body[n++] = 0x08;
-    body[n++] = '_'; body[n++] = 'S'; body[n++] = '5'; body[n++] = '_';
-    body[n++] = 0x12;   /* PackageOp */
-    body[n++] = 0x0A;   /* PkgLength = 10 bytes (1+1+4*2) */
-    body[n++] = 0x04;   /* NumElements = 4 */
-    body[n++] = 0x0A; body[n++] = X86_ACPI_SLP_TYP_S5; /* SLP_TYPa = 5 */
-    body[n++] = 0x0A; body[n++] = X86_ACPI_SLP_TYP_S5; /* SLP_TYPb = 5 */
-    body[n++] = 0x0A; body[n++] = 0x00;                /* Reserved */
-    body[n++] = 0x0A; body[n++] = 0x00;                /* Reserved */
-
-    /* Scope(\_SB_) { Device(PCI0) { Name(_HID, 0x030AD041) Name(_ADR, 0) } } */
-    uint8 pci_dev[40];
-    uint32 pn = 0;
-    /* Name(_HID, EisaId("PNP0A03")) => DWordPrefix(0x0C) 0x030AD041 */
-    pci_dev[pn++] = 0x08;
-    pci_dev[pn++] = '_'; pci_dev[pn++] = 'H'; pci_dev[pn++] = 'I'; pci_dev[pn++] = 'D';
-    pci_dev[pn++] = 0x0C;
-    wr32 (pci_dev + pn, 0x030AD041u); pn += 4;
-    /* Name(_ADR, Zero) */
-    pci_dev[pn++] = 0x08;
-    pci_dev[pn++] = '_'; pci_dev[pn++] = 'A'; pci_dev[pn++] = 'D'; pci_dev[pn++] = 'R';
-    pci_dev[pn++] = 0x00; /* ZeroOp */
-    /* Name(_UID, Zero) */
-    pci_dev[pn++] = 0x08;
-    pci_dev[pn++] = '_'; pci_dev[pn++] = 'U'; pci_dev[pn++] = 'I'; pci_dev[pn++] = 'D';
-    pci_dev[pn++] = 0x00; /* ZeroOp */
-
-    /* Build dynamic _PRT entries for RTL8139 (0:3), MSER (0:mser), SYM (0:sym) */
-    uint8 prt_entries[4 * 16];
-    uint32 prt_n = 0;
-    uint32 prt_count = 0;
-    struct { uint32 dev; uint32 pin; uint32 irq; } routes[3];
-    uint32 rc = 0;
-    routes[rc].dev = 3u; routes[rc].pin = 0u; routes[rc].irq = x86_pci_route_irq (3u, 1u); rc++;
-    if (x86_mser_is_enabled ()) {
-        uint32 s = x86_mser_get_slot ();
-        routes[rc].dev = s; routes[rc].pin = 0u; routes[rc].irq = x86_pci_route_irq (s, 1u); rc++;
-    }
-    if (x86_sym_is_enabled ()) {
-        uint32 s = x86_sym_get_slot ();
-        routes[rc].dev = s; routes[rc].pin = 0u; routes[rc].irq = x86_pci_route_irq (s, 1u); rc++;
-    }
-    for (uint32 i = 0; i < rc; i++) {
-        /* Package(4) { (dev<<16)|0xFFFF, pin, Zero(0), gsi } */
-        uint32 e_start = prt_n;
-        prt_entries[prt_n++] = 0x12; /* PackageOp */
-        prt_entries[prt_n++] = 0x00; /* PkgLength placeholder */
-        prt_entries[prt_n++] = 0x04; /* NumElements */
-        prt_entries[prt_n++] = 0x0C; /* DWordPrefix */
-        wr32 (prt_entries + prt_n, (routes[i].dev << 16) | 0xFFFFu); prt_n += 4;
-        prt_entries[prt_n++] = 0x0A; prt_entries[prt_n++] = (uint8)routes[i].pin;
-        prt_entries[prt_n++] = 0x00; /* Source = Zero (global GSI) */
-        prt_entries[prt_n++] = 0x0A; prt_entries[prt_n++] = (uint8)routes[i].irq;
-        prt_entries[e_start + 1] = (uint8)(prt_n - (e_start + 1));
-        prt_count++;
+    /* Name(\_S5_, Package(4) { 5, 5, 0, 0 }) */
+    aml_b (&b, 0x08); aml_name_seg (&b, "_S5_");
+    aml_b (&b, 0x12);
+    {
+        uint32 p = aml_begin_pkg (&b);
+        aml_b (&b, 0x04);
+        aml_b (&b, 0x0A); aml_b (&b, X86_ACPI_SLP_TYP_S5);
+        aml_b (&b, 0x0A); aml_b (&b, X86_ACPI_SLP_TYP_S5);
+        aml_b (&b, 0x0A); aml_b (&b, 0x00);
+        aml_b (&b, 0x0A); aml_b (&b, 0x00);
+        aml_end_pkg (&b, p);
     }
 
-    /* ScopeOp(0x10) PkgLen "\_SB_" DeviceOp(0x5B 0x82) PkgLen "PCI0" ... */
-    uint32 prt_pkg_len = 1u + 1u + prt_n; /* PkgLen(1) + NumElem(1) + entries */
-    uint32 dev_body_len = 4u + pn + 5u + 1u + prt_pkg_len; /* "PCI0"+pci_dev+"_PRT"+PackageOp+prt_pkg */
-    uint32 scope_body_len = 4u + 2u + 1u + dev_body_len;   /* "_SB_"+DeviceOp+PkgLen+dev_body */
+    /* Method(\_PIC, 1, NotSerialized) { } */
+    aml_b (&b, 0x14);
+    {
+        uint32 p = aml_begin_pkg (&b);
+        aml_name_seg (&b, "_PIC");
+        aml_b (&b, 0x01); /* 1 arg, NotSerialized */
+        aml_end_pkg (&b, p);
+    }
 
-    /* Helper: encode 1- or 2-byte AML PkgLength (< 4096) */
-    #define EMIT_PKGLEN(dst, off, body_sz) do { \
-        uint32 _tot = (body_sz) + 1u; \
-        if (_tot < 64u) { \
-            (dst)[(off)++] = (uint8)_tot; \
-        } else { \
-            _tot = (body_sz) + 2u; \
-            (dst)[(off)++] = (uint8)(0x40u | (_tot & 0x0Fu)); \
-            (dst)[(off)++] = (uint8)((_tot >> 4) & 0xFFu); \
-        } \
-    } while (0)
+    /* Scope(\_SB_) */
+    aml_b (&b, 0x10);
+    uint32 sb_pkg = aml_begin_pkg (&b);
+    aml_name_seg (&b, "_SB_");
 
-    body[n++] = 0x10; /* ScopeOp */
-    uint32 dev_hdr_extra = (dev_body_len + 1u < 64u) ? 0u : 1u;
-    EMIT_PKGLEN (body, n, scope_body_len + dev_hdr_extra + ((prt_pkg_len + 1u < 64u) ? 0u : 1u));
-    body[n++] = '_'; body[n++] = 'S'; body[n++] = 'B'; body[n++] = '_';
+    /* Device(PCI0) */
+    aml_b (&b, 0x5B); aml_b (&b, 0x82);
+    uint32 pci_pkg = aml_begin_pkg (&b);
+    aml_name_seg (&b, "PCI0");
+    aml_name_eisa (&b, 0x030AD041u); /* PNP0A03 */
+    aml_b (&b, 0x08); aml_name_seg (&b, "_ADR"); aml_b (&b, 0x00);
+    aml_b (&b, 0x08); aml_name_seg (&b, "_UID"); aml_b (&b, 0x00);
+    aml_b (&b, 0x08); aml_name_seg (&b, "_BBN"); aml_b (&b, 0x00);
 
-    body[n++] = 0x5B; body[n++] = 0x82; /* DeviceOp */
-    EMIT_PKGLEN (body, n, dev_body_len + ((prt_pkg_len + 1u < 64u) ? 0u : 1u));
-    body[n++] = 'P'; body[n++] = 'C'; body[n++] = 'I'; body[n++] = '0';
-    memcpy (body + n, pci_dev, pn); n += pn;
+    /* PCI0._CRS: bus 0..255, IO 0..0CF7, 0CF8..0CFF, 0D00..FFFF, MMIO E0000000..FEBFFFFF */
+    {
+        uint8 crs[96];
+        AML_BUF cb = { crs, 0, sizeof (crs) };
+        /* WordBusNumber (0..255) */
+        aml_b (&cb, 0x88); aml_w16 (&cb, 13u);
+        aml_b (&cb, 0x02); aml_b (&cb, 0x00); aml_b (&cb, 0x00);
+        aml_w16 (&cb, 0x0000u); aml_w16 (&cb, 0x0000u); aml_w16 (&cb, 0x00FFu);
+        aml_w16 (&cb, 0x0000u); aml_w16 (&cb, 0x0100u);
+        /* IO 0x0CF8..0x0CFF */
+        aml_io_res (&cb, 0x0CF8u, 0x08u);
+        /* WordIO 0x0000..0x0CF7 */
+        aml_b (&cb, 0x88); aml_w16 (&cb, 13u);
+        aml_b (&cb, 0x01); aml_b (&cb, 0x00); aml_b (&cb, 0x03);
+        aml_w16 (&cb, 0x0000u); aml_w16 (&cb, 0x0000u); aml_w16 (&cb, 0x0CF7u);
+        aml_w16 (&cb, 0x0000u); aml_w16 (&cb, 0x0CF8u);
+        /* WordIO 0x0D00..0xFFFF */
+        aml_b (&cb, 0x88); aml_w16 (&cb, 13u);
+        aml_b (&cb, 0x01); aml_b (&cb, 0x00); aml_b (&cb, 0x03);
+        aml_w16 (&cb, 0x0000u); aml_w16 (&cb, 0x0D00u); aml_w16 (&cb, 0xFFFFu);
+        aml_w16 (&cb, 0x0000u); aml_w16 (&cb, 0xF300u);
+        /* DWordMemory 0xE0000000..0xFEBFFFFF */
+        aml_b (&cb, 0x87); aml_w16 (&cb, 23u);
+        aml_b (&cb, 0x00); aml_b (&cb, 0x00); aml_b (&cb, 0x01);
+        aml_w32 (&cb, 0x00000000u);
+        aml_w32 (&cb, 0xE0000000u);
+        aml_w32 (&cb, 0xFEBFFFFFu);
+        aml_w32 (&cb, 0x00000000u);
+        aml_w32 (&cb, 0x1EC00000u);
+        aml_b (&cb, 0x79); aml_b (&cb, 0x00); /* EndTag */
 
-    body[n++] = 0x08;
-    body[n++] = '_'; body[n++] = 'P'; body[n++] = 'R'; body[n++] = 'T';
-    body[n++] = 0x12; /* PackageOp */
-    EMIT_PKGLEN (body, n, 1u + prt_n);
-    body[n++] = (uint8)prt_count;
-    memcpy (body + n, prt_entries, prt_n); n += prt_n;
+        aml_b (&b, 0x08); aml_name_seg (&b, "_CRS");
+        aml_b (&b, 0x11); /* BufferOp */
+        uint32 cp = aml_begin_pkg (&b);
+        aml_b (&b, 0x0A); aml_b (&b, (uint8)cb.pos);
+        aml_bytes (&b, crs, cb.pos);
+        aml_end_pkg (&b, cp);
+    }
 
-    #undef EMIT_PKGLEN
+    /* Dynamic _PRT for RTL8139 (0:3), MSER, SYM */
+    {
+        struct { uint32 dev; uint32 pin; uint32 irq; } routes[3];
+        uint32 rc = 0;
+        routes[rc].dev = 3u; routes[rc].pin = 0u; routes[rc].irq = x86_pci_route_irq (3u, 1u); rc++;
+        if (x86_mser_is_enabled ()) {
+            uint32 s = x86_mser_get_slot ();
+            routes[rc].dev = s; routes[rc].pin = 0u; routes[rc].irq = x86_pci_route_irq (s, 1u); rc++;
+        }
+        if (x86_sym_is_enabled ()) {
+            uint32 s = x86_sym_get_slot ();
+            routes[rc].dev = s; routes[rc].pin = 0u; routes[rc].irq = x86_pci_route_irq (s, 1u); rc++;
+        }
+        aml_b (&b, 0x08); aml_name_seg (&b, "_PRT");
+        aml_b (&b, 0x12);
+        uint32 pp = aml_begin_pkg (&b);
+        aml_b (&b, (uint8)rc);
+        for (uint32 i = 0; i < rc; i++) {
+            aml_b (&b, 0x12);
+            uint32 ep = aml_begin_pkg (&b);
+            aml_b (&b, 0x04);
+            aml_b (&b, 0x0C); aml_w32 (&b, (routes[i].dev << 16) | 0xFFFFu);
+            aml_b (&b, 0x0A); aml_b (&b, (uint8)routes[i].pin);
+            aml_b (&b, 0x00); /* Zero = global GSI */
+            aml_b (&b, 0x0A); aml_b (&b, (uint8)routes[i].irq);
+            aml_end_pkg (&b, ep);
+        }
+        aml_end_pkg (&b, pp);
+    }
 
-    uint32 total = 36u + n;
+    /* Standard LPC/ISA child devices (P1-28) */
+    aml_emit_simple_dev (&b, "PS2K", 0x0303D041u, 0x0060u, 0x05u, 1u);  /* PNP0303 keyboard */
+    aml_emit_simple_dev (&b, "PS2M", 0x130FD041u, 0x0000u, 0x00u, 12u); /* PNP0F13 PS/2 mouse */
+    aml_emit_simple_dev (&b, "COM1", 0x0105D041u, 0x03F8u, 0x08u, 4u);  /* PNP0501 serial */
+    aml_emit_simple_dev (&b, "RTC0", 0x000BD041u, 0x0070u, 0x02u, 8u);  /* PNP0B00 RTC */
+    aml_emit_simple_dev (&b, "TMR0", 0x0001D041u, 0x0040u, 0x04u, 0u);  /* PNP0100 PIT */
+    aml_emit_simple_dev (&b, "PIC0", 0x0000D041u, 0x0020u, 0x02u, 0u);  /* PNP0000 PIC */
+    aml_emit_simple_dev (&b, "MBRD", 0x020CD041u, X86_ACPI_PM_BASE, 0x40u, 0u); /* PNP0C02 ACPI PM */
+
+    aml_end_pkg (&b, pci_pkg);
+    aml_end_pkg (&b, sb_pkg);
+
+    uint32 total = 36u + b.pos;
     acpi_fill_hdr (buf, "DSDT", total, 2u, "K8DSDT  ");
     acpi_set_cksum (buf, total, 9u);
     return total;
@@ -224,6 +356,8 @@ static uint32 acpi_emit_dsdt (uint8 *buf)
 void x86_acpi_reset (void)
 {
     memset (&acpi, 0, sizeof (acpi));
+    /* [ACPI20] §4.7.2.2 / P0-10: SMI_CMD == 0 -> hardware-ACPI-only, SCI_EN=1 on reset */
+    acpi.pm1a_cnt = X86_ACPI_PM1_SCI_EN;
     acpi.tmr_base_ns = x86_monotonic_ns ();
 }
 
@@ -241,13 +375,21 @@ void x86_acpi_build_tables (void)
     uint32 base = (low_ram - X86_ACPI_TABLE_SIZE) & ~0xFFFu;
     acpi.table_base = (t_uint64)base;
 
-    uint8 buf[512];
+    uint8 buf[1024];
     uint32 cur = base;
+
+    /* 0. FACS (64-byte aligned, 64 bytes) [ACPI20] §5.2.9 (P1-27) */
+    uint32 facs_addr = (cur + 63u) & ~63u;
+    memset (buf, 0, 64u);
+    memcpy (buf + 0, "FACS", 4);
+    wr32 (buf + 4, 64u);
+    acpi_write_guest (facs_addr, buf, 64u);
+    cur = facs_addr + 64u;
 
     /* 1. DSDT */
     uint32 dsdt_addr = cur;
     memset (buf, 0, sizeof (buf));
-    uint32 dsdt_len = acpi_emit_dsdt (buf);
+    uint32 dsdt_len = acpi_emit_dsdt (buf, sizeof (buf));
     acpi_write_guest (dsdt_addr, buf, dsdt_len);
     cur = (cur + dsdt_len + 15u) & ~15u;
 
@@ -256,10 +398,11 @@ void x86_acpi_build_tables (void)
     uint32 fadt_len = 244u;
     memset (buf, 0, fadt_len);
     acpi_fill_hdr (buf, "FACP", fadt_len, 3u, "K8FADT  ");
+    wr32 (buf + 36, facs_addr);                     /* FIRMWARE_CTRL (32-bit) */
     wr32 (buf + 40, dsdt_addr);                     /* DSDT (32-bit) */
-    buf[45] = 0;                                    /* Preferred_PM_Profile = Unspecified */
+    buf[45] = 0;                                    /* Preferred_PM_Profile */
     wr16 (buf + 46, 9u);                            /* SCI_INT = IRQ 9 */
-    wr32 (buf + 48, 0u);                            /* SMI_CMD */
+    wr32 (buf + 48, 0u);                            /* SMI_CMD = 0 (hardware-ACPI-only) */
     wr32 (buf + 56, X86_ACPI_PM1A_STS);             /* PM1a_EVT_BLK */
     wr32 (buf + 64, X86_ACPI_PM1A_CNT);             /* PM1a_CNT_BLK */
     wr32 (buf + 76, X86_ACPI_PM_TMR);               /* PM_TMR_BLK */
@@ -268,15 +411,17 @@ void x86_acpi_build_tables (void)
     buf[89] = 2u;                                   /* PM1_CNT_LEN */
     buf[91] = 4u;                                   /* PM_TMR_LEN */
     buf[92] = 8u;                                   /* GPE0_BLK_LEN */
-    wr16 (buf + 96, 101u);                          /* P_LVL2_LAT (disabled >= 101) */
-    wr16 (buf + 98, 101u);                          /* P_LVL3_LAT (disabled >= 101) */
+    wr16 (buf + 96, 101u);                          /* P_LVL2_LAT (disabled) */
+    wr16 (buf + 98, 101u);                          /* P_LVL3_LAT (disabled) */
     wr16 (buf + 109, 0x0003u);                      /* IAPC_BOOT_ARCH: LEGACY_DEVICES | 8042 */
-    wr32 (buf + 112, (1u << 5) | (1u << 4) | (1u << 1)); /* C1=1<<1, PWR_BTN=1<<4, SLP_BTN=1<<5 */
+    /* P1-26: WBINVD (bit0) | PROC_C1 (bit2) | SLP_BUTTON (bit5); fixed PWRBTN (bit4=0) */
+    wr32 (buf + 112, (1u << 0) | (1u << 2) | (1u << 5));
+    wr64 (buf + 132, (t_uint64)facs_addr);          /* X_FIRMWARE_CTRL */
     wr64 (buf + 140, (t_uint64)dsdt_addr);          /* X_DSDT */
-    acpi_fill_gas (buf + 148, 1u, 32u, 0u, 2u, X86_ACPI_PM1A_STS); /* X_PM1a_EVT_BLK */
-    acpi_fill_gas (buf + 172, 1u, 16u, 0u, 2u, X86_ACPI_PM1A_CNT); /* X_PM1a_CNT_BLK */
-    acpi_fill_gas (buf + 208, 1u, 32u, 0u, 3u, X86_ACPI_PM_TMR);   /* X_PM_TMR_BLK */
-    acpi_fill_gas (buf + 220, 1u, 64u, 0u, 1u, X86_ACPI_GPE0_STS); /* X_GPE0_BLK */
+    acpi_fill_gas (buf + 148, 1u, 32u, 0u, 2u, X86_ACPI_PM1A_STS);
+    acpi_fill_gas (buf + 172, 1u, 16u, 0u, 2u, X86_ACPI_PM1A_CNT);
+    acpi_fill_gas (buf + 208, 1u, 32u, 0u, 3u, X86_ACPI_PM_TMR);
+    acpi_fill_gas (buf + 220, 1u, 64u, 0u, 1u, X86_ACPI_GPE0_STS);
     acpi_set_cksum (buf, fadt_len, 9u);
     acpi_write_guest (fadt_addr, buf, fadt_len);
     cur = (cur + fadt_len + 15u) & ~15u;
@@ -286,28 +431,31 @@ void x86_acpi_build_tables (void)
     memset (buf, 0, sizeof (buf));
     uint32 mn = 36u;
     wr32 (buf + mn, X86_LAPIC_BASE); mn += 4u;
-    wr32 (buf + mn, 1u); mn += 4u; /* PCAT_COMPAT = dual 8259 present */
+    wr32 (buf + mn, 1u); mn += 4u; /* PCAT_COMPAT */
     uint32 ncpus = x86_sys.ncpus ? x86_sys.ncpus : 1u;
     for (uint32 c = 0; c < ncpus; c++) {
         buf[mn++] = 0u; /* Type 0: Processor Local APIC */
         buf[mn++] = 8u;
-        buf[mn++] = (uint8)c; /* ACPI Processor ID */
-        buf[mn++] = (uint8)c; /* APIC ID */
-        wr32 (buf + mn, 1u); mn += 4u; /* Enabled */
+        buf[mn++] = (uint8)c;
+        buf[mn++] = (uint8)c;
+        wr32 (buf + mn, 1u); mn += 4u;
     }
     /* Type 1: I/O APIC (12 bytes) */
     buf[mn++] = 1u;
     buf[mn++] = 12u;
-    buf[mn++] = ncpus ? (uint8)ncpus : 1u; /* I/O APIC ID */
+    buf[mn++] = ncpus ? (uint8)ncpus : 1u;
     buf[mn++] = 0u;
     wr32 (buf + mn, X86_IOAPIC_BASE); mn += 4u;
-    wr32 (buf + mn, 0u); mn += 4u; /* GSI Base */
-    /* Type 2: Interrupt Source Override — IRQ 0 -> GSI 2 */
+    wr32 (buf + mn, 0u); mn += 4u;
+    /* Type 2: ISO — IRQ 0 -> GSI 2 */
     buf[mn++] = 2u; buf[mn++] = 10u; buf[mn++] = 0u; buf[mn++] = 0u;
     wr32 (buf + mn, 2u); mn += 4u; wr16 (buf + mn, 0u); mn += 2u;
-    /* Type 2: Interrupt Source Override — IRQ 9 (SCI) level-active-low */
+    /* Type 2: ISO — IRQ 9 (SCI) active-low level-triggered = 0x000F (P1-25) */
     buf[mn++] = 2u; buf[mn++] = 10u; buf[mn++] = 0u; buf[mn++] = 9u;
-    wr32 (buf + mn, 9u); mn += 4u; wr16 (buf + mn, 0x000Du); mn += 2u;
+    wr32 (buf + mn, 9u); mn += 4u; wr16 (buf + mn, 0x000Fu); mn += 2u;
+    /* Type 4: Local APIC NMI (all CPUs, LINT1, P1-33) */
+    buf[mn++] = 4u; buf[mn++] = 6u; buf[mn++] = 0xFFu;
+    wr16 (buf + mn, 0x0005u); mn += 2u; buf[mn++] = 1u;
     acpi_fill_hdr (buf, "APIC", mn, 1u, "K8MADT  ");
     acpi_set_cksum (buf, mn, 9u);
     acpi_write_guest (madt_addr, buf, mn);
@@ -317,28 +465,26 @@ void x86_acpi_build_tables (void)
     uint32 srat_addr = cur;
     memset (buf, 0, sizeof (buf));
     uint32 sn = 36u;
-    wr32 (buf + sn, 1u); sn += 4u; /* Table Revision (reserved = 1) */
+    wr32 (buf + sn, 1u); sn += 4u;
     wr64 (buf + sn, 0ULL); sn += 8u;
     for (uint32 c = 0; c < ncpus; c++) {
-        buf[sn++] = 0u; /* Processor Local APIC Affinity */
+        buf[sn++] = 0u;
         buf[sn++] = 16u;
-        buf[sn++] = 0u;        /* Proximity Domain [7:0] = 0 */
-        buf[sn++] = (uint8)c;  /* APIC ID */
-        wr32 (buf + sn, 1u); sn += 4u; /* Enabled */
-        buf[sn++] = 0u;        /* Local SAPIC EID */
+        buf[sn++] = 0u;
+        buf[sn++] = (uint8)c;
+        wr32 (buf + sn, 1u); sn += 4u;
+        buf[sn++] = 0u;
         memset (buf + sn, 0, 3); sn += 3u;
-        wr32 (buf + sn, 0u); sn += 4u; /* Clock Domain */
+        wr32 (buf + sn, 0u); sn += 4u;
     }
-    /* Memory Affinity: low RAM (0 .. low_ram) */
     buf[sn++] = 1u; buf[sn++] = 40u;
-    wr32 (buf + sn, 0u); sn += 4u;              /* Proximity Domain = 0 */
+    wr32 (buf + sn, 0u); sn += 4u;
     wr16 (buf + sn, 0u); sn += 2u;
-    wr64 (buf + sn, 0ULL); sn += 8u;            /* Base = 0 */
+    wr64 (buf + sn, 0ULL); sn += 8u;
     wr64 (buf + sn, (t_uint64)low_ram); sn += 8u;
     wr32 (buf + sn, 0u); sn += 4u;
-    wr32 (buf + sn, 1u); sn += 4u;              /* Flags: Enabled */
+    wr32 (buf + sn, 1u); sn += 4u;
     wr64 (buf + sn, 0ULL); sn += 8u;
-    /* Memory Affinity: high RAM (>4 GB) if mem_size64 > X86_K8_PCI_HOLE_BASE */
     if (x86_sys.mem_size64 > X86_K8_PCI_HOLE_BASE) {
         t_uint64 hi_len = x86_sys.mem_size64 - X86_K8_PCI_HOLE_BASE;
         buf[sn++] = 1u; buf[sn++] = 40u;
@@ -381,12 +527,11 @@ void x86_acpi_build_tables (void)
     /* 7. RSDP v2 at 0x000E0000 [ACPI20] §5.2.5.3 */
     memset (buf, 0, 36);
     memcpy (buf + 0, "RSD PTR ", 8);
-    /* buf[8] = v1 checksum (bytes 0..19) */
     memcpy (buf + 9, "SIMHNG", 6);
-    buf[15] = 2u;                               /* Revision = 2 (ACPI 2.0+) */
-    wr32 (buf + 16, rsdt_addr);                 /* RsdtAddress */
-    wr32 (buf + 20, 36u);                       /* Length */
-    wr64 (buf + 24, (t_uint64)xsdt_addr);       /* XsdtAddress */
+    buf[15] = 2u;
+    wr32 (buf + 16, rsdt_addr);
+    wr32 (buf + 20, 36u);
+    wr64 (buf + 24, (t_uint64)xsdt_addr);
     acpi_set_cksum (buf, 20u, 8u);
     acpi_set_cksum (buf, 36u, 32u);
     acpi_write_guest (X86_ACPI_RSDP_ADDR, buf, 36u);
@@ -395,9 +540,8 @@ void x86_acpi_build_tables (void)
 static uint32 acpi_read_pm_tmr (void)
 {
     t_uint64 dt_ns = x86_monotonic_ns () - acpi.tmr_base_ns;
-    /* 3.579545 MHz => ticks = dt_ns * 3579545 / 1e9 */
     t_uint64 ticks = (dt_ns * 3579545ULL) / 1000000000ULL;
-    return (uint32)(ticks & 0x00FFFFFFULL); /* 24-bit ACPI PM Timer */
+    return (uint32)(ticks & 0x00FFFFFFULL);
 }
 
 t_bool x86_acpi_io_rd (uint16 port, uint32 size, uint32 *val)
@@ -408,50 +552,56 @@ t_bool x86_acpi_io_rd (uint16 port, uint32 size, uint32 *val)
         return FALSE;
     uint32 off = (uint32)(port - X86_ACPI_PM_BASE);
     uint32 res = 0;
-    if (off == 0x00u)
-        res = acpi.pm1a_sts;
-    else if (off == 0x02u)
-        res = acpi.pm1a_en;
-    else if (off == 0x04u)
-        res = acpi.pm1a_cnt;
-    else if (off >= 0x08u && off < 0x0Cu) {
-        uint32 t = acpi_read_pm_tmr ();
-        res = t >> ((off - 0x08u) * 8u);
-    } else if (off == 0x20u)
-        res = acpi.gpe0_sts;
-    else if (off == 0x24u)
-        res = acpi.gpe0_en;
-    if (size == 1u)
-        res &= 0xFFu;
-    else if (size == 2u)
-        res &= 0xFFFFu;
+    /* Byte/word/dword lane-aware access (P1-30) */
+    if (off < 0x02u) {
+        res = (uint32)acpi.pm1a_sts >> ((off & 1u) * 8u);
+    } else if (off < 0x04u) {
+        res = (uint32)acpi.pm1a_en >> ((off & 1u) * 8u);
+    } else if (off < 0x06u) {
+        res = (uint32)acpi.pm1a_cnt >> ((off & 1u) * 8u);
+    } else if (off >= 0x08u && off < 0x0Cu) {
+        res = acpi_read_pm_tmr () >> ((off - 0x08u) * 8u);
+    } else if (off >= 0x20u && off < 0x24u) {
+        res = acpi.gpe0_sts >> ((off & 3u) * 8u);
+    } else if (off >= 0x24u && off < 0x28u) {
+        res = acpi.gpe0_en >> ((off & 3u) * 8u);
+    }
+    if (size == 1u) res &= 0xFFu;
+    else if (size == 2u) res &= 0xFFFFu;
     *val = res;
     return TRUE;
 }
 
 t_bool x86_acpi_io_wr (uint16 port, uint32 val, uint32 size)
 {
-    (void)size;
     if (x86_sys.machine != X86_MACH_K8)
         return FALSE;
     if (port < X86_ACPI_PM_BASE || port > X86_ACPI_PM_END)
         return FALSE;
     uint32 off = (uint32)(port - X86_ACPI_PM_BASE);
-    if (off == 0x00u)
-        acpi.pm1a_sts &= (uint16)~val; /* RW1C */
-    else if (off == 0x02u)
-        acpi.pm1a_en = (uint16)val;
-    else if (off == 0x04u) {
-        acpi.pm1a_cnt = (uint16)(val & ~X86_ACPI_PM1_SLP_EN);
-        if (val & X86_ACPI_PM1_SLP_EN) {
-            uint32 typ = (val & X86_ACPI_PM1_SLP_TYP_MK) >> X86_ACPI_PM1_SLP_TYP_SH;
+    uint32 mask = (size == 1u) ? 0xFFu : (size == 2u) ? 0xFFFFu : 0xFFFFFFFFu;
+    uint32 v = val & mask;
+    if (off < 0x02u) {
+        acpi.pm1a_sts &= (uint16)~(v << ((off & 1u) * 8u)); /* RW1C byte lane */
+    } else if (off < 0x04u) {
+        uint32 sh = (off & 1u) * 8u;
+        acpi.pm1a_en = (uint16)((acpi.pm1a_en & ~(mask << sh)) | (v << sh));
+    } else if (off < 0x06u) {
+        uint32 sh = (off & 1u) * 8u;
+        uint32 full = (acpi.pm1a_cnt & ~(mask << sh)) | (v << sh);
+        /* P0-10: keep SCI_EN sticky-1 while SMI_CMD == 0 */
+        acpi.pm1a_cnt = (uint16)((full & ~X86_ACPI_PM1_SLP_EN) | X86_ACPI_PM1_SCI_EN);
+        if (full & X86_ACPI_PM1_SLP_EN) {
+            uint32 typ = (full & X86_ACPI_PM1_SLP_TYP_MK) >> X86_ACPI_PM1_SLP_TYP_SH;
             if (typ == X86_ACPI_SLP_TYP_S5)
                 acpi.poweroff_req = TRUE;
         }
-    } else if (off == 0x20u)
-        acpi.gpe0_sts &= ~val; /* RW1C */
-    else if (off == 0x24u)
-        acpi.gpe0_en = val;
+    } else if (off >= 0x20u && off < 0x24u) {
+        acpi.gpe0_sts &= ~(v << ((off & 3u) * 8u)); /* RW1C byte lane */
+    } else if (off >= 0x24u && off < 0x28u) {
+        uint32 sh = (off & 3u) * 8u;
+        acpi.gpe0_en = (acpi.gpe0_en & ~(mask << sh)) | (v << sh);
+    }
     return TRUE;
 }
 

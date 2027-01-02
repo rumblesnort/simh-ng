@@ -170,18 +170,20 @@ typedef struct x86_periph_ops {
 
 /* Descriptor table pseudo-register (GDTR / IDTR) */
 typedef struct x86_dtr {
-    uint32 base;
-    uint16 limit;
+    uint32   base;
+    t_uint64 base64;
+    uint16   limit;
 } X86_DTR;
 
 /* Cached segment descriptor (hidden portion loaded on selector write) */
 typedef struct x86_seg_cache {
-    uint32 base;
-    uint32 limit;
-    uint8  access;
-    t_bool db32;            /* D/B bit: TRUE = 32-bit default operand/stack size */
-    t_bool gran;            /* G bit: TRUE = 4 KB limit granularity */
-    t_bool l;               /* L bit (bit 53): TRUE = 64-bit code segment (Long Mode) */
+    uint32   base;
+    t_uint64 base64;
+    uint32   limit;
+    uint8    access;
+    t_bool   db32;            /* D/B bit: TRUE = 32-bit default operand/stack size */
+    t_bool   gran;            /* G bit: TRUE = 4 KB limit granularity */
+    t_bool   l;               /* L bit (bit 53): TRUE = 64-bit code segment (Long Mode) */
 } X86_SEG_CACHE;
 
 /* x87 FPU state (P6 integrated IEEE-754 FPU) */
@@ -219,6 +221,16 @@ typedef struct x86_tlb_entry {
     uint32 paddr_base;      /* physical 4 KB page base; bit 0 = PTE.G (Global) */
     uint8 *host_base;       /* x86_sys.mem + paddr_base (direct RAM pages only) */
 } X86_TLB_ENTRY;
+
+/* Software TLB for Long Mode 4-level paging (64-entry direct-mapped) */
+#define X86_LM_TLB_ENTRIES  64u
+#define X86_LM_TLB_MASK     (X86_LM_TLB_ENTRIES - 1u)
+
+typedef struct x86_lm_tlb_entry {
+    t_uint64 va_page;       /* Canonical 4 KB virtual page base */
+    t_uint64 pa_page;       /* Physical 4 KB page base */
+    uint8    flags;         /* bit0=valid, bit1=W, bit2=U, bit3=NX, bit4=G, bit5=D */
+} X86_LM_TLB_ENTRY;
 
 /* Per-CPU state (Dual Pentium Pro SMP) */
 typedef struct x86_cpu_ctx {
@@ -279,6 +291,13 @@ typedef struct x86_cpu_ctx {
     t_uint64 msr_gs_base;   /* 0xC0000101 */
     t_uint64 msr_kgs_base;  /* 0xC0000102 (KernelGSBase) */
     t_uint64 msr_pat;       /* 0x00000277 */
+    t_uint64 msr_mtrr_physbase[8]; /* 0x200, 0x202, ... 0x20E */
+    t_uint64 msr_mtrr_physmask[8]; /* 0x201, 0x203, ... 0x20F */
+    t_uint64 msr_mtrr_fix[11];     /* 0x250, 0x258, 0x259, 0x268..0x26F */
+    t_uint64 msr_k8_syscfg;        /* 0xC0010010 */
+    t_uint64 msr_k8_hwcr;          /* 0xC0010015 */
+    t_uint64 msr_k8_top_mem;       /* 0xC001001A */
+    t_uint64 msr_k8_top_mem2;      /* 0xC001001D */
     t_uint64 mm[8];         /* MMX registers MM0..MM7 */
     t_uint64 xmm[16][2];    /* SSE/SSE2 registers XMM0..XMM15 ([0]=lo64, [1]=hi64) */
     uint32   mxcsr;         /* SSE MXCSR control/status (reset 0x1F80) */
@@ -286,6 +305,12 @@ typedef struct x86_cpu_ctx {
     t_bool   lm_faulted;    /* Internal fault flag inside x86_lm_step */
     uint32   lm_fault_vec;  /* Pending exception vector in Long Mode */
     uint32   lm_fault_err;  /* Pending exception error code in Long Mode */
+    uint32   lm_intr_depth; /* Nested exception/IRQ depth in Long Mode */
+    X86_LM_TLB_ENTRY lm_tlb[X86_LM_TLB_ENTRIES];
+    t_uint64 lm_fetch_va_page;
+    t_uint64 lm_fetch_pa_page;
+    t_bool   lm_fetch_valid;
+    uint8   *lm_fetch_host; /* Direct RAM host pointer for current fetch page */
 } X86_CPU_CTX;
 
 /* Shared system state */
@@ -321,13 +346,29 @@ extern void   x86_lm_sync_to_32 (X86_CPU_CTX *ctx);
 extern void   x86_lm_update_lma (X86_CPU_CTX *ctx);
 extern t_bool x86_lm_translate (X86_CPU_CTX *ctx, t_uint64 va, t_bool is_write,
                                 t_bool is_exec, t_bool is_user, t_uint64 *out_pa);
+extern t_bool x86_lm_translate_ex (X86_CPU_CTX *ctx, t_uint64 va, t_bool is_write,
+                                   t_bool is_exec, t_bool is_user, t_bool is_stack,
+                                   t_uint64 *out_pa);
 extern t_bool x86_lm_rd_mem (X86_CPU_CTX *ctx, t_uint64 va, void *dst, uint32 len, t_bool is_exec);
 extern t_bool x86_lm_wr_mem (X86_CPU_CTX *ctx, t_uint64 va, const void *src, uint32 len);
+extern t_bool x86_lm_rd_mem_ex (X86_CPU_CTX *ctx, t_uint64 va, void *dst, uint32 len,
+                                t_bool is_exec, t_bool is_stack);
+extern t_bool x86_lm_wr_mem_ex (X86_CPU_CTX *ctx, t_uint64 va, const void *src, uint32 len,
+                                t_bool is_stack);
 extern void   x86_lm_raise_fault (X86_CPU_CTX *ctx, uint32 vec, uint32 err);
+extern void   x86_lm_deliver_irq (X86_CPU_CTX *ctx, uint8 vec);
+extern void   x86_lm_tlb_flush_all (X86_CPU_CTX *ctx);
+extern void   x86_lm_tlb_flush_nonglobal (X86_CPU_CTX *ctx);
+extern void   x86_lm_tlb_invlpg (X86_CPU_CTX *ctx, t_uint64 va);
+extern void   x86_k8_cpuid (X86_CPU_CTX *ctx, uint32 leaf,
+                            uint32 *a, uint32 *b, uint32 *c, uint32 *d);
+extern t_bool x86_lm_exec_x87 (X86_CPU_CTX *ctx, uint8 op, uint8 rex,
+                               t_uint64 (*read_ea)(X86_CPU_CTX *, uint8, uint8));
 extern t_bool x86_sse_exec_0f (X86_CPU_CTX *ctx, uint8 pfx, uint8 op, uint8 rex,
                                t_bool is_64, t_uint64 (*read_ea_addr)(X86_CPU_CTX *ctx, uint8 modrm, uint8 rex));
 extern void   x86_sse_fxsave (X86_CPU_CTX *ctx, t_uint64 va);
 extern void   x86_sse_fxrstor (X86_CPU_CTX *ctx, t_uint64 va);
+extern t_bool x86_phys_is_direct_ram (uint32 paddr, uint32 size);
 
 /* Chipset / memory / I/O functions (x86_chipset.c) */
 extern t_stat x86_chipset_init (void);
