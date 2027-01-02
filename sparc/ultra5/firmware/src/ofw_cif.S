@@ -4268,8 +4268,8 @@ cif_rd_ih:
 
 cif_rd_ramdisk:
     ! %o3 = ih_entry_pa, %o5 = OFW_SRAM_PA
-    mov     0x618, %g1
-    ldxa    [%o5 + %g1] 0x14, %o4    ! rd_size
+    set     0xFEE8, %g1
+    ldxa    [%o5 + %g1] 0x14, %o4    ! rd_size (relocated out of 0x618/BOARD_FL2)
     mov     16, %g1
     ldxa    [%o3 + %g1] 0x14, %o2    ! seek_pos
     cmp     %o2, %o4
@@ -4290,8 +4290,8 @@ cif_rd_ramdisk:
     ! Save actual (%o1) in SRAM +0x570; compute src_pa = rd_pa + old_seek_pos
     mov     0x570, %g1
     stxa    %o1, [%o5 + %g1] 0x14
-    mov     0x610, %g1
-    ldxa    [%o5 + %g1] 0x14, %o4    ! rd_pa
+    set     0xFEE0, %g1
+    ldxa    [%o5 + %g1] 0x14, %o4    ! rd_pa (relocated out of 0x610/M64_W)
     add     %o4, %o2, %o4            ! %o4 = src_pa
     ldx     [%o0 + 32], %o2          ! %o2 = dst VA
     clr     %o3                      ! offset = 0

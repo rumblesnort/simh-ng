@@ -47,7 +47,8 @@ typedef struct {
     t_bool saw_hash;        /* TRUE after '#' pending '.' */
     t_bool power_on;        /* Chassis power state */
 
-    uint8  idx;             /* Selected indirect register index */
+    uint8  idx;             /* Selected command/register index */
+    uint8  status;          /* Handshake status (LOM_SR_READY | LOM_SR_DATA_AVAIL) */
     uint8  fault_led;       /* 0 = off, 1 = on */
     uint8  alarm_mask;      /* Bits 0..2 = Alarms 1..3 */
     uint8  wdt_ctrl;        /* Bit 0 = enable, Bit 1 = reset on timeout */
@@ -66,6 +67,7 @@ static LOM_STATE lom = {
     FALSE,         /* saw_hash */
     TRUE,          /* power_on */
     0u,            /* idx */
+    LOM_SR_READY,  /* status */
     0u,            /* fault_led */
     0u,            /* alarm_mask */
     0u,            /* wdt_ctrl */
@@ -102,6 +104,7 @@ t_bool netrat1_lom_escape_enabled(void)
 void netrat1_lom_reset_state(void)
 {
     lom.idx = 0u;
+    lom.status = LOM_SR_READY;
     lom.in_shell = FALSE;
     lom.saw_hash = FALSE;
     lom.power_on = TRUE;
@@ -132,13 +135,25 @@ static uint8 lom_reg_read(uint8 idx)
     case LOM_REG_WDT_CTRL:    return lom.wdt_ctrl;
     case LOM_REG_WDT_TIMEOUT: return lom.wdt_timeout;
     case LOM_REG_WDT_PET:     return (uint8)(lom.wdt_pets & 0xFFu);
-    case LOM_REG_POWER_CTRL:  return lom.power_on ? 0x01u : 0x00u;
+    case LOM_REG_POWER_CTRL:  return lom.power_on ? 0x00u : 0x01u; /* bit 0 = power-off */
     case LOM_REG_MODEL:       return (uint8)lom.model;
     default:                  return 0x00u;
     }
 }
 
-/* [LOMLITE] / [OPENBSD-LOM] Write indirect LOMlite register */
+static void netrat1_request_halt(t_bool do_reset)
+{
+    if (do_reset) {
+        lom_puts("\nLOMlite: reset requested\n");
+        reset_all(0);
+    } else {
+        lom.power_on = FALSE;
+        lom_puts("\nLOMlite: poweroff requested\nHALT\n");
+        sparc_halt_req = TRUE;
+    }
+}
+
+/* [LOMLITE] / [OPENBSD-LOM] Write command/register value */
 static void lom_reg_write(uint8 idx, uint8 val)
 {
     switch (idx) {
@@ -158,14 +173,10 @@ static void lom_reg_write(uint8 idx, uint8 val)
         lom.wdt_pets++;
         break;
     case LOM_REG_POWER_CTRL:
-        if (val == 0x01u) {
-            lom.power_on = FALSE;
-            lom_puts("\nLOMlite: poweroff requested\nHALT\n");
-            stop_cpu = 1;
-        } else if (val == 0x02u) {
-            lom_puts("\nLOMlite: reset requested\n");
-            stop_cpu = 1;
-        }
+        if (val == 0x01u)
+            netrat1_request_halt(FALSE);
+        else if (val == 0x02u)
+            netrat1_request_halt(TRUE);
         break;
     default:
         break;
@@ -175,10 +186,17 @@ static void lom_reg_write(uint8 idx, uint8 val)
 uint8 netrat1_lom_read(uint32 off)
 {
     switch (off & 3u) {
-    case LOM_PORT_IDX:    return lom.idx;
-    case LOM_PORT_DATA:   return lom_reg_read(lom.idx);
-    case LOM_PORT_STATUS: return 0x00u; /* controller ready */
-    default:              return 0x00u;
+    case LOM_PORT_IDX:
+        return lom.idx;
+    case LOM_PORT_DATA: {
+        uint8 v = lom_reg_read(lom.idx);
+        lom.status = LOM_SR_READY;
+        return v;
+    }
+    case LOM_PORT_STATUS:
+        return lom.status;
+    default:
+        return 0x00u;
     }
 }
 
@@ -187,9 +205,11 @@ void netrat1_lom_write(uint32 off, uint8 val)
     switch (off & 3u) {
     case LOM_PORT_IDX:
         lom.idx = val;
+        lom.status = (uint8)(LOM_SR_READY | LOM_SR_DATA_AVAIL);
         break;
     case LOM_PORT_DATA:
         lom_reg_write(lom.idx, val);
+        lom.status = LOM_SR_READY;
         break;
     default:
         break;
@@ -250,12 +270,9 @@ static void lom_exec_cmd(const char *cmd)
         lom.power_on = TRUE;
         lom_puts("Power is ON.\n");
     } else if (strcmp(cmd, "poweroff") == 0) {
-        lom.power_on = FALSE;
-        lom_puts("Power off requested.\nHALT\n");
-        stop_cpu = 1;
+        netrat1_request_halt(FALSE);
     } else if (strcmp(cmd, "reset") == 0) {
-        lom_puts("Reset requested.\n");
-        stop_cpu = 1;
+        netrat1_request_halt(TRUE);
     } else if (strcmp(cmd, "faulton") == 0) {
         lom.fault_led = 1u;
         lom_puts("Fault LED ON.\n");
@@ -294,8 +311,12 @@ t_bool netrat1_lom_filter_rx(uint8 ch)
                 lom_puts("\nlom> ");
                 return TRUE;
             }
-            /* Replay buffered '#' to guest UART if not followed by '.' */
+            /* Replay buffered '#' to guest UART; re-arm if current char is also '#' (P2-21). */
             ultra5_se_inject_rx('#');
+            if (ch == '#') {
+                lom.saw_hash = TRUE;
+                return TRUE;
+            }
             return FALSE;
         }
         if (ch == '#') {

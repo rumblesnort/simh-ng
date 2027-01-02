@@ -39,15 +39,36 @@
 #include "sparc_jit.h"
 #include <string.h>
 
+#if SPARC_HAS_PTHREAD
+#include <pthread.h>
+/* Leaf mutex strictly below sparc_intr_mtx; protects iommu_tlb[], rr, gen, and TSB reads. */
+static pthread_mutex_t psycho_iommu_mtx = PTHREAD_MUTEX_INITIALIZER;
+static void psycho_iommu_lock(void)   { pthread_mutex_lock(&psycho_iommu_mtx); }
+static void psycho_iommu_unlock(void) { pthread_mutex_unlock(&psycho_iommu_mtx); }
+#else
+static void psycho_iommu_lock(void)   {}
+static void psycho_iommu_unlock(void) {}
+#endif
+
 static uint64_t rd_be64_ram(t_uint64 pa)
 {
-    uint64_t v = 0ULL;
-    uint32 i;
     if (!sparc_mem || pa > sparc_mem_size || 8u > sparc_mem_size - pa)
         return 0ULL;
-    for (i = 0u; i < 8u; i++)
-        v = (v << 8) | (uint64_t)sparc_mem[pa + i];
-    return v;
+    if ((pa & 7ULL) == 0ULL) {
+        uint64_t raw = __atomic_load_n((const uint64_t *)(sparc_mem + pa), __ATOMIC_ACQUIRE);
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        return __builtin_bswap64(raw);
+#else
+        return raw;
+#endif
+    }
+    {
+        uint64_t v = 0ULL;
+        uint32 i;
+        for (i = 0u; i < 8u; i++)
+            v = (v << 8) | (uint64_t)sparc_mem[pa + i];
+        return v;
+    }
 }
 
 void sparc_psycho_init(SPARC_PSYCHO_BUS *bus)
@@ -95,9 +116,11 @@ void sparc_psycho_reset(SPARC_PSYCHO_BUS *bus)
         SPARC_PSYCHO *p = &bus->ctrl[i];
         p->iommu_ctrl = 0ULL;
         p->iommu_tsb = 0ULL;
+        psycho_iommu_lock();
         p->iommu_tlb_gen++;
         p->iommu_tlb_rr = 0u;
         memset(p->iommu_tlb, 0, sizeof(p->iommu_tlb));
+        psycho_iommu_unlock();
         memset(p->imr, 0, sizeof(p->imr));
         {
             uint32 s;
@@ -170,6 +193,13 @@ static uint32 psycho_imr_target_tid(const SPARC_PSYCHO *p, uint32 idx)
     return tid;
 }
 
+static void psycho_mark_pending(SPARC_PSYCHO *p, uint32 idx, uint32 tid)
+{
+    p->irq_pending[idx] = TRUE;
+    __atomic_store_n(&sparc_cpus[tid].ext_pending, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&sparc_cpus[tid].irq_dirty, 1u, __ATOMIC_RELEASE);
+}
+
 void sparc_psycho_pbm_write(SPARC_PSYCHO *p, uint32 off, uint32 size, t_uint64 val)
 {
     (void)size;
@@ -181,26 +211,31 @@ void sparc_psycho_pbm_write(SPARC_PSYCHO *p, uint32 off, uint32 size, t_uint64 v
         return;
     }
     if (off == PSYCHO_REG_IOMMU_CTRL) {
+        psycho_iommu_lock();
         p->iommu_ctrl = val;
         p->iommu_tlb_gen++;
+        psycho_iommu_unlock();
         return;
     }
     if (off == PSYCHO_REG_IOMMU_TSB) {
+        psycho_iommu_lock();
         p->iommu_tsb = val;
         p->iommu_tlb_gen++;
+        psycho_iommu_unlock();
         return;
     }
-    if (off == PSYCHO_REG_IOMMU_FLUSH) {
+    if (off == PSYCHO_REG_IOMMU_FLUSH || off == PSYCHO_REG_STC_FLUSH) {
+        /* [PSYCHO] 0x0210 = IOMMU flush, 0x0218 = IOMMU CTXFLUSH (bump IOTLB gen). */
+        psycho_iommu_lock();
         p->iommu_tlb_gen++;
+        psycho_iommu_unlock();
         return;
     }
-    if (off == PSYCHO_REG_STC_FLUSH ||
-        off == PSYCHO_REG_PBMA_STC_FLUSH || off == PSYCHO_REG_PBMB_STC_FLUSH) {
+    if (off == PSYCHO_REG_PBMA_STC_FLUSH || off == PSYCHO_REG_PBMB_STC_FLUSH) {
         return;
     }
-    if (off == PSYCHO_REG_PBMA_STC_SYNC || off == PSYCHO_REG_PBMB_STC_SYNC ||
-        off == 0x2818u || off == 0x4818u) {
-        /* [PSYCHO] Write completion word to guest sync PA (matches ultra5_io.c Sabre). */
+    if (off == PSYCHO_REG_PBMA_STC_SYNC || off == PSYCHO_REG_PBMB_STC_SYNC) {
+        /* [PSYCHO] 0x2810 / 0x4810 = FLUSHSYNC (0x2818/0x4818 are STC ctx flush, not sync PA). */
         t_uint64 sync_pa = val & ~0x7ULL;
         if (sparc_mem != NULL && sync_pa <= sparc_mem_size && 8ULL <= sparc_mem_size - sync_pa) {
             sparc_mem[sync_pa + 0u] = 0u; sparc_mem[sync_pa + 1u] = 0u;
@@ -229,8 +264,7 @@ void sparc_psycho_pbm_write(SPARC_PSYCHO *p, uint32 off, uint32 size, t_uint64 v
             p->imr[base + k] = val;
             if ((val & PSYCHO_IMR_VALID) && ((p->irq_level_mask >> (base + k)) & 1ULL)) {
                 uint32 tid = psycho_imr_target_tid(p, base + k);
-                p->irq_pending[base + k] = TRUE;
-                __atomic_store_n(&sparc_cpus[tid].irq_dirty, 1u, __ATOMIC_RELEASE);
+                psycho_mark_pending(p, base + k, tid);
                 wake_mask |= (1u << tid);
             }
         }
@@ -250,8 +284,7 @@ void sparc_psycho_pbm_write(SPARC_PSYCHO *p, uint32 off, uint32 size, t_uint64 v
             p->imr[idx] = val;
             if ((val & PSYCHO_IMR_VALID) && ((p->irq_level_mask >> idx) & 1ULL)) {
                 tid = psycho_imr_target_tid(p, idx);
-                p->irq_pending[idx] = TRUE;
-                __atomic_store_n(&sparc_cpus[tid].irq_dirty, 1u, __ATOMIC_RELEASE);
+                psycho_mark_pending(p, idx, tid);
                 do_wake = TRUE;
             }
             sparc_intr_unlock();
@@ -268,8 +301,7 @@ void sparc_psycho_pbm_write(SPARC_PSYCHO *p, uint32 off, uint32 size, t_uint64 v
         p->imr[idx] = val;
         if ((val & PSYCHO_IMR_VALID) && ((p->irq_level_mask >> idx) & 1ULL)) {
             tid = psycho_imr_target_tid(p, idx);
-            p->irq_pending[idx] = TRUE;
-            __atomic_store_n(&sparc_cpus[tid].irq_dirty, 1u, __ATOMIC_RELEASE);
+            psycho_mark_pending(p, idx, tid);
             do_wake = TRUE;
         }
         sparc_intr_unlock();
@@ -287,8 +319,7 @@ void sparc_psycho_pbm_write(SPARC_PSYCHO *p, uint32 off, uint32 size, t_uint64 v
             p->irq_pending[idx] = FALSE;
             if ((p->imr[idx] & PSYCHO_IMR_VALID) && ((p->irq_level_mask >> idx) & 1ULL)) {
                 tid = psycho_imr_target_tid(p, idx);
-                p->irq_pending[idx] = TRUE;
-                __atomic_store_n(&sparc_cpus[tid].irq_dirty, 1u, __ATOMIC_RELEASE);
+                psycho_mark_pending(p, idx, tid);
                 do_wake = TRUE;
             }
             sparc_intr_unlock();
@@ -307,8 +338,7 @@ void sparc_psycho_pbm_write(SPARC_PSYCHO *p, uint32 off, uint32 size, t_uint64 v
             p->irq_pending[idx] = FALSE;
             if ((p->imr[idx] & PSYCHO_IMR_VALID) && ((p->irq_level_mask >> idx) & 1ULL)) {
                 tid = psycho_imr_target_tid(p, idx);
-                p->irq_pending[idx] = TRUE;
-                __atomic_store_n(&sparc_cpus[tid].irq_dirty, 1u, __ATOMIC_RELEASE);
+                psycho_mark_pending(p, idx, tid);
                 do_wake = TRUE;
             }
             sparc_intr_unlock();
@@ -340,8 +370,7 @@ void sparc_psycho_set_irq(SPARC_PSYCHO *p, uint32 ino, t_bool level)
         p->irq_level_mask |= (1ULL << idx);
         if ((p->imr[idx] & PSYCHO_IMR_VALID) && p->icr[idx] == PSYCHO_ICR_IDLE) {
             tid = psycho_imr_target_tid(p, idx);
-            p->irq_pending[idx] = TRUE;
-            __atomic_store_n(&sparc_cpus[tid].irq_dirty, 1u, __ATOMIC_RELEASE);
+            psycho_mark_pending(p, idx, tid);
             do_wake = TRUE;
         }
     } else {
@@ -374,7 +403,11 @@ t_bool sparc_psycho_deliver_pending(SPARC_PSYCHO *p, SPARC_CPU *cpu)
 {
     uint32 i;
     t_bool delivered = FALSE;
+    t_bool any_more = FALSE;
     if (!p || !cpu)
+        return FALSE;
+    /* Fast-path early-out when no external IRQ targets this vCPU (Perf-3). */
+    if (!__atomic_load_n(&cpu->ext_pending, __ATOMIC_ACQUIRE))
         return FALSE;
     sparc_intr_lock();
     if (cpu->intr_rx_reg & (1ULL << 5)) { /* [US12] BUSY: wait for guest to ack */
@@ -389,15 +422,21 @@ t_bool sparc_psycho_deliver_pending(SPARC_PSYCHO *p, SPARC_CPU *cpu)
         /* [PSYCHO] Route mondo strictly to target IMR TID (fallback CPU 0 if offline). */
         if (psycho_imr_target_tid(p, i) != cpu->upa_mid)
             continue;
-        p->irq_pending[i] = FALSE;
-        p->icr[i] = PSYCHO_ICR_PENDING;
-        cpu->intr_data[0] = (t_uint64)(p->ino_base | i);
-        cpu->intr_data[1] = 0ULL;
-        cpu->intr_data[2] = 0ULL;
-        cpu->intr_rx_reg |= (1ULL << 5); /* [US12] BUSY */
-        delivered = TRUE;
-        break;
+        if (!delivered) {
+            p->irq_pending[i] = FALSE;
+            p->icr[i] = PSYCHO_ICR_PENDING;
+            cpu->intr_data[0] = (t_uint64)(p->ino_base | i);
+            cpu->intr_data[1] = 0ULL;
+            cpu->intr_data[2] = 0ULL;
+            cpu->intr_rx_reg |= (1ULL << 5); /* [US12] BUSY */
+            delivered = TRUE;
+        } else {
+            any_more = TRUE;
+            break;
+        }
     }
+    if (!any_more)
+        __atomic_store_n(&cpu->ext_pending, 0u, __ATOMIC_RELEASE);
     sparc_intr_unlock();
     return delivered;
 }
@@ -410,9 +449,12 @@ t_bool sparc_psycho_iommu_translate(SPARC_PSYCHO *p, t_uint64 dma_addr, t_uint64
 
     if (!p || !pa_out)
         return FALSE;
+
+    psycho_iommu_lock();
     ctrl = p->iommu_ctrl;
     if (!(ctrl & 1ULL)) {
         t_uint64 bypass_pa = dma_addr & 0xFFFFFFFFULL;
+        psycho_iommu_unlock();
         if (bypass_pa >= sparc_mem_size)
             return FALSE;
         *pa_out = bypass_pa;
@@ -431,6 +473,7 @@ t_bool sparc_psycho_iommu_translate(SPARC_PSYCHO *p, t_uint64 dma_addr, t_uint64
             p->iommu_tlb[i].vpn == vpn &&
             p->iommu_tlb[i].page_shift == page_shift) {
             pa = p->iommu_tlb[i].pbase | (dma_addr & page_mask);
+            psycho_iommu_unlock();
             if (pa >= sparc_mem_size)
                 return FALSE;
             *pa_out = pa;
@@ -441,15 +484,21 @@ t_bool sparc_psycho_iommu_translate(SPARC_PSYCHO *p, t_uint64 dma_addr, t_uint64
     tsb_base = p->iommu_tsb & ~0x1FFFULL;
     idx = vpn & ((1024ULL << tsbsz) - 1ULL);
     tte_pa = tsb_base + (idx << 3);
-    if (!sparc_mem || tte_pa > sparc_mem_size || 8ULL > sparc_mem_size - tte_pa)
+    if (!sparc_mem || tte_pa > sparc_mem_size || 8ULL > sparc_mem_size - tte_pa) {
+        psycho_iommu_unlock();
         return FALSE;
+    }
     tte = rd_be64_ram(tte_pa);
-    if (!(tte & (1ULL << 63)))
+    if (!(tte & (1ULL << 63))) {
+        psycho_iommu_unlock();
         return FALSE;
+    }
     pbase = tte & 0x000001FFFFFFE000ULL & ~page_mask;
     pa = pbase | (dma_addr & page_mask);
-    if (pa >= sparc_mem_size)
+    if (pa >= sparc_mem_size) {
+        psycho_iommu_unlock();
         return FALSE;
+    }
 
     ins = p->iommu_tlb_rr & PSYCHO_IOMMU_TLB_MASK;
     p->iommu_tlb_rr = (p->iommu_tlb_rr + 1u) & PSYCHO_IOMMU_TLB_MASK;
@@ -458,6 +507,7 @@ t_bool sparc_psycho_iommu_translate(SPARC_PSYCHO *p, t_uint64 dma_addr, t_uint64
     p->iommu_tlb[ins].gen = p->iommu_tlb_gen;
     p->iommu_tlb[ins].page_shift = (uint8)page_shift;
     p->iommu_tlb[ins].valid = 1u;
+    psycho_iommu_unlock();
 
     *pa_out = pa;
     return TRUE;

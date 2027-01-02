@@ -139,12 +139,25 @@ t_bool sparc_vcpu_is_online(uint32 mid)
 static void sparc_update_smp_active(void)
 {
     uint32 n_online = 0u, i;
+    uint32 prev_smp = __atomic_load_n(&sparc_smp_active, __ATOMIC_RELAXED);
+    uint32 new_smp;
     for (i = 0u; i < sparc_ncpus && i < SPARC_MAX_CPUS; i++) {
         if (__atomic_load_n(&sparc_cpus[i].cpu_online, __ATOMIC_ACQUIRE) != 0u)
             n_online++;
     }
+    new_smp = (sparc_ncpus > 1u && n_online > 1u) ? 1u : 0u;
+    if (prev_smp && !new_smp) {
+        /* Fold CPU0 tick_offset back into CPU0 tick on SMP 1->0 (P2-2). */
+        t_uint64 g = __atomic_load_n(&sparc_global_tick, __ATOMIC_ACQUIRE);
+        sparc_cpu.tick = sparc_cpu.tick_npt | ((g + sparc_cpu.tick_offset) & 0x7FFFFFFFFFFFFFFFULL);
+        sparc_cpu.tick_offset = 0ULL;
+    } else if (!prev_smp && new_smp) {
+        /* Anchor global tick to CPU0 on SMP 0->1 (P2-2). */
+        __atomic_store_n(&sparc_global_tick, sparc_cpu.tick & 0x7FFFFFFFFFFFFFFFULL, __ATOMIC_RELEASE);
+        sparc_cpu.tick_offset = 0ULL;
+    }
     __atomic_store_n(&sparc_started_cpus, n_online, __ATOMIC_RELEASE);
-    __atomic_store_n(&sparc_smp_active, (sparc_ncpus > 1u && n_online > 1u) ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&sparc_smp_active, new_smp, __ATOMIC_RELEASE);
 }
 
 static SIM_INLINE t_uint64 sparc_get_tick(const SPARC_CPU *cpu)
@@ -164,7 +177,8 @@ static SIM_INLINE t_bool sparc_tick_crossed(t_uint64 prev_t, t_uint64 cur_t, t_u
     p63 = prev_t & 0x7FFFFFFFFFFFFFFFULL;
     c63 = cur_t & 0x7FFFFFFFFFFFFFFFULL;
     m63 = cmpr & 0x7FFFFFFFFFFFFFFFULL;
-    return ((m63 - p63) & 0x7FFFFFFFFFFFFFFFULL) <= ((c63 - p63) & 0x7FFFFFFFFFFFFFFFULL) &&
+    return (m63 != p63) &&
+           ((m63 - p63) & 0x7FFFFFFFFFFFFFFFULL) <= ((c63 - p63) & 0x7FFFFFFFFFFFFFFFULL) &&
            (c63 != p63);
 }
 
@@ -1876,6 +1890,18 @@ static void sparc_cpu_idle_wait(SPARC_CPU *cpu, t_bool from_uart_poll)
             sleep_us = (t_uint64)next_ev_us;
     }
 
+    if (id == 0u && __atomic_load_n(&sparc_smp_active, __ATOMIC_RELAXED)) {
+        /* Cap CPU0 sleep to 1 ms while any secondary is online & running (P1-3). */
+        uint32 si;
+        for (si = 1u; si < sparc_ncpus && si < SPARC_MAX_CPUS; si++) {
+            if (__atomic_load_n(&sparc_cpus[si].cpu_online, __ATOMIC_ACQUIRE) == 1u) {
+                if (sleep_us > 1000ULL)
+                    sleep_us = 1000ULL;
+                break;
+            }
+        }
+    }
+
     if (sleep_us < 1000ULL)
         sleep_us = 1000ULL;
     else if (sleep_us > 8000ULL)
@@ -1884,16 +1910,10 @@ static void sparc_cpu_idle_wait(SPARC_CPU *cpu, t_bool from_uart_poll)
     cpu->idle_waits++;
 #if SPARC_HAS_PTHREAD
     {
-        struct timespec ts_dead, ts_start, ts_end;
+        struct timespec ts_start, ts_end;
         t_uint64 elapsed_ns = 0ULL;
 
         clock_gettime(CLOCK_MONOTONIC, &ts_start);
-        clock_gettime(CLOCK_REALTIME, &ts_dead);
-        ts_dead.tv_nsec += (long)(sleep_us * 1000ULL);
-        while (ts_dead.tv_nsec >= 1000000000L) {
-            ts_dead.tv_sec += 1;
-            ts_dead.tv_nsec -= 1000000000L;
-        }
 
         pthread_mutex_lock(&sparc_wake_mtx[id]);
         if (!__atomic_load_n(&cpu->irq_dirty, __ATOMIC_ACQUIRE) &&
@@ -1904,7 +1924,21 @@ static void sparc_cpu_idle_wait(SPARC_CPU *cpu, t_bool from_uart_poll)
                           !ultra5_io_has_active_cmd())) &&
             __atomic_load_n(&cpu->smc_head, __ATOMIC_ACQUIRE) ==
             __atomic_load_n(&cpu->smc_tail, __ATOMIC_RELAXED)) {
+#if defined(__APPLE__)
+            struct timespec ts_rel;
+            ts_rel.tv_sec = (time_t)(sleep_us / 1000000ULL);
+            ts_rel.tv_nsec = (long)((sleep_us % 1000000ULL) * 1000ULL);
+            pthread_cond_timedwait_relative_np(&sparc_wake_cv[id], &sparc_wake_mtx[id], &ts_rel);
+#else
+            struct timespec ts_dead;
+            clock_gettime(CLOCK_REALTIME, &ts_dead);
+            ts_dead.tv_nsec += (long)(sleep_us * 1000ULL);
+            while (ts_dead.tv_nsec >= 1000000000L) {
+                ts_dead.tv_sec += 1;
+                ts_dead.tv_nsec -= 1000000000L;
+            }
             pthread_cond_timedwait(&sparc_wake_cv[id], &sparc_wake_mtx[id], &ts_dead);
+#endif
         }
         pthread_mutex_unlock(&sparc_wake_mtx[id]);
 
@@ -2117,14 +2151,18 @@ static void sparc_exec_step(SPARC_CPU *cpu)
 
 static t_bool sparc_deliver_cpu_irqs(SPARC_CPU *cpu)
 {
-    if (__atomic_load_n(&cpu->irq_dirty, __ATOMIC_ACQUIRE) &&
-        (cpu->pstate & PSTATE_IE) && cpu->tl < SPARC_MAXTL) {
+    if (!(cpu->pstate & PSTATE_IE) || cpu->tl >= SPARC_MAXTL)
+        return FALSE;
+    if (!__atomic_exchange_n(&cpu->irq_dirty, 0u, __ATOMIC_ACQ_REL))
+        return FALSE;
+    {
         t_uint64 rx;
         sparc_check_irqs(cpu);
         rx = __atomic_load_n(&cpu->intr_rx_reg, __ATOMIC_ACQUIRE);
         if (rx & (1ULL << 5)) {
             sparc_trap(cpu, TT_INT_VEC);
             cpu->trap_taken = FALSE;
+            __atomic_store_n(&cpu->irq_dirty, 1u, __ATOMIC_RELEASE);
             return TRUE;
         }
         {
@@ -2136,12 +2174,12 @@ static t_bool sparc_deliver_cpu_irqs(SPARC_CPU *cpu)
                     if (pending & (1u << lvl)) {
                         sparc_trap(cpu, TT_INT_LVL1 + (uint32)(lvl - 1));
                         cpu->trap_taken = FALSE;
+                        __atomic_store_n(&cpu->irq_dirty, 1u, __ATOMIC_RELEASE);
                         return TRUE;
                     }
                 }
             }
         }
-        __atomic_store_n(&cpu->irq_dirty, 0u, __ATOMIC_RELEASE);
     }
     return FALSE;
 }
@@ -2159,15 +2197,20 @@ static void *sparc_vcpu_thread(void *arg)
         if (st == 0u)
             break;
         if (st == 2u) { /* SUNW,idle-self */
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += 5000000L;
-            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
             pthread_mutex_lock(&sparc_wake_mtx[id]);
             if (__atomic_load_n(&cpu->cpu_online, __ATOMIC_ACQUIRE) == 2u &&
                 !__atomic_load_n(&cpu->vcpu_stop, __ATOMIC_ACQUIRE) &&
                 !sparc_halt_req && !stop_cpu) {
+#if defined(__APPLE__)
+                struct timespec ts_rel = { 0, 5000000L };
+                pthread_cond_timedwait_relative_np(&sparc_wake_cv[id], &sparc_wake_mtx[id], &ts_rel);
+#else
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += 5000000L;
+                if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
                 pthread_cond_timedwait(&sparc_wake_cv[id], &sparc_wake_mtx[id], &ts);
+#endif
             }
             pthread_mutex_unlock(&sparc_wake_mtx[id]);
             prev_tick = sparc_get_tick(cpu);
@@ -2176,6 +2219,12 @@ static void *sparc_vcpu_thread(void *arg)
 
         if (sparc_deliver_cpu_irqs(cpu))
             continue;
+
+        if (cpu->idle_enabled && cpu->idle_in_loop && sparc_idle_eligible(cpu)) {
+            sparc_cpu_idle_wait(cpu, FALSE);
+            prev_tick = sparc_get_tick(cpu);
+            continue;
+        }
 
         {
             t_uint64 cur_t = sparc_get_tick(cpu);
@@ -2198,26 +2247,40 @@ static void *sparc_vcpu_thread(void *arg)
             !(cpu->pstate & (PSTATE_RED | PSTATE_CLE)) &&
             (((cpu->lsu_ctrl & LSU_IM) != 0) == ((cpu->lsu_ctrl & LSU_DM) != 0))) {
             int32 max_budget = 4096;
-            uint32 n = sparc_jit_exec(cpu, max_budget);
-            if (n > 0u) {
-                t_uint64 cur_t = sparc_get_tick(cpu);
-                if (cur_t != prev_tick) {
-                    if (sparc_tick_crossed(prev_tick, cur_t, cpu->tick_cmpr)) {
-                        __atomic_fetch_or(&cpu->softint, 1u, __ATOMIC_RELEASE);
-                        __atomic_store_n(&cpu->irq_dirty, 1u, __ATOMIC_RELEASE);
+            t_uint64 cur_b = sparc_get_tick(cpu);
+            if (!(cpu->tick_cmpr & (1ULL << 63))) {
+                t_uint64 rem = (cpu->tick_cmpr - cur_b) & 0x7FFFFFFFFFFFFFFFULL;
+                if (rem > 0ULL && rem < (t_uint64)max_budget)
+                    max_budget = (int32)rem;
+            }
+            {
+                uint32 n = sparc_jit_exec(cpu, max_budget);
+                if (n > 0u) {
+                    if (cpu->idle_enabled)
+                        sparc_idle_observe(cpu, n);
+                    {
+                        t_uint64 cur_t = sparc_get_tick(cpu);
+                        if (cur_t != prev_tick) {
+                            if (sparc_tick_crossed(prev_tick, cur_t, cpu->tick_cmpr)) {
+                                __atomic_fetch_or(&cpu->softint, 1u, __ATOMIC_RELEASE);
+                                __atomic_store_n(&cpu->irq_dirty, 1u, __ATOMIC_RELEASE);
+                            }
+                            if (sparc_tick_crossed(prev_tick, cur_t, cpu->stick_cmpr)) {
+                                __atomic_fetch_or(&cpu->softint, (1u << 16), __ATOMIC_RELEASE);
+                                __atomic_store_n(&cpu->irq_dirty, 1u, __ATOMIC_RELEASE);
+                            }
+                            prev_tick = cur_t;
+                            cpu->tick = cur_t;
+                        }
                     }
-                    if (sparc_tick_crossed(prev_tick, cur_t, cpu->stick_cmpr)) {
-                        __atomic_fetch_or(&cpu->softint, (1u << 16), __ATOMIC_RELEASE);
-                        __atomic_store_n(&cpu->irq_dirty, 1u, __ATOMIC_RELEASE);
-                    }
-                    prev_tick = cur_t;
-                    cpu->tick = cur_t;
+                    continue;
                 }
-                continue;
             }
         }
 #endif
         sparc_exec_step(cpu);
+        if (cpu->idle_enabled)
+            sparc_idle_observe(cpu, 1u);
         {
             t_uint64 cur_t = sparc_get_tick(cpu);
             if (cur_t != prev_tick) {

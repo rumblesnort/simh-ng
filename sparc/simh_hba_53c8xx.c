@@ -730,16 +730,16 @@ static void exec_block_move(SIMH_53C8XX *s, uint32_t dsp, uint32_t dcmd, uint32_
         s->data_pos += n;
         reg_wr32(s, N8XX_DNAD, buf_addr + n);
         reg_wr24(s, N8XX_DBC, count - n);
+        if (n < count) {
+            /* Short transfer (P1-9): enter STATUS, leave DSP at instruction, raise SIST0.MA. */
+            s->phase = N8XX_PHASE_STATUS;
+            sync_phase_regs(s);
+            raise_sist0(s, N8XX_SIST0_MA, true);
+            return;
+        }
         if (s->data_pos >= s->data_len) {
             s->phase = N8XX_PHASE_STATUS;
             sync_phase_regs(s);
-        } else if (n < count) {
-            /* Short transfer: transition to STATUS, raise MA */
-            s->phase = N8XX_PHASE_STATUS;
-            sync_phase_regs(s);
-            reg_wr32(s, N8XX_DSP, dsp + 8u);
-            raise_sist0(s, N8XX_SIST0_MA, true);
-            return;
         }
         break;
     }
@@ -754,6 +754,23 @@ static void exec_block_move(SIMH_53C8XX *s, uint32_t dsp, uint32_t dcmd, uint32_
         s->data_pos += n;
         reg_wr32(s, N8XX_DNAD, buf_addr + n);
         reg_wr24(s, N8XX_DBC, count - n);
+        if (n < count) {
+            /* Short DATA_OUT transfer (P1-9): enter STATUS, leave DSP, raise SIST0.MA. */
+            if (s->cmd_pending_write && s->active_target >= 0) {
+                SIMH_SCSI_DEV *dev = s->bus.targets[s->active_target];
+                int rc = simh_proto_scsi_commit_write(dev, s->write_offset, s->write_len, s->data_buf);
+                s->cmd_pending_write = false;
+                if (rc != 0 && dev) {
+                    dev->sense_key = 0x03u;
+                    dev->sense_asc = 0x0Cu;
+                    s->status_byte = 0x02u;
+                }
+            }
+            s->phase = N8XX_PHASE_STATUS;
+            sync_phase_regs(s);
+            raise_sist0(s, N8XX_SIST0_MA, true);
+            return;
+        }
         if (s->data_pos >= s->data_len) {
             if (s->cmd_pending_write && s->active_target >= 0) {
                 SIMH_SCSI_DEV *dev = s->bus.targets[s->active_target];
@@ -842,12 +859,11 @@ static void exec_rmw(SIMH_53C8XX *s, uint32_t dsp, uint32_t dcmd)
     uint8_t  data = use_sfbr ? s->regs[N8XX_SFBR] : imm;
     uint8_t  src, res;
 
-    if (mode == 3u) {
-        src = simh_53c8xx_read_byte(s, reg);
-    } else if (mode == 2u || mode == 0u) {
-        src = simh_53c8xx_read_byte(s, reg);
-    } else {
+    /* [SYM53C875] §4.4: mode 1 (0x68..0x6F, e.g. 0x6A)=SFBR->reg, mode 2 (0x70..0x77, e.g. 0x72)=reg->SFBR, mode 3 (0x78..0x7F)=RMW reg. */
+    if (mode == 1u) {
         src = s->regs[N8XX_SFBR];
+    } else {
+        src = simh_53c8xx_read_byte(s, reg);
     }
 
     switch (op) {
@@ -970,9 +986,9 @@ static void exec_io(SIMH_53C8XX *s, uint32_t dsp, uint32_t dcmd, uint32_t addr)
         reg_wr32(s, N8XX_DSP, dsp + 8u);
         break;
 
-    case 2: { /* WAIT RESELECT ([SYM53C875] §4.3: bit 26 = REL) */
+    case 2: { /* WAIT RESELECT ([SYM53C875] §4.3: bit 26 = REL, sign-extend 24-bit P2-18) */
         uint32_t alt = (dcmd & 0x04000000u)
-            ? (dsp + 8u + (uint32_t)(int32_t)addr)
+            ? (dsp + 8u + (uint32_t)(((int32_t)(addr << 8)) >> 8))
             : addr;
         if (s->regs[N8XX_ISTAT] & N8XX_ISTAT_SIGP) {
             s->regs[N8XX_ISTAT] &= (uint8_t)~N8XX_ISTAT_SIGP;
@@ -1020,7 +1036,7 @@ static void exec_tc(SIMH_53C8XX *s, uint32_t dsp, uint32_t dcmd, uint32_t addr)
     bool chk_carry  = ((dcmd & 0x00200000u) != 0u);
     bool is_rel     = ((dcmd & 0x00800000u) != 0u);
     bool intfly     = ((dcmd & 0x00100000u) != 0u) && (opc == 3u);
-    uint32_t target = is_rel ? (dsp + 8u + (uint32_t)(int32_t)addr) : addr;
+    uint32_t target = is_rel ? (dsp + 8u + (uint32_t)(((int32_t)(addr << 8)) >> 8)) : addr;
     bool match = true;
     bool taken;
 
@@ -1184,7 +1200,7 @@ void simh_53c8xx_run_scripts(SIMH_53C8XX *s, uint32_t max_steps)
             exec_tc(s, dsp, dcmd, addr);
         } else {
             uint8_t op8 = (uint8_t)(dcmd >> 24);
-            if (op8 == 0xC0u) {
+            if ((op8 & 0xFEu) == 0xC0u) { /* 0xC0 flush & 0xC1 no-flush MEMORY MOVE (P2-19) */
                 exec_mem_move(s, dsp, dcmd, addr);
             } else if ((op8 & 0xE8u) == 0xE0u && ((op8 & 3u) == 1u || (op8 & 3u) == 2u)) {
                 exec_load_store(s, dsp, dcmd, addr);

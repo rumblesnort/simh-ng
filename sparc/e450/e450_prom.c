@@ -340,7 +340,7 @@ void ultra5_prom_init_tree(void)
         idp[0] = 0x01u; idp[1] = 0x80u;
         idp[2] = 0x08u; idp[3] = 0x00u; idp[4] = 0x20u;
         idp[5] = 0xAAu; idp[6] = 0x55u; idp[7] = SPARC_MACH_IDPROM_MAC5;
-        idp[12] = 0x80u; idp[13] = 0xAAu; idp[14] = 0x55u; idp[15] = SPARC_MACH_IDPROM_MAC5;
+        idp[12] = 0xAAu; idp[13] = 0x55u; idp[14] = SPARC_MACH_IDPROM_MAC5;
         for (k = 0; k < 15; k++) csum ^= idp[k];
         idp[15] = csum;
         of_set_prop(root, "idprom", idp, 32u);

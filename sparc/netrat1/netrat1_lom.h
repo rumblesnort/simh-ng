@@ -43,7 +43,11 @@
 #define LOM_PORT_DATA           0x01u
 #define LOM_PORT_STATUS         0x02u
 
-/* Indirect LOMlite register indices */
+/* Status port handshake bits (LOM_PORT_STATUS) */
+#define LOM_SR_READY            0x01u  /* Controller ready for command/index write */
+#define LOM_SR_DATA_AVAIL       0x80u  /* Response byte ready in LOM_PORT_DATA */
+
+/* Clean-room LOMlite command/register indices */
 #define LOM_REG_STATUS          0x00u
 #define LOM_REG_ID              0x01u
 #define LOM_REG_FW_VER          0x02u
@@ -57,7 +61,7 @@
 #define LOM_REG_WDT_CTRL        0x0Au
 #define LOM_REG_WDT_TIMEOUT     0x0Bu
 #define LOM_REG_WDT_PET         0x0Cu
-#define LOM_REG_POWER_CTRL      0x0Du
+#define LOM_REG_POWER_CTRL      0x0Du  /* Read/Write polarity: bit 0 = 1 means powered off */
 #define LOM_REG_MODEL           0x10u
 
 /* Model numbers */

@@ -167,6 +167,9 @@ def main() -> int:
                 "SET CPU 360MHZ\n"
                 "SHOW CPU CFG\n"
                 "SET CPU 440MHZ\n"
+                "SHOW HME\n"
+                "SHOW HME1\n"
+                "SET GLM SLOT=1:4\n"
                 "SHOW LOM STATUS\n"
                 "SET LOM MODEL=105\n"
                 "SHOW LOM MODEL\n"
@@ -189,7 +192,9 @@ def main() -> int:
         _check("MODEL=105 (AC)" in out, "Missing LOM Model 105 (AC)")
         _check("clock=360 MHz ecache=256 KB" in out, "Missing 360 MHz / 256 KB L2 SKU")
         _check("escape=on" in out, "Missing LOM escape=on")
-        print("[PASS] 1/5 SHOW DEV (headless, dual HME/HME1, LOMlite, zero M64/IDE/CS4231)")
+        _check("512MB" in out or "512 MB" in out or "512M" in out, "Missing 512M default RAM")
+        _check("Invalid argument" in out, "SET GLM SLOT=1:4 must reject collision with HME1")
+        print("[PASS] 1/5 SHOW DEV (headless, dual HME/HME1, LOMlite, 512M default, SLOT 1:4 guard)")
 
         if os.name == "nt":
             print("[PASS] 2-5/5 Windows non-PTY host verified build & SHOW DEV")
@@ -215,6 +220,11 @@ def main() -> int:
         ]
         out_jit = _run_netrat1_pty(args.simh, ini_100, steps_jit, timeout_s=30.0)
         _check("Sun Netra t1 100 (-48V DC) (sun4u)" in out_jit, "Missing Netra t1 100 banner")
+        _check("lom@14,300000" in out_jit, "Banner missed lom@14,300000")
+        _check("network@4" in out_jit, "Banner missed network@4 (hme1)")
+        _check("Boot device: /pci@1f,4000/scsi@2/disk@0,0:a" in out_jit, "Wrong Netra t1 boot device line")
+        for bad in ("ide@3", "CS4231", "m64B", "fdthree", "su@14,3083f8"):
+            _check(bad not in out_jit, f"Netra t1 banner must NOT contain Ultra 5 text: {bad}")
         _check("Target 0" in out_jit, "probe-scsi-all missed GLM0 target 0")
         _check("/pci@1f,4000/ebus@1/lom@14,300000" in out_jit, "show-devs missed lom@14,300000")
         _check("/pci@1f,4000/network@1,1" in out_jit, "show-devs missed hme0 network@1,1")

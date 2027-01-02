@@ -234,7 +234,7 @@ static void netrat1_se_update_irq(void)
     ultra5_set_irq(NETRAT1_INO_SE, assert_irq);
 }
 
-static void netrat1_se_push_rx(uint32 ch, uint8 c)
+static t_bool netrat1_se_push_rx(uint32 ch, uint8 c)
 {
     NETRAT1_SE_CH *s = &netrat1_se[ch & 1u];
     uint32 next = (s->rx_head + 1u) % SE_RX_SIZE;
@@ -243,13 +243,23 @@ static void netrat1_se_push_rx(uint32 ch, uint8 c)
         s->rx_head = next;
         s->isr0 |= 0x80u;
         netrat1_se_update_irq();
-        sparc_vcpu_wake(&sparc_cpu);
+        return TRUE;
     }
+    return FALSE;
 }
 
 void ultra5_se_inject_rx(uint8 c)
 {
-    netrat1_se_push_rx(0u, c);
+    t_bool wake;
+    if (__atomic_load_n(&sparc_smp_active, __ATOMIC_RELAXED)) {
+        sparc_io_lock();
+        wake = netrat1_se_push_rx(0u, c);
+        sparc_io_unlock();
+    } else {
+        wake = netrat1_se_push_rx(0u, c);
+    }
+    if (wake)
+        sparc_vcpu_wake(&sparc_cpu);
 }
 
 void ultra5_kbd_event(uint8 sun_code, t_bool down)
@@ -268,7 +278,7 @@ static t_stat se_svc(UNIT *uptr)
     if (c >= SCPE_KFLAG) {
         uint8 ch = (uint8)(c & 0xFF);
         if (!netrat1_lom_filter_rx(ch))
-            netrat1_se_push_rx(0u, ch);
+            ultra5_se_inject_rx(ch);
     }
     sim_activate_after_abs(uptr, 5000u);
     return SCPE_OK;
@@ -791,6 +801,30 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
     if (sparc_mem && pa < sparc_mem_size) {
         if (size > sparc_mem_size - pa)
             return FALSE;
+        if ((pa & (size - 1u)) == 0u) {
+            switch (size) {
+            case 1u:
+                *val = __atomic_load_n((const uint8 *)(sparc_mem + pa), __ATOMIC_ACQUIRE);
+                return TRUE;
+            case 2u: {
+                uint16 t = __atomic_load_n((const uint16 *)(sparc_mem + pa), __ATOMIC_ACQUIRE);
+                *val = SPARC_HOST_LITTLE_ENDIAN ? __builtin_bswap16(t) : t;
+                return TRUE;
+            }
+            case 4u: {
+                uint32 t = __atomic_load_n((const uint32 *)(sparc_mem + pa), __ATOMIC_ACQUIRE);
+                *val = SPARC_HOST_LITTLE_ENDIAN ? __builtin_bswap32(t) : t;
+                return TRUE;
+            }
+            case 8u: {
+                t_uint64 t = __atomic_load_n((const t_uint64 *)(sparc_mem + pa), __ATOMIC_ACQUIRE);
+                *val = SPARC_HOST_LITTLE_ENDIAN ? __builtin_bswap64(t) : t;
+                return TRUE;
+            }
+            default:
+                break;
+            }
+        }
         for (i = 0u; i < size; i++)
             v = (v << 8) | (t_uint64)sparc_mem[pa + i];
         *val = v;
@@ -858,6 +892,34 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
     if (sparc_mem && pa < sparc_mem_size) {
         if (size > sparc_mem_size - pa)
             return FALSE;
+        if ((pa & (size - 1u)) == 0u) {
+            switch (size) {
+            case 1u:
+                __atomic_store_n((uint8 *)(sparc_mem + pa), (uint8)val, __ATOMIC_RELEASE);
+                sparc_jit_invalidate_phys(pa, size);
+                return TRUE;
+            case 2u:
+                __atomic_store_n((uint16 *)(sparc_mem + pa),
+                                 SPARC_HOST_LITTLE_ENDIAN ? __builtin_bswap16((uint16)val) : (uint16)val,
+                                 __ATOMIC_RELEASE);
+                sparc_jit_invalidate_phys(pa, size);
+                return TRUE;
+            case 4u:
+                __atomic_store_n((uint32 *)(sparc_mem + pa),
+                                 SPARC_HOST_LITTLE_ENDIAN ? __builtin_bswap32((uint32)val) : (uint32)val,
+                                 __ATOMIC_RELEASE);
+                sparc_jit_invalidate_phys(pa, size);
+                return TRUE;
+            case 8u:
+                __atomic_store_n((t_uint64 *)(sparc_mem + pa),
+                                 SPARC_HOST_LITTLE_ENDIAN ? __builtin_bswap64(val) : val,
+                                 __ATOMIC_RELEASE);
+                sparc_jit_invalidate_phys(pa, size);
+                return TRUE;
+            default:
+                break;
+            }
+        }
         for (i = 0u; i < size; i++)
             sparc_mem[pa + i] = (uint8)((val >> ((size - 1u - i) * 8u)) & 0xFFu);
         sparc_jit_invalidate_phys(pa, size);

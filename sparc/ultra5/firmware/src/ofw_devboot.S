@@ -913,9 +913,9 @@ dnb_pc_ref:
     mov     12, %g1
     mov     1, %o0
     stwa    %o0, [%l2 + %g1] 0x14           ! ih[5].is_ramdisk = 1
-    mov     0x610, %g1
-    stxa    %i3, [%l1 + %g1] 0x14           ! OF_SRAM_RD_PA = rd_pa
-    mov     0x618, %g1
+    set     0xFEE0, %g1
+    stxa    %i3, [%l1 + %g1] 0x14           ! OF_SRAM_RD_PA = rd_pa (free SRAM, avoids M64_W/H & BOARD_FL2)
+    set     0xFEE8, %g1
     stxa    %i4, [%l1 + %g1] 0x14           ! OF_SRAM_RD_SIZE = rd_sz_aligned
     ! Set /ramdisk-root "existing" = {rd_pa_hi, rd_pa_lo, rd_sz_hi, rd_sz_lo}
     set     DB_WS_PROPVAL, %l4
@@ -956,9 +956,9 @@ dnb_disk_ih5:
     stwa    %g0, [%l2 + %g1] 0x14           ! ih[5].is_ramdisk = 0
     mov     0x60C, %g1
     stwa    %g0, [%l1 + %g1] 0x14           ! rd_ph = 0
-    mov     0x610, %g1
+    set     0xFEE0, %g1
     stxa    %g0, [%l1 + %g1] 0x14
-    mov     0x618, %g1
+    set     0xFEE8, %g1
     stxa    %g0, [%l1 + %g1] 0x14
     set     s_msg_nb_ufs - dnb_pc_ref, %o2
     add     %l6, %o2, %o2
@@ -1037,6 +1037,10 @@ db_pc_ref:
     cmp     %o0, 4
     be      %xcc, 16f
     nop
+    and     %o1, 7, %g1
+    cmp     %g1, 7                          ! Netra t1 (mach_id == 7): /pci@1f,4000/scsi@2
+    be      %xcc, 16f
+    nop
     cmp     %o3, 3
     be      %xcc, 18f
     nop
@@ -1070,6 +1074,10 @@ db_bp_cd:
     be      %xcc, 14f
     nop
     cmp     %o0, 4
+    be      %xcc, 17f
+    nop
+    and     %o1, 7, %g1
+    cmp     %g1, 7                          ! Netra t1 (mach_id == 7): /pci@1f,4000/scsi@3
     be      %xcc, 17f
     nop
     cmp     %o3, 3

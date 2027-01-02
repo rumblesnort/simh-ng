@@ -1060,23 +1060,25 @@ t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_u
         sparc_trap(cpu, TT_DAEX);
         return FALSE;
     }
-    sparc_jit_invalidate_phys(pa, size);
 #if SPARC_FAST_TLB
     if ((asi == ASI_P || asi == ASI_N || asi == ASI_S) && pa + size <= sparc_mem_size &&
-        (pa & SPARC_PAGE_MASK) + size <= SPARC_PAGE_SIZE &&
-        !sparc_jit_is_code_page(pa & ~SPARC_PAGE_MASK)) {
-        uint32 ctx = (asi == ASI_S) ? (uint32)(cpu->dmmu.secondary_ctx & 0x1FFFu)
-                   : (asi == ASI_N || cpu->tl > 0) ? 0u
-                   : (uint32)(cpu->dmmu.primary_ctx & 0x1FFFu);
-        t_bool cle = (cpu->pstate & PSTATE_CLE) != 0;
-        uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_D_MASK);
-        SPARC_UTLB_ENTRY *u = &cpu->utlb_write[uidx];
-        u->vpn_tag = va & ~SPARC_PAGE_MASK;
-        u->phys_page = pa & ~SPARC_PAGE_MASK;
-        u->host_page = sparc_mem + u->phys_page;
-        u->gen = cpu->utlb_dgen;
-        u->ctx_key = sparc_dmmu_ctx_key(cpu, ctx, cle);
-        u->flags = le ? 1u : 0u;
+        (pa & SPARC_PAGE_MASK) + size <= SPARC_PAGE_SIZE) {
+        /* Acquire-read dgen before checking is_code_page to avoid racing a sibling compile (P2-9). */
+        uint32 dgen = sparc_smp_active ? __atomic_load_n(&cpu->utlb_dgen, __ATOMIC_ACQUIRE) : cpu->utlb_dgen;
+        if (!sparc_jit_is_code_page(pa & ~SPARC_PAGE_MASK)) {
+            uint32 ctx = (asi == ASI_S) ? (uint32)(cpu->dmmu.secondary_ctx & 0x1FFFu)
+                       : (asi == ASI_N || cpu->tl > 0) ? 0u
+                       : (uint32)(cpu->dmmu.primary_ctx & 0x1FFFu);
+            t_bool cle = (cpu->pstate & PSTATE_CLE) != 0;
+            uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_D_MASK);
+            SPARC_UTLB_ENTRY *u = &cpu->utlb_write[uidx];
+            u->vpn_tag = va & ~SPARC_PAGE_MASK;
+            u->phys_page = pa & ~SPARC_PAGE_MASK;
+            u->host_page = sparc_mem + u->phys_page;
+            u->gen = dgen;
+            u->ctx_key = sparc_dmmu_ctx_key(cpu, ctx, cle);
+            u->flags = le ? 1u : 0u;
+        }
     }
 #endif
     return TRUE;

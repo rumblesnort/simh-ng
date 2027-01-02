@@ -127,7 +127,7 @@ All source files, definitions, Open Firmware PROM, assembler tooling, and tests 
     - Sun Microsystems, Inc. — `lom>` CLI commands, `#.` escape sequence, `lomstat`/`lomctl` telemetry (PSUs, fans, thermal sensor, fault/alarm LEDs, watchdog timer).
 
 36. **`[OPENBSD-LOM]` — OpenBSD `sparc64` `lom(4)` (ISC / BSD)**
-    - Factual verification of EBus `lom` `idx`/`data` port protocol and indirect register layout only; no code copied.
+    - Factual reference for EBus `lom` command/response handshake concept (`LOM_SR_READY`/`LOM_SR_DATA_AVAIL`, telemetry indices); clean-room implementation uses simplified register indices pending full Stage 4 OS driver verification; no code copied.
 
 ## Clean-Room SPARC v9 Assembler Firmware (`sparc/ultra5/firmware/`)
 

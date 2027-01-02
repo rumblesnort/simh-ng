@@ -381,8 +381,11 @@ static void hme_apply_filter(HME_STATE *h)
     {
         uint32 rx_cfg = h->bmac[0x30Cu >> 2];
         t_bool promisc = (rx_cfg & 0x40u) != 0u;
-        t_bool all_multi = (rx_cfg & 0x400u) != 0u;
-        eth_filter(&h->eth, 1, &h->mac, all_multi ? 1 : 0, promisc ? 1 : 0);
+        t_bool hash_nz = (h->bmac[0x330u >> 2] | h->bmac[0x334u >> 2] |
+                          h->bmac[0x338u >> 2] | h->bmac[0x33Cu >> 2]) != 0u;
+        t_bool all_multi = ((rx_cfg & 0x400u) != 0u) || hash_nz;
+        /* Use eth_filter_hash so broadcast (DHCP/BOOTP/RARP/ARP) is accepted (P1-7/P1-8). */
+        eth_filter_hash(&h->eth, 1, &h->mac, all_multi ? 1 : 0, promisc ? 1 : 0, NULL);
     }
 }
 
@@ -488,7 +491,8 @@ static void hme_process_tx(HME_STATE *h)
             cs_stuff = (flags >> 20) & 0xFFu;
         }
         if (in_pkt && seg_len > 0u && pkt_len + seg_len <= sizeof(pkt_buf)) {
-            ultra5_dma_copy_from_guest(daddr, pkt_buf + pkt_len, seg_len);
+            if (!ultra5_dma_copy_from_guest(daddr, pkt_buf + pkt_len, seg_len))
+                memset(pkt_buf + pkt_len, 0, seg_len); /* Avoid leaking uninit stack bytes (P2-16). */
             pkt_len += seg_len;
         }
 
@@ -656,8 +660,16 @@ static void hme_reg_write(HME_STATE *h, uint32 off, uint32 val)
         switch (off) {
         case 0x0000:
             hme_lock_acquire(h);
-            if (val & 1u) h->tx_idx = 0u;
-            if (val & 2u) h->rx_idx = 0u;
+            if (val & 1u) {
+                h->tx_idx = 0u;
+                h->etx[0] = 0u;
+                h->etx[1] = 0u;
+            }
+            if (val & 2u) {
+                h->rx_idx = 0u;
+                h->erx[0] = 0u;
+                h->glob_status = 0u;
+            }
             hme_lock_release(h);
             break;
         case 0x0004:
@@ -716,8 +728,21 @@ static void hme_reg_write(HME_STATE *h, uint32 off, uint32 val)
             return;
         }
         h->bmac[idx] = val;
-        if (off == 0x630Cu)
+        if (off == 0x6318u || off == 0x631Cu || off == 0x6320u) {
+            /* Mirror guest-programmed BMAC MAC_ADDR0-2 into host filter MAC (P1-8). */
+            uint32 m0 = h->bmac[0x318u >> 2];
+            uint32 m1 = h->bmac[0x31Cu >> 2];
+            uint32 m2 = h->bmac[0x320u >> 2];
+            h->mac[0] = (uint8)((m0 >> 8) & 0xFFu);
+            h->mac[1] = (uint8)(m0 & 0xFFu);
+            h->mac[2] = (uint8)((m1 >> 8) & 0xFFu);
+            h->mac[3] = (uint8)(m1 & 0xFFu);
+            h->mac[4] = (uint8)((m2 >> 8) & 0xFFu);
+            h->mac[5] = (uint8)(m2 & 0xFFu);
             hme_apply_filter(h);
+        } else if (off == 0x630Cu || (off >= 0x6330u && off <= 0x633Cu)) {
+            hme_apply_filter(h);
+        }
         return;
     }
     if (off >= 0x7000u && off < 0x7020u) {

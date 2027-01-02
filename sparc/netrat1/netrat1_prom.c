@@ -324,6 +324,20 @@ void ultra5_prom_init_tree(void)
     of_set_u32(root, "#address-cells", 2u);
     of_set_u32(root, "#size-cells", 2u);
     of_set_u32(root, "clock-frequency", sparc_cpu_clock_hz);
+    of_set_u32(root, "upa-portid", 0u);
+    {
+        uint8 idp[32];
+        uint8 csum = 0u;
+        int k;
+        memset(idp, 0, sizeof(idp));
+        idp[0] = 0x01u; idp[1] = 0x80u;
+        idp[2] = 0x08u; idp[3] = 0x00u; idp[4] = 0x20u;
+        idp[5] = 0xAAu; idp[6] = 0x55u; idp[7] = SPARC_MACH_IDPROM_MAC5;
+        idp[12] = 0xAAu; idp[13] = 0x55u; idp[14] = SPARC_MACH_IDPROM_MAC5;
+        for (k = 0; k < 15; k++) csum ^= idp[k];
+        idp[15] = csum;
+        of_set_prop(root, "idprom", idp, 32u);
+    }
 
     chosen = of_add_node(root, "chosen", "/chosen");
     of_set_str(chosen, "name", "chosen");
@@ -387,24 +401,106 @@ void ultra5_prom_init_tree(void)
     of_set_str(cpu_n, "device_type", "cpu");
     of_set_u32(cpu_n, "upa-portid", 0u);
     of_set_u32(cpu_n, "clock-frequency", sparc_cpu_clock_hz);
+    of_set_u32(cpu_n, "dcache-size", 16384u);
+    of_set_u32(cpu_n, "dcache-line-size", 32u);
+    of_set_u32(cpu_n, "dcache-associativity", 1u);
+    of_set_u32(cpu_n, "icache-size", 16384u);
+    of_set_u32(cpu_n, "icache-line-size", 32u);
+    of_set_u32(cpu_n, "icache-associativity", 2u);
     of_set_u32(cpu_n, "ecache-size", sparc_cpu_ecache_bytes);
+    of_set_u32(cpu_n, "ecache-line-size", 64u);
+    of_set_u32(cpu_n, "ecache-associativity", 1u);
+    of_set_u32(cpu_n, "#itlb-entries", SPARC_TLB_ENTRIES);
+    of_set_u32(cpu_n, "#dtlb-entries", SPARC_TLB_ENTRIES);
     of_set_u32(cpu_n, "sparc-version", 9u);
+    of_set_u32(cpu_n, "implementation#", (uint32)((SPARC_MACH_VER >> 32) & 0xFFFFu));
+    of_set_u32(cpu_n, "mask#", (uint32)((SPARC_MACH_VER >> 24) & 0xFFu));
 
     pcib = of_add_node(root, "pci", "/pci@1f,4000");
-    of_set_str(pcib, "name", "pci");
-    of_set_str(pcib, "device_type", "pci");
-    of_set_str(pcib, "model", "SUNW,sabre");
-    of_set_u32(pcib, "#address-cells", 3u);
-    of_set_u32(pcib, "#size-cells", 2u);
-    of_set_u32(pcib, "#interrupt-cells", 1u);
+    {
+        uint32 pcib_ph = nt_nodes[pcib].phandle;
+        static const uint32 bus_r[2] = { PSYCHO_BUS_PBMB, PSYCHO_BUS_PBMB };
+        static const uint32 vdma[2] = { 0xC0000000u, 0x20000000u };
+        static const uint32 pbmb_reg[12] = {
+            0x000001FEu, 0x00004000u, 0u, 0x00000100u,
+            0x000001FEu, 0x01000000u, 0u, 0x01000000u,
+            0x000001FEu, 0x00000000u, 0u, 0x00010000u
+        };
+        static const uint32 pbmb_ranges[21] = {
+            0x00000000u, 0u, 0u,  0x000001FEu, 0x01000000u,  0u, 0x01000000u,
+            0x01000000u, 0u, 0u,  0x000001FEu, 0x02000000u,  0u, 0x01000000u,
+            0x02000000u, 0u, 0u,  0x000001FFu, 0x00000000u,  1u, 0x00000000u
+        };
+        static const uint32 pbmb_avail[10] = {
+            0x01000000u, 0u, 0x00010000u,  0u, 0x00FF0000u,
+            0x02000000u, 0u, 0x80000000u,  0u, 0x5F000000u
+        };
+        static const uint32 imap_mask[4] = { 0x0000FF00u, 0u, 0u, 0x00000007u };
+        static const uint32 pbmb_ints[4] = { 0x7EEu, 0x7EFu, 0x7E5u, 0x7F3u };
+        uint32 pbmb_imap[24];
+        static const char pci_compat[] = "pci108e,8000\0pciclass,060000";
+        pbmb_imap[0]  = 0x00000900u; pbmb_imap[1]  = 0u; pbmb_imap[2]  = 0u;
+        pbmb_imap[3]  = 1u; pbmb_imap[4]  = pcib_ph; pbmb_imap[5]  = NETRAT1_INO_HME0;
+        pbmb_imap[6]  = 0x00001000u; pbmb_imap[7]  = 0u; pbmb_imap[8]  = 0u;
+        pbmb_imap[9]  = 1u; pbmb_imap[10] = pcib_ph; pbmb_imap[11] = NETRAT1_INO_GLM0;
+        pbmb_imap[12] = 0x00001800u; pbmb_imap[13] = 0u; pbmb_imap[14] = 0u;
+        pbmb_imap[15] = 1u; pbmb_imap[16] = pcib_ph; pbmb_imap[17] = NETRAT1_INO_GLM1;
+        pbmb_imap[18] = 0x00002000u; pbmb_imap[19] = 0u; pbmb_imap[20] = 0u;
+        pbmb_imap[21] = 1u; pbmb_imap[22] = pcib_ph; pbmb_imap[23] = NETRAT1_INO_HME1;
 
-    ebus_n = of_add_node(pcib, "ebus", "/pci@1f,4000/ebus@1");
-    of_set_str(ebus_n, "name", "ebus");
-    of_set_str(ebus_n, "compatible", "pci108e,1000");
-    of_set_u32(ebus_n, "vendor-id", U5_PCI_VID_SUN);
-    of_set_u32(ebus_n, "device-id", U5_PCI_DID_EBUS2);
-    of_set_u32(ebus_n, "#address-cells", 2u);
-    of_set_u32(ebus_n, "#size-cells", 1u);
+        of_set_str(pcib, "name", "pci");
+        of_set_str(pcib, "device_type", "pci");
+        of_set_prop(pcib, "compatible", pci_compat, (uint32)sizeof(pci_compat));
+        of_set_str(pcib, "model", "SUNW,psycho");
+        of_set_u32(pcib, "upa-portid", PSYCHO_MID_0);
+        of_set_u32(pcib, "clock-frequency", 33333333u);
+        of_set_u32(pcib, "#address-cells", 3u);
+        of_set_u32(pcib, "#size-cells", 2u);
+        of_set_u32(pcib, "#interrupt-cells", 1u);
+        of_set_u32_arr(pcib, "bus-range", bus_r, 2u);
+        of_set_u32_arr(pcib, "virtual-dma", vdma, 2u);
+        of_set_u32_arr(pcib, "reg", pbmb_reg, 12u);
+        of_set_u32_arr(pcib, "ranges", pbmb_ranges, 21u);
+        of_set_u32_arr(pcib, "available", pbmb_avail, 10u);
+        of_set_u32_arr(pcib, "interrupt-map-mask", imap_mask, 4u);
+        of_set_u32_arr(pcib, "interrupt-map", pbmb_imap, 24u);
+        of_set_u32_arr(pcib, "interrupts", pbmb_ints, 4u);
+
+        ebus_n = of_add_node(pcib, "ebus", "/pci@1f,4000/ebus@1");
+        of_set_str(ebus_n, "name", "ebus");
+        of_set_str(ebus_n, "compatible", "pci108e,1000");
+        of_set_u32(ebus_n, "vendor-id", U5_PCI_VID_SUN);
+        of_set_u32(ebus_n, "device-id", U5_PCI_DID_EBUS2);
+        of_set_u32(ebus_n, "revision-id", 0x01u);
+        of_set_u32(ebus_n, "class-code", 0x068000u);
+        of_set_u32(ebus_n, "#address-cells", 2u);
+        of_set_u32(ebus_n, "#size-cells", 1u);
+        of_set_u32(ebus_n, "#interrupt-cells", 1u);
+        {
+            static const uint32 ebus_reg[15] = {
+                0x00010800u, 0u, 0u, 0u, 0u,
+                0x02010810u, 0u, 0u, 0u, 0x01000000u,
+                0x02010814u, 0u, 0u, 0u, 0x01000000u
+            };
+            static const uint32 ebus_aa[10] = {
+                0x82010810u, 0u, NETRAT1_EBUS_BAR0_BASE, 0u, 0x01000000u,
+                0x82010814u, 0u, NETRAT1_EBUS_BAR1_BASE, 0u, 0x01000000u
+            };
+            static const uint32 ebus_ranges[12] = {
+                0x10u, 0x00000000u, 0x82010810u, 0u, NETRAT1_EBUS_BAR0_BASE, 0x01000000u,
+                0x14u, 0x00000000u, 0x82010814u, 0u, NETRAT1_EBUS_BAR1_BASE, 0x01000000u
+            };
+            static const uint32 ebus_imap_mask[3] = { 0x1Fu, 0x00FFFFFFu, 0x00000007u };
+            uint32 ebus_imap[5];
+            ebus_imap[0] = 0x14u; ebus_imap[1] = 0x00400000u; ebus_imap[2] = 1u;
+            ebus_imap[3] = pcib_ph; ebus_imap[4] = NETRAT1_INO_SE;
+            of_set_u32_arr(ebus_n, "reg", ebus_reg, 15u);
+            of_set_u32_arr(ebus_n, "assigned-addresses", ebus_aa, 10u);
+            of_set_u32_arr(ebus_n, "ranges", ebus_ranges, 12u);
+            of_set_u32_arr(ebus_n, "interrupt-map-mask", ebus_imap_mask, 3u);
+            of_set_u32_arr(ebus_n, "interrupt-map", ebus_imap, 5u);
+        }
+    }
 
     {
         uint32 eep_n = of_add_node(ebus_n, "eeprom", "/pci@1f,4000/ebus@1/eeprom@14,0");
@@ -421,6 +517,7 @@ void ultra5_prom_init_tree(void)
         of_set_str(se_n, "device_type", "serial");
         of_set_str(se_n, "compatible", "sab82532");
         of_set_u32_arr(se_n, "reg", se_reg, 3u);
+        of_set_u32(se_n, "interrupts", 1u);
         of_set_prop(se_n, "port-a-ignore-cd", NULL, 0u);
         of_set_prop(se_n, "port-b-ignore-cd", NULL, 0u);
 
@@ -430,11 +527,22 @@ void ultra5_prom_init_tree(void)
         of_set_str(lom_n, "compatible", "SUNW,lom");
         of_set_str(lom_n, "model", (netrat1_lom_get_model() == LOM_MODEL_105) ? "LOMlite-105" : "LOMlite-100");
         of_set_u32_arr(lom_n, "reg", lom_reg, 3u);
+        of_set_u32(lom_n, "interrupts", 1u);
     }
 
     /* Dual onboard SUNW,hme NICs: hme0 (1:1.1) and hme1 (1:4.0) */
     {
         uint8 mac0[6], mac1[6];
+        static const uint32 hme0_reg[10] = {
+            0x00010900u, 0u, 0u, 0u, 0u,
+            0x02010910u, 0u, 0u, 0u, 0x00008000u
+        };
+        static const uint32 hme0_aa[5] = { 0x82010910u, 0u, NETRAT1_HME0_BAR0_BASE, 0u, 0x00008000u };
+        static const uint32 hme1_reg[10] = {
+            0x00012000u, 0u, 0u, 0u, 0u,
+            0x02012010u, 0u, 0u, 0u, 0x00008000u
+        };
+        static const uint32 hme1_aa[5] = { 0x82012010u, 0u, NETRAT1_HME1_BAR0_BASE, 0u, 0x00008000u };
         ultra5_hme_get_mac(0u, mac0);
         ultra5_hme_get_mac(1u, mac1);
 
@@ -445,6 +553,12 @@ void ultra5_prom_init_tree(void)
         of_set_u32(hme0_n, "vendor-id", U5_PCI_VID_SUN);
         of_set_u32(hme0_n, "device-id", U5_PCI_DID_HME);
         of_set_u32(hme0_n, "class-code", 0x020000u);
+        of_set_u32(hme0_n, "interrupts", 1u);
+        of_set_u32(hme0_n, "hm-rev", 0xC1u);
+        of_set_u32(hme0_n, "address-bits", 48u);
+        of_set_u32(hme0_n, "max-frame-size", 1518u);
+        of_set_u32_arr(hme0_n, "reg", hme0_reg, 10u);
+        of_set_u32_arr(hme0_n, "assigned-addresses", hme0_aa, 5u);
         of_set_prop(hme0_n, "local-mac-address", mac0, 6u);
 
         hme1_n = of_add_node(pcib, "network", "/pci@1f,4000/network@4");
@@ -454,6 +568,12 @@ void ultra5_prom_init_tree(void)
         of_set_u32(hme1_n, "vendor-id", U5_PCI_VID_SUN);
         of_set_u32(hme1_n, "device-id", U5_PCI_DID_HME);
         of_set_u32(hme1_n, "class-code", 0x020000u);
+        of_set_u32(hme1_n, "interrupts", 1u);
+        of_set_u32(hme1_n, "hm-rev", 0xC1u);
+        of_set_u32(hme1_n, "address-bits", 48u);
+        of_set_u32(hme1_n, "max-frame-size", 1518u);
+        of_set_u32_arr(hme1_n, "reg", hme1_reg, 10u);
+        of_set_u32_arr(hme1_n, "assigned-addresses", hme1_aa, 5u);
         of_set_prop(hme1_n, "local-mac-address", mac1, 6u);
     }
 
@@ -466,12 +586,36 @@ void ultra5_prom_init_tree(void)
     of_set_u32(glm0_n, "vendor-id", U5_PCI_VID_SYMBIOS);
     of_set_u32(glm0_n, "device-id", U5_PCI_DID_53C875);
     of_set_u32(glm0_n, "class-code", 0x010000u);
+    of_set_u32(glm0_n, "interrupts", 1u);
     of_set_u32(glm0_n, "scsi-initiator-id", 7u);
+    of_set_u32(glm0_n, "#address-cells", 2u);
+    of_set_u32(glm0_n, "#size-cells", 0u);
+    {
+        static const uint32 g0_reg[20] = {
+            0x00011000u, 0u, 0u, 0u, 0u,
+            0x01011010u, 0u, 0u, 0u, 0x00000100u,
+            0x02011014u, 0u, 0u, 0u, 0x00000100u,
+            0x02011018u, 0u, 0u, 0u, 0x00001000u
+        };
+        static const uint32 g0_aa[15] = {
+            0x81011010u, 0u, NETRAT1_GLM0_IO_BASE,  0u, 0x00000100u,
+            0x82011014u, 0u, NETRAT1_GLM0_MEM_BASE, 0u, 0x00000100u,
+            0x82011018u, 0u, NETRAT1_GLM0_RAM_BASE, 0u, 0x00001000u
+        };
+        of_set_u32_arr(glm0_n, "reg", g0_reg, 20u);
+        of_set_u32_arr(glm0_n, "assigned-addresses", g0_aa, 15u);
+    }
 
     sd_n = of_add_node(glm0_n, "disk", "/pci@1f,4000/scsi@2/disk@0,0");
     of_set_str(sd_n, "name", "disk");
     of_set_str(sd_n, "device_type", "block");
     of_set_str(sd_n, "compatible", "sd");
+    of_set_u32(sd_n, "target", 0u);
+    of_set_u32(sd_n, "lun", 0u);
+    {
+        static const uint32 sd_reg[2] = { 0u, 0u };
+        of_set_u32_arr(sd_n, "reg", sd_reg, 2u);
+    }
     nt_disk_ph = nt_nodes[sd_n].phandle;
 
     glm1_n = of_add_node(pcib, "scsi", "/pci@1f,4000/scsi@3");
@@ -481,12 +625,36 @@ void ultra5_prom_init_tree(void)
     of_set_u32(glm1_n, "vendor-id", U5_PCI_VID_SYMBIOS);
     of_set_u32(glm1_n, "device-id", U5_PCI_DID_53C875);
     of_set_u32(glm1_n, "class-code", 0x010000u);
+    of_set_u32(glm1_n, "interrupts", 1u);
     of_set_u32(glm1_n, "scsi-initiator-id", 7u);
+    of_set_u32(glm1_n, "#address-cells", 2u);
+    of_set_u32(glm1_n, "#size-cells", 0u);
+    {
+        static const uint32 g1_reg[20] = {
+            0x00011800u, 0u, 0u, 0u, 0u,
+            0x01011810u, 0u, 0u, 0u, 0x00000100u,
+            0x02011814u, 0u, 0u, 0u, 0x00000100u,
+            0x02011818u, 0u, 0u, 0u, 0x00001000u
+        };
+        static const uint32 g1_aa[15] = {
+            0x81011810u, 0u, NETRAT1_GLM1_IO_BASE,  0u, 0x00000100u,
+            0x82011814u, 0u, NETRAT1_GLM1_MEM_BASE, 0u, 0x00000100u,
+            0x82011818u, 0u, NETRAT1_GLM1_RAM_BASE, 0u, 0x00001000u
+        };
+        of_set_u32_arr(glm1_n, "reg", g1_reg, 20u);
+        of_set_u32_arr(glm1_n, "assigned-addresses", g1_aa, 15u);
+    }
 
     cd_n = of_add_node(glm1_n, "cdrom", "/pci@1f,4000/scsi@3/disk@6,0");
     of_set_str(cd_n, "name", "disk");
     of_set_str(cd_n, "device_type", "block");
     of_set_str(cd_n, "compatible", "sd");
+    of_set_u32(cd_n, "target", 6u);
+    of_set_u32(cd_n, "lun", 0u);
+    {
+        static const uint32 cd_reg[2] = { 6u, 0u };
+        of_set_u32_arr(cd_n, "reg", cd_reg, 2u);
+    }
     nt_cd_ph = nt_nodes[cd_n].phandle;
 
     alias_name[naliases] = "disk";  alias_target[naliases++] = nt_disk_ph;

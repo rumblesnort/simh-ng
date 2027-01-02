@@ -111,6 +111,13 @@ int main(void)
         sparc_psycho_pbm_write(p, PSYCHO_REG_IOMMU_FLUSH, 8u, 0ULL);
         assert(sparc_psycho_iommu_translate(p, 0x00000000ULL, &pa));
         assert(pa == 0x00040000ULL);
+        /* 0x0218 (CTXFLUSH) must also bump IOTLB gen */
+        wr_be64(tsb_pa + (0u * 8u), (1ULL << 63) | 0x00050000ULL);
+        assert(sparc_psycho_iommu_translate(p, 0x00000000ULL, &pa));
+        assert(pa == 0x00040000ULL);
+        sparc_psycho_pbm_write(p, PSYCHO_REG_STC_FLUSH, 8u, 0ULL);
+        assert(sparc_psycho_iommu_translate(p, 0x00000000ULL, &pa));
+        assert(pa == 0x00050000ULL);
 
         for (i = 0u; i < sizeof(tx); i++)
             tx[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
@@ -210,6 +217,8 @@ def main() -> int:
             src, os.path.join(SPARC_DIR, "sparc_psycho.c"),
             "-o", exe,
         ]
+        if os.name == "posix":
+            cmd.insert(1, "-pthread")
         r = subprocess.run(cmd, timeout=30)
         if r.returncode != 0:
             return r.returncode

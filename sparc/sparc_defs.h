@@ -53,6 +53,10 @@
 #define SPARC_INITMEMSIZE   (512u * 1024u * 1024u)
 #define SPARC_MINMEMSIZE    (64u * 1024u * 1024u)
 #define SPARC_MAXMEMSIZE    (4096ULL * 1024ULL * 1024ULL)
+#elif defined(SPARC_MACH_NETRAT1)
+#define SPARC_INITMEMSIZE   (512u * 1024u * 1024u)
+#define SPARC_MINMEMSIZE    (64u * 1024u * 1024u)
+#define SPARC_MAXMEMSIZE    (1024u * 1024u * 1024u)
 #else
 #define SPARC_INITMEMSIZE   (256u * 1024u * 1024u)
 #define SPARC_MINMEMSIZE    (64u * 1024u * 1024u)
@@ -305,7 +309,7 @@ typedef struct {
 } SPARC_IFETCH_PAGE;
 
 /* Lock-free per-vCPU SMC invalidation ring */
-#define SPARC_SMC_RING_SIZE 64u
+#define SPARC_SMC_RING_SIZE 256u
 #define SPARC_SMC_RING_MASK (SPARC_SMC_RING_SIZE - 1u)
 
 typedef struct {
@@ -445,6 +449,7 @@ typedef struct {
     uint32   cpu_online;          /* 0=offline, 1=running, 2=idled (atomic access) */
     uint32   was_online;          /* preserved across Ctrl-E / STOP for CONT resume */
     uint32   vcpu_stop;           /* 1=request secondary thread exit (atomic access) */
+    uint32   ext_pending;         /* fast-path external IRQ pending hint (atomic access) */
     t_uint64 tick_offset;         /* offset relative to sparc_global_tick */
     t_uint64 tick_npt;            /* bit 63 (TICK.NPT) in SMP mode */
     const volatile t_uint64 *gtick_ptr; /* &sparc_global_tick for JIT RD %tick */

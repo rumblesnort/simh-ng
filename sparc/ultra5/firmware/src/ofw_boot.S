@@ -527,7 +527,18 @@ boot_pc_ref:
     add     %o4, %o1, %o1
 
     ! BSD-3-Clause Clean-Room Box
+    setx    BOOT_SRAM_PA, %g1, %o5
+    mov     0x600, %g1
+    lduwa   [%o5 + %g1] 0x14, %g1
+    and     %g1, 7, %g1
+    cmp     %g1, 7
+    bne     %xcc, 39f
+    nop
+    set     s_por_box_netra - boot_pc_ref, %o1
+    ba,a    391f
+39:
     set     s_por_box - boot_pc_ref, %o1
+391:
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
 
@@ -570,6 +581,12 @@ boot_pc_ref:
     cmp     %g5, 4
     be      %xcc, 415f
     nop
+    mov     0x600, %g1
+    lduwa   [%o5 + %g1] 0x14, %g1
+    and     %g1, 7, %g1
+    cmp     %g1, 7
+    be      %xcc, 417f
+    nop
     set     s_por_sabre_hdr - boot_pc_ref, %o1
     ba,a    42f
 41:
@@ -577,6 +594,9 @@ boot_pc_ref:
     ba,a    42f
 415:
     set     s_por_psycho_hdr - boot_pc_ref, %o1
+    ba,a    42f
+417:
+    set     s_por_netra_hdr - boot_pc_ref, %o1
 42:
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
@@ -636,7 +656,18 @@ boot_pc_ref:
     cmp     %o3, %g1
     bne     %xcc, 53f
     nop
+    setx    BOOT_SRAM_PA, %g1, %o5
+    mov     0x600, %g1
+    lduwa   [%o5 + %g1] 0x14, %g1
+    and     %g1, 7, %g1
+    cmp     %g1, 7
+    bne     %xcc, 525f
+    nop
+    set     s_ban_ebus_netra - boot_pc_ref, %o1
+    ba,a    526f
+525:
     set     s_ban_ebus - boot_pc_ref, %o1
+526:
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
     ba,a    57f
@@ -646,7 +677,24 @@ boot_pc_ref:
     cmp     %o3, %g1
     bne     %xcc, 54f
     nop
+    setx    BOOT_SRAM_PA, %g1, %o5
+    mov     0x600, %g1
+    lduwa   [%o5 + %g1] 0x14, %g1
+    and     %g1, 7, %g1
+    cmp     %g1, 7
+    bne     %xcc, 535f
+    nop
+    cmp     %g3, 4
+    be      %xcc, 537f
+    nop
+    set     s_ban_hme0_netra - boot_pc_ref, %o1
+    ba,a    538f
+537:
+    set     s_ban_hme1_netra - boot_pc_ref, %o1
+    ba,a    538f
+535:
     set     s_ban_hme - boot_pc_ref, %o1
+538:
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
     ba,a    57f
@@ -905,6 +953,13 @@ ban_after_probe:
     be      %xcc, 74f
     nop
     cmp     %g5, 4
+    be      %xcc, 745f
+    nop
+    setx    BOOT_SRAM_PA, %g1, %o5
+    mov     0x600, %g1
+    lduwa   [%o5 + %g1] 0x14, %g1
+    and     %g1, 7, %g1
+    cmp     %g1, 7
     be      %xcc, 745f
     nop
     set     s_ban_boot_sabre - boot_pc_ref, %o1
@@ -2149,6 +2204,13 @@ s_por_box:
     .ascii "  |###\\ _\\/##|  SPDX-License-Identifier: BSD-3-Clause\n"
     .ascii "   \\###\\/###/   Upstream SIMH components MIT licensed.\n"
     .asciz "     ------     Console: ttya (9600 8N1, VT100) / m64B\n\n"
+s_por_box_netra:
+    .ascii "     ______     simh-ng Clean-Room Open Firmware V1.0 (Sun Netra t1 / sun4u)\n"
+    .ascii "   /###/\\###\\   (C) 2026 rumblesnort (github.com/rumblesnort/simh-ng)\n"
+    .ascii "  |###|\\_ \\##|  Licensed under the BSD 3-Clause License\n"
+    .ascii "  |###\\ _\\/##|  SPDX-License-Identifier: BSD-3-Clause\n"
+    .ascii "   \\###\\/###/   Upstream SIMH components MIT licensed.\n"
+    .asciz "     ------     Console: ttya (9600 8N1, VT100, LOM A)\n\n"
 s_por_mem_hdr:  .asciz "Probing memory...\n"
 s_por_bank0:    .asciz "  Bank 0: "
 s_por_bank_ok0: .asciz " MB (DIMM 0/1)  OK\n"
@@ -2157,6 +2219,11 @@ s_por_bank_ok1: .asciz " MB (DIMM 2/3)  OK\n"
 s_por_sabre_hdr:.asciz "\nProbing /pci@1f,0 (Sabre PCI Host Bridge)...\n"
 s_por_hb_hdr:   .asciz "\nProbing /pci@1f,0 (Hummingbird PCI Host Bridge)...\n"
 s_por_psycho_hdr:.asciz "\nProbing /pci@1f,4000 & /pci@1f,2000 (Psycho Dual-PBM PCI Host Bridge)...\n"
+s_por_netra_hdr: .asciz "\nProbing /pci@1f,4000 (Netra t1 PCI Host Bridge)...\n"
+s_ban_ebus_netra:
+    .asciz "  /pci@1f,4000/ebus@1                (PCIO / EBus2)\n    /eeprom@14,0                     (M48T59 NVRAM / TOD)\n    /se@14,400000                    (SAB82532 Dual Serial, LOM A/B)\n    /lom@14,300000                   (SUNW,lom LOMlite)\n"
+s_ban_hme0_netra:.asciz "  /pci@1f,4000/network@1,1           (hme0 - Happy Meal 10/100 Ethernet)\n"
+s_ban_hme1_netra:.asciz "  /pci@1f,4000/network@4             (hme1 - Happy Meal 10/100 Ethernet)\n"
 s_por_sbus_hdr: .asciz "\nProbing /sbus@1f,0 (SysIO SBus Host Bridge)...\n"
 s_ban_ebus:
     .ascii "  /pci@1f,0/pci@1,1/ebus@1           (Cheerio EBus / SuperIO)\n"

@@ -618,6 +618,10 @@ static t_stat glm_set_slot(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
         return SCPE_ARG;
     if (bus == 1u && (dev == 1u || dev == 2u || dev == 3u))
         return SCPE_ARG;
+#ifdef SPARC_MACH_NETRAT1
+    if (bus == 1u && dev == 4u) /* collides with onboard HME1 (P2-25) */
+        return SCPE_ARG;
+#endif
     g_glm_bus = (uint32)bus;
     g_glm_dev = (uint32)dev;
     glm_ensure_init();

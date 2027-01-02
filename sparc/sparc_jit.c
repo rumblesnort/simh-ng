@@ -180,16 +180,19 @@ struct SPARC_JIT_STATE {
     t_uint64        stat_insns;
     t_uint64        stat_invals;
     t_uint64        stat_arena_resets;
+    t_bool          index_inited;
 };
 
 /*
  * Shared atomic page-presence bitmap + 128-byte sub-page mask (64 bits per 8 KB
- * page) for SMC and async DMA coherency. The sub-page mask filters out false
- * sharing when guest data/stack lives on the same 8 KB page as compiled code,
- * avoiding O(SPARC_JIT_CACHE_SIZE) smc_ring scans on unrelated writes.
+ * page) + per-page live-block refcount for SMC and async DMA coherency.
+ * The sub-page mask filters out false sharing when guest data/stack lives on
+ * the same 8 KB page as compiled code, avoiding O(SPARC_JIT_CACHE_SIZE)
+ * smc_ring scans on unrelated writes.
  */
 static t_uint64 jit_code_bitmap[JIT_BITMAP_WORDS];
 static t_uint64 jit_subpage_bitmap[JIT_BITMAP_PAGES];
+static uint16   jit_page_refcnt[JIT_BITMAP_PAGES];
 
 static SIM_INLINE t_uint64 jit_subpage_mask(uint32 off0, uint32 off1)
 {
@@ -272,13 +275,38 @@ static void jit_patch_branch_site(struct SPARC_JIT_STATE *st, uint32 exit_off, u
     jit_write_end(st, p_rx, 4u, 4u);
 }
 
+static void jit_page_ref_dec(uint32 p)
+{
+    uint16 prev;
+    if (p >= JIT_BITMAP_PAGES)
+        return;
+    prev = __atomic_fetch_sub(&jit_page_refcnt[p], 1u, __ATOMIC_ACQ_REL);
+    if (prev == 1u) {
+        JIT_BITMAP_LOCK();
+        if (__atomic_load_n(&jit_page_refcnt[p], __ATOMIC_ACQUIRE) == 0u) {
+            __atomic_store_n(&jit_subpage_bitmap[p], 0ULL, __ATOMIC_RELEASE);
+            __atomic_fetch_and(&jit_code_bitmap[p >> 6], ~(1ULL << (p & 63u)), __ATOMIC_ACQ_REL);
+        }
+        JIT_BITMAP_UNLOCK();
+    }
+}
+
 static void jit_reset_page_index(struct SPARC_JIT_STATE *st)
 {
+    if (st->index_inited) {
+        uint32 i;
+        for (i = 0u; i < SPARC_JIT_CACHE_SIZE; i++) {
+            int32 p = st->slot_pidx[i];
+            if (p >= 0)
+                jit_page_ref_dec((uint32)p);
+        }
+    }
     memset(st->page_head, 0xFF, sizeof(st->page_head));
     memset(st->slot_prev, 0xFF, sizeof(st->slot_prev));
     memset(st->slot_next, 0xFF, sizeof(st->slot_next));
     memset(st->slot_pidx, 0xFF, sizeof(st->slot_pidx));
     memset(st->direct_target, 0, sizeof(st->direct_target));
+    st->index_inited = TRUE;
 }
 
 static void jit_slot_unlink(struct SPARC_JIT_STATE *st, int32 idx)
@@ -298,6 +326,7 @@ static void jit_slot_unlink(struct SPARC_JIT_STATE *st, int32 idx)
     st->slot_prev[idx] = -1;
     st->slot_next[idx] = -1;
     st->slot_pidx[idx] = -1;
+    jit_page_ref_dec((uint32)p);
 }
 
 static void jit_slot_link(struct SPARC_JIT_STATE *st, int32 idx, uint32 p)
@@ -307,6 +336,7 @@ static void jit_slot_link(struct SPARC_JIT_STATE *st, int32 idx, uint32 p)
         return;
     if (st->slot_pidx[idx] >= 0)
         jit_slot_unlink(st, idx);
+    __atomic_fetch_add(&jit_page_refcnt[p], 1u, __ATOMIC_ACQ_REL);
     head = st->page_head[p];
     st->slot_prev[idx] = -1;
     st->slot_next[idx] = head;
@@ -609,6 +639,21 @@ void sparc_jit_invalidate_phys(t_uint64 pa, t_uint64 len)
             SPARC_CPU *tc = &sparc_cpus[ci];
             head = __atomic_load_n(&tc->smc_head, __ATOMIC_RELAXED);
             tail = __atomic_load_n(&tc->smc_tail, __ATOMIC_ACQUIRE);
+            if (head != tail) {
+                /* Coalesce overlapping or adjacent same-page SMC invalidations. */
+                SPARC_SMC_INVAL_ENTRY *last = &tc->smc_ring[(head - 1u) & SPARC_SMC_RING_MASK];
+                t_uint64 last_p0 = last->pa >> SPARC_PAGE_SHIFT;
+                t_uint64 last_end = last->pa + last->len - 1ULL;
+                if (last_p0 == p0 && (p1 == p0) &&
+                    pa <= last_end + 1ULL && end + 1ULL >= last->pa) {
+                    t_uint64 new_pa = (pa < last->pa) ? pa : last->pa;
+                    t_uint64 new_end = (end > last_end) ? end : last_end;
+                    last->pa = new_pa;
+                    last->len = new_end - new_pa + 1ULL;
+                    __atomic_store_n(&tc->irq_dirty, 1u, __ATOMIC_RELEASE);
+                    continue;
+                }
+            }
             if ((uint32)(head - tail) >= SPARC_SMC_RING_SIZE) {
                 __atomic_store_n(&tc->smc_overflow, 1u, __ATOMIC_RELEASE);
             } else {
@@ -1330,11 +1375,11 @@ static void emit_membar_barrier(JIT_CTX *j, uint32 insn)
     /* [SPARCV9 A.31] Enforce ARM64 inner-shareable barriers when SMP is active. */
     if (SPARC_I(insn)) {
         uint32 mm = insn & 0x7Fu;
-        if ((mm & 0x72u) != 0u)      /* #StoreLoad | #Lookaside | #MemIssue | #Sync */
-            emit32(j, 0xD5033BBFu);  /* dmb ish */
-        else if ((mm & 0x08u) != 0u) /* #StoreStore */
+        if ((mm & 0x72u) != 0u || ((mm & 0x08u) != 0u && (mm & 0x05u) != 0u))
+            emit32(j, 0xD5033BBFu);  /* dmb ish (incl. #StoreStore|#LoadStore/LoadLoad) */
+        else if ((mm & 0x08u) != 0u) /* #StoreStore only */
             emit32(j, 0xD5033ABFu);  /* dmb ishst */
-        else if ((mm & 0x05u) != 0u) /* #LoadLoad | #LoadStore */
+        else if ((mm & 0x05u) != 0u) /* #LoadLoad | #LoadStore only */
             emit32(j, 0xD50339BFu);  /* dmb ishld */
     } else {
         emit32(j, 0xD5033ABFu);      /* STBAR -> dmb ishst */
@@ -2881,6 +2926,32 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
 
     memset(counts, 0, sizeof(counts));
     memset(is_br, 0, sizeof(is_br));
+
+    /* Publish conservative code-page/subpage bits before reading guest instructions (P1-5). */
+    {
+        t_uint64 p = ppage >> SPARC_PAGE_SHIFT;
+        if (p < JIT_BITMAP_PAGES) {
+            uint32 off0 = (uint32)(start_pc & SPARC_PAGE_MASK);
+            uint32 off1 = off0 + (uint32)(max_insns * 4u) - 1u;
+            t_uint64 smask, bit, prev;
+            if (off1 > (uint32)SPARC_PAGE_MASK)
+                off1 = (uint32)SPARC_PAGE_MASK;
+            smask = jit_subpage_mask(off0, off1);
+            bit = 1ULL << (p & 63u);
+            __atomic_fetch_or(&jit_subpage_bitmap[p], smask, __ATOMIC_ACQ_REL);
+            prev = __atomic_fetch_or(&jit_code_bitmap[p >> 6], bit, __ATOMIC_ACQ_REL);
+            if ((prev & bit) == 0ULL) {
+                sparc_utlb_evict_write_phys(cpu, ppage);
+                if (sparc_ncpus > 1u) {
+                    uint32 ci;
+                    for (ci = 0u; ci < sparc_ncpus && ci < SPARC_MAX_CPUS; ci++) {
+                        if (ci != cpu->upa_mid)
+                            __atomic_fetch_add(&sparc_cpus[ci].utlb_dgen, 1u, __ATOMIC_RELEASE);
+                    }
+                }
+            }
+        }
+    }
 
     while (n < max_insns) {
         t_uint64 cur_pc = start_pc + (t_uint64)n * 4ULL;
