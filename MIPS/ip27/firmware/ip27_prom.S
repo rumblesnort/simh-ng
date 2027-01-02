@@ -47,28 +47,104 @@
 
 # Firmware RAM workspace (0xA8000000_00100000 ..)
 .equ SPB_OFF,            0x00001000
-.equ ARCS_VEC_OFF,       0x00002000
-.equ REQ_Q_PA,           0x00100000
-.equ RSP_Q_PA,           0x00101000
-.equ DMA_BUF_PA,         0x00102000
-.equ DIAG_SCRATCH_PA,    0x00103000
-.equ PROBE_TBL_PA,       0x00110000  # 16 entries x 64B (present, devtype, vendor, product)
-.equ LINE_BUF_PA,        0x00111000
-.equ ENV_BUF_PA,         0x00112000
-.equ LOAD_BUF_PA,        0x00120000  # staging buffer for VolHdr/ELF64
-.equ STACK_TOP_OFF,      0x001F0000
+.equ KLDIR_OFF,          0x00002000  # IP27 KLDIR; boot64 tests magic at +0x40
+.equ KLDIR_MAGIC_HI,     0x434D5F53  # "CM_S"
+.equ KLDIR_MAGIC_LO,     0x505F5357  # "P_SW"
+.equ ARCS_VEC_OFF,       0x00003000
+.equ ARCS_PRIV_VEC_OFF,  0x00003800  # 64 x 8B PrivateVector table ([ARCS64])
+.equ REQ_Q_PA,           0x01800000
+.equ RSP_Q_PA,           0x01801000
+.equ DMA_BUF_PA,         0x01802000
+.equ DIAG_SCRATCH_PA,    0x01803000
+.equ PROBE_TBL_PA,       0x01810000  # 16 entries x 64B (present, devtype, vendor, product)
+.equ LINE_BUF_PA,        0x01811000
+.equ ENV_BUF_PA,         0x01812000
+.equ SEC_ADDR_TBL_PA,    0x01813000  # up to 64 sections x 8B
+.equ ARCS_STATE_PA,      0x01814000  # ARCS64 runtime state (disk_pos, memdesc, sysid, comp, argv)
+.equ ARCS_DISK_BUF_PA,   0x01815000  # 4 KB disk bounce buffer for ARCS64 Read
+.equ ARCS_RESTART_PA,    0x01816000  # 256B RestartBlock / DebugBlock scratch
+.equ LOAD_BUF_PA,        0x01820000  # staging buffer for VolHdr/ELF64 (up to 768 KB)
+.equ STACK_TOP_OFF,      0x018F0000
+.equ REL_BASE_OFF,       0x01000000  # ET_REL load base (above bsd.rd.IP27 load range)
 
 .equ GDA_OFF,            0x00000400  # inside HSPEC 0x96000000_00000400
 .equ SGI_VH_MAGIC,       0x0BE5A941
 .equ ELF_MAGIC,          0x7F454C46
 
+# ARCS64 state offsets relative to ARCS_STATE_PA
+.equ AS_DISK_POS,        0x000       # u64 current byte offset for fd=2
+.equ AS_FD_TYPE,         0x008       # u32 unused/pad
+.equ AS_PART_OFF,        0x010       # u64 byte offset of opened SGI VolHdr partition
+.equ AS_MEMDESC0,        0x040       # 32B descriptor 0 (FirmwareTemporary: 0..2MB)
+.equ AS_MEMDESC1,        0x060       # 32B descriptor 1 (FreeMemory: 2MB..RAM_MB)
+.equ AS_SYSID,           0x080       # 20B VendorId[8] + ProductId[8]
+.equ AS_COMP_ROOT,       0x0A0       # 64B root COMPONENT
+.equ AS_ARGV,            0x100       # 4 x u64 argv pointers
+.equ AS_ENVP,            0x120       # 4 x u64 envp pointers
+.equ AS_TEMP_STR,        0x180       # scratch for boot line / env
+
 # ----------------------------------------------------------------------------
-# Reset Vector @ 0xBFC00000
+# Reset Vector @ 0xBFC00000 & BEV=1 Exception Vectors ([R10KUM] Ch. 4)
 # ----------------------------------------------------------------------------
 reset_vec:
     b       prom_entry
     nop
 
+.org 0xBFC00200
+bev_tlb_refill:
+    b       bev_panic
+    nop
+
+.org 0xBFC00280
+bev_xtlb_refill:
+    b       bev_panic
+    nop
+
+.org 0xBFC00300
+bev_cache_err:
+    b       bev_panic
+    nop
+
+.org 0xBFC00380
+bev_general:
+    b       bev_panic
+    nop
+
+.org 0xBFC00400
+bev_panic:
+    move    $s0, $ra            # save caller RA before jal uart_puts
+    la      $a0, str_bev_exc
+    jal     uart_puts
+    nop
+    mfc0    $a0, $cause
+    jal     uart_puthex64
+    nop
+    la      $a0, str_bev_epc
+    jal     uart_puts
+    nop
+    dmfc0   $a0, $epc
+    jal     uart_puthex64
+    nop
+    la      $a0, str_bev_badv
+    jal     uart_puts
+    nop
+    dmfc0   $a0, $badvaddr
+    jal     uart_puthex64
+    nop
+    la      $a0, str_bev_ra
+    jal     uart_puts
+    nop
+    move    $a0, $s0
+    jal     uart_puthex64
+    nop
+    la      $a0, str_crlf
+    jal     uart_puts
+    nop
+1:
+    b       1b
+    nop
+
+.org 0xBFC00500
 # ----------------------------------------------------------------------------
 # Cold Boot Entry
 # ----------------------------------------------------------------------------
@@ -732,30 +808,620 @@ init_sn0_tables:
     sw      $t1, 4($t0)
     sw      $zero, 8($t0)       # masterid = 0
 
+    # Zero ARCS_STATE_PA + ARCS_RESTART_PA
+    li      $t0, ARCS_RESTART_PA
+    daddu   $t0, $s6, $t0
+    li      $t1, 32
+0:
+    sd      $zero, 0($t0)
+    daddiu  $t0, $t0, 8
+    daddiu  $t1, $t1, -1
+    bnez    $t1, 0b
+    nop
+    # Zero ARCS_STATE_PA (512 bytes)
+    li      $t0, ARCS_STATE_PA
+    daddu   $t0, $s6, $t0
+    li      $t1, 64
+1:
+    sd      $zero, 0($t0)
+    daddiu  $t0, $t0, 8
+    daddiu  $t1, $t1, -1
+    bnez    $t1, 1b
+    nop
+
+    # Build ARCS64 memory descriptors ([ARCS64])
+    # Descriptor 0: FirmwareTemporary, base=0 pages, count=512 pages (2 MB)
+    li      $t0, ARCS_STATE_PA
+    daddu   $t0, $s6, $t0
+    li      $t1, 2              # MemoryFirmwareTemporary
+    sw      $t1, AS_MEMDESC0+0($t0)
+    sd      $zero, AS_MEMDESC0+8($t0)
+    li      $t1, 512            # 512 x 4KB = 2 MB
+    sd      $t1, AS_MEMDESC0+16($t0)
+    # Descriptor 1: FreeMemory, base=512 pages, count=(RAM_MB*256 - 512)
+    li      $t1, 3              # MemoryFree
+    sw      $t1, AS_MEMDESC1+0($t0)
+    li      $t1, 512
+    sd      $t1, AS_MEMDESC1+8($t0)
+    sll     $t2, $s1, 8         # RAM_MB * 256 (4KB pages)
+    daddiu  $t2, $t2, -512
+    sd      $t2, AS_MEMDESC1+16($t0)
+
+    # Populate SystemId ("SGI-IP27" generic tag)
+    li      $t1, 0x5347492D     # "SGI-"
+    sw      $t1, AS_SYSID+0($t0)
+    li      $t1, 0x49503237     # "IP27"
+    sw      $t1, AS_SYSID+4($t0)
+
+    # KLDIR at node-0 physical 0x2000.  Like real IP27 firmware we expose NO
+    # ARCS component tree (GetChild(NULL) == NULL); OpenBSD boot64 and IRIX
+    # sash64 then identify the machine through KLDIR/KLCONFIG instead.
+    # boot64 checks for the 64-bit magic "CM_SP_SW" at KLDIR+0x40.  [SGI-SN0]
+    # boot64 probes HSPEC node-0 KLDIR (0x96000000_00002000+0x40).
+    li      $t1, KLDIR_OFF
+    daddu   $t1, $s5, $t1
+    li      $t2, KLDIR_MAGIC_HI
+    dsll32  $t2, $t2, 0
+    li      $t3, KLDIR_MAGIC_LO
+    dsll32  $t3, $t3, 0
+    dsrl32  $t3, $t3, 0
+    or      $t2, $t2, $t3
+    sd      $t2, 0x40($t1)
+
+    # Zero ARCS_VEC table (64 entries x 8B) and prefill with arcs_stub_ret
+    li      $t1, ARCS_VEC_OFF
+    daddu   $t1, $s6, $t1
+    la      $t2, arcs_stub_ret
+    li      $t3, 64
+2:
+    sd      $t2, 0($t1)
+    daddiu  $t1, $t1, 8
+    daddiu  $t3, $t3, -1
+    bnez    $t3, 2b
+    nop
+
+    # Wire real ARCS64 Firmware Vector handlers ([ARCS64])
+    li      $t1, ARCS_VEC_OFF
+    daddu   $t1, $s6, $t1
+    la      $t2, arcs_halt
+    sd      $t2, 0x018($t1)     # idx  3: Halt
+    la      $t2, arcs_enter_interactive
+    sd      $t2, 0x038($t1)     # idx  7: EnterInteractiveMode
+    la      $t2, arcs_get_peer
+    sd      $t2, 0x048($t1)     # idx  9: GetPeer
+    la      $t2, arcs_get_child
+    sd      $t2, 0x050($t1)     # idx 10: GetChild
+    la      $t2, arcs_get_system_id
+    sd      $t2, 0x088($t1)     # idx 17: GetSystemId
+    la      $t2, arcs_get_mem_desc
+    sd      $t2, 0x090($t1)     # idx 18: GetMemoryDescriptor
+    la      $t2, arcs_open
+    sd      $t2, 0x0B8($t1)     # idx 23: Open
+    la      $t2, arcs_close
+    sd      $t2, 0x0C0($t1)     # idx 24: Close
+    la      $t2, arcs_read
+    sd      $t2, 0x0C8($t1)     # idx 25: Read
+    la      $t2, arcs_write
+    sd      $t2, 0x0D8($t1)     # idx 27: Write
+    la      $t2, arcs_seek
+    sd      $t2, 0x0E0($t1)     # idx 28: Seek
+    la      $t2, arcs_get_env
+    sd      $t2, 0x0F0($t1)     # idx 30: GetEnvironmentVariable
+    la      $t2, arcs_set_env
+    sd      $t2, 0x0F8($t1)     # idx 31: SetEnvironmentVariable
+
+    # Zero ARCS_PRIV_VEC table (64 entries x 8B) and prefill with arcs_stub_ret
+    li      $t1, ARCS_PRIV_VEC_OFF
+    daddu   $t1, $s6, $t1
+    la      $t2, arcs_stub_ret
+    li      $t3, 64
+3:
+    sd      $t2, 0($t1)
+    daddiu  $t1, $t1, 8
+    daddiu  $t3, $t3, -1
+    bnez    $t3, 3b
+    nop
+    li      $t1, ARCS_PRIV_VEC_OFF
+    daddu   $t1, $s6, $t1
+    la      $t2, arcs_kl_inv_find
+    sd      $t2, 0x68($t1)     # PrivateVector[13]: kl_inv_find (sash64 inv_findcpu)
+
     # SPB at CAC 0xA8000000_00001000 ([ARCS64])
     li      $t0, SPB_OFF
     daddu   $t0, $s6, $t0
+    # 64-bit SPB: every ULONG is 8 bytes.  boot64 distinguishes the 32-bit and
+    # 64-bit layouts by testing lw vs. ld of the signature, so it must be a
+    # full doubleword 0x00000000_53435241.
     li      $t1, 0x53435241     # "ARCS" signature
-    sw      $t1, 0($t0)
-    li      $t1, 0x0040         # length
-    sw      $t1, 4($t0)
+    sd      $t1, 0x00($t0)
+    li      $t1, 0x0060         # SPBLength
+    sd      $t1, 0x08($t0)
     li      $t1, 0x0001         # version 1
-    sh      $t1, 8($t0)
+    sh      $t1, 0x10($t0)
     li      $t1, 0x000A         # revision 10
-    sh      $t1, 10($t0)
+    sh      $t1, 0x12($t0)
     li      $t1, ARCS_VEC_OFF
     daddu   $t1, $s6, $t1
-    sd      $t1, 0x20($t0)
-
-    la      $t2, arcs_stub_ret
-    sd      $t2, 0x00($t1)
-    sd      $t2, 0x38($t1)
-    sd      $t2, 0x40($t1)
+    sd      $t1, 0x40($t0)      # ARCS64 FirmwareVector (verified in boot64)
+    li      $t2, ARCS_PRIV_VEC_OFF
+    daddu   $t2, $s6, $t2
+    sd      $t2, 0x50($t0)      # ARCS64 PrivateVector (read by sash64 fs_register)
+    li      $t2, ARCS_RESTART_PA
+    daddu   $t2, $s6, $t2
+    sd      $t2, 0x18($t0)      # RestartBlock pointer (read by sash64 rbclrbs)
+    li      $t2, 512            # 64 x 8 bytes
+    sd      $t2, 0x48($t0)      # PrivateVectorLength
+    sd      $t2, 0x38($t0)      # FirmwareVectorLength
     jr      $ra
     nop
 
+# ----------------------------------------------------------------------------
+# ARCS64 Firmware Vector Callbacks ([ARCS64])
+# ----------------------------------------------------------------------------
 arcs_stub_ret:
     li      $v0, 0
+    jr      $ra
+    nop
+
+arcs_halt:
+    lui     $s7, 0x9200
+    dsll32  $s7, $s7, 0
+    lui     $s6, 0xA800
+    dsll32  $s6, $s6, 0
+    lui     $s5, 0x9600
+    dsll32  $s5, $s5, 0
+    li      $t0, STACK_TOP_OFF
+    daddu   $sp, $s6, $t0
+    la      $a0, str_arcs_halt
+    jal     uart_puts
+    nop
+    b       menu_loop
+    nop
+
+arcs_enter_interactive:
+    lui     $s7, 0x9200
+    dsll32  $s7, $s7, 0
+    lui     $s6, 0xA800
+    dsll32  $s6, $s6, 0
+    lui     $s5, 0x9600
+    dsll32  $s5, $s5, 0
+    li      $t0, STACK_TOP_OFF
+    daddu   $sp, $s6, $t0
+    la      $a0, str_arcs_eim
+    jal     uart_puts
+    nop
+    b       monitor_loop
+    nop
+
+arcs_get_peer:
+    li      $v0, 0
+    jr      $ra
+    nop
+
+arcs_get_child:
+    # No ARCS component tree on IP27 (see KLDIR note in init_sn0_tables)
+    li      $v0, 0
+    jr      $ra
+    nop
+
+arcs_kl_inv_find:
+    la      $v0, val_kl_inv_id
+    jr      $ra
+    nop
+
+arcs_get_system_id:
+    lui     $t1, 0xA800
+    dsll32  $t1, $t1, 0
+    li      $t0, ARCS_STATE_PA
+    daddu   $v0, $t1, $t0
+    daddiu  $v0, $v0, AS_SYSID
+    jr      $ra
+    nop
+
+arcs_get_mem_desc:
+    # a0 = prev MEMORYDESCRIPTOR* (NULL -> desc0, desc0 -> desc1, else NULL)
+    lui     $t2, 0xA800
+    dsll32  $t2, $t2, 0
+    li      $t0, ARCS_STATE_PA
+    daddu   $t0, $t2, $t0
+    daddiu  $t1, $t0, AS_MEMDESC0
+    beqz    $a0, 1f
+    nop
+    beq     $a0, $t1, 2f
+    nop
+    li      $v0, 0
+    jr      $ra
+    nop
+1:
+    move    $v0, $t1
+    jr      $ra
+    nop
+2:
+    daddiu  $v0, $t0, AS_MEMDESC1
+    jr      $ra
+    nop
+
+arcs_open:
+    # a0=path, a1=mode, a2=ULONG* fd
+    # Return fd=2 for disk paths ("scsi" / "dksc" / "multi"), else fd=0 (console)
+    daddiu  $sp, $sp, -16
+    sd      $ra, 0($sp)
+    lbu     $t0, 0($a0)
+    li      $t1, 's'            # "scsi("
+    beq     $t0, $t1, 1f
+    nop
+    li      $t1, 'd'            # "dksc("
+    beq     $t0, $t1, 1f
+    nop
+    li      $t1, 0              # console fd=0
+    b       2f
+    nop
+1:
+    # Disk path: save $s6/$s7/$s0/$s1, parse optional "partition(N)", and
+    # resolve AS_PART_OFF from the SGI VolHdr partition table on ISP0 tgt 0.
+    # Real SGI ARCS addresses partition(0..9) relative to p[N].first; only
+    # partition(10) is the whole disk.  [ARCS64]
+    daddiu  $sp, $sp, -48
+    sd      $s0, 0($sp)
+    sd      $s1, 8($sp)
+    sd      $s6, 16($sp)
+    sd      $s7, 24($sp)
+    sd      $a2, 32($sp)
+    lui     $s6, 0xA800
+    dsll32  $s6, $s6, 0
+    lui     $s7, 0x9200
+    dsll32  $s7, $s7, 0
+    move    $s0, $a0            # scan path for "partition("
+    li      $s1, 10             # default: whole disk (part 10)
+ao_scan:
+    lbu     $t0, 0($s0)
+    beqz    $t0, ao_part_done
+    nop
+    li      $t1, 'p'
+    bne     $t0, $t1, ao_next
+    nop
+    lbu     $t0, 1($s0)
+    li      $t1, 'a'
+    bne     $t0, $t1, ao_next
+    nop
+    lbu     $t0, 2($s0)
+    li      $t1, 'r'
+    bne     $t0, $t1, ao_next
+    nop
+    lbu     $t0, 3($s0)
+    li      $t1, 't'
+    bne     $t0, $t1, ao_next
+    nop
+    # Skip to '('
+ao_lp:
+    lbu     $t0, 0($s0)
+    beqz    $t0, ao_part_done
+    nop
+    li      $t1, '('
+    beq     $t0, $t1, ao_num
+    nop
+    daddiu  $s0, $s0, 1
+    b       ao_lp
+    nop
+ao_num:
+    daddiu  $s0, $s0, 1
+    li      $s1, 0
+ao_dig:
+    lbu     $t0, 0($s0)
+    daddiu  $t1, $t0, -'0'
+    sltiu   $t2, $t1, 10
+    beqz    $t2, ao_part_done
+    nop
+    sll     $t3, $s1, 3
+    sll     $t4, $s1, 1
+    addu    $s1, $t3, $t4
+    addu    $s1, $s1, $t1
+    daddiu  $s0, $s0, 1
+    b       ao_dig
+    nop
+ao_next:
+    daddiu  $s0, $s0, 1
+    b       ao_scan
+    nop
+ao_part_done:
+    move    $s0, $zero          # part_off = 0
+    sltiu   $t0, $s1, 10
+    beqz    $t0, ao_store
+    nop
+    # Read SGI VolHdr (sector 0) into ARCS_DISK_BUF_PA
+    li      $a0, 0
+    li      $a1, 1
+    li      $a2, ARCS_DISK_BUF_PA
+    jal     isp_read_sectors
+    nop
+    bnez    $v0, ao_store
+    nop
+    li      $t0, ARCS_DISK_BUF_PA
+    daddu   $t0, $s6, $t0
+    lwu     $t1, 0($t0)
+    li      $t2, SGI_VH_MAGIC
+    bne     $t1, $t2, ao_store
+    nop
+    # p[N] is at VolHdr+312 + N*12: {u32 blocks, u32 first, u32 type}
+    sll     $t3, $s1, 3
+    sll     $t4, $s1, 2
+    addu    $t3, $t3, $t4
+    addu    $t0, $t0, $t3
+    lwu     $t1, 312($t0)       # blocks
+    beqz    $t1, ao_store
+    nop
+    lwu     $t2, 316($t0)       # first sector
+    dsll    $s0, $t2, 9         # byte offset
+ao_store:
+    li      $t0, ARCS_STATE_PA
+    daddu   $t0, $s6, $t0
+    sd      $zero, AS_DISK_POS($t0)
+    sd      $s0, AS_PART_OFF($t0)
+    ld      $a2, 32($sp)
+    ld      $s7, 24($sp)
+    ld      $s6, 16($sp)
+    ld      $s1, 8($sp)
+    ld      $s0, 0($sp)
+    daddiu  $sp, $sp, 48
+    li      $t1, 2              # disk fd=2
+2:
+    sd      $t1, 0($a2)
+    li      $v0, 0              # ESUCCESS
+    ld      $ra, 0($sp)
+    daddiu  $sp, $sp, 16
+    jr      $ra
+    nop
+
+arcs_close:
+    li      $v0, 0
+    jr      $ra
+    nop
+
+arcs_write:
+    # a0=fd, a1=buf, a2=count, a3=ULONG* written
+    daddiu  $sp, $sp, -48
+    sd      $ra, 0($sp)
+    sd      $s2, 8($sp)
+    sd      $s3, 16($sp)
+    sd      $s4, 24($sp)
+    sd      $a3, 32($sp)
+    move    $s2, $a1
+    move    $s3, $a2
+    move    $s4, $zero
+1:
+    beqz    $s3, 2f
+    nop
+    lbu     $a0, 0($s2)
+    jal     uart_putc
+    nop
+    daddiu  $s2, $s2, 1
+    daddiu  $s3, $s3, -1
+    daddiu  $s4, $s4, 1
+    b       1b
+    nop
+2:
+    ld      $a3, 32($sp)
+    beqz    $a3, 3f
+    nop
+    sd      $s4, 0($a3)
+3:
+    li      $v0, 0
+    ld      $s4, 24($sp)
+    ld      $s3, 16($sp)
+    ld      $s2, 8($sp)
+    ld      $ra, 0($sp)
+    daddiu  $sp, $sp, 48
+    jr      $ra
+    nop
+
+arcs_read:
+    # a0=fd, a1=buf, a2=count, a3=ULONG* read
+    daddiu  $sp, $sp, -80
+    sd      $ra, 0($sp)
+    sd      $s2, 8($sp)
+    sd      $s3, 16($sp)
+    sd      $s4, 24($sp)
+    sd      $s5, 32($sp)
+    sd      $a3, 40($sp)
+    sd      $s6, 56($sp)
+    sd      $s7, 64($sp)
+    lui     $s6, 0xA800
+    dsll32  $s6, $s6, 0
+    lui     $s7, 0x9200
+    dsll32  $s7, $s7, 0
+    li      $t0, 2
+    beq     $a0, $t0, ar_disk
+    nop
+    # Console read (fd 0/1)
+    move    $s2, $a1
+    move    $s3, $a2
+    move    $s4, $zero
+1:
+    beqz    $s3, ar_done
+    nop
+    jal     uart_getc
+    nop
+    sb      $v0, 0($s2)
+    daddiu  $s2, $s2, 1
+    daddiu  $s3, $s3, -1
+    daddiu  $s4, $s4, 1
+    b       1b
+    nop
+
+ar_disk:
+    # Disk read via ISP0 target 0 using ARCS_DISK_BUF_PA (512B sector bounce)
+    move    $s2, $a1            # dest buf
+    move    $s3, $a2            # bytes remaining
+    move    $s4, $zero          # total bytes read
+ar_dloop:
+    beqz    $s3, ar_done
+    nop
+    li      $t0, ARCS_STATE_PA
+    daddu   $t0, $s6, $t0
+    ld      $t1, AS_DISK_POS($t0)
+    ld      $t2, AS_PART_OFF($t0)
+    daddu   $t3, $t1, $t2
+    dsrl    $a0, $t3, 9         # lbn = (part_off + disk_pos) / 512
+    li      $a1, 1              # 1 sector
+    li      $a2, ARCS_DISK_BUF_PA
+    sd      $t1, 48($sp)
+    jal     isp_read_sectors
+    nop
+    bnez    $v0, ar_fail
+    nop
+    ld      $t1, 48($sp)
+    andi    $t2, $t1, 511       # offset within sector
+    li      $t3, 512
+    subu    $t3, $t3, $t2       # bytes available in this sector
+    sltu    $t4, $s3, $t3
+    beqz    $t4, 2f
+    nop
+    move    $t3, $s3
+2:
+    li      $t5, ARCS_DISK_BUF_PA
+    daddu   $t5, $s6, $t5
+    daddu   $t5, $t5, $t2       # src = bounce + off
+    move    $t6, $t3            # copy len
+3:
+    beqz    $t6, 4f
+    nop
+    lbu     $t7, 0($t5)
+    sb      $t7, 0($s2)
+    daddiu  $t5, $t5, 1
+    daddiu  $s2, $s2, 1
+    daddiu  $t6, $t6, -1
+    b       3b
+    nop
+4:
+    # Advance disk_pos, remaining, total
+    daddu   $t1, $t1, $t3
+    li      $t0, ARCS_STATE_PA
+    daddu   $t0, $s6, $t0
+    sd      $t1, AS_DISK_POS($t0)
+    dsubu   $s3, $s3, $t3
+    daddu   $s4, $s4, $t3
+    b       ar_dloop
+    nop
+
+ar_done:
+    ld      $a3, 40($sp)
+    beqz    $a3, 5f
+    nop
+    sd      $s4, 0($a3)
+5:
+    li      $v0, 0
+    b       ar_ret
+    nop
+ar_fail:
+    li      $v0, 5              # EIO
+ar_ret:
+    ld      $s7, 64($sp)
+    ld      $s6, 56($sp)
+    ld      $s5, 32($sp)
+    ld      $s4, 24($sp)
+    ld      $s3, 16($sp)
+    ld      $s2, 8($sp)
+    ld      $ra, 0($sp)
+    daddiu  $sp, $sp, 80
+    jr      $ra
+    nop
+
+arcs_seek:
+    # a0=fd, a1=LARGEINTEGER* offset, a2=SEEKMODE (0=abs, 1=rel)
+    li      $t0, 2
+    bne     $a0, $t0, 1f
+    nop
+    # ARCS64 LARGEINTEGER has two 64-bit fields: HighPart at +0, LowPart at +8
+    ld      $t1, 0($a1)         # hi
+    ld      $t2, 8($a1)         # lo
+    dsll32  $t1, $t1, 0
+    dsll32  $t2, $t2, 0
+    dsrl32  $t2, $t2, 0
+    or      $t1, $t1, $t2
+    lui     $t4, 0xA800
+    dsll32  $t4, $t4, 0
+    li      $t0, ARCS_STATE_PA
+    daddu   $t0, $t4, $t0
+    beqz    $a2, 2f
+    nop
+    ld      $t3, AS_DISK_POS($t0)
+    daddu   $t1, $t1, $t3
+2:
+    sd      $t1, AS_DISK_POS($t0)
+1:
+    li      $v0, 0
+    jr      $ra
+    nop
+
+arcs_get_env:
+    # Minimal lookup: returns pointer to value string for known keys, or NULL.
+    # Saves $ra on the caller's stack because it calls streq_leaf.  [ARCS64]
+    daddiu  $sp, $sp, -16
+    sd      $ra, 0($sp)
+    la      $a1, key_syspart
+    jal     streq_leaf
+    nop
+    bnez    $v0, 1f
+    nop
+    la      $a1, key_osloadpart
+    jal     streq_leaf
+    nop
+    bnez    $v0, 1f
+    nop
+    la      $a1, key_osloadfile
+    jal     streq_leaf
+    nop
+    bnez    $v0, 2f
+    nop
+    la      $a1, key_console
+    jal     streq_leaf
+    nop
+    bnez    $v0, 3f
+    nop
+    li      $v0, 0
+    b       4f
+    nop
+1:
+    la      $v0, val_syspart
+    b       4f
+    nop
+2:
+    la      $v0, val_osloadfile
+    b       4f
+    nop
+3:
+    la      $v0, val_console
+4:
+    ld      $ra, 0($sp)
+    daddiu  $sp, $sp, 16
+    jr      $ra
+    nop
+
+arcs_set_env:
+    li      $v0, 0
+    jr      $ra
+    nop
+
+streq_leaf:
+    move    $t8, $a0
+    move    $t9, $a1
+1:
+    lbu     $t0, 0($t8)
+    lbu     $t1, 0($t9)
+    bne     $t0, $t1, 2f
+    nop
+    beqz    $t0, 3f
+    nop
+    daddiu  $t8, $t8, 1
+    daddiu  $t9, $t9, 1
+    b       1b
+    nop
+2:
+    li      $v0, 0
+    jr      $ra
+    nop
+3:
+    li      $v0, 1
     jr      $ra
     nop
 
@@ -774,7 +1440,7 @@ isp_init_and_probe:
     sh      $t0, ISP_MBOX0($s4)
     li      $t0, 16
     sh      $t0, ISP_MBOX1($s4)
-    li      $t0, 0x8010
+    li      $t0, 0x8180
     sh      $t0, ISP_MBOX2($s4)
     li      $t0, 0x0000
     sh      $t0, ISP_MBOX3($s4)
@@ -786,7 +1452,7 @@ isp_init_and_probe:
     sh      $t0, ISP_MBOX0($s4)
     li      $t0, 16
     sh      $t0, ISP_MBOX1($s4)
-    li      $t0, 0x8010
+    li      $t0, 0x8180
     sh      $t0, ISP_MBOX2($s4)
     li      $t0, 0x1000
     sh      $t0, ISP_MBOX3($s4)
@@ -839,9 +1505,9 @@ isp_probe_target:
     sb      $zero, 32($t1)
     li      $t0, 0x20
     sb      $t0, 33($t1)
-    li      $t0, 0x10
-    sb      $t0, 34($t1)
     li      $t0, 0x80
+    sb      $t0, 34($t1)
+    li      $t0, 0x81
     sb      $t0, 35($t1)
     li      $t0, 36
     sb      $t0, 36($t1)
@@ -852,7 +1518,7 @@ isp_probe_target:
 
     li      $t0, 0x0012         # MBX_EXEC_IOCB
     sh      $t0, ISP_MBOX0($s4)
-    li      $t0, 0x8010
+    li      $t0, 0x8180
     sh      $t0, ISP_MBOX2($s4)
     sh      $zero, ISP_MBOX3($s4)
     li      $t0, 0x5000
@@ -900,49 +1566,123 @@ probe_tgt_ret:
     nop
 
 # ----------------------------------------------------------------------------
-# Boot SGI Volume Header / ELF64 from ISP0 target 0 ([ARCS64])
+# ISP1040B multi-sector READ(10) helper: isp_read_sectors(lbn, count, dest_pa)
+#   $a0 = start LBN, $a1 = sector count, $a2 = destination PA (< 256 MB)
+#   Returns $v0 = 0 on success
 # ----------------------------------------------------------------------------
-boot_from_isp0:
-    daddiu  $sp, $sp, -16
+isp_read_sectors:
+    daddiu  $sp, $sp, -48
     sd      $ra, 0($sp)
-
+    sd      $s0, 8($sp)
+    sd      $s1, 16($sp)
+    sd      $s2, 24($sp)
+    sd      $s3, 32($sp)
+    move    $s0, $a0            # lbn
+    move    $s1, $a1            # remaining sectors
+    move    $s2, $a2            # dest PA
+irs_loop:
+    beqz    $s1, irs_ok
+    nop
+    # Chunk up to 64 sectors (32 KB) per READ(10) IOCB
+    sltiu   $t0, $s1, 64
+    beqz    $t0, 1f
+    nop
+    move    $s3, $s1
+    b       2f
+    nop
+1:
+    li      $s3, 64
+2:
     li      $t0, REQ_Q_PA
     daddu   $t1, $s6, $t0
     li      $t2, 8
     move    $t3, $t1
-1:
+3:
     sd      $zero, 0($t3)
     daddiu  $t3, $t3, 8
     daddiu  $t2, $t2, -1
-    bnez    $t2, 1b
+    bnez    $t2, 3b
     nop
 
     li      $t0, 0x01
-    sb      $t0, 0($t1)
-    sb      $t0, 1($t1)
-    sb      $zero, 9($t1)
-    sb      $t0, 18($t1)
+    sb      $t0, 0($t1)         # TYPE_CMD
+    sb      $t0, 1($t1)         # entry_cnt = 1
+    sb      $zero, 9($t1)       # target 0
+    sb      $t0, 18($t1)        # seg_cnt = 1
     li      $t0, 0x28           # READ(10)
     sb      $t0, 20($t1)
-    li      $t0, 8
-    sb      $t0, 28($t1)
-    sb      $zero, 32($t1)
-    sb      $zero, 33($t1)
-    li      $t0, 0x12
+    # Big-endian LBA at CDB[2..5] (iocb[22..25])
+    srl     $t0, $s0, 24
+    sb      $t0, 22($t1)
+    srl     $t0, $s0, 16
+    sb      $t0, 23($t1)
+    srl     $t0, $s0, 8
+    sb      $t0, 24($t1)
+    sb      $s0, 25($t1)
+    # Big-endian block count at CDB[7..8] (iocb[27..28])
+    srl     $t0, $s3, 8
+    sb      $t0, 27($t1)
+    sb      $s3, 28($t1)
+    # Little-endian DSD addr = DMA_WIN_BASE + dest_pa at iocb[32..35]
+    li      $t0, DMA_WIN_BASE
+    daddu   $t4, $s2, $t0
+    sb      $t4, 32($t1)
+    srl     $t0, $t4, 8
+    sb      $t0, 33($t1)
+    srl     $t0, $t4, 16
     sb      $t0, 34($t1)
-    li      $t0, 0x80
+    srl     $t0, $t4, 24
     sb      $t0, 35($t1)
-    sb      $zero, 36($t1)
-    li      $t0, 0x10
+    # Little-endian DSD len = chunk * 512 at iocb[36..39]
+    sll     $t4, $s3, 9
+    sb      $t4, 36($t1)
+    srl     $t0, $t4, 8
     sb      $t0, 37($t1)
+    srl     $t0, $t4, 16
+    sb      $t0, 38($t1)
+    srl     $t0, $t4, 24
+    sb      $t0, 39($t1)
 
-    li      $t0, 0x0012
-    sh      $t0, ISP_MBOX0($s4)
-    li      $t0, 0x8010
-    sh      $t0, ISP_MBOX2($s4)
-    sh      $zero, ISP_MBOX3($s4)
+    li      $t0, ISP0_OFF
+    daddu   $t5, $s7, $t0
+    li      $t0, 0x0012         # MBX_EXEC_IOCB
+    sh      $t0, ISP_MBOX0($t5)
+    li      $t0, 0x8180
+    sh      $t0, ISP_MBOX2($t5)
+    sh      $zero, ISP_MBOX3($t5)
     li      $t0, 0x5000
-    sh      $t0, ISP_HCCR($s4)
+    sh      $t0, ISP_HCCR($t5)
+
+    daddu   $s0, $s0, $s3
+    dsubu   $s1, $s1, $s3
+    sll     $t4, $s3, 9
+    daddu   $s2, $s2, $t4
+    b       irs_loop
+    nop
+irs_ok:
+    li      $v0, 0
+    ld      $s3, 32($sp)
+    ld      $s2, 24($sp)
+    ld      $s1, 16($sp)
+    ld      $s0, 8($sp)
+    ld      $ra, 0($sp)
+    daddiu  $sp, $sp, 48
+    jr      $ra
+    nop
+
+# ----------------------------------------------------------------------------
+# Boot SGI Volume Header / ELF64 (ET_EXEC or ET_REL) from ISP0 target 0
+# ----------------------------------------------------------------------------
+boot_from_isp0:
+    daddiu  $sp, $sp, -64
+    sd      $ra, 0($sp)
+
+    # Read SGI Volume Header (sector 0 -> LOAD_BUF_PA)
+    li      $a0, 0
+    li      $a1, 1
+    li      $a2, LOAD_BUF_PA
+    jal     isp_read_sectors
+    nop
 
     li      $t0, LOAD_BUF_PA
     daddu   $t1, $s6, $t0
@@ -951,19 +1691,71 @@ boot_from_isp0:
     bne     $t2, $t3, boot_fail
     nop
 
-    daddiu  $t4, $t1, 512
+    # Scan vd[0..14] (offset 72, stride 16) for "sash64" or "boot64"
+    daddiu  $t5, $t1, 72
+    li      $t6, 15
+vh_scan:
+    beqz    $t6, vh_fallback
+    nop
+    move    $a0, $t5
+    la      $a1, vh_name_sash64
+    jal     streq_leaf
+    nop
+    bnez    $v0, vh_found
+    nop
+    move    $a0, $t5
+    la      $a1, vh_name_boot64
+    jal     streq_leaf
+    nop
+    bnez    $v0, vh_found
+    nop
+    daddiu  $t5, $t5, 16
+    daddiu  $t6, $t6, -1
+    b       vh_scan
+    nop
+
+vh_found:
+    lw      $a0, 8($t5)         # lbn
+    lw      $t7, 12($t5)        # nbytes
+    daddiu  $a1, $t7, 511
+    srl     $a1, $a1, 9         # sectors
+    li      $a2, LOAD_BUF_PA
+    jal     isp_read_sectors
+    nop
+    li      $t0, LOAD_BUF_PA
+    daddu   $t4, $s6, $t0       # $t4 = ELF64 base
+    b       check_elf
+    nop
+
+vh_fallback:
+    # Legacy Stage 3 layout: read 8 sectors starting at lbn 0, ELF at +512
+    li      $a0, 0
+    li      $a1, 8
+    li      $a2, LOAD_BUF_PA
+    jal     isp_read_sectors
+    nop
+    li      $t0, LOAD_BUF_PA
+    daddu   $t4, $s6, $t0
+    daddiu  $t4, $t4, 512
+
+check_elf:
     lw      $t2, 0($t4)
     li      $t3, ELF_MAGIC
     bne     $t2, $t3, boot_fail
     nop
 
+    lhu     $t0, 0x10($t4)      # e_type (1=ET_REL, 2=ET_EXEC)
+    li      $t1, 1
+    beq     $t0, $t1, load_elf64_rel
+    nop
+
+    # --- ET_EXEC path (Stage 3 direct load) ---
     ld      $s3, 0x18($t4)      # e_entry
     ld      $t5, 0x20($t4)      # e_phoff
     daddu   $t5, $t4, $t5
     lhu     $t6, 0x38($t4)      # e_phnum
     beqz    $t6, boot_fail
     nop
-
     lw      $t7, 0($t5)
     li      $t0, 1
     bne     $t7, $t0, boot_fail
@@ -972,7 +1764,6 @@ boot_from_isp0:
     ld      $t9, 0x18($t5)      # p_paddr
     ld      $t2, 0x20($t5)      # p_filesz
 
-    # Print authentic handoff line: <filesz>+0+0 entry: 0x<hex>
     daddiu  $sp, $sp, -32
     sd      $t8, 0($sp)
     sd      $t9, 8($sp)
@@ -1012,9 +1803,359 @@ jump_elf:
     jr      $s3
     nop
 
+# ----------------------------------------------------------------------------
+# Clean-room MIPS64 ELF64 ET_REL loader & relocator (OpenBSD boot64 / IRIX sash64)
+#   Input: $t4 = ELF64 base in RAM
+#   Relocation types handled: R_MIPS_26(4), HI16(5), LO16(6), 64(18),
+#                             HIGHER(28), HIGHEST(29)
+# ----------------------------------------------------------------------------
+load_elf64_rel:
+    # Preserve $t4 in $s2
+    move    $s2, $t4
+    ld      $s3, 0x28($s2)      # e_shoff
+    daddu   $s3, $s2, $s3       # $s3 = section header table ptr
+    lhu     $s4, 0x3A($s2)      # e_shentsize (64)
+    lhu     $s5, 0x3C($s2)      # e_shnum
+    sd      $s5, 8($sp)         # save shnum
+
+    # Zero SEC_ADDR_TBL_PA (64 x 8B)
+    li      $t0, SEC_ADDR_TBL_PA
+    daddu   $t0, $s6, $t0
+    li      $t1, 64
+1:
+    sd      $zero, 0($t0)
+    daddiu  $t0, $t0, 8
+    daddiu  $t1, $t1, -1
+    bnez    $t1, 1b
+    nop
+
+    # Pass 1: Allocate & copy/zero SHF_ALLOC sections starting at REL_BASE_OFF
+    li      $t0, REL_BASE_OFF
+    daddu   $t8, $s6, $t0       # $t8 = cur load addr
+    move    $t9, $zero          # $t9 = section index i
+rel_p1_loop:
+    beq     $t9, $s5, rel_p2_start
+    nop
+    sll     $t0, $t9, 6         # i * 64
+    daddu   $t1, $s3, $t0       # &sh[i]
+    ld      $t2, 0x08($t1)      # sh_flags
+    andi    $t2, $t2, 2         # SHF_ALLOC?
+    beqz    $t2, rel_p1_next
+    nop
+    # Align $t8 up to max(sh_addralign, 8)
+    ld      $t3, 0x30($t1)      # sh_addralign
+    sltiu   $t0, $t3, 8
+    beqz    $t0, 2f
+    nop
+    li      $t3, 8
+2:
+    daddiu  $t3, $t3, -1        # mask = align - 1
+    daddu   $t8, $t8, $t3
+    nor     $t3, $t3, $zero
+    and     $t8, $t8, $t3
+    # Record sec_addr[i] = $t8
+    li      $t0, SEC_ADDR_TBL_PA
+    daddu   $t0, $s6, $t0
+    sll     $t2, $t9, 3
+    daddu   $t0, $t0, $t2
+    sd      $t8, 0($t0)
+
+    lw      $t2, 0x04($t1)      # sh_type
+    ld      $t4, 0x18($t1)      # sh_offset
+    ld      $t5, 0x20($t1)      # sh_size
+    li      $t0, 8              # SHT_NOBITS (.bss)
+    beq     $t2, $t0, rel_p1_zero
+    nop
+    # Copy sh_size bytes from ($s2 + sh_offset) to $t8
+    daddu   $t6, $s2, $t4
+    move    $t7, $t8
+3:
+    beqz    $t5, rel_p1_adv
+    nop
+    lbu     $t0, 0($t6)
+    sb      $t0, 0($t7)
+    daddiu  $t6, $t6, 1
+    daddiu  $t7, $t7, 1
+    daddiu  $t5, $t5, -1
+    b       3b
+    nop
+rel_p1_zero:
+    move    $t7, $t8
+4:
+    beqz    $t5, rel_p1_adv
+    nop
+    sb      $zero, 0($t7)
+    daddiu  $t7, $t7, 1
+    daddiu  $t5, $t5, -1
+    b       4b
+    nop
+rel_p1_adv:
+    ld      $t5, 0x20($t1)
+    daddu   $t8, $t8, $t5
+rel_p1_next:
+    daddiu  $t9, $t9, 1
+    b       rel_p1_loop
+    nop
+
+    # Pass 2: Apply SHT_REL (9) and SHT_RELA (4) for SHF_ALLOC target sections
+rel_p2_start:
+    move    $t9, $zero
+rel_p2_loop:
+    beq     $t9, $s5, rel_done
+    nop
+    sll     $t0, $t9, 6
+    daddu   $t1, $s3, $t0       # &sh[i]
+    lw      $t2, 0x04($t1)      # sh_type
+    li      $t0, 4              # SHT_RELA
+    beq     $t2, $t0, rel_p2_sec
+    nop
+    li      $t0, 9              # SHT_REL
+    beq     $t2, $t0, rel_p2_sec
+    nop
+    b       rel_p2_next
+    nop
+
+rel_p2_sec:
+    lw      $t3, 0x2C($t1)      # sh_info (target section idx)
+    li      $t0, SEC_ADDR_TBL_PA
+    daddu   $t0, $s6, $t0
+    sll     $t4, $t3, 3
+    daddu   $t0, $t0, $t4
+    ld      $t8, 0($t0)         # $t8 = target_base (0 -> skip non-ALLOC)
+    beqz    $t8, rel_p2_next
+    nop
+    # symtab offset
+    lw      $t4, 0x28($t1)      # sh_link
+    sll     $t4, $t4, 6
+    daddu   $t4, $s3, $t4
+    ld      $t4, 0x18($t4)      # symtab sh_offset
+    daddu   $t4, $s2, $t4       # $t4 = symtab base
+
+    ld      $t5, 0x18($t1)      # rel sh_offset
+    daddu   $t5, $s2, $t5       # $t5 = cur rel entry ptr
+    ld      $t6, 0x20($t1)      # rel sh_size
+    daddu   $t6, $t5, $t6       # $t6 = end ptr
+    li      $t0, 4
+    beq     $t2, $t0, 1f
+    nop
+    li      $t7, 16             # SHT_REL entry size
+    b       rel_ent_loop
+    nop
+1:
+    li      $t7, 24             # SHT_RELA entry size
+
+rel_ent_loop:
+    beq     $t5, $t6, rel_p2_next
+    nop
+    # Save loop regs across relocation calc
+    ld      $a0, 0($t5)         # r_offset
+    ld      $a1, 8($t5)         # r_info
+    li      $a2, 0              # r_addend
+    li      $t0, 24
+    bne     $t7, $t0, 2f
+    nop
+    ld      $a2, 16($t5)        # SHT_RELA addend
+2:
+    daddu   $a0, $t8, $a0       # $a0 = P (patch address)
+    dsrl32  $a3, $a1, 0         # sym_idx = r_info >> 32
+    andi    $a1, $a1, 0xFF      # r_type  = r_info & 0xFF
+
+    # Look up sym at $t4 + sym_idx * 24 (st_shndx @+6, st_value @+8)
+    sll     $t0, $a3, 4
+    sll     $t3, $a3, 3
+    daddu   $t0, $t0, $t3       # sym_idx * 24
+    daddu   $t0, $t4, $t0
+    lhu     $t3, 6($t0)         # st_shndx
+    ld      $v0, 8($t0)         # st_value
+    beqz    $t3, 3f
+    nop
+    li      $v1, SEC_ADDR_TBL_PA
+    daddu   $v1, $s6, $v1
+    sll     $t3, $t3, 3
+    daddu   $v1, $v1, $t3
+    ld      $v1, 0($v1)         # sec_addr[st_shndx]
+    daddu   $v0, $v0, $v1       # S = sec_addr + st_value
+3:
+    daddu   $v0, $v0, $a2       # V = S + addend (for RELA; addend=0 for REL)
+
+    # Dispatch by r_type ($a1)
+    li      $t0, 18             # R_MIPS_64
+    beq     $a1, $t0, r_mips_64
+    nop
+    li      $t0, 4              # R_MIPS_26
+    beq     $a1, $t0, r_mips_26
+    nop
+    li      $t0, 6              # R_MIPS_LO16
+    beq     $a1, $t0, r_mips_lo16
+    nop
+    li      $t0, 5              # R_MIPS_HI16
+    beq     $a1, $t0, r_mips_hi16
+    nop
+    li      $t0, 28             # R_MIPS_HIGHER
+    beq     $a1, $t0, r_mips_higher
+    nop
+    li      $t0, 29             # R_MIPS_HIGHEST
+    beq     $a1, $t0, r_mips_highest
+    nop
+    b       rel_ent_next
+    nop
+
+r_mips_64:
+    li      $t0, 16
+    bne     $t7, $t0, 1f
+    nop
+    ld      $v1, 0($a0)         # SHT_REL in-place addend
+    daddu   $v0, $v0, $v1
+1:
+    sd      $v0, 0($a0)
+    b       rel_ent_next
+    nop
+
+r_mips_26:
+    lw      $v1, 0($a0)
+    li      $t0, 16
+    bne     $t7, $t0, 1f
+    nop
+    lui     $t0, 0x03FF
+    ori     $t0, $t0, 0xFFFF
+    and     $t0, $v1, $t0
+    sll     $t0, $t0, 2
+    daddu   $v0, $v0, $t0
+1:
+    lui     $t0, 0xFC00
+    and     $v1, $v1, $t0
+    srl     $v0, $v0, 2
+    lui     $t0, 0x03FF
+    ori     $t0, $t0, 0xFFFF
+    and     $v0, $v0, $t0
+    or      $v1, $v1, $v0
+    sw      $v1, 0($a0)
+    b       rel_ent_next
+    nop
+
+r_mips_lo16:
+    lw      $v1, 0($a0)
+    li      $t0, 16
+    bne     $t7, $t0, 1f
+    nop
+    lh      $t0, 2($a0)         # sign-extended low 16 bits in BE word
+    daddu   $v0, $v0, $t0
+1:
+    lui     $t0, 0xFFFF
+    and     $v1, $v1, $t0
+    andi    $v0, $v0, 0xFFFF
+    or      $v1, $v1, $v0
+    sw      $v1, 0($a0)
+    b       rel_ent_next
+    nop
+
+r_mips_hi16:
+    lw      $v1, 0($a0)
+    daddiu  $v0, $v0, 0x7FFF
+    daddiu  $v0, $v0, 1
+    dsrl    $v0, $v0, 16
+    lui     $t0, 0xFFFF
+    and     $v1, $v1, $t0
+    andi    $v0, $v0, 0xFFFF
+    or      $v1, $v1, $v0
+    sw      $v1, 0($a0)
+    b       rel_ent_next
+    nop
+
+r_mips_higher:
+    lw      $v1, 0($a0)
+    li      $t0, 0x8000
+    dsll    $t0, $t0, 16
+    ori     $t0, $t0, 0x8000
+    daddu   $v0, $v0, $t0
+    dsrl32  $v0, $v0, 0
+    lui     $t0, 0xFFFF
+    and     $v1, $v1, $t0
+    andi    $v0, $v0, 0xFFFF
+    or      $v1, $v1, $v0
+    sw      $v1, 0($a0)
+    b       rel_ent_next
+    nop
+
+r_mips_highest:
+    lw      $v1, 0($a0)
+    li      $t0, 0x8000
+    dsll    $t0, $t0, 16
+    ori     $t0, $t0, 0x8000
+    dsll    $t0, $t0, 16
+    ori     $t0, $t0, 0x8000    # exact 0x00008000_80008000 (no sign-ext!)
+    daddu   $v0, $v0, $t0
+    dsrl32  $v0, $v0, 16
+    lui     $t0, 0xFFFF
+    and     $v1, $v1, $t0
+    andi    $v0, $v0, 0xFFFF
+    or      $v1, $v1, $v0
+    sw      $v1, 0($a0)
+    b       rel_ent_next
+    nop
+
+rel_ent_next:
+    daddu   $t5, $t5, $t7
+    b       rel_ent_loop
+    nop
+
+rel_p2_next:
+    daddiu  $t9, $t9, 1
+    b       rel_p2_loop
+    nop
+
+rel_done:
+    # Entry = sec_addr[1] (.text base; __start at offset 0)
+    li      $t0, SEC_ADDR_TBL_PA
+    daddu   $t0, $s6, $t0
+    ld      $s3, 8($t0)
+    # Restore $s5 = HSPEC base (0x96000000_00000000) before jumping
+    lui     $s5, 0x9600
+    dsll32  $s5, $s5, 0
+
+    # Print <text_size>+0+0 entry: 0x<entry>
+    ld      $t1, 0x28($s2)      # e_shoff
+    daddu   $t1, $s2, $t1
+    ld      $a0, 0x60($t1)      # sh[1].sh_size (.text @ 0x40 + 0x20)
+    jal     uart_putdec
+    nop
+    la      $a0, str_boot_entry
+    jal     uart_puts
+    nop
+    move    $a0, $s3
+    jal     uart_puthex64
+    nop
+    la      $a0, str_crlf
+    jal     uart_puts
+    nop
+
+    # Build ARCS64 argv/envp at ARCS_STATE_PA
+    li      $t0, ARCS_STATE_PA
+    daddu   $t0, $s6, $t0
+    la      $t1, val_boot_arg0
+    sd      $t1, AS_ARGV+0($t0)
+    la      $t1, val_env_osloadpart
+    sd      $t1, AS_ARGV+8($t0)
+    la      $t1, val_env_osloadfile
+    sd      $t1, AS_ARGV+16($t0)
+    sd      $zero, AS_ARGV+24($t0)
+    la      $t1, val_env_syspart
+    sd      $t1, AS_ENVP+0($t0)
+    la      $t1, val_env_osloadpart
+    sd      $t1, AS_ENVP+8($t0)
+    la      $t1, val_env_osloadfile
+    sd      $t1, AS_ENVP+16($t0)
+    sd      $zero, AS_ENVP+24($t0)
+
+    li      $a0, 3              # argc = 3
+    daddiu  $a1, $t0, AS_ARGV   # argv
+    daddiu  $a2, $t0, AS_ENVP   # envp
+    jr      $s3
+    nop
+
 boot_fail:
     ld      $ra, 0($sp)
-    daddiu  $sp, $sp, 16
+    daddiu  $sp, $sp, 64
     jr      $ra
     nop
 
@@ -1228,8 +2369,10 @@ rl_eol:
     nop
 
 uart_putc:
-    li      $t0, UART_A_OFF
-    daddu   $t0, $s7, $t0
+    lui     $t0, 0x9200
+    dsll32  $t0, $t0, 0
+    li      $t1, UART_A_OFF
+    daddu   $t0, $t0, $t1
 1:
     lbu     $t1, UART_LSR($t0)
     andi    $t1, $t1, 0x20
@@ -1240,8 +2383,10 @@ uart_putc:
     nop
 
 uart_getc:
-    li      $t0, UART_A_OFF
-    daddu   $t0, $s7, $t0
+    lui     $t0, 0x9200
+    dsll32  $t0, $t0, 0
+    li      $t1, UART_A_OFF
+    daddu   $t0, $t0, $t1
 1:
     lbu     $t1, UART_LSR($t0)
     andi    $t1, $t1, 0x01
@@ -1462,3 +2607,25 @@ cmd_test:        .asciiz "test"
 cmd_cpu:         .asciiz "cpu"
 cmd_flush:       .asciiz "flush"
 cmd_reset:       .asciiz "reset"
+
+str_arcs_halt:   .asciiz "\r\nSystem halted by ARCS64 Halt().\r\n"
+str_arcs_eim:    .asciiz "\r\n[ARCS64: EnterInteractiveMode]\r\n"
+str_bev_exc:     .asciiz "\r\n[BEV=1 EXC] CAUSE="
+str_bev_epc:     .asciiz " EPC="
+str_bev_badv:    .asciiz " BADV="
+str_bev_ra:      .asciiz " RA="
+vh_name_sash64:  .asciiz "sash64"
+vh_name_boot64:  .asciiz "boot64"
+key_syspart:     .asciiz "SystemPartition"
+key_osloadpart:  .asciiz "OSLoadPartition"
+key_osloadfile:  .asciiz "OSLoadFilename"
+key_console:     .asciiz "console"
+val_syspart:     .asciiz "dksc(0,0,0)"
+val_osloadfile:  .asciiz "/bsd"
+val_console:     .asciiz "d"
+val_boot_arg0:      .asciiz "scsi(0)disk(0)rdisk(0)partition(8)boot64"
+val_env_syspart:    .asciiz "SystemPartition=scsi(0)disk(0)rdisk(0)partition(8)"
+val_env_osloadpart: .asciiz "OSLoadPartition=scsi(0)disk(0)rdisk(0)partition(0)"
+val_env_osloadfile: .asciiz "OSLoadFilename=/bsd.rd.IP27"
+val_comp_id:     .asciiz "SGI-IP27"
+val_kl_inv_id:   .asciiz "SGI-SGI-IP27"

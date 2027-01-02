@@ -24,7 +24,7 @@ def build_elf64_payload() -> bytes:
     """Assemble a tiny big-endian ELF64 payload that tests MIPS IV + TLB[63] + ARCS64 SPB."""
     src = """
     # $a0 = ARCS64 SPB pointer (0xA8000000_00001000)
-    lw      $t0, 0($a0)
+    ld      $t0, 0($a0)
     li      $t1, 0x53435241
     bne     $t0, $t1, fail
     nop
