@@ -800,9 +800,11 @@ def main() -> int:
         else:
             print("SKIP [2/4]: BIN/ultra5 not present")
 
-        # 3. Verify dynamic OFW device tree & banner for 4CPU 480MHZ (PTY hosts)
+        # 3 & 4. Interactive OFW tree/banner and 4-CPU SMP torture require POSIX PTY + pthreads
         if os.name == "nt":
             print("SKIP [3/4]: Windows non-PTY host (interactive OFW prompt covered on Linux/macOS)")
+            print("SKIP [4/4]: Windows build uses SPARC_HAS_PTHREAD=0 (4-CPU SMP torture covered on Linux/macOS)")
+            return 0
         else:
             ini_tree = os.path.join(scratch, "tree.ini")
             with open(ini_tree, "w") as f:
