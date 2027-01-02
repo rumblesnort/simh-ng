@@ -24,7 +24,8 @@
             2/3 -> L_LONG (4 bytes), lane = 0
         - Data is positioned in its natural byte lane: (val << (lane * 8)) on
           read, and (dat >> (lane * 8)) on write.
-      Sparse PCI Memory ORs upper bits from PCIA_HAE_MEM (default 0x09000000).
+      Sparse PCI Memory ORs upper bits from compact PCIA_HAE_MEM (default
+      0x00100000; native DWLPX sparse uses CTL.MHAE, default 0).
       Sparse PCI Config decodes bus (Type 1 when PCIA_CTL.T1CYC=1, else 0),
       slot = (cfg_addr >> 11) & 0x1F, func = (cfg_addr >> 8) & 7,
       reg  = cfg_addr & 0xFF.
@@ -34,13 +35,14 @@
       EV56 BWX and 32/64-bit longword/quadword transfers). Dense PCI Memory
       combines (offset & 0x003FFFFF) with (PCIA_HAE_MEM & 0xFFC00000).
 
-   3. DMA Windows (WBASE0..3 / WMASK0..3 / TBASE0..3 + 128 KB SG SRAM):
-      - Direct-mapped window (WBASE.EN=1, WBASE.SG=0):
-          phys_addr = ((t_uint64)(tbase & 0xFFF00000u)) | (pci_addr & win_mask)
-      - Scatter-gather window (WBASE.EN=1, WBASE.SG=1):
+   3. DMA Windows (WBASE_A..C / WMASK_A..C / TBASE_A..C + 128 KB SG SRAM):
+      - Real DWLPX bits: W_EN = 0x2, SG_EN = 0x1 [DWLPB-TM] [NETBSD-ALPHA].
+      - Direct-mapped window (W_EN=1, SG_EN=0):
+          phys_addr = (((t_uint64)(tbase & 0x00FFFFFEu)) << 15) | (pci_addr & win_mask)
+      - Scatter-gather window (W_EN=1, SG_EN=1):
           pfn_idx = (pci_addr - win_base) >> 13
           If TBASE addresses DWLPB on-board 128 KB SG SRAM (TBASE < 128 KB or
-          TBASE == 0x80000000u SRAM-select flag), fetch 64-bit PTE from
+          TBASE == 0x80000000u SRAM-select flag), fetch PTE from
           hose->sg_sram[pfn_idx]; otherwise fetch from host RAM at
           ((TBASE & ~0x3FFu) << 10) + pfn_idx * 8.
           Valid PTE bit 0 yields host PFN = (pte >> 1) & 0x07FFFFFFu.
@@ -98,54 +100,112 @@ static DEBTAB dwlpb_deb[] = {
     };
 
 /* ======================================================================
-   1. DWLPB Per-Hose State (Hoses 0..3) & Interrupt Routing
+   1. DWLPB Unified Per-Hose / Per-HPC State & DEVVEC Interrupt Routing
    ====================================================================== */
 
+#define DWLPX_NUM_HPCS  3u
+
 typedef struct {
-    t_bool   present;
-    uint32   ctl;
-    uint32   err;
-    uint32   imask;
-    uint32   irr;
-    uint32   lvl;
-    uint32   hae_mem;
-    uint32   w_base[4];
-    uint32   w_mask[4];
-    uint32   t_base[4];
-    t_uint64 sg_sram[DWLPB_SG_SRAM_ENTRIES];
+    uint32 ctl;
+    uint32 mretry;
+    uint32 gpr;
+    uint32 err;
+    uint32 fadr;
+    uint32 imask;
+    uint32 diag;
+    uint32 irr;
+    uint32 lvl;
+    uint32 iprog;
+    uint32 w_base[3];                                   /* Windows A, B, C */
+    uint32 w_mask[3];
+    uint32 t_base[3];
+    uint32 errvec;
+    uint32 devvec[4][4];                                /* [subslot][pin_idx] */
+    uint32 scycle;
+    } DWLPX_HPC;
+
+typedef struct {
+    t_bool    present;
+    DWLPX_HPC hpc[DWLPX_NUM_HPCS];
+    uint32    compact_hae_mem;                          /* SRM compact aperture only */
+    uint32    w3_base;                                  /* 4th compact window alias */
+    uint32    w3_mask;
+    uint32    w3_tbase;
+    uint32    tbit;
+    uint32    mctl;
+    uint32    dev_present_cache;
+    t_bool    dev_present_valid;
+    t_uint64  sg_sram[DWLPB_SG_SRAM_ENTRIES];
     } DWLPB_HOSE;
 
 static DWLPB_HOSE dwlpb_hoses[DWLPB_MAX_HOSES];
 
+static uint32 tl_slot_to_irq (uint32 slot, uint32 pin_idx)
+{
+uint32 hpc = slot >> 2;
+uint32 subslot = slot & 3u;
+if (hpc >= DWLPX_NUM_HPCS)
+    hpc = 0u;
+return (hpc * 16u) + (subslot * 4u) + (pin_idx & 3u);
+}
+
+static uint32 dwlpx_iack_vector (uint32 hose)
+{
+DWLPB_HOSE *h;
+uint32 hpc, bit;
+if (hose >= DWLPB_MAX_HOSES)
+    return 0u;
+h = &dwlpb_hoses[hose];
+for (hpc = 0u; hpc < DWLPX_NUM_HPCS; hpc++) {
+    uint32 pending = h->hpc[hpc].irr & h->hpc[hpc].imask;
+    if (pending == 0u)
+        continue;
+    for (bit = 0u; bit < 16u; bit++) {
+        if ((pending & (1u << bit)) != 0u)
+            return h->hpc[hpc].devvec[bit >> 2][bit & 3u];
+        }
+    }
+return 0u;
+}
+
 static void dwlpb_eval_irq (uint32 hose)
 {
 DWLPB_HOSE *h;
-t_bool act;
+uint32 hpc;
+t_bool act = FALSE;
 if (hose >= DWLPB_MAX_HOSES)
     return;
 h = &dwlpb_hoses[hose];
-act = ((h->irr & h->imask) != 0u);
+for (hpc = 0u; hpc < DWLPX_NUM_HPCS; hpc++) {
+    if ((h->hpc[hpc].irr & h->hpc[hpc].imask) != 0u) {
+        act = TRUE;
+        break;
+        }
+    }
 sim_debug (DWLPB_DBG_IRQ, &dwlpb_dev,
-           "DWLPB hose %u IRQ eval: irr=0x%08X imask=0x%08X -> %u\n",
-           hose, h->irr, h->imask, act ? 1u : 0u);
+           "DWLPB hose %u IRQ eval: h0=%04X/%04X h1=%04X/%04X -> %u\n",
+           hose, h->hpc[0].irr, h->hpc[0].imask,
+           h->hpc[1].irr, h->hpc[1].imask, act ? 1u : 0u);
 turbolaser_tlsb_set_irq (TLSB_IRQ_HOSE0 + hose, act);
 }
 
 void turbolaser_dwlpb_set_irq (uint32 hose, uint32 irq_bit, t_bool active)
 {
+uint32 hpc = irq_bit >> 4;
+uint32 bit = irq_bit & 15u;
 uint32 mask;
 DWLPB_HOSE *h;
-if (hose >= DWLPB_MAX_HOSES || irq_bit >= 32u)
+if (hose >= DWLPB_MAX_HOSES || hpc >= DWLPX_NUM_HPCS)
     return;
 h = &dwlpb_hoses[hose];
-mask = 1u << irq_bit;
+mask = 1u << bit;
 if (active) {
-    h->lvl |= mask;
-    h->irr |= mask;
+    h->hpc[hpc].lvl |= mask;
+    h->hpc[hpc].irr |= mask;
     }
 else {
-    h->lvl &= ~mask;
-    h->irr &= ~mask;
+    h->hpc[hpc].lvl &= ~mask;
+    h->hpc[hpc].irr &= ~mask;
     }
 dwlpb_eval_irq (hose);
 }
@@ -156,10 +216,11 @@ void pyxis_set_irq (uint32 irq, t_bool active)
 turbolaser_dwlpb_set_irq (0u, irq, active);
 }
 
+/* P1-7: On TurboLaser, PCI INTx routing is hard-wired by slot/pin; ignore
+   guest-writable config INTLINE (0x3C) so OS writes never lose interrupts. */
 uint32 pyxis_resolve_pci_irq (uint8 cfg3c, uint32 default_bit)
 {
-if (cfg3c != 0u && cfg3c != 0xFFu && cfg3c < 32u)
-    return (uint32) cfg3c;
+(void) cfg3c;
 return default_bit;
 }
 
@@ -167,13 +228,13 @@ void pyxis_set_pci_irq (uint8 cfg3c, uint32 default_bit, uint32 *asserted_bit, t
 {
 uint32 bit = pyxis_resolve_pci_irq (cfg3c, default_bit);
 if (active) {
-    if (*asserted_bit < 32u && *asserted_bit != bit)
+    if (*asserted_bit < 48u && *asserted_bit != bit)
         pyxis_set_irq (*asserted_bit, FALSE);
     *asserted_bit = bit;
     pyxis_set_irq (bit, TRUE);
     }
 else {
-    if (*asserted_bit < 32u) {
+    if (*asserted_bit < 48u) {
         pyxis_set_irq (*asserted_bit, FALSE);
         *asserted_bit = 64u;
         }
@@ -187,65 +248,81 @@ else {
    2. DWLPB Direct & Scatter-Gather DMA Translation [DWLPB-TM]
    ====================================================================== */
 
+static t_bool dwlpb_try_win (DWLPB_HOSE *h, uint32 wb, uint32 wm, uint32 tb,
+                             uint32 pci_addr, t_uint64 *phys_addr)
+{
+uint32 win_base, win_size_mask;
+
+if ((wb & PCIA_WBASE_EN) == 0u)
+    return FALSE;
+win_size_mask = (wm & 0xFFF00000u) | 0x000FFFFFu;
+win_base = wb & ~win_size_mask;
+if ((pci_addr & ~win_size_mask) != win_base)
+    return FALSE;
+
+if ((wb & PCIA_WBASE_SG) != 0u) {
+    /* Scatter-Gather translation: 8 KB Alpha pages (32-bit or 64-bit PTE, V=bit 0) */
+    uint32 offset_in_win = pci_addr - win_base;
+    uint32 pte_idx = offset_in_win >> 13;
+    t_uint64 pte = 0ULL;
+
+    if ((tb & 0x80000000u) != 0u || tb < DWLPB_SG_SRAM_SIZE) {
+        /* DWLPB on-board 128 KB SG SRAM [DWLPB-TM] */
+        uint32 sram_idx = ((tb & 0x0001FFFFu) >> 3) + pte_idx;
+        if (sram_idx >= DWLPB_SG_SRAM_ENTRIES)
+            return FALSE;
+        pte = h->sg_sram[sram_idx];
+        }
+    else {
+        /* Host-RAM SG table fallback (CIA/Pyxis compatible encoding) */
+        t_uint64 pt_pa = (((t_uint64) (tb & 0xFFFFFC00u)) << 10) + ((t_uint64) pte_idx * 8ULL);
+        if (!ADDR_IS_MEM (pt_pa) || (pt_pa + 8ULL) > MEMSIZE)
+            return FALSE;
+        pte = ReadPQ (pt_pa);
+        }
+    if ((pte & 1ULL) == 0ULL)
+        return FALSE;
+    *phys_addr = ((((pte >> 1) & 0x07FFFFFFFULL) << 13) | ((t_uint64) (pci_addr & 0x1FFFu))) & PA_MASK;
+    return ADDR_IS_MEM (*phys_addr);
+    }
+else {
+    /* Direct-mapped DMA window: TBASE<23:1> shifted left by 15 [DWLPB-TM] */
+    t_uint64 t_hi = ((t_uint64) (tb & 0x00FFFFFEu)) << 15;
+    *phys_addr = (t_hi | (t_uint64) (pci_addr & win_size_mask)) & PA_MASK;
+    return ADDR_IS_MEM (*phys_addr);
+    }
+}
+
 t_bool turbolaser_dwlpb_dma_trans (uint32 hose, uint32 pci_addr, t_uint64 *phys_addr)
 {
 DWLPB_HOSE *h;
+DWLPX_HPC *hp;
 uint32 w;
 if (hose >= DWLPB_MAX_HOSES || phys_addr == NULL)
     return FALSE;
 h = &dwlpb_hoses[hose];
+hp = &h->hpc[0];
 
-for (w = 0u; w < 4u; w++) {
-    uint32 wb = h->w_base[w];
-    uint32 wm = h->w_mask[w];
-    uint32 tb = h->t_base[w];
-    uint32 win_base, win_size_mask;
-
-    if ((wb & PCIA_WBASE_EN) == 0u)
-        continue;
-    win_size_mask = (wm & 0xFFF00000u) | 0x000FFFFFu;
-    win_base = wb & ~win_size_mask;
-    if ((pci_addr & ~win_size_mask) != win_base)
-        continue;
-
-    if ((wb & PCIA_WBASE_SG) != 0u) {
-        /* Scatter-Gather translation: 8 KB Alpha pages */
-        uint32 offset_in_win = pci_addr - win_base;
-        uint32 pte_idx = offset_in_win >> 13;
-        t_uint64 pte = 0ULL;
-
-        if ((tb & 0x80000000u) != 0u || tb < DWLPB_SG_SRAM_SIZE) {
-            /* DWLPB on-board 128 KB SG SRAM [DWLPB-TM] */
-            uint32 sram_idx = ((tb & 0x0001FFFFu) >> 3) + pte_idx;
-            if (sram_idx >= DWLPB_SG_SRAM_ENTRIES)
-                return FALSE;
-            pte = h->sg_sram[sram_idx];
-            }
-        else {
-            /* Host-RAM SG table fallback (CIA/Pyxis compatible encoding) */
-            t_uint64 pt_pa = (((t_uint64) (tb & 0xFFFFFC00u)) << 10) + ((t_uint64) pte_idx * 8ULL);
-            if (!ADDR_IS_MEM (pt_pa) || (pt_pa + 8ULL) > MEMSIZE)
-                return FALSE;
-            pte = ReadPQ (pt_pa);
-            }
-        if ((pte & 1ULL) == 0ULL)
-            return FALSE;
-        *phys_addr = ((((pte >> 1) & 0x07FFFFFFULL) << 13) | ((t_uint64) (pci_addr & 0x1FFFu))) & PA_MASK;
-        return ADDR_IS_MEM (*phys_addr);
-        }
-    else {
-        /* Direct-mapped DMA window */
-        t_uint64 t_hi = (t_uint64) (tb & 0xFFF00000u);
-        *phys_addr = (t_hi | (t_uint64) (pci_addr & win_size_mask)) & PA_MASK;
-        return ADDR_IS_MEM (*phys_addr);
-        }
+/* Check Windows A, B, C on HPC 0 */
+for (w = 0u; w < 3u; w++) {
+    if (dwlpb_try_win (h, hp->w_base[w], hp->w_mask[w], hp->t_base[w], pci_addr, phys_addr))
+        return TRUE;
     }
+/* Check optional 4th compact aperture window */
+if (dwlpb_try_win (h, h->w3_base, h->w3_mask, h->w3_tbase, pci_addr, phys_addr))
+    return TRUE;
 
 /* Fallback: identity-map low RAM if no window matched and address is in RAM */
 if (ADDR_IS_MEM ((t_uint64) pci_addr)) {
     *phys_addr = (t_uint64) pci_addr;
     return TRUE;
     }
+/* P1-9: Record DMA translation fault in PCIA_ERR & PCIA_FADR */
+hp->err |= PCIA_ERR_PCINXM | 1u;
+hp->fadr = pci_addr;
+sim_debug (DWLPB_DBG_DMA, &dwlpb_dev,
+           "DWLPB hose %u DMA fault pci=0x%08X -> ERR=0x%08X\n",
+           hose, pci_addr, hp->err);
 return FALSE;
 }
 
@@ -358,8 +435,8 @@ static ALPHA_ISP_CTX tl_isp = {
 #define SYM_INITIATOR_ID  7u
 #define SYM_NUM_TAPES     2u
 #define SYM_BAR0_DEF      0x8C00u
-#define SYM_BAR1_DEF      0x09002000u
-#define SYM_BAR2_DEF      0x09003000u
+#define SYM_BAR1_DEF      0x00102000u                   /* < 0x08000000 sparse W2 */
+#define SYM_BAR2_DEF      0x00103000u                   /* < 0x08000000 sparse W2 */
 
 static SIMH_53C8XX   g_sym_hba;
 static SIMH_SCSI_DEV g_sym_devs[SIMH_53C8XX_MAX_TARGETS];
@@ -422,7 +499,8 @@ return cia_dma_wr (dma_addr, src, len) ? true : false;
 static void sym_cb_set_irq (void *ctx, bool level)
 {
 (void) ctx;
-pyxis_set_pci_irq (g_sym_cfg[0x3C], TL_IRQ_SYM, &g_sym_asserted_irq, level ? TRUE : FALSE);
+pyxis_set_pci_irq (g_sym_cfg[0x3C], tl_slot_to_irq (g_sym_dev, 0u),
+                   &g_sym_asserted_irq, level ? TRUE : FALSE);
 }
 
 static uint32 sym_cfg_u32 (uint32 off)
@@ -824,6 +902,7 @@ if (alpha_mser_is_enabled ()) {
     }
 g_sym_bus = (uint32) bus;
 g_sym_dev = (uint32) dev;
+dwlpb_hoses[0].dev_present_valid = FALSE;
 sym_ensure_init ();
 return SCPE_OK;
 }
@@ -996,14 +1075,7 @@ uint32 addr = (uint32) (off >> 5);
 uint32 l = 0u;
 if (size_code == 0u) {
     *lnt = L_BYTE;
-    if ((addr & 3u) == 0u) {
-        if ((off & 3u) == 1u) l = 1u;
-        else if ((off & 3u) == 2u) l = 2u;
-        else if ((off & 3u) == 3u) l = 3u;
-        }
-    else {
-        l = addr & 3u;
-        }
+    l = addr & 3u;
     }
 else if (size_code == 1u) {
     *lnt = L_WORD;
@@ -1065,6 +1137,9 @@ if (slot == TL_SLOT_ISP && func == 0u) {
         return;
         }
     alpha_pci_cfg_wr_bytes (isp_cfg, reg, val, lnt, 0x30u, 0x33u);
+    /* P0-6: Mask BAR low bits cleanly so OS writes cannot flip I/O vs MEM type */
+    if (r == 0x10u) isp_cfg[0x10] = 0x01u;
+    if (r == 0x14u) { isp_cfg[0x14] = 0x00u; isp_cfg[0x15] &= 0xF0u; }
     return;
     }
 sym_pci_cfg_wr (hose, slot, func, reg, val, lnt, &hit);
@@ -1200,17 +1275,41 @@ static uint32 dwlpb_dev_present_mask (uint32 hose)
 uint32 mask = 0u, slot;
 if (hose != 0u || !dwlpb_hoses[0].present)
     return 0u;
+/* P2-6: Cache populated slot mask to avoid 32 config probes per CSR read */
+if (dwlpb_hoses[hose].dev_present_valid)
+    return dwlpb_hoses[hose].dev_present_cache;
 for (slot = 0u; slot < 32u; slot++) {
     uint32 id = turbolaser_pci_cfg_probe (hose, slot, 0u, 0x00u, L_LONG);
     if (id != 0xFFFFFFFFu && (id & 0xFFFFu) != 0xFFFFu)
         mask |= (1u << slot);
     }
+dwlpb_hoses[hose].dev_present_cache = mask;
+dwlpb_hoses[hose].dev_present_valid = TRUE;
 return mask;
+}
+
+/* Compute real DWLPX PCIA_PRESENT slot occupancy bits (2 bits per slot) [DWLPB-TM] */
+static uint32 dwlpx_present_reg (uint32 hose)
+{
+uint32 mask = dwlpb_dev_present_mask (hose);
+uint32 val = 0x02000000u;                               /* REVSHIFT 25 = rev 1 */
+uint32 slot;
+if (hose != 0u || !dwlpb_hoses[0].present)
+    return 0u;
+for (slot = 0u; slot < 12u; slot++) {
+    if ((mask & (1u << slot)) != 0u) {
+        uint32 hpc = slot >> 2;
+        uint32 subslot = slot & 3u;
+        val |= (1u << ((hpc << 3) + (subslot << 1)));   /* slot populated */
+        }
+    }
+return val;
 }
 
 static uint32 dwlpb_hpc_csr_rd (uint32 hose, uint32 roff, t_uint64 *val64)
 {
 DWLPB_HOSE *h = &dwlpb_hoses[hose];
+DWLPX_HPC *hp = &h->hpc[0];
 if (roff >= DWLPB_SG_SRAM_OFF && roff < DWLPB_SG_SRAM_END) {
     uint32 idx = (roff - DWLPB_SG_SRAM_OFF) >> 3;
     *val64 = h->sg_sram[idx];
@@ -1219,40 +1318,31 @@ if (roff >= DWLPB_SG_SRAM_OFF && roff < DWLPB_SG_SRAM_END) {
 if (roff >= PCIA_WIN_BASE && roff < (PCIA_WIN_BASE + 4u * PCIA_WIN_STRIDE)) {
     uint32 w = (roff - PCIA_WIN_BASE) / PCIA_WIN_STRIDE;
     uint32 r = (roff - PCIA_WIN_BASE) % PCIA_WIN_STRIDE;
-    if (r == 0x00u)      *val64 = (t_uint64) h->w_base[w];
-    else if (r == 0x40u) *val64 = (t_uint64) h->w_mask[w];
-    else if (r == 0x80u) *val64 = (t_uint64) h->t_base[w];
-    else                 *val64 = 0ULL;
+    if (w < 3u) {
+        if (r == 0x00u)      *val64 = (t_uint64) hp->w_base[w];
+        else if (r == 0x40u) *val64 = (t_uint64) hp->w_mask[w];
+        else if (r == 0x80u) *val64 = (t_uint64) hp->t_base[w];
+        else                 *val64 = 0ULL;
+        }
+    else {
+        if (r == 0x00u)      *val64 = (t_uint64) h->w3_base;
+        else if (r == 0x40u) *val64 = (t_uint64) h->w3_mask;
+        else if (r == 0x80u) *val64 = (t_uint64) h->w3_tbase;
+        else                 *val64 = 0ULL;
+        }
     return 1u;
     }
 switch (roff) {
-    case PCIA_PRESENT:
-        /* Bit 0..3: HPC present; Bit 25: DWLPB rev indicator [DWLPB-TM] */
-        *val64 = h->present ? (0x02000000ULL | (1ULL << hose)) : 0ULL;
-        break;
-    case PCIA_CTL:         *val64 = (t_uint64) h->ctl; break;
-    case PCIA_ERR:         *val64 = (t_uint64) h->err; break;
-    case PCIA_IMASK:       *val64 = (t_uint64) h->imask; break;
-    case PCIA_IRR:         *val64 = (t_uint64) h->irr; break;
+    case PCIA_PRESENT:     *val64 = (t_uint64) dwlpx_present_reg (hose); break;
+    case PCIA_CTL:         *val64 = (t_uint64) hp->ctl; break;
+    case PCIA_ERR:         *val64 = (t_uint64) hp->err; break;
+    case PCIA_IMASK:       *val64 = (t_uint64) (hp->imask | (h->hpc[1].imask << 16)); break;
+    case PCIA_IRR:         *val64 = (t_uint64) (hp->irr | (h->hpc[1].irr << 16)); break;
     case PCIA_EOI:         *val64 = 0ULL; break;
-    case PCIA_HAE_MEM:     *val64 = (t_uint64) h->hae_mem; break;
+    case PCIA_HAE_MEM:     *val64 = (t_uint64) h->compact_hae_mem; break;
     case PCIA_DEV_PRESENT: *val64 = (t_uint64) dwlpb_dev_present_mask (hose); break;
-    case PCIA_IACK: {
-        uint32 pending = h->irr & h->imask;
-        uint32 bit = 0u;
-        if (pending == 0u) {
-            *val64 = 0xFFULL;
-            }
-        else {
-            while (bit < 32u && ((pending & (1u << bit)) == 0u))
-                bit++;
-            *val64 = (t_uint64) bit;
-            }
-        break;
-        }
-    default:
-        *val64 = 0ULL;
-        break;
+    case PCIA_IACK:        *val64 = (t_uint64) dwlpx_iack_vector (hose); break;
+    default:               *val64 = 0ULL; break;
     }
 return 1u;
 }
@@ -1260,6 +1350,7 @@ return 1u;
 static void dwlpb_hpc_csr_wr (uint32 hose, uint32 roff, t_uint64 dat)
 {
 DWLPB_HOSE *h = &dwlpb_hoses[hose];
+DWLPX_HPC *hp = &h->hpc[0];
 if (roff >= DWLPB_SG_SRAM_OFF && roff < DWLPB_SG_SRAM_END) {
     uint32 idx = (roff - DWLPB_SG_SRAM_OFF) >> 3;
     h->sg_sram[idx] = dat;
@@ -1268,26 +1359,37 @@ if (roff >= DWLPB_SG_SRAM_OFF && roff < DWLPB_SG_SRAM_END) {
 if (roff >= PCIA_WIN_BASE && roff < (PCIA_WIN_BASE + 4u * PCIA_WIN_STRIDE)) {
     uint32 w = (roff - PCIA_WIN_BASE) / PCIA_WIN_STRIDE;
     uint32 r = (roff - PCIA_WIN_BASE) % PCIA_WIN_STRIDE;
-    if (r == 0x00u)      h->w_base[w] = (uint32) dat;
-    else if (r == 0x40u) h->w_mask[w] = (uint32) dat;
-    else if (r == 0x80u) h->t_base[w] = (uint32) dat;
+    if (w < 3u) {
+        if (r == 0x00u)      hp->w_base[w] = (uint32) dat;
+        else if (r == 0x40u) hp->w_mask[w] = (uint32) dat;
+        else if (r == 0x80u) hp->t_base[w] = (uint32) dat;
+        }
+    else {
+        if (r == 0x00u)      h->w3_base = (uint32) dat;
+        else if (r == 0x40u) h->w3_mask = (uint32) dat;
+        else if (r == 0x80u) h->w3_tbase = (uint32) dat;
+        }
     sim_debug (DWLPB_DBG_DMA, &dwlpb_dev,
                "DWLPB hose %u WIN%u reg=0x%02X <- 0x%08X\n", hose, w, r, (uint32) dat);
     return;
     }
 switch (roff) {
-    case PCIA_CTL:     h->ctl = (uint32) dat; break;
-    case PCIA_ERR:     h->err &= ~((uint32) dat); break;
+    case PCIA_CTL:     hp->ctl = (uint32) dat; break;
+    case PCIA_ERR:     hp->err &= ~((uint32) dat); break;
     case PCIA_IMASK:
-        h->imask = (uint32) dat;
+        hp->imask = (uint32) dat & 0xFFFFu;
+        if (((uint32) dat >> 16) != 0u)
+            h->hpc[1].imask = ((uint32) dat >> 16) & 0xFFFFu;
         dwlpb_eval_irq (hose);
         break;
-    case PCIA_EOI:
-        /* Clear acknowledged IRQ bits unless level-asserted line remains active */
-        h->irr = (h->irr & ~((uint32) dat)) | h->lvl;
+    case PCIA_EOI: {
+        uint32 d = (uint32) dat;
+        hp->irr = (hp->irr & ~(d & 0xFFFFu)) | hp->lvl;
+        h->hpc[1].irr = (h->hpc[1].irr & ~((d >> 16) & 0xFFFFu)) | h->hpc[1].lvl;
         dwlpb_eval_irq (hose);
         break;
-    case PCIA_HAE_MEM: h->hae_mem = (uint32) dat; break;
+        }
+    case PCIA_HAE_MEM: h->compact_hae_mem = (uint32) dat; break;
     default: break;
     }
 }
@@ -1313,13 +1415,13 @@ h = &dwlpb_hoses[hose];
 if (off < DWLPB_SPARSE_MEM_END) {
     uint32 addr, lane, slnt, v;
     dwlpb_sparse_decode ((t_uint64) (off - DWLPB_SPARSE_MEM_OFF), &addr, &lane, &slnt);
-    addr = (addr & 0x0003FFFFu) | (h->hae_mem & 0xFFFC0000u);
+    addr = (addr & 0x0003FFFFu) | (h->compact_hae_mem & 0xFFFC0000u);
     v = dwlpb_pci_mem_rd (hose, addr, slnt);
     *val = ((t_uint64) v) << (lane * 8u);
     return TRUE;
     }
 if (off >= DWLPB_DENSE_MEM_OFF && off < DWLPB_DENSE_MEM_END) {
-    uint32 pci_addr = ((off - DWLPB_DENSE_MEM_OFF) & 0x003FFFFFu) | (h->hae_mem & 0xFFC00000u);
+    uint32 pci_addr = ((off - DWLPB_DENSE_MEM_OFF) & 0x003FFFFFu) | (h->compact_hae_mem & 0xFFC00000u);
     if (lnt == L_QUAD) {
         t_uint64 lo = dwlpb_pci_mem_rd (hose, pci_addr, L_LONG);
         t_uint64 hi = dwlpb_pci_mem_rd (hose, pci_addr + 4u, L_LONG);
@@ -1340,7 +1442,7 @@ if (off >= DWLPB_SPARSE_IO_OFF && off < DWLPB_SPARSE_IO_END) {
 if (off >= DWLPB_SPARSE_CFG_OFF && off < DWLPB_SPARSE_CFG_END) {
     uint32 cfg_addr, lane, slnt, bus, slot, func, reg, v;
     dwlpb_sparse_decode ((t_uint64) (off - DWLPB_SPARSE_CFG_OFF), &cfg_addr, &lane, &slnt);
-    bus  = (h->ctl & PCIA_CTL_T1CYC) ? ((cfg_addr >> 16) & 0xFFu) : hose;
+    bus  = (h->hpc[0].ctl & PCIA_CTL_T1CYC) ? ((cfg_addr >> 16) & 0xFFu) : hose;
     slot = (cfg_addr >> 11) & 0x1Fu;
     func = (cfg_addr >> 8) & 7u;
     reg  = cfg_addr & 0xFFu;
@@ -1390,13 +1492,13 @@ h = &dwlpb_hoses[hose];
 if (off < DWLPB_SPARSE_MEM_END) {
     uint32 addr, lane, slnt, v;
     dwlpb_sparse_decode ((t_uint64) (off - DWLPB_SPARSE_MEM_OFF), &addr, &lane, &slnt);
-    addr = (addr & 0x0003FFFFu) | (h->hae_mem & 0xFFFC0000u);
+    addr = (addr & 0x0003FFFFu) | (h->compact_hae_mem & 0xFFFC0000u);
     v = (uint32) (dat >> (lane * 8u));
     dwlpb_pci_mem_wr (hose, addr, v, slnt);
     return TRUE;
     }
 if (off >= DWLPB_DENSE_MEM_OFF && off < DWLPB_DENSE_MEM_END) {
-    uint32 pci_addr = ((off - DWLPB_DENSE_MEM_OFF) & 0x003FFFFFu) | (h->hae_mem & 0xFFC00000u);
+    uint32 pci_addr = ((off - DWLPB_DENSE_MEM_OFF) & 0x003FFFFFu) | (h->compact_hae_mem & 0xFFC00000u);
     if (lnt == L_QUAD) {
         dwlpb_pci_mem_wr (hose, pci_addr, (uint32) (dat & 0xFFFFFFFFu), L_LONG);
         dwlpb_pci_mem_wr (hose, pci_addr + 4u, (uint32) (dat >> 32), L_LONG);
@@ -1416,7 +1518,7 @@ if (off >= DWLPB_SPARSE_IO_OFF && off < DWLPB_SPARSE_IO_END) {
 if (off >= DWLPB_SPARSE_CFG_OFF && off < DWLPB_SPARSE_CFG_END) {
     uint32 cfg_addr, lane, slnt, bus, slot, func, reg, v;
     dwlpb_sparse_decode ((t_uint64) (off - DWLPB_SPARSE_CFG_OFF), &cfg_addr, &lane, &slnt);
-    bus  = (h->ctl & PCIA_CTL_T1CYC) ? ((cfg_addr >> 16) & 0xFFu) : hose;
+    bus  = (h->hpc[0].ctl & PCIA_CTL_T1CYC) ? ((cfg_addr >> 16) & 0xFFu) : hose;
     slot = (cfg_addr >> 11) & 0x1Fu;
     func = (cfg_addr >> 8) & 7u;
     reg  = cfg_addr & 0xFFu;
@@ -1448,32 +1550,149 @@ return TRUE;
 /* ======================================================================
    5b. Native DWLPX Physical Address Window (0xC0_0000_0000..0xC3_FFFF_FFFF)
        [DWLPB-TM] [NETBSD-ALPHA] Node 8 / Hose 0:
-         0xC0_0000_0000 : Sparse PCI Memory (4 GB)
-         0xC1_0000_0000 : Dense  PCI Memory (4 GB)
-         0xC2_0000_0000 : Sparse PCI I/O    (1 GB)
+         0xC0_0000_0000 : Dense  PCI Memory (4 GB)  [region 0]
+         0xC1_0000_0000 : Sparse PCI Memory (4 GB)  [region 1]
+         0xC2_0000_0000 : Sparse PCI I/O    (1 GB)  [region 2]
          0xC3_0000_0000 : Sparse PCI Type 0 Config (3 HPCs x 4 slots)
-         0xC3_8000_0000 : HPC 0/1/2 CSRs (stride 0x200000)
+         0xC3_8000_0000 : Unified HPC 0/1/2 CSRs (stride 0x200000)
+         0xC3_8080_0000 : PCIA_PRESENT, TBIT (+0xA00000), MCTL (+0xC00000)
          0xC3_8100_0000 : On-board 128 KB Scatter-Gather SRAM (stride 0x80)
    ====================================================================== */
 
-static uint32 dwlpx_hpc_csr[3][64];
+static uint32 dwlpx_mhae (const DWLPB_HOSE *h)
+{
+return ((h->hpc[0].ctl >> 14) & 0x1Fu) << 27;
+}
 
-static t_bool dwlpx_decode_cfg (uint32 off, uint32 *slot, uint32 *func, uint32 *reg)
+static t_bool dwlpx_decode_cfg (uint32 off, uint32 *slot, uint32 *func,
+                                uint32 *reg, uint32 *lane, uint32 *slnt)
 {
 uint32 hpc = (off >> 22) & 3u;
 uint32 sbits = (off >> 18) & 0x0Fu;
-uint32 sidx;
-if (hpc >= 3u)
+uint32 size_code = (off >> 3) & 3u;
+uint32 sidx, l = (off >> 5) & 3u;
+if (hpc >= DWLPX_NUM_HPCS)
     return FALSE;
 if (sbits == 1u) sidx = 0u;
 else if (sbits == 2u) sidx = 1u;
 else if (sbits == 4u) sidx = 2u;
 else if (sbits == 8u) sidx = 3u;
 else return FALSE;
+if (size_code == 0u) {
+    *slnt = L_BYTE;
+    }
+else if (size_code == 1u) {
+    *slnt = L_WORD;
+    l &= 2u;
+    }
+else {
+    *slnt = L_LONG;
+    l = 0u;
+    }
+*lane = l;
 *slot = hpc * 4u + sidx;
 *func = (off >> 13) & 7u;
-*reg  = (off >> 5) & 0xFCu;
+*reg  = ((off >> 5) & 0xFCu) | l;
 return TRUE;
+}
+
+static uint32 dwlpx_csr_rd (uint32 hose, uint32 off)
+{
+DWLPB_HOSE *h = &dwlpb_hoses[hose];
+uint32 hpc, r;
+
+if (off == DWLPX_SHARED_PRESENT) return dwlpx_present_reg (hose);
+if (off == DWLPX_SHARED_TBIT)    return h->tbit;
+if (off == DWLPX_SHARED_MCTL)    return h->mctl;
+if (off < 0x80000000u || off >= 0x80600000u)
+    return 0u;
+
+hpc = (off >> 21) & 3u;
+r = off & 0x1FFFFFu;
+if (hpc >= DWLPX_NUM_HPCS)
+    return 0u;
+
+if (r >= DWLPX_REG_DEVVEC_BASE && r < DWLPX_REG_DEVVEC_END) {
+    uint32 subslot = (r - DWLPX_REG_DEVVEC_BASE) >> 9;
+    uint32 pin = ((r - DWLPX_REG_DEVVEC_BASE) >> 7) & 3u;
+    return h->hpc[hpc].devvec[subslot][pin];
+    }
+
+switch (r) {
+    case DWLPX_REG_CTL:     return h->hpc[hpc].ctl;
+    case DWLPX_REG_MRETRY:  return h->hpc[hpc].mretry;
+    case DWLPX_REG_GPR:     return h->hpc[hpc].gpr;
+    case DWLPX_REG_ERR:     return h->hpc[hpc].err;
+    case DWLPX_REG_FADR:    return h->hpc[hpc].fadr;
+    case DWLPX_REG_IMASK:   return h->hpc[hpc].imask;
+    case DWLPX_REG_DIAG:    return h->hpc[hpc].diag;
+    case DWLPX_REG_IPEND:   return h->hpc[hpc].irr & h->hpc[hpc].imask;
+    case DWLPX_REG_IPROG:   return h->hpc[hpc].iprog;
+    case DWLPX_REG_WMASK_A: return h->hpc[hpc].w_mask[0];
+    case DWLPX_REG_WBASE_A: return h->hpc[hpc].w_base[0];
+    case DWLPX_REG_TBASE_A: return h->hpc[hpc].t_base[0];
+    case DWLPX_REG_WMASK_B: return h->hpc[hpc].w_mask[1];
+    case DWLPX_REG_WBASE_B: return h->hpc[hpc].w_base[1];
+    case DWLPX_REG_TBASE_B: return h->hpc[hpc].t_base[1];
+    case DWLPX_REG_WMASK_C: return h->hpc[hpc].w_mask[2];
+    case DWLPX_REG_WBASE_C: return h->hpc[hpc].w_base[2];
+    case DWLPX_REG_TBASE_C: return h->hpc[hpc].t_base[2];
+    case DWLPX_REG_ERRVEC:  return h->hpc[hpc].errvec;
+    case DWLPX_REG_SCYCLE:  return h->hpc[hpc].scycle;
+    case DWLPX_REG_IACK:    return dwlpx_iack_vector (hose);
+    default:                return 0u;
+    }
+}
+
+static void dwlpx_csr_wr (uint32 hose, uint32 off, uint32 val)
+{
+DWLPB_HOSE *h = &dwlpb_hoses[hose];
+uint32 hpc, r;
+
+if (off == DWLPX_SHARED_TBIT) { h->tbit = val; return; }
+if (off == DWLPX_SHARED_MCTL) { h->mctl = val; return; }
+if (off < 0x80000000u || off >= 0x80600000u)
+    return;
+
+hpc = (off >> 21) & 3u;
+r = off & 0x1FFFFFu;
+if (hpc >= DWLPX_NUM_HPCS)
+    return;
+
+if (r >= DWLPX_REG_DEVVEC_BASE && r < DWLPX_REG_DEVVEC_END) {
+    uint32 subslot = (r - DWLPX_REG_DEVVEC_BASE) >> 9;
+    uint32 pin = ((r - DWLPX_REG_DEVVEC_BASE) >> 7) & 3u;
+    h->hpc[hpc].devvec[subslot][pin] = val & 0xFFFFu;
+    sim_debug (DWLPB_DBG_IRQ, &dwlpb_dev,
+               "DWLPX DEVVEC hpc=%u slot=%u pin=%u <- 0x%04X\n",
+               hpc, subslot, pin, val & 0xFFFFu);
+    return;
+    }
+
+switch (r) {
+    case DWLPX_REG_CTL:     h->hpc[hpc].ctl = val; break;
+    case DWLPX_REG_MRETRY:  h->hpc[hpc].mretry = val; break;
+    case DWLPX_REG_GPR:     h->hpc[hpc].gpr = val; break;
+    case DWLPX_REG_ERR:     h->hpc[hpc].err &= ~val; break; /* W1C */
+    case DWLPX_REG_IMASK:
+        h->hpc[hpc].imask = val & 0xFFFFu;
+        dwlpb_eval_irq (hose);
+        break;
+    case DWLPX_REG_DIAG:    h->hpc[hpc].diag = val; break;
+    case DWLPX_REG_IPROG:   h->hpc[hpc].iprog = val; break;
+    case DWLPX_REG_WMASK_A: h->hpc[hpc].w_mask[0] = val; break;
+    case DWLPX_REG_WBASE_A: h->hpc[hpc].w_base[0] = val; break;
+    case DWLPX_REG_TBASE_A: h->hpc[hpc].t_base[0] = val; break;
+    case DWLPX_REG_WMASK_B: h->hpc[hpc].w_mask[1] = val; break;
+    case DWLPX_REG_WBASE_B: h->hpc[hpc].w_base[1] = val; break;
+    case DWLPX_REG_TBASE_B: h->hpc[hpc].t_base[1] = val; break;
+    case DWLPX_REG_WMASK_C: h->hpc[hpc].w_mask[2] = val; break;
+    case DWLPX_REG_WBASE_C: h->hpc[hpc].w_base[2] = val; break;
+    case DWLPX_REG_TBASE_C: h->hpc[hpc].t_base[2] = val; break;
+    case DWLPX_REG_ERRVEC:  h->hpc[hpc].errvec = val; break;
+    case DWLPX_REG_SCYCLE:  h->hpc[hpc].scycle = val; break;
+    default: break;
+    }
 }
 
 t_bool turbolaser_dwlpx_read (t_uint64 pa, t_uint64 *val, uint32 lnt)
@@ -1482,50 +1701,51 @@ t_uint64 rel = pa - 0x000000C000000000ULL;
 uint32 region = (uint32) (rel >> 32);
 uint32 off = (uint32) (rel & 0xFFFFFFFFULL);
 
-if (region == 0u) {                                     /* Sparse PCI Mem */
-    uint32 addr, lane, slnt, v;
-    dwlpb_sparse_decode ((t_uint64) off, &addr, &lane, &slnt);
-    v = dwlpb_pci_mem_rd (0u, dwlpb_hoses[0].hae_mem | (addr & 0x00FFFFFFu), slnt);
-    *val = (t_uint64) (v << (lane * 8u));
+if (region == 0u) {                                     /* P0-2: Dense PCI Mem */
+    if (lnt == L_QUAD) {
+        t_uint64 lo = dwlpb_pci_mem_rd (0u, off, L_LONG);
+        t_uint64 hi = dwlpb_pci_mem_rd (0u, off + 4u, L_LONG);
+        *val = lo | (hi << 32);
+        }
+    else {
+        *val = (t_uint64) dwlpb_pci_mem_rd (0u, off, lnt);
+        }
     return TRUE;
     }
-if (region == 1u) {                                     /* Dense PCI Mem */
-    *val = (t_uint64) dwlpb_pci_mem_rd (0u, off, lnt);
+if (region == 1u) {                                     /* P0-2/P0-6: Sparse PCI Mem */
+    uint32 addr, lane, slnt, v;
+    dwlpb_sparse_decode ((t_uint64) off, &addr, &lane, &slnt);
+    v = dwlpb_pci_mem_rd (0u, dwlpx_mhae (&dwlpb_hoses[0]) | (addr & 0x07FFFFFFu), slnt);
+    *val = ((t_uint64) v) << (lane * 8u);
     return TRUE;
     }
 if (region == 2u) {                                     /* Sparse PCI I/O */
     uint32 port, lane, slnt, v;
     dwlpb_sparse_decode ((t_uint64) off, &port, &lane, &slnt);
     v = dwlpb_pci_io_rd (0u, port & 0x1FFFFu, slnt);
-    *val = (t_uint64) (v << (lane * 8u));
+    *val = ((t_uint64) v) << (lane * 8u);
     return TRUE;
     }
-/* region == 3: Config / HPC CSRs / SG SRAM */
+/* region == 3: Config / Unified HPC CSRs / SG SRAM */
 if (off < 0x01000000u) {
     uint32 slot, func, reg, lane, slnt, v;
-    if (!dwlpx_decode_cfg (off, &slot, &func, &reg)) {
+    if (!dwlpx_decode_cfg (off, &slot, &func, &reg, &lane, &slnt)) {
         *val = 0xFFFFFFFFULL;
         return TRUE;
         }
-    lane = (off >> 3) & 3u;
-    slnt = (lnt == L_LONG) ? L_LONG : L_LONG;
     v = turbolaser_pci_cfg_probe (0u, slot, func, reg, slnt);
-    (void) lane;
-    *val = (t_uint64) v;
+    sim_debug (DWLPB_DBG_CFG, &dwlpb_dev,
+               "DWLPX CFG RD 0:%u.%u reg=0x%02X lnt=%u -> 0x%08X\n", slot, func, reg, slnt, v);
+    *val = ((t_uint64) v) << (lane * 8u);
     return TRUE;
     }
-if (off >= 0x80000000u && off < 0x80800000u) {
-    uint32 hpc = (off >> 21) & 3u;
-    uint32 r = (off >> 6) & 0x3Fu;
-    if (hpc < 3u)
-        *val = (t_uint64) dwlpx_hpc_csr[hpc][r];
-    else
-        *val = 0ULL;
+if (off >= 0x80000000u && off < 0x80E00000u) {
+    *val = (t_uint64) dwlpx_csr_rd (0u, off);
     return TRUE;
     }
 if (off >= 0x81000000u && off < 0x81200000u) {
-    uint32 idx = (off >> 7) & (DWLPB_SG_SRAM_ENTRIES - 1u);
-    *val = dwlpb_hoses[0].sg_sram[idx];
+    uint32 idx = (off - 0x81000000u) >> 7;
+    *val = (idx < DWLPB_SG_SRAM_ENTRIES) ? dwlpb_hoses[0].sg_sram[idx] : 0ULL;
     return TRUE;
     }
 *val = 0ULL;
@@ -1538,15 +1758,21 @@ t_uint64 rel = pa - 0x000000C000000000ULL;
 uint32 region = (uint32) (rel >> 32);
 uint32 off = (uint32) (rel & 0xFFFFFFFFULL);
 
-if (region == 0u) {                                     /* Sparse PCI Mem */
-    uint32 addr, lane, slnt;
-    dwlpb_sparse_decode ((t_uint64) off, &addr, &lane, &slnt);
-    dwlpb_pci_mem_wr (0u, dwlpb_hoses[0].hae_mem | (addr & 0x00FFFFFFu),
-                      (uint32) (dat >> (lane * 8u)), slnt);
+if (region == 0u) {                                     /* P0-2: Dense PCI Mem */
+    if (lnt == L_QUAD) {
+        dwlpb_pci_mem_wr (0u, off, (uint32) (dat & 0xFFFFFFFFu), L_LONG);
+        dwlpb_pci_mem_wr (0u, off + 4u, (uint32) (dat >> 32), L_LONG);
+        }
+    else {
+        dwlpb_pci_mem_wr (0u, off, (uint32) dat, lnt);
+        }
     return TRUE;
     }
-if (region == 1u) {                                     /* Dense PCI Mem */
-    dwlpb_pci_mem_wr (0u, off, (uint32) dat, lnt);
+if (region == 1u) {                                     /* P0-2/P0-6: Sparse PCI Mem */
+    uint32 addr, lane, slnt;
+    dwlpb_sparse_decode ((t_uint64) off, &addr, &lane, &slnt);
+    dwlpb_pci_mem_wr (0u, dwlpx_mhae (&dwlpb_hoses[0]) | (addr & 0x07FFFFFFu),
+                      (uint32) (dat >> (lane * 8u)), slnt);
     return TRUE;
     }
 if (region == 2u) {                                     /* Sparse PCI I/O */
@@ -1555,24 +1781,25 @@ if (region == 2u) {                                     /* Sparse PCI I/O */
     dwlpb_pci_io_wr (0u, port & 0x1FFFFu, (uint32) (dat >> (lane * 8u)), slnt);
     return TRUE;
     }
-/* region == 3: Config / HPC CSRs / SG SRAM */
+/* region == 3: Config / Unified HPC CSRs / SG SRAM */
 if (off < 0x01000000u) {
-    uint32 slot, func, reg;
-    if (!dwlpx_decode_cfg (off, &slot, &func, &reg))
+    uint32 slot, func, reg, lane, slnt, v;
+    if (!dwlpx_decode_cfg (off, &slot, &func, &reg, &lane, &slnt))
         return TRUE;
-    dwlpb_pci_cfg_wr (0u, slot, func, reg, (uint32) dat, L_LONG);
+    v = (uint32) (dat >> (lane * 8u));
+    sim_debug (DWLPB_DBG_CFG, &dwlpb_dev,
+               "DWLPX CFG WR 0:%u.%u reg=0x%02X lnt=%u <- 0x%08X\n", slot, func, reg, slnt, v);
+    dwlpb_pci_cfg_wr (0u, slot, func, reg, v, slnt);
     return TRUE;
     }
-if (off >= 0x80000000u && off < 0x80800000u) {
-    uint32 hpc = (off >> 21) & 3u;
-    uint32 r = (off >> 6) & 0x3Fu;
-    if (hpc < 3u)
-        dwlpx_hpc_csr[hpc][r] = (uint32) dat;
+if (off >= 0x80000000u && off < 0x80E00000u) {
+    dwlpx_csr_wr (0u, off, (uint32) dat);
     return TRUE;
     }
 if (off >= 0x81000000u && off < 0x81200000u) {
-    uint32 idx = (off >> 7) & (DWLPB_SG_SRAM_ENTRIES - 1u);
-    dwlpb_hoses[0].sg_sram[idx] = dat;
+    uint32 idx = (off - 0x81000000u) >> 7;
+    if (idx < DWLPB_SG_SRAM_ENTRIES)
+        dwlpb_hoses[0].sg_sram[idx] = dat;
     return TRUE;
     }
 return TRUE;
@@ -1585,8 +1812,10 @@ return TRUE;
 static uint32 tl_mser_asserted = 64u;
 static void tl_mser_irq_cb (t_bool asserted)
 {
+uint32 mb = 0u, md = TL_SLOT_MSER;
 uint8 cfg3c = (uint8) (alpha_mser_cfg_rd (0x3Cu, L_BYTE) & 0xFFu);
-pyxis_set_pci_irq (cfg3c, TL_IRQ_MSER, &tl_mser_asserted, asserted);
+alpha_mser_get_slot (&mb, &md);
+pyxis_set_pci_irq (cfg3c, tl_slot_to_irq (md, 0u), &tl_mser_asserted, asserted);
 }
 
 static t_bool tl_mser_slot_ok (uint32 bus, uint32 dev)
@@ -1602,17 +1831,25 @@ return TRUE;
 
 static t_stat dwlpb_reset (DEVICE *dptr)
 {
-uint32 i;
+uint32 i, hpc, s, p;
 (void) dptr;
 memset (dwlpb_hoses, 0, sizeof (dwlpb_hoses));
 dwlpb_hoses[0].present = TRUE;
-dwlpb_hoses[0].hae_mem = 0x09000000u;
-/* Default Direct DMA Window 1: PCI 0x40000000..0x7FFFFFFF (1 GB) -> PA 0 */
-dwlpb_hoses[0].w_base[1] = 0x40000000u | PCIA_WBASE_EN;
-dwlpb_hoses[0].w_mask[1] = 0x3FF00000u;
-dwlpb_hoses[0].t_base[1] = 0x00000000u;
-dwlpb_hoses[0].imask     = (1u << TL_IRQ_ISP) | (1u << TL_IRQ_TULIP0) |
-                           (1u << TL_IRQ_SYM) | (1u << TL_IRQ_MSER);
+dwlpb_hoses[0].compact_hae_mem = 0x00100000u;           /* BARs < 0x08000000 */
+/* Default Direct DMA Window B (idx 1): PCI 0x40000000..0x7FFFFFFF (1 GB) -> PA 0 */
+dwlpb_hoses[0].hpc[0].w_base[1] = 0x40000000u | PCIA_WBASE_EN;
+dwlpb_hoses[0].hpc[0].w_mask[1] = 0x3FF00000u;
+dwlpb_hoses[0].hpc[0].t_base[1] = 0x00000000u;
+dwlpb_hoses[0].hpc[0].imask     = (1u << TL_IRQ_ISP) | (1u << TL_IRQ_TULIP0) |
+                                  (1u << TL_IRQ_SYM);
+dwlpb_hoses[0].hpc[1].imask     = (1u << (TL_IRQ_MSER & 15u));
+/* Default DEVVEC values (0x800 + irq_id*16); OSes overwrite via PCIA_DEVVEC */
+for (hpc = 0u; hpc < DWLPX_NUM_HPCS; hpc++) {
+    for (s = 0u; s < 4u; s++) {
+        for (p = 0u; p < 4u; p++)
+            dwlpb_hoses[0].hpc[hpc].devvec[s][p] = 0x800u + (((hpc * 16u) + (s * 4u) + p) << 4);
+        }
+    }
 
 /* Initialize QLogic ISP1020 PCI config space (Hose 0, Slot 1) */
 memset (isp_cfg, 0, sizeof (isp_cfg));
@@ -1621,7 +1858,7 @@ isp_cfg[0x02] = 0x20u; isp_cfg[0x03] = 0x10u;           /* ISP1020 0x1020 */
 isp_cfg[0x04] = 0x07u;                                  /* I/O + MEM + BusMaster */
 isp_cfg[0x08] = 0x02u; isp_cfg[0x0A] = 0x00u; isp_cfg[0x0B] = 0x01u;
 isp_cfg[0x10] = 0x01u; isp_cfg[0x11] = 0x80u;           /* BAR0 = I/O 0x8000 */
-isp_cfg[0x17] = 0x09u;                                  /* BAR1 = MEM 0x09000000 */
+isp_cfg[0x16] = 0x10u;                                  /* BAR1 = MEM 0x00100000 (< 0x08000000) */
 isp_cfg[0x3C] = (uint8) TL_IRQ_ISP;
 isp_cfg[0x3D] = 0x01u;
 alpha_isp_reset (&tl_isp);

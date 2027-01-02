@@ -72,16 +72,17 @@ _resident_srom_entry:
     LI      r1, (1 << 32)
     HW_MTPR r1, EV5_CC_CTL
 
-    ; Initialize DWLPB Hose 0 HPC CSRs: HAE_MEM=0x09000000, Window 1 = 1GB direct DMA at PCI 0x40000000
+    ; Initialize DWLPB Hose 0 HPC CSRs: compact HAE_MEM=0x00100000 (BARs < 0x08000000),
+    ; Window 1 = 1GB direct DMA at PCI 0x40000000 (real W_EN = 0x2 [DWLPB-TM])
     LI      r1, DWLPB_H0_HPC_CSR
-    LI      r2, 0x09000000
-    HW_ST/VQ r2, 0x0180(r1)             ; PCIA_HAE_MEM
-    LI      r2, 0x00011110              ; Unmask ISP(4), DE500(8), SYM(12), MSER(16)
+    LI      r2, 0x00100000
+    HW_ST/VQ r2, 0x0180(r1)             ; PCIA_HAE_MEM (compact aperture only)
+    LI      r2, 0x00001110              ; Unmask HPC0 ISP(4), DE500(8), SYM(12)
     HW_ST/VQ r2, 0x00C0(r1)             ; PCIA_IMASK
     LDA     r3, 0x0400(r1)
     HW_ST/VQ r31, 0x0000(r3)            ; W0_BASE = 0 (disabled)
-    LI      r2, 0x40000001
-    HW_ST/VQ r2, 0x0100(r3)             ; W1_BASE = 0x40000000 | EN
+    LI      r2, 0x40000002
+    HW_ST/VQ r2, 0x0100(r3)             ; W1_BASE = 0x40000000 | W_EN (0x2)
     LI      r2, 0x3FF00000
     HW_ST/VQ r2, 0x0140(r3)             ; W1_MASK = 1 GB
     HW_ST/VQ r31, 0x0180(r3)            ; T1_BASE = PA 0
@@ -116,7 +117,7 @@ _resident_srom_entry:
     SUBQ    r2, 8, r2
     BNE     r2, 1b
 
-    ; Populate HWRPB at 0x80000 (ST_DEC_21000 = 22) [ALPHA-SRM] [TL-TM]
+    ; Populate HWRPB at 0x80000 (ST_DEC_21000 = 12) [ALPHA-SRM] [TL-TM]
     LI      r10, HWRPB_PA
     HW_ST/VQ r10, HWRPB_PHYS(r10)       ; phys_addr
     LI      r2, 0x0000004250525748      ; "HWRPB\0\0\0"
@@ -171,7 +172,7 @@ _resident_srom_entry:
 
     ; PCS at +0x180 (KN8AE EV5 / EV56)
     LDA     r11, 0x180(r10)
-    LI      r2, 0x1EC
+    LI      r2, 0x1EF                   ; PL|PMV|PV|CV|PP|PA|RC|BIP
     HW_ST/VQ r2, 0x080(r11)             ; flags
     LI      r2, 0x4000
     HW_ST/VQ r2, 0x088(r11)             ; pal_mem_size
@@ -184,7 +185,20 @@ _resident_srom_entry:
     LI      r2, 0x0001000100010702
     HW_ST/VQ r2, 0x0A8(r11)             ; pal_revision (Console/VMS 7.2-1)
     HW_LD/VQ r2, 0x08(r12)              ; cpu_type (5=EV5, 7=EV56)
+    CMPEQ   r2, 7, r3
+    MOV     5, r4
+    CMOVNE  r3, r4, r2                  ; INTENTIONAL QUIRK: Report EV5 major type 5 (not EV56=7) for OpenVMS 0C05; Unix/Linux use AMASK for BWX
     HW_ST/VQ r2, 0x0B0(r11)
+    LI      r2, 0x0001
+    HW_ST/VQ r2, 0x0B8(r11)             ; proc_variation (IEEE/VAX FP)
+    HW_LD/VQ r2, 0x08(r12)
+    HW_ST/VQ r2, 0x0C0(r11)             ; proc_revision (actual EV5/EV56 rev)
+    LI      r2, 0x00000000544C3834      ; deterministic proc_serial ("TL84")
+    HW_ST/VQ r2, 0x0C8(r11)
+    LI      r2, 0x6000
+    HW_ST/VQ r2, 0x0D8(r11)             ; logout_area_pa
+    LI      r2, 0x400
+    HW_ST/VQ r2, 0x0E0(r11)             ; logout_area_len
     LI      r2, 0x0001000100010702
     HW_ST/VQ r2, 0x1D0(r11)             ; palcode_avail[0] (Console)
     HW_ST/VQ r2, 0x1D8(r11)             ; palcode_avail[1] (OpenVMS)
@@ -197,8 +211,8 @@ _resident_srom_entry:
     HW_ST/VQ r2, 0x00(r11)              ; ctb_type = 4 (CTB_TYPE4)
     LI      r2, 288
     HW_ST/VQ r2, 0x18(r11)              ; ctb_len = 288
-    LI      r2, 20
-    HW_ST/VQ r2, 0x20(r11)              ; ctb_ipl = 20
+    LI      r2, 21
+    HW_ST/VQ r2, 0x20(r11)              ; ctb_ipl = 21 (IPL_IO)
     LI      r2, 0x800
     HW_ST/VQ r2, 0x28(r11)              ; ctb_tintr_vec = 0x800
     HW_ST/VQ r2, 0x30(r11)              ; ctb_rintr_vec = 0x800

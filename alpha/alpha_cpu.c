@@ -896,6 +896,8 @@ while (reason == 0) {
             atomic_fetch_add_explicit (&alpha_idle_mmio_seq, 1u, memory_order_relaxed);
             alpha_idle_reset (cur_vcpu);
             }
+        if (alpha_ncpus <= 1u)
+            lock_flag = 0u;                             /* P2-10: clear UP LL/SC on interrupt */
         reason = pal_proc_intr (intr_summ);             /* pal processing */
         intr_summ = pal_eval_intr (1);                  /* eval interrupts */
         alpha_irq_dirty = 0u;

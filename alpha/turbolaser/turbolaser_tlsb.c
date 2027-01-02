@@ -123,7 +123,7 @@ if (int_req[1] != nv) {
     int_req[1] = nv;
     alpha_irq_dirty = 1u;
     sim_debug (TLSB_DBG_IRQ, &tlsb_dev,
-               "TLSB IRQ eval: sum=0x%08X mask=0x%08X -> IPL20=%u\n",
+               "TLSB IRQ eval: sum=0x%08X mask=0x%08X -> IPL21=%u\n",
                tlsb_nodes[TLSB_NODE_CPU0].tlintrsum[0],
                tlsb_nodes[TLSB_NODE_CPU0].tlintmask[0], nv);
     }
@@ -177,18 +177,22 @@ switch (off) {
     case TLSB_REG_TLBER:
         *val = (t_uint64) ns->tlber;
         break;
-    case TLSB_REG_TLCNR:
+    case TLSB_REG_TLCNR: {
+        /* [TL-TM] [NETBSD-ALPHA] TLCNR: LOFE (bit 31) | VCNT <11:8> | NODE <7:4> */
+        t_uint64 node_field = ((t_uint64) (node & 0xFu)) << 4;
         if (node >= TLSB_NODE_MEM_FIRST && node <= TLSB_NODE_MEM_LAST) {
             t_uint64 mb = turbolaser_tlsb_node_mem_bytes (node) >> 20;
-            *val = (mb > 0ULL) ? (0x80000000ULL | (mb & 0xFFFFULL)) : 0ULL;
+            *val = (mb > 0ULL) ? (0x80000000ULL | node_field) : 0ULL;
             }
         else if (node == TLSB_NODE_KFTIA) {
-            *val = 0x80000001ULL;                       /* Hose 0 active */
+            *val = 0x80000001ULL | node_field;          /* Hose 0 active */
             }
         else {
-            *val = 0x80000000ULL;
+            uint32 vcnt = (node == TLSB_NODE_CPU0) ? ((alpha_ncpus > 1u) ? 2u : 1u) : 0u;
+            *val = 0x80000000ULL | node_field | (((t_uint64) (vcnt & 0xFu)) << 8);
             }
         break;
+        }
     case TLSB_REG_TLVID:
         *val = (t_uint64) ns->tlvid;
         break;
@@ -235,6 +239,11 @@ switch (off) {
         *val = 0ULL;
         break;
     }
+
+/* Mask to requested access width (LDL expects 32-bit value) */
+if (lnt == L_BYTE) *val &= 0xFFULL;
+else if (lnt == L_WORD) *val &= 0xFFFFULL;
+else if (lnt == L_LONG) *val &= 0xFFFFFFFFULL;
 
 sim_debug (TLSB_DBG_CSR, &tlsb_dev, "TLSB RD node=%u off=0x%04X -> 0x%016llX\n",
            node, off, (unsigned long long) *val);
@@ -350,22 +359,19 @@ return turbolaser_rom_write (pa - ROMBASE, val, lnt);
 
 t_bool ReadIO (t_uint64 pa, t_uint64 *val, uint32 lnt)
 {
-if (alpha_hostfs_read (pa, val, lnt))
-    return TRUE;
-if (pa >= ROMBASE && pa < (ROMBASE + ROMSIZE))
-    return turbolaser_rom_read (pa - ROMBASE, val, lnt);
-if (pa >= DWLPB_BASE && pa < DWLPB_END)
-    return turbolaser_dwlpb_read (pa, val, lnt);
-/* Native DWLPX Node 8 Hose 0 physical window (0xC0_0000_0000..0xC3_FFFF_FFFF) */
+/* Perf-2: Dispatch hottest PCI/TLSB/GBUS windows first; HOSTFS last. */
 if (pa >= 0x000000C000000000ULL && pa < 0x000000C400000000ULL)
     return turbolaser_dwlpx_read (pa, val, lnt);
+if (pa >= DWLPB_BASE && pa < DWLPB_END)
+    return turbolaser_dwlpb_read (pa, val, lnt);
 if (pa >= TLSB_NODE_BASE && pa < TLSB_NODE_END)
     return turbolaser_tlsb_read (pa, val, lnt);
 if (pa >= TLSB_GBUS_BASE && pa < TLSB_GBUS_END)
     return turbolaser_gbus_read (pa, val, lnt);
-/* Real KN8AE GBUS MC146818 TOY/RTC offset (0xFF_9000_0000 + 0x2000_0000) [NETBSD-ALPHA] */
-if (pa >= 0x000000FFB0000000ULL && pa < 0x000000FFB0002000ULL)
-    return turbolaser_gbus_read (TLSB_GBUS_BASE + GBUS_CLOCK_OFF + (pa - 0x000000FFB0000000ULL), val, lnt);
+if (pa >= ROMBASE && pa < (ROMBASE + ROMSIZE))
+    return turbolaser_rom_read (pa - ROMBASE, val, lnt);
+if (alpha_hostfs_read (pa, val, lnt))
+    return TRUE;
 
 sim_debug (TLSB_DBG_CSR, &tlsb_dev, "TLSB UNMAPPED RD pa=0x%010llX lnt=%u\n",
            (unsigned long long) pa, lnt);
@@ -378,22 +384,19 @@ return TRUE;
 
 t_bool WriteIO (t_uint64 pa, t_uint64 dat, uint32 lnt)
 {
-if (alpha_hostfs_write (pa, dat, lnt))
-    return TRUE;
-if (pa >= ROMBASE && pa < (ROMBASE + ROMSIZE))
-    return turbolaser_rom_write (pa - ROMBASE, dat, lnt);
-if (pa >= DWLPB_BASE && pa < DWLPB_END)
-    return turbolaser_dwlpb_write (pa, dat, lnt);
-/* Native DWLPX Node 8 Hose 0 physical window (0xC0_0000_0000..0xC3_FFFF_FFFF) */
+/* Perf-2: Dispatch hottest PCI/TLSB/GBUS windows first; HOSTFS last. */
 if (pa >= 0x000000C000000000ULL && pa < 0x000000C400000000ULL)
     return turbolaser_dwlpx_write (pa, dat, lnt);
+if (pa >= DWLPB_BASE && pa < DWLPB_END)
+    return turbolaser_dwlpb_write (pa, dat, lnt);
 if (pa >= TLSB_NODE_BASE && pa < TLSB_NODE_END)
     return turbolaser_tlsb_write (pa, dat, lnt);
 if (pa >= TLSB_GBUS_BASE && pa < TLSB_GBUS_END)
     return turbolaser_gbus_write (pa, dat, lnt);
-/* Real KN8AE GBUS MC146818 TOY/RTC offset (0xFF_9000_0000 + 0x2000_0000) [NETBSD-ALPHA] */
-if (pa >= 0x000000FFB0000000ULL && pa < 0x000000FFB0002000ULL)
-    return turbolaser_gbus_write (TLSB_GBUS_BASE + GBUS_CLOCK_OFF + (pa - 0x000000FFB0000000ULL), dat, lnt);
+if (pa >= ROMBASE && pa < (ROMBASE + ROMSIZE))
+    return turbolaser_rom_write (pa - ROMBASE, dat, lnt);
+if (alpha_hostfs_write (pa, dat, lnt))
+    return TRUE;
 sim_debug (TLSB_DBG_CSR, &tlsb_dev, "TLSB UNMAPPED WR pa=0x%010llX dat=0x%llX lnt=%u\n",
            (unsigned long long) pa, (unsigned long long) dat, lnt);
 return TRUE;

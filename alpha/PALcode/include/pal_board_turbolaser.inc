@@ -12,14 +12,15 @@
 ; zero TurboLaser constants appear in shared pal_osf1.S or pal_vms.S.
 
 ; -----------------------------------------------------------------------------
-; OSF/1 Hardware I/O Interrupt Dispatch (TLSB -> DWLPB -> SCB 0x800 + vec<<4)
+; OSF/1 Hardware I/O Interrupt Dispatch (TLSB -> UART / DWLPX DEVVEC via IACK)
 ; Entered from pal_osf1.S osf_intr_handler with:
 ;   r12 = highest pending hardware IPL (20, 21, or 23)
 ; Must set:
 ;   r16 = OSF_INT_IO (or OSF_INT_IPIR)
-;   r17 = SCB vector (0x800 + (pci_irq << 4))
+;   r17 = SCB vector (OS-programmed PCIA_DEVVEC for PCI, 0x800 for GBUS UART)
 ;   r13 = OSF/1 target IPL (r12 - 17)
 ; and branch to osf_intr_deliver (or osf_rti_handler if spurious).
+; Note: All DWLPX PCI lines are level-sensitive, so PAL needs no explicit EOI.
 ; -----------------------------------------------------------------------------
 pal_board_osf_io_intr:
     ; Read TLSB Node 0 TLINTRSUM0 (0xFF_8800_1180) & TLINTMASK0 (0xFF_8800_1100)
@@ -35,32 +36,21 @@ pal_board_osf_io_intr:
     SRL     r8, 12, r9
     BLBS    r9, 18f
 
-    ; Check TLSB_IRQ_HOSE0 (bit 0) -> DWLPB Hose 0 PCIA_IRR & PCIA_IMASK
-    BLBC    r8, 17f
-    LI      r10, 0x000000FF81900000
-    HW_LD/VQ r8, 0x0100(r10)            ; PCIA_IRR
-    HW_LD/VQ r9, 0x00C0(r10)            ; PCIA_IMASK
-    ZAPNOT  r8, 0x0F, r8
-    ZAPNOT  r9, 0x0F, r9
-    AND     r8, r9, r8
-    BEQ     r8, 17f
-    ; Find lowest pending DWLPB PCI IRQ bit (0..31) in r10
-    MOV     0, r10
-15: BLBS    r8, 16f
-    SRL     r8, 1, r8
-    ADDQ    r10, 1, r10
-    BNE     r8, 15b
-    BR      r31, osf_rti_handler
-16: ; DWLPB PCI IRQ bit -> SCB vector 0x800 + (bit << 4)
-    SLL     r10, 4, r11
-    LDA     r17, 0x800(r11)
+    ; P1-5: Check TLSB_IRQ_GBUS_UART (bit 8) before PCI hose so heavy I/O
+    ; cannot starve console RX/TX interrupts.
+    SRL     r8, 8, r9
+    BLBS    r9, 17f
+
+    ; Check TLSB_IRQ_HOSE0 (bit 0) -> read PCIA_IACK (0xFF_8190_0200) for exact
+    ; OS-programmed DEVVEC vector (P0-4).
+    BLBC    r8, osf_rti_handler
+    LI      r10, 0x000000FF81900200
+    HW_LD/VQ r17, 0x0000(r10)           ; Highest-priority pending DEVVEC (0 = none)
+    ZAPNOT  r17, 0x03, r17
+    BEQ     r17, osf_rti_handler
     BR      r31, 19f
 
-17: ; Check TLSB_IRQ_GBUS_UART (bit 8) -> SCB vector 0x800
-    LI      r10, 0x000000FF88001100
-    HW_LD/VQ r8, 0x0080(r10)
-    SRL     r8, 8, r8
-    BLBC    r8, osf_rti_handler
+17: ; GBUS Console UART -> SCB vector 0x800
     LDA     r17, 0x800(r31)
 19:
     MOV     OSF_INT_IO, r16
@@ -74,7 +64,7 @@ pal_board_osf_io_intr:
     BR      r31, osf_intr_deliver
 
 ; -----------------------------------------------------------------------------
-; OpenVMS Hardware I/O Interrupt Dispatch (TLSB -> DWLPB -> SCB 0x800 + vec<<4)
+; OpenVMS Hardware I/O Interrupt Dispatch (TLSB -> UART / DWLPX DEVVEC via IACK)
 ; Entered from pal_vms.S vms_intr_handler with r9 = highest pending hardware IPL.
 ; -----------------------------------------------------------------------------
 pal_board_vms_io_intr:
@@ -86,29 +76,18 @@ pal_board_vms_io_intr:
     AND     r8, r11, r8
     BEQ     r8, 29f
 
-    BLBC    r8, 27f                     ; Bit 0 = DWLPB Hose 0
-    LI      r10, 0x000000FF81900000
-    HW_LD/VQ r8, 0x0100(r10)            ; PCIA_IRR
-    HW_LD/VQ r11, 0x00C0(r10)           ; PCIA_IMASK
-    ZAPNOT  r8, 0x0F, r8
-    ZAPNOT  r11, 0x0F, r11
-    AND     r8, r11, r8
-    BEQ     r8, 27f
-    MOV     0, r10
-25: BLBS    r8, 26f
-    SRL     r8, 1, r8
-    ADDQ    r10, 1, r10
-    BNE     r8, 25b
-29: HW_REI
-26:
-    SLL     r10, 4, r11
-    LDA     r8, 0x800(r11)
+    ; P1-5: Service GBUS Console UART (bit 8) before PCI hose.
+    SRL     r8, 8, r11
+    BLBS    r11, 27f
+
+    BLBC    r8, 29f                     ; Bit 0 = DWLPB Hose 0
+    LI      r10, 0x000000FF81900200
+    HW_LD/VQ r8, 0x0000(r10)            ; PCIA_IACK -> OS-programmed DEVVEC
+    ZAPNOT  r8, 0x03, r8
+    BEQ     r8, 29f
     BR      r31, vms_post_scb_kernel
+29: HW_REI
 27: ; GBUS Console UART (bit 8) -> SCB 0x800
-    LI      r10, 0x000000FF88001100
-    HW_LD/VQ r8, 0x0080(r10)
-    SRL     r8, 8, r8
-    BLBC    r8, 29b
     LDA     r8, 0x800(r31)
     BR      r31, vms_post_scb_kernel
 

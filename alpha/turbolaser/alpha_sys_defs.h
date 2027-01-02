@@ -37,9 +37,9 @@
 #define TLSB_NUM_NODES          9u
 #define TLSB_NODE_END           0x000000FF90000000ULL
 
-/* Primary KN8AE GBUS Space (Console UARTs, MC146818 RTC, Flash, SCM/OCP) [KN8AE-TM] */
+/* Primary KN8AE GBUS Space (Console UARTs, MC146818 RTC, WHAMI, Flash, SCM/OCP) [KN8AE-TM] */
 #define TLSB_GBUS_BASE          0x000000FF90000000ULL
-#define TLSB_GBUS_END           0x000000FFA0000000ULL
+#define TLSB_GBUS_END           0x000000FFD0000000ULL
 
 /* Flash ROM window (clean-room PALcode / SRM image) */
 #define ROMBASE                 0x000000FFF0000000ULL

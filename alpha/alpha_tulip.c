@@ -292,7 +292,7 @@ if (idx == 0u) {
 #elif defined(ALPHA_TURBOLASER)
 if (idx == 0u) {
     nic->cfg[0x10] = 0x01u; nic->cfg[0x11] = 0x84u;     /* BAR0 = I/O 0x8400 */
-    nic->cfg[0x15] = 0x10u; nic->cfg[0x17] = 0x09u;     /* BAR1 = MEM 0x09001000 */
+    nic->cfg[0x15] = 0x10u; nic->cfg[0x16] = 0x10u;     /* BAR1 = MEM 0x00101000 (< 0x08000000) */
     nic->cfg[0x3C] = 8u;                                /* DWLPB Hose 0 IRQ 8 */
     }
 #endif

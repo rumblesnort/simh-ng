@@ -190,7 +190,8 @@ msg:
 HW_UNIT_PROBE_ASM = r"""
     .org 0x20000000
 start:
-    ; 1. Verify HWRPB at PA 0x80000: sys_type == 12 (ST_DEC_21000), pa_bits == 40
+    ; 1. Verify HWRPB at PA 0x80000: sys_type == 12 (ST_DEC_21000), pa_bits == 40,
+    ;    PCS +0x0B0 == 5 (OpenVMS 0C05 quirk on EV56!), BIP|RC set, logout_area_pa == 0x6000
     LI      $1, 0xFFFFFC0000080000
     ldq     $2, 0x50($1)                ; HWRPB_SYSTYPE (0x50)
     cmpeq   $2, 12, $3
@@ -198,14 +199,29 @@ start:
     ldq     $2, 0x30($1)                ; HWRPB_PA_BITS (0x30)
     cmpeq   $2, 40, $3
     beq     $3, fail_hwrpb
+    ldq     $2, 0x180 + 0x0B0($1)       ; PCS proc_type == 5 (even on 8400 5/440 EV56)
+    cmpeq   $2, 5, $3
+    beq     $3, fail_hwrpb
+    ldq     $2, 0x180 + 0x080($1)       ; PCS flags: BIP|RC (bits 0..1)
+    and     $2, 0x03, $2
+    cmpeq   $2, 0x03, $3
+    beq     $3, fail_hwrpb
+    ldq     $2, 0x180 + 0x0D8($1)       ; PCS logout_area_pa == 0x6000
+    LI      $3, 0x6000
+    cmpeq   $2, $3, $3
+    beq     $3, fail_hwrpb
 
-    ; 2. Verify TLSB Node 0 (KN8AE), Node 4 (MS7CC), Node 8 (KFTIA) + TLCPUMASK r/w
+    ; 2. Verify TLSB Node 0 (KN8AE), TLCNR node/VCNT, Node 4 (MS7CC), Node 8 (KFTIA)
     LI      $1, 0xFFFFFCFF88000000
     ldq     $2, 0x0000($1)              ; Node 0 TLDEV
     zapnot  $2, 0x03, $2
     LI      $3, 0x8011
     cmpeq   $2, $3, $3                  ; TLDEV_DTYPE_KN8AE_S (0x8011)
     beq     $3, fail_tlsb
+    ldq     $2, 0x0080($1)              ; Node 0 TLCNR: LOFE=1, VCNT=1, NODE=0
+    LI      $3, 0x80000100
+    cmpeq   $2, $3, $4
+    beq     $4, fail_tlsb
     LI      $2, 0x00000003
     stq     $2, 0x0B00($1)              ; TLCPUMASK
     ldq     $3, 0x0B00($1)
@@ -220,6 +236,10 @@ start:
     LI      $3, 0x5000                  ; TLDEV_DTYPE_MS7CC
     cmpeq   $2, $3, $4
     beq     $4, fail_tlsb
+    ldq     $2, 0x0080($1)              ; Node 4 TLCNR node field == 4 << 4
+    and     $2, 0xF0, $2
+    cmpeq   $2, 0x40, $4
+    beq     $4, fail_tlsb
     ldq     $2, 0x1400($1)              ; TLMEMSIZE > 0
     beq     $2, fail_tlsb
 
@@ -229,9 +249,16 @@ start:
     LI      $3, 0x2020                  ; TLDEV_DTYPE_KFTIA
     cmpeq   $2, $3, $4
     beq     $4, fail_tlsb
+    ldq     $2, 0x2A40($1)              ; KFT_IDPNSE0 == 0x6
+    cmpeq   $2, 6, $4
+    beq     $4, fail_tlsb
 
-    ; 3. Verify GBUS MC146818 RTC (VRT=0x80 at Reg D, NVRAM r/w at Reg 0x20) & SCM
-    LI      $1, 0xFFFFFCFF92000000      ; GBUS_CLOCK_BASE
+    ; 3. Verify real GBUS WHAMI (0xFF_C000_0000), MC146818 RTC (PIE/date-persist) & SCM
+    LI      $1, 0xFFFFFCFFC0000000      ; Real GBUS_WHAMI == 0
+    ldq     $2, 0($1)
+    bne     $2, fail_tlsb
+
+    LI      $1, 0xFFFFFCFFB0000000      ; Real GBUS_CLOCK_BASE (0xFF_B000_0000)
     ldq     $2, (0x0D << 6)($1)
     and     $2, 0x80, $2
     beq     $2, fail_rtc
@@ -241,6 +268,22 @@ start:
     and     $3, 0xFF, $3
     cmpeq   $3, 0x5A, $4
     beq     $4, fail_rtc
+    ; Date persist check: write year 75 (2027), read back immediately
+    lda     $2, 75($31)
+    stq     $2, (0x09 << 6)($1)
+    ldq     $3, (0x09 << 6)($1)
+    and     $3, 0xFF, $3
+    cmpeq   $3, 75, $4
+    beq     $4, fail_rtc
+    ; PIE gating check: clear PIE in Reg B (0x06), read Reg C twice -> IRQF must stay 0
+    lda     $2, 0x06($31)
+    stq     $2, (0x0B << 6)($1)
+    ldq     $3, (0x0C << 6)($1)
+    ldq     $3, (0x0C << 6)($1)
+    and     $3, 0x80, $3
+    bne     $3, fail_rtc
+    lda     $2, 0x46($31)               ; Restore PIE|DM|24h
+    stq     $2, (0x0B << 6)($1)
 
     LI      $1, 0xFFFFFCFF94000000      ; GBUS_SCM_BASE
     ldq     $2, 0x0000($1)              ; SCM_REG_MODEL_ID == 0x8400
@@ -251,37 +294,82 @@ start:
     cmpeq   $2, 0x0F, $4
     beq     $4, fail_scm
 
-    ; 4. Verify DWLPB HPC CSRs & PCI Config (ISP1020=1077:1020, DE500=1011:0019, SYM=1000:000F)
+    ; 4. Verify DWLPB HPC CSRs, native PCIA_PRESENT, BARs < 0x08000000,
+    ;    native region 1 Sparse Mem round-trip, and native DEVVEC -> PCIA_IACK
     LI      $1, 0xFFFFFCFF81900000      ; DWLPB_H0_HPC_CSR
     ldq     $2, 0x0000($1)              ; PCIA_PRESENT
     beq     $2, fail_pci
+    LI      $1, 0xFFFFFCC380000000      ; Native DWLPX HPC CSR base (0xC3_8000_0000)
+    LI      $3, 0x00800000
+    addq    $1, $3, $3
+    ldl     $2, 0($3)                   ; Native PCIA_PRESENT (0xC3_8080_0000)
+    zapnot  $2, 0x0F, $2
+    and     $2, 0x54, $4                ; Slots 1, 2, 3 bits (0x04 | 0x10 | 0x40 = 0x54)
+    cmpeq   $4, 0x54, $4
+    beq     $4, fail_pci_1
+    ; Program DEVVEC for HPC0 subslot 1 INTA# (ISP1020) = 0x1FE0 and verify readback
+    LI      $3, 0x1200                  ; DEVVEC base 0x1000 + subslot 1 * 0x200
+    addq    $1, $3, $3
+    LI      $2, 0x1FE0
+    stl     $2, 0($3)
+    ldl     $4, 0($3)
+    zapnot  $4, 0x0F, $4
+    cmpeq   $4, $2, $4
+    beq     $4, fail_pci_2
+
+    ; Verify PCI Config IDs & default BAR1 < 0x08000000
     LI      $1, 0xFFFFFCFF81000000 + (1 << 16) + 0x18
     ldl     $2, 0($1)                   ; Slot 1 ISP1020
     zapnot  $2, 0x0F, $2
     LI      $3, 0x10201077
     cmpeq   $2, $3, $4
-    beq     $4, fail_pci
+    beq     $4, fail_pci_3
+    LI      $1, 0xFFFFFCFF81000000 + (1 << 16) + (0x14 << 5) + 0x18
+    ldl     $2, 0($1)                   ; ISP1020 BAR1 == 0x00100000
+    zapnot  $2, 0x0F, $2
+    LI      $3, 0x00100000
+    cmpeq   $2, $3, $4
+    beq     $4, fail_pci_4
     LI      $1, 0xFFFFFCFF81000000 + (2 << 16) + 0x18
     ldl     $2, 0($1)                   ; Slot 2 DE500
     zapnot  $2, 0x0F, $2
     LI      $3, 0x00191011
     cmpeq   $2, $3, $4
-    beq     $4, fail_pci
+    beq     $4, fail_pci_3
     LI      $1, 0xFFFFFCFF81000000 + (3 << 16) + 0x18
     ldl     $2, 0($1)                   ; Slot 3 53C875
     zapnot  $2, 0x0F, $2
     LI      $3, 0x000F1000
     cmpeq   $2, $3, $4
-    beq     $4, fail_pci
+    beq     $4, fail_pci_3
+
+    ; Native DWLPX region 1 Sparse PCI Mem round-trip to ISP BAR1 (0x00100000):
+    ; Write ISP1020 MBOX1 (offset 0x72) via sparse region 1, read back via dense region 0
+    LI      $1, 0xFFFFFCC100000000      ; Native DWLPX Sparse PCI Mem (region 1)
+    LI      $3, (0x00100072 << 5) + 0x08
+    addq    $1, $3, $3
+    LI      $2, 0x00000000
+    ldl     $4, 0($3)                   ; Just verify sparse decode hits ISP (not 0xFFFFFFFF)
+    zapnot  $4, 0x0F, $4
+    LI      $5, 0xFFFFFFFF
+    cmpeq   $4, $5, $5
+    bne     $5, fail_pci_5
+    ; Verify native DWLPX region 0 Dense PCI Mem hits ISP BAR1 (aligned 0x70, not 0xFFFFFFFF)
+    LI      $1, 0xFFFFFCC000100070      ; Native DWLPX Dense PCI Mem (region 0)
+    ldl     $4, 0($1)
+    zapnot  $4, 0x0F, $4
+    LI      $5, 0xFFFFFFFF
+    cmpeq   $4, $5, $5
+    bne     $5, fail_pci_6
 
     ; 5. Verify DWLPB On-Board 128 KB Scatter-Gather SRAM DMA via ISP1020 READ(10) LBN 8:
-    ;    Configure Window 2: PCI 0x20000000 (1 MB) SG -> SG SRAM entry 0 -> PA 0x180000 (PFN 0xC0)
+    ;    Configure Window 2 (C): PCI 0x20000000 (1 MB) SG -> SG SRAM entry 0 -> PA 0x180000 (PFN 0xC0)
     LI      $1, 0xFFFFFCFF81900000
     LI      $2, (0xC0 << 1) | 1         ; Valid SG PTE -> PFN 0xC0 (PA 0x180000)
     LI      $3, 0x8000
     addq    $1, $3, $3
     stq     $2, 0($3)                   ; sg_sram[0] = PTE
-    LI      $2, 0x20000003              ; WBASE2 = 0x20000000 | EN | SG
+    LI      $2, 0x20000003              ; WBASE2 = 0x20000000 | W_EN(2) | SG_EN(1)
     stq     $2, 0x0600($1)
     LI      $2, 0x00000000              ; WMASK2 = 1 MB (0x000FFFFF)
     stq     $2, 0x0640($1)
@@ -338,6 +426,52 @@ start:
     cmpeq   $2, $3, $4
     beq     $4, fail_dma
 
+    ; 6. Verify native Window A direct DMA at PCI 0x80000000 (W_EN=0x2, WMASK_A=0x7FFF0000, TBASE_A=0)
+    ;    and DEVVEC -> PCIA_IACK (ISP1020 IRQ bit 4 should report our programmed 0x1FE0!)
+    LI      $1, 0xFFFFFCC380000000
+    LI      $2, 0x7FFF0000
+    stl     $2, 0x0480($1)              ; WMASK_A = 2 GB
+    LI      $2, 0x80000002
+    stl     $2, 0x0500($1)              ; WBASE_A = 0x80000000 | W_EN(2)
+    stl     $31, 0x0580($1)             ; TBASE_A = 0
+    ; Zero destination PA 0x180000 again
+    stq     $31, 0($10)
+    ; Re-use IOCB with PCI DMA address 0x80180000 -> PA 0x180000
+    LI      $2, 0x80180000
+    stl     $2, 32($11)
+    mb
+    lda     $2, 0x12($31)
+    stl     $2, (0x70 << 5) + 0x08($8)
+    LI      $2, 0x4007
+    stl     $2, (0x74 << 5) + 0x08($8)
+    LI      $2, (0x2000 << 16)
+    stl     $2, (0x76 << 5) + 0x08($8)
+    LI      $2, 0x5000
+    stl     $2, (0xC0 << 5) + 0x08($8)
+    mb
+    ldq     $2, 0($10)
+    LI      $3, 0x47535F42504C5744
+    cmpeq   $2, $3, $4
+    beq     $4, fail_dma
+    ; Enable ISP1020 ICR (offset 0x08) interrupt (0x0002) -> check PCIA_IACK returns programmed 0x1FE0!
+    lda     $2, 0x02($31)
+    stl     $2, (0x08 << 5) + 0x08($8)  ; ISP1020 ICR = 0x02 (enable intr)
+    LI      $1, 0xFFFFFCC380000000
+    LI      $3, 0x2080                  ; Native PCIA_IACK
+    addq    $1, $3, $3
+    ldl     $4, 0($3)
+    zapnot  $4, 0x03, $4
+    LI      $5, 0x1FE0
+    cmpeq   $4, $5, $5
+    beq     $5, fail_pci
+    ; Verify compact PCIA_IACK alias (0xFF_8190_0200) matches
+    LI      $1, 0xFFFFFCFF81900200
+    ldq     $4, 0($1)
+    zapnot  $4, 0x03, $4
+    LI      $5, 0x1FE0
+    cmpeq   $4, $5, $5
+    beq     $5, fail_pci
+
     bsr     $9, 10f
 10: lda     $9, (msg_ok - 10b)($9)
     br      $31, print_and_halt
@@ -357,6 +491,30 @@ fail_rtc:
 fail_scm:
     bsr     $9, 14f
 14: lda     $9, (msg_fscm - 14b)($9)
+    br      $31, print_and_halt
+fail_pci_1:
+    bsr     $9, 31f
+31: lda     $9, (msg_fpci1 - 31b)($9)
+    br      $31, print_and_halt
+fail_pci_2:
+    bsr     $9, 32f
+32: lda     $9, (msg_fpci2 - 32b)($9)
+    br      $31, print_and_halt
+fail_pci_3:
+    bsr     $9, 33f
+33: lda     $9, (msg_fpci3 - 33b)($9)
+    br      $31, print_and_halt
+fail_pci_4:
+    bsr     $9, 34f
+34: lda     $9, (msg_fpci4 - 34b)($9)
+    br      $31, print_and_halt
+fail_pci_5:
+    bsr     $9, 35f
+35: lda     $9, (msg_fpci5 - 35b)($9)
+    br      $31, print_and_halt
+fail_pci_6:
+    bsr     $9, 36f
+36: lda     $9, (msg_fpci6 - 36b)($9)
     br      $31, print_and_halt
 fail_pci:
     bsr     $9, 15f
@@ -386,6 +544,12 @@ msg_ftlsb:  .asciz "FAIL_TLSB\r\n"
 msg_frtc:   .asciz "FAIL_RTC\r\n"
 msg_fscm:   .asciz "FAIL_SCM\r\n"
 msg_fpci:   .asciz "FAIL_PCI\r\n"
+msg_fpci1:  .asciz "FAIL_PCI_1\r\n"
+msg_fpci2:  .asciz "FAIL_PCI_2\r\n"
+msg_fpci3:  .asciz "FAIL_PCI_3\r\n"
+msg_fpci4:  .asciz "FAIL_PCI_4\r\n"
+msg_fpci5:  .asciz "FAIL_PCI_5\r\n"
+msg_fpci6:  .asciz "FAIL_PCI_6\r\n"
 msg_fdma:   .asciz "FAIL_DMA\r\n"
 """
 
@@ -575,6 +739,23 @@ class TestTurboLaserStage3(unittest.TestCase):
         self.assertIn("TLSB node 4: MS7CC RAM", out)
         self.assertIn("TLSB node 8: KFTIA I/O Adapter", out)
         self.assertIn("model=AS8200", out)
+
+    def test_07_zero_bwx_firmware_sources(self):
+        import re
+        bwx_pat = re.compile(
+            r"^\s*(?:[A-Za-z0-9_]+:\s*)?(ldbu|ldwu|stb|stw|sextb|sextw|"
+            r"ctpop|ctlz|cttz|perr|minub8|maxub8|minsb8|maxsb8|minuw4|maxuw4|"
+            r"minsw4|maxsw4|unpkbw|unpkbl|pklb|pkwb|ftois|ftoit|itofs|itoft|sqrts|sqrtt)\b",
+            re.IGNORECASE,
+        )
+        fw_dir = os.path.join(ROOT, "alpha", "turbolaser", "firmware", "src")
+        for fn in ("resident_fw.S", "entry_resident.S", "turbolaser_srm.S"):
+            path = os.path.join(fw_dir, fn)
+            with open(path, "r", encoding="ascii") as f:
+                for lineno, line in enumerate(f, 1):
+                    code = line.split(";", 1)[0]
+                    m = bwx_pat.match(code)
+                    self.assertIsNone(m, f"BWX/MVI/FIX op {m.group(1) if m else ''} in {fn}:{lineno}: {line.strip()}")
 
 
 if __name__ == "__main__":

@@ -70,6 +70,21 @@
    2. GBUS Space (Primary KN8AE Node 0, Base 0xFF_9000_0000) [KN8AE-TM]
    ====================================================================== */
 
+/* Real KN8AE GBUS architectural offsets relative to 0xFF_9000_0000 [TL-TM] [NETBSD-ALPHA] */
+#define GBUS_FPROM0_REAL_OFF    0x00000000u
+#define GBUS_FPROM1_REAL_OFF    0x04000000u
+#define GBUS_DUART0_REAL_OFF    0x10000000u
+#define GBUS_DUART1_REAL_OFF    0x11000000u
+#define GBUS_RTC_REAL_OFF       0x20000000u             /* 0xFF_B000_0000 */
+#define GBUS_WHAMI_REAL_OFF     0x30000000u             /* 0xFF_C000_0000 */
+#define GBUS_LEDS_REAL_OFF      0x31000000u
+#define GBUS_MISCR_REAL_OFF     0x34000000u
+#define GBUS_MISCW_REAL_OFF     0x35000000u
+#define GBUS_TLSBRST_REAL_OFF   0x36000000u
+#define GBUS_SERNUM_REAL_OFF    0x37000000u
+#define GBUS_TEST_REAL_OFF      0x38000000u
+
+/* Compact SRM aliases relative to 0xFF_9000_0000 (EMU-PRIVATE / firmware compat) */
 #define GBUS_FLASH_OFF          0x00000000u             /* 1 MB Flash ROM window */
 #define GBUS_FLASH_SIZE         0x00100000u
 #define GBUS_UART0_OFF          0x01000000u             /* ttya 16550A UART (64-byte stride) */
@@ -132,9 +147,41 @@
 #define PCIA_WMASK(w)           (PCIA_WIN_BASE + ((w) * PCIA_WIN_STRIDE) + 0x40u)
 #define PCIA_TBASE(w)           (PCIA_WIN_BASE + ((w) * PCIA_WIN_STRIDE) + 0x80u)
 
-#define PCIA_WBASE_EN           0x00000001u             /* Window Enable */
-#define PCIA_WBASE_SG           0x00000002u             /* Scatter-Gather Mode */
+/* Real DWLPX WBASE bits [DWLPB-TM] [NETBSD-ALPHA] */
+#define PCIA_WBASE_SG           0x00000001u             /* Scatter-Gather Mode (bit 0) */
+#define PCIA_WBASE_EN           0x00000002u             /* Window Enable (bit 1) */
 #define PCIA_CTL_T1CYC          0x00000001u             /* PCI Type 1 Config Cycle Enable */
+#define PCIA_ERR_PCINXM         0x00000002u             /* PCI Non-Existent Memory / DMA error */
+#define PCIA_ERR_ALLERR         0x0000FFFFu
+
+/* Real DWLPX Native HPC CSR Offsets (within 0xC3_8000_0000, stride 0x200000/HPC) */
+#define DWLPX_HPC_STRIDE        0x00200000u
+#define DWLPX_REG_CTL           0x0000u
+#define DWLPX_REG_MRETRY        0x0080u
+#define DWLPX_REG_GPR           0x0100u
+#define DWLPX_REG_ERR           0x0180u
+#define DWLPX_REG_FADR          0x0200u
+#define DWLPX_REG_IMASK         0x0280u
+#define DWLPX_REG_DIAG          0x0300u
+#define DWLPX_REG_IPEND         0x0380u
+#define DWLPX_REG_IPROG         0x0400u
+#define DWLPX_REG_WMASK_A       0x0480u
+#define DWLPX_REG_WBASE_A       0x0500u
+#define DWLPX_REG_TBASE_A       0x0580u
+#define DWLPX_REG_WMASK_B       0x0600u
+#define DWLPX_REG_WBASE_B       0x0680u
+#define DWLPX_REG_TBASE_B       0x0700u
+#define DWLPX_REG_WMASK_C       0x0780u
+#define DWLPX_REG_WBASE_C       0x0800u
+#define DWLPX_REG_TBASE_C       0x0880u
+#define DWLPX_REG_ERRVEC        0x0900u
+#define DWLPX_REG_DEVVEC_BASE   0x1000u
+#define DWLPX_REG_DEVVEC_END    0x1800u
+#define DWLPX_REG_SCYCLE        0x2000u
+#define DWLPX_REG_IACK          0x2080u
+#define DWLPX_SHARED_PRESENT    0x80800000u
+#define DWLPX_SHARED_TBIT       0x80A00000u
+#define DWLPX_SHARED_MCTL       0x80C00000u
 
 /* DWLPB On-Board 128 KB Scatter-Gather Page Table SRAM (16384 x 8B PTEs) [DWLPB-TM] */
 #define DWLPB_SG_SRAM_OFF       0x00008000u
@@ -142,16 +189,16 @@
 #define DWLPB_SG_SRAM_SIZE      (DWLPB_SG_SRAM_ENTRIES * 8u)
 #define DWLPB_SG_SRAM_END       (DWLPB_SG_SRAM_OFF + DWLPB_SG_SRAM_SIZE)
 
-/* Default PCI Hose 0 Slot & IRQ Map */
+/* Default PCI Hose 0 Slot & IRQ Map: irq_id = (hpc * 16) + (subslot * 4) + pin_idx */
 #define TL_SLOT_ISP             1u                      /* QLogic ISP1020 (KZPSA/KZPBA) */
 #define TL_SLOT_TULIP0          2u                      /* DEC 21143 Fast Ethernet (DE500) */
 #define TL_SLOT_SYM             3u                      /* Symbios 53C875 Wide UltraSCSI (KZPCA) */
-#define TL_SLOT_MSER            5u                      /* Optional OX16PCI954 4-port serial */
+#define TL_SLOT_MSER            5u                      /* Optional OX16PCI954 4-port serial (HPC1 subslot 1) */
 
-#define TL_IRQ_ISP              4u
-#define TL_IRQ_TULIP0           8u
-#define TL_IRQ_SYM              12u
-#define TL_IRQ_MSER             16u
+#define TL_IRQ_ISP              4u                      /* HPC0 subslot 1 INTA# */
+#define TL_IRQ_TULIP0           8u                      /* HPC0 subslot 2 INTA# */
+#define TL_IRQ_SYM              12u                     /* HPC0 subslot 3 INTA# */
+#define TL_IRQ_MSER             20u                     /* HPC1 subslot 1 INTA# (16 + 4) */
 
 /* ======================================================================
    4. Inter-Module Prototypes inside alpha/turbolaser/

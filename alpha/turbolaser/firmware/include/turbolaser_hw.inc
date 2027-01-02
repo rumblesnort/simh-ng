@@ -75,9 +75,9 @@
     .equ GBUS_UART_MCR,          0x0100
     .equ GBUS_UART_LSR,          0x0140
 
-    ; DWLPB Hose 0 PCI Device BARs (offset within Dense Mem HAE=0x09000000)
-    .equ ISP_MEM_OFF,            0x00000000      ; PCI MEM 0x09000000 (Slot 1)
-    .equ SYM_MEM_OFF,            0x00002000      ; PCI MEM 0x09002000 (Slot 3)
+    ; DWLPB Hose 0 PCI Device BARs (offset within compact HAE=0x00100000; < 0x08000000)
+    .equ ISP_MEM_OFF,            0x00000000      ; PCI MEM 0x00100000 (Slot 1)
+    .equ SYM_MEM_OFF,            0x00002000      ; PCI MEM 0x00102000 (Slot 3)
     .equ ISP_HCCR,               0x00C0
     .equ ISP_MBOX0,              0x0070
     .equ ISP_MBOX2,              0x0074

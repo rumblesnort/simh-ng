@@ -131,6 +131,10 @@ while (pos < len) {
     }
 #endif
     alpha_ifetch_invalidate_phys (pa, (t_uint64) chunk);
+    if (alpha_ncpus <= 1u) {
+        extern uint32 lock_flag;
+        lock_flag = 0u;                                 /* P2-10: DMA write breaks UP LL/SC */
+        }
     pos += chunk;
     }
 return TRUE;

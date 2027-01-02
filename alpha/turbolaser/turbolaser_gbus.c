@@ -165,21 +165,64 @@ DEVICE tti_dev = {
     };
 
 /* ======================================================================
-   2. GBUS MC146818 TOY / RTC Clock (64-byte stride, 1024 Hz IPL 22)
+   2. GBUS MC146818 TOY / RTC Clock (64-byte stride, PIE-gated, date-persist)
    ====================================================================== */
 
-static uint8  rtc_ram[128];
-static uint32 rtc_tick_div = 0u;
+static uint8   rtc_ram[128];
+static uint32  rtc_tick_div = 0u;
+static t_int64 rtc_time_offset = 0;                     /* guest_epoch - host_epoch */
+static uint32  rtc_cur_hz = 0u;
+
+static UNIT rtc_unit;
 
 static uint8 rtc_to_fmt (int v)
 {
 return alpha_rtc_enc (v, (rtc_ram[0x0B] & 0x04u) != 0u);
 }
 
+static int rtc_from_fmt (uint8 v)
+{
+if (rtc_ram[0x0B] & 0x04u)
+    return (int) v;
+return (int) (((v >> 4) * 10u) + (v & 0x0Fu));
+}
+
+static uint32 rtc_rate_hz (uint8 reg_a)
+{
+uint8 rs = reg_a & 0x0Fu;
+if (rs == 0u || ((reg_a & 0x70u) != 0x20u))
+    return 0u;
+if (rs == 1u) return 256u;
+if (rs == 2u) return 128u;
+return 32768u >> (rs - 1u);
+}
+
+static void rtc_eval_irq (void)
+{
+uint8 c = rtc_ram[0x0C];
+uint8 b = rtc_ram[0x0B];
+t_bool irq = (((c & 0x40u) && (b & 0x40u)) ||
+              ((c & 0x10u) && (b & 0x10u)) ||
+              ((c & 0x20u) && (b & 0x20u)));
+uint32 nv = irq ? 1u : 0u;
+if (irq)
+    rtc_ram[0x0C] |= 0x80u;
+else
+    rtc_ram[0x0C] &= (uint8) ~0x80u;
+if (int_req[2] != nv) {
+    int_req[2] = nv;
+    alpha_irq_dirty = 1u;
+    }
+}
+
 static void rtc_sync_to_ram (void)
 {
-time_t now = time (NULL);
-struct tm *tm = localtime (&now);
+time_t eff;
+struct tm *tm;
+if (rtc_ram[0x0B] & 0x80u)                              /* SET=1 freezes updates */
+    return;
+eff = (time_t) ((t_int64) time (NULL) + rtc_time_offset);
+tm = localtime (&eff);
 if (!tm)
     return;
 rtc_ram[0x00] = rtc_to_fmt (tm->tm_sec);
@@ -193,42 +236,84 @@ rtc_ram[0x09] = rtc_to_fmt ((tm->tm_year >= 52) ? (tm->tm_year - 52) : (tm->tm_y
 rtc_ram[0x32] = rtc_to_fmt ((tm->tm_year + 1900) / 100);
 }
 
+static void rtc_update_offset_from_ram (void)
+{
+struct tm tm;
+time_t guest_t;
+memset (&tm, 0, sizeof (tm));
+tm.tm_sec   = rtc_from_fmt (rtc_ram[0x00]);
+tm.tm_min   = rtc_from_fmt (rtc_ram[0x02]);
+tm.tm_hour  = rtc_from_fmt (rtc_ram[0x04]);
+tm.tm_mday  = rtc_from_fmt (rtc_ram[0x07]);
+tm.tm_mon   = rtc_from_fmt (rtc_ram[0x08]) - 1;
+tm.tm_year  = 52 + rtc_from_fmt (rtc_ram[0x09]);
+tm.tm_isdst = -1;
+guest_t = mktime (&tm);
+if (guest_t != (time_t) -1)
+    rtc_time_offset = (t_int64) guest_t - (t_int64) time (NULL);
+}
+
+static void rtc_reschedule (void)
+{
+uint8 b = rtc_ram[0x0B];
+uint32 hz = 0u;
+if ((b & 0x40u) != 0u)
+    hz = rtc_rate_hz (rtc_ram[0x0A]);
+if (hz == 0u && (b & 0x30u) != 0u)
+    hz = 1u;
+if (hz == 0u) {
+    rtc_cur_hz = 0u;
+    sim_cancel (&rtc_unit);
+    return;
+    }
+if (hz != rtc_cur_hz || !sim_is_active (&rtc_unit)) {
+    rtc_cur_hz = hz;
+    sim_activate (&rtc_unit, sim_rtcn_init_unit (&rtc_unit, (int32) (1000000u / hz), TMR_CLK));
+    }
+}
+
 static t_stat rtc_svc (UNIT *uptr)
 {
-int32 t = sim_rtcn_calb (1024, TMR_CLK);
-uint8 rs = rtc_ram[0x0A] & 0x0Fu;
-sim_activate (uptr, t);
-if (rs != 0u && ((rtc_ram[0x0A] & 0x70u) == 0x20u)) {
+uint8 b = rtc_ram[0x0B];
+uint32 hz = ((b & 0x40u) != 0u) ? rtc_rate_hz (rtc_ram[0x0A]) : 0u;
+if (hz > 0u) {
+    int32 t = sim_rtcn_calb ((int32) hz, TMR_CLK);
+    sim_activate (uptr, t);
     rtc_ram[0x0C] |= 0x40u;
-    int_req[2] = 1u;
-    alpha_irq_dirty = 1u;
-    if (rtc_ram[0x0B] & 0x40u)
-        rtc_ram[0x0C] |= 0x80u;
-    }
-if (++rtc_tick_div >= 1024u) {
-    rtc_tick_div = 0u;
-    if (!(rtc_ram[0x0B] & 0x80u)) {
-        rtc_sync_to_ram ();
-        rtc_ram[0x0C] |= 0x10u;
+    if (++rtc_tick_div >= hz) {
+        rtc_tick_div = 0u;
+        if (!(b & 0x80u))
+            rtc_ram[0x0C] |= 0x10u;
         }
+    rtc_eval_irq ();
+    }
+else if ((b & 0x30u) != 0u) {
+    int32 t = sim_rtcn_calb (1, TMR_CLK);
+    sim_activate (uptr, t);
+    if (!(b & 0x80u))
+        rtc_ram[0x0C] |= 0x10u;
+    rtc_eval_irq ();
+    }
+else {
+    rtc_cur_hz = 0u;
     }
 return SCPE_OK;
 }
 
 static t_stat rtc_reset (DEVICE *dptr)
 {
-int32 t;
 sim_register_clock_unit_tmr (dptr->units, TMR_CLK);
 rtc_tick_div = 0u;
+rtc_time_offset = 0;
+rtc_cur_hz = 0u;
 memset (rtc_ram, 0, sizeof (rtc_ram));
 rtc_ram[0x0A] = 0x26u;                                  /* 32.768 kHz divider, 1024 Hz RS */
-rtc_ram[0x0B] = 0x0Eu;                                  /* DM | 24h | SQWE */
+rtc_ram[0x0B] = 0x0Eu;                                  /* DM | 24h | SQWE (PIE off at reset) */
 rtc_ram[0x0C] = 0x00u;
 rtc_ram[0x0D] = 0x80u;                                  /* VRT = 1 (battery good) */
 rtc_sync_to_ram ();
 int_req[2] = 0u;
-t = sim_rtcn_init_unit (dptr->units, 25000, TMR_CLK);
-sim_activate (dptr->units, t);
+sim_cancel (dptr->units);
 return SCPE_OK;
 }
 
@@ -242,9 +327,13 @@ DEVICE rtc_dev = {
 static uint8 gbus_rtc_rd (uint32 reg)
 {
 uint8 r = (uint8) (reg & 0x7Fu);
-uint8 v = rtc_ram[r];
+uint8 v;
+if (r <= 0x09u || r == 0x32u)
+    rtc_sync_to_ram ();
+v = rtc_ram[r];
 if (r == 0x0Au) {
-    if (!(rtc_ram[0x0Bu] & 0x80u) && (rtc_tick_div >= 1020u))
+    uint32 hz = rtc_cur_hz ? rtc_cur_hz : 1024u;
+    if (!(rtc_ram[0x0Bu] & 0x80u) && (hz >= 4u) && (rtc_tick_div >= (hz - 4u)))
         v |= 0x80u;
     else
         v &= 0x7Fu;
@@ -253,7 +342,7 @@ else if (r == 0x0Cu) {
     rtc_ram[0x0Cu] = 0u;
     int_req[2] = 0u;
     alpha_irq_dirty = 1u;
-    sim_rtcn_tick_ack (2000, TMR_CLK);
+    sim_rtcn_tick_ack (TRUE, TMR_CLK);
     }
 else if (r == 0x0Du) {
     v = 0x80u;
@@ -265,9 +354,24 @@ return v;
 static void gbus_rtc_wr (uint32 reg, uint8 val)
 {
 uint8 r = (uint8) (reg & 0x7Fu);
+uint8 old_b = rtc_ram[0x0B];
 sim_debug (GBUS_DBG_RTC, &gbus_dev, "GBUS RTC WR reg=0x%02X <- 0x%02X\n", r, val);
-if (r != 0x0Cu && r != 0x0Du)
-    rtc_ram[r] = val;
+if (r == 0x0Cu || r == 0x0Du)
+    return;
+rtc_ram[r] = val;
+if (r == 0x00u || r == 0x02u || r == 0x04u || r == 0x07u || r == 0x08u || r == 0x09u) {
+    if (!(rtc_ram[0x0Bu] & 0x80u))
+        rtc_update_offset_from_ram ();
+    }
+else if (r == 0x0Au) {
+    rtc_reschedule ();
+    }
+else if (r == 0x0Bu) {
+    if ((old_b & 0x80u) && !(val & 0x80u))
+        rtc_update_offset_from_ram ();
+    rtc_eval_irq ();
+    rtc_reschedule ();
+    }
 }
 
 /* ======================================================================
@@ -305,38 +409,48 @@ off = (uint32) (pa - TLSB_GBUS_BASE);
 if (off < GBUS_FLASH_SIZE)
     return turbolaser_rom_read ((t_uint64) off, val, lnt);
 
-/* Console UART0 ttya (+0x01000000, 64-byte stride reg << 6) */
-if (off >= GBUS_UART0_OFF && off < (GBUS_UART0_OFF + 0x1000u)) {
-    uint32 reg = (off - GBUS_UART0_OFF) >> 6;
+/* Console UART0 ttya (compact +0x01000000 & real +0x10000000, 64-byte stride reg << 6) */
+if ((off >= GBUS_UART0_OFF && off < (GBUS_UART0_OFF + 0x1000u)) ||
+    (off >= GBUS_DUART0_REAL_OFF && off < (GBUS_DUART0_REAL_OFF + 0x1000u))) {
+    uint32 base = (off >= GBUS_DUART0_REAL_OFF) ? GBUS_DUART0_REAL_OFF : GBUS_UART0_OFF;
+    uint32 reg = (off - base) >> 6;
     uint8 v = (reg < 8u) ? alpha_uart_rd (&gbus_uart, 0u, reg) : 0xFFu;
     sim_debug (GBUS_DBG_UART, &gbus_dev, "GBUS ttya RD reg=%u -> 0x%02X\n", reg, v);
     *val = (t_uint64) v;
     return TRUE;
     }
 
-/* Secondary UART1 ttyb (+0x01002000, 64-byte stride reg << 6) */
-if (off >= GBUS_UART1_OFF && off < (GBUS_UART1_OFF + 0x1000u)) {
-    uint32 reg = (off - GBUS_UART1_OFF) >> 6;
+/* Secondary UART1 ttyb (compact +0x01002000 & real +0x11000000, 64-byte stride reg << 6) */
+if ((off >= GBUS_UART1_OFF && off < (GBUS_UART1_OFF + 0x1000u)) ||
+    (off >= GBUS_DUART1_REAL_OFF && off < (GBUS_DUART1_REAL_OFF + 0x1000u))) {
+    uint32 base = (off >= GBUS_DUART1_REAL_OFF) ? GBUS_DUART1_REAL_OFF : GBUS_UART1_OFF;
+    uint32 reg = (off - base) >> 6;
     uint8 v = (reg < 8u) ? alpha_uart_rd (&gbus_uart, 1u, reg) : 0xFFu;
     sim_debug (GBUS_DBG_UART, &gbus_dev, "GBUS ttyb RD reg=%u -> 0x%02X\n", reg, v);
     *val = (t_uint64) v;
     return TRUE;
     }
 
-/* MC146818 TOY/RTC (+0x02000000, 64-byte stride reg << 6) [KN8AE-TM] */
-if (off >= GBUS_CLOCK_OFF && off < (GBUS_CLOCK_OFF + 0x2000u)) {
-    uint32 reg = (off - GBUS_CLOCK_OFF) >> 6;
+/* MC146818 TOY/RTC (compact +0x02000000 & real +0x20000000 = 0xFF_B000_0000) [KN8AE-TM] */
+if ((off >= GBUS_CLOCK_OFF && off < (GBUS_CLOCK_OFF + 0x2000u)) ||
+    (off >= GBUS_RTC_REAL_OFF && off < (GBUS_RTC_REAL_OFF + 0x2000u))) {
+    uint32 base = (off >= GBUS_RTC_REAL_OFF) ? GBUS_RTC_REAL_OFF : GBUS_CLOCK_OFF;
+    uint32 reg = (off - base) >> 6;
     *val = (t_uint64) gbus_rtc_rd (reg);
     return TRUE;
     }
 
-/* GBUS WHAMI & MISC */
-if (off == GBUS_WHAMI_OFF) {
-    *val = 0ULL;                                        /* CPU 0 in Stages 1-4 */
+/* GBUS WHAMI (compact +0x03000000 & real +0x30000000 = 0xFF_C000_0000) & MISC */
+if (off == GBUS_WHAMI_OFF || off == GBUS_WHAMI_REAL_OFF) {
+    *val = (alpha_cur_vcpu != NULL) ? (t_uint64) alpha_cur_vcpu->cpu_id : 0ULL;
     return TRUE;
     }
-if (off == GBUS_MISC_OFF) {
+if (off == GBUS_MISC_OFF || off == GBUS_MISCR_REAL_OFF || off == GBUS_MISCW_REAL_OFF) {
     *val = (t_uint64) gbus_misc_reg;
+    return TRUE;
+    }
+if (off == GBUS_SERNUM_REAL_OFF) {
+    *val = 0x00000000544C3834ULL;                       /* deterministic serial "TL84" */
     return TRUE;
     }
 
@@ -390,8 +504,10 @@ off = (uint32) (pa - TLSB_GBUS_BASE);
 if (off < GBUS_FLASH_SIZE)
     return turbolaser_rom_write ((t_uint64) off, dat, lnt);
 
-if (off >= GBUS_UART0_OFF && off < (GBUS_UART0_OFF + 0x1000u)) {
-    uint32 reg = (off - GBUS_UART0_OFF) >> 6;
+if ((off >= GBUS_UART0_OFF && off < (GBUS_UART0_OFF + 0x1000u)) ||
+    (off >= GBUS_DUART0_REAL_OFF && off < (GBUS_DUART0_REAL_OFF + 0x1000u))) {
+    uint32 base = (off >= GBUS_DUART0_REAL_OFF) ? GBUS_DUART0_REAL_OFF : GBUS_UART0_OFF;
+    uint32 reg = (off - base) >> 6;
     if (reg < 8u) {
         sim_debug (GBUS_DBG_UART, &gbus_dev, "GBUS ttya WR reg=%u <- 0x%02X\n",
                    reg, (uint32) (dat & 0xFFu));
@@ -400,8 +516,10 @@ if (off >= GBUS_UART0_OFF && off < (GBUS_UART0_OFF + 0x1000u)) {
     return TRUE;
     }
 
-if (off >= GBUS_UART1_OFF && off < (GBUS_UART1_OFF + 0x1000u)) {
-    uint32 reg = (off - GBUS_UART1_OFF) >> 6;
+if ((off >= GBUS_UART1_OFF && off < (GBUS_UART1_OFF + 0x1000u)) ||
+    (off >= GBUS_DUART1_REAL_OFF && off < (GBUS_DUART1_REAL_OFF + 0x1000u))) {
+    uint32 base = (off >= GBUS_DUART1_REAL_OFF) ? GBUS_DUART1_REAL_OFF : GBUS_UART1_OFF;
+    uint32 reg = (off - base) >> 6;
     if (reg < 8u) {
         sim_debug (GBUS_DBG_UART, &gbus_dev, "GBUS ttyb WR reg=%u <- 0x%02X\n",
                    reg, (uint32) (dat & 0xFFu));
@@ -410,13 +528,15 @@ if (off >= GBUS_UART1_OFF && off < (GBUS_UART1_OFF + 0x1000u)) {
     return TRUE;
     }
 
-if (off >= GBUS_CLOCK_OFF && off < (GBUS_CLOCK_OFF + 0x2000u)) {
-    uint32 reg = (off - GBUS_CLOCK_OFF) >> 6;
+if ((off >= GBUS_CLOCK_OFF && off < (GBUS_CLOCK_OFF + 0x2000u)) ||
+    (off >= GBUS_RTC_REAL_OFF && off < (GBUS_RTC_REAL_OFF + 0x2000u))) {
+    uint32 base = (off >= GBUS_RTC_REAL_OFF) ? GBUS_RTC_REAL_OFF : GBUS_CLOCK_OFF;
+    uint32 reg = (off - base) >> 6;
     gbus_rtc_wr (reg, (uint8) (dat & 0xFFu));
     return TRUE;
     }
 
-if (off == GBUS_MISC_OFF) {
+if (off == GBUS_MISC_OFF || off == GBUS_MISCW_REAL_OFF) {
     gbus_misc_reg = (gbus_misc_reg & 0x01u) | ((uint32) dat & ~0x01u);
     return TRUE;
     }
@@ -474,7 +594,7 @@ if (ptbr != 0 && ADDR_IS_MEM (ptbr)) {
             }
         }
     }
-return va & 0x1FFFFFFFULL;
+return M64;                                             /* P2-3: fail closed on unmapped VA */
 }
 
 t_bool srm_try_ccb (void)
@@ -507,7 +627,7 @@ else if (ccb_op == 0x02u) {                             /* CCB_PUTS */
     uint32 len = (uint32) (R[19] & 0xFFFFu), i;
     for (i = 0u; i < len; i++) {
         t_uint64 pa = ccb_va_to_pa (str_va + i);
-        if (ADDR_IS_MEM (pa))
+        if (pa != M64 && ADDR_IS_MEM (pa))
             alpha_uart_wr (&gbus_uart, 0u, 0u, (uint8) ReadPB (pa));
         }
     R[0] = (t_uint64) len;
@@ -573,7 +693,7 @@ else if (ccb_op == 0x13u) {                             /* CCB_READ */
                 t_uint64 pa = ccb_va_to_pa (va);
                 uint32 p_rem = 0x2000u - (uint32) (va & 0x1FFFu);
                 uint32 seg = ((chunk - pos) < p_rem) ? (chunk - pos) : p_rem;
-                if (ADDR_IS_MEM (pa) && ((t_uint64) seg <= (MEMSIZE - pa))) {
+                if (pa != M64 && ADDR_IS_MEM (pa) && ((t_uint64) seg <= (MEMSIZE - pa))) {
 #if ALPHA_HOST_LITTLE_ENDIAN
                     memcpy ((uint8 *) M + pa, ccb_buf + pos, seg);
                     alpha_ifetch_invalidate_phys (pa, (t_uint64) seg);
@@ -582,8 +702,14 @@ else if (ccb_op == 0x13u) {                             /* CCB_READ */
                     for (k = 0u; k < seg; k++) WritePB (pa + k, ccb_buf[pos + k]);
 #endif
                     }
+                else {
+                    ok = FALSE;
+                    break;
+                    }
                 pos += seg;
                 }
+            if (!ok)
+                break;
             done += chunk;
             }
         R[0] = ok ? (t_uint64) total_rd : 0x8000000000000000ULL;
@@ -618,7 +744,7 @@ else if (ccb_op == 0x14u) {                             /* CCB_WRITE */
                 t_uint64 pa = ccb_va_to_pa (va);
                 uint32 p_rem = 0x2000u - (uint32) (va & 0x1FFFu);
                 uint32 seg = ((chunk - pos) < p_rem) ? (chunk - pos) : p_rem;
-                if (ADDR_IS_MEM (pa) && ((t_uint64) seg <= (MEMSIZE - pa))) {
+                if (pa != M64 && ADDR_IS_MEM (pa) && ((t_uint64) seg <= (MEMSIZE - pa))) {
 #if ALPHA_HOST_LITTLE_ENDIAN
                     memcpy (ccb_buf + pos, (const uint8 *) M + pa, seg);
 #else
@@ -627,10 +753,13 @@ else if (ccb_op == 0x14u) {                             /* CCB_WRITE */
 #endif
                     }
                 else {
-                    memset (ccb_buf + pos, 0, seg);
+                    ok = FALSE;
+                    break;
                     }
                 pos += seg;
                 }
+            if (!ok)
+                break;
             if (use_sym) {
                 if (!turbolaser_sym_write_bytes (tid, (t_offset) ((t_uint64) lbn * 512ULL + done), ccb_buf, chunk, &wr)) {
                     ok = FALSE;
