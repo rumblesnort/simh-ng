@@ -58,6 +58,7 @@
 #define SPARC_MINMEMSIZE    (64u * 1024u * 1024u)
 #define SPARC_MAXMEMSIZE    (1024u * 1024u * 1024u)
 #endif
+#define SPARC_MAX_CPUS      4u
 #define SPARC_NWINDOWS      8
 #define SPARC_MAXWIN        (SPARC_NWINDOWS - 1)
 #define SPARC_MAXTL         5
@@ -438,9 +439,25 @@ typedef struct {
     t_uint64 idle_hashes[SPARC_IDLE_SET_MAX];
     t_uint64 idle_warm_pcs[SPARC_IDLE_WARM_MAX];
     t_uint64 idle_warm_hashes[SPARC_IDLE_WARM_MAX];
+
+    /* Per-vCPU SMP state (Stage 5: E450 4-way UltraSPARC-II) */
+    uint32   upa_mid;
+    uint32   cpu_online;          /* 0=offline, 1=running, 2=idled (atomic access) */
+    uint32   was_online;          /* preserved across Ctrl-E / STOP for CONT resume */
+    uint32   vcpu_stop;           /* 1=request secondary thread exit (atomic access) */
+    t_uint64 tick_offset;         /* offset relative to sparc_global_tick */
+    t_uint64 tick_npt;            /* bit 63 (TICK.NPT) in SMP mode */
+    const volatile t_uint64 *gtick_ptr; /* &sparc_global_tick for JIT RD %tick */
 } SPARC_CPU;
 
-extern SPARC_CPU sparc_cpu;
+extern SPARC_CPU sparc_cpus[SPARC_MAX_CPUS];
+#define sparc_cpu (sparc_cpus[0])
+extern uint32 sparc_ncpus;
+extern uint32 sparc_cpu_clock_hz;
+extern uint32 sparc_cpu_ecache_bytes;
+extern volatile uint32 sparc_started_cpus;
+extern volatile uint32 sparc_smp_active;
+extern volatile t_uint64 sparc_global_tick;
 extern volatile t_bool sparc_halt_req;
 #define sparc_irq_dirty (sparc_cpu.irq_dirty)
 extern volatile t_bool sparc_idle_default;
@@ -556,7 +573,20 @@ const uint8 *sparc_phys_host_ptr(t_uint64 pa_page);
 void sparc_prom_hypercall(SPARC_CPU *cpu, uint32 imm);
 void sparc_check_irqs(SPARC_CPU *cpu);
 void sparc_vcpu_wake(SPARC_CPU *cpu);
+void sparc_notify_all_vcpus(void);
 void sparc_xcall_send(SPARC_CPU *target, t_uint64 d0, t_uint64 d1, t_uint64 d2);
+void sparc_intr_lock(void);
+void sparc_intr_unlock(void);
+void sparc_io_lock(void);
+void sparc_io_unlock(void);
+t_bool sparc_vcpu_is_online(uint32 mid);
+t_stat sparc_smp_start_cpu(uint32 cpuid, t_uint64 pc, t_uint64 arg);
+void sparc_smp_stop_self(SPARC_CPU *cpu);
+void sparc_smp_idle_self(SPARC_CPU *cpu);
+t_stat sparc_smp_resume_cpu(uint32 cpuid);
+void sparc_smp_pause_all(void);
+void sparc_smp_stop_all(void);
+void sparc_smp_resume_all(void);
 void ultra5_io_poll_done(void);
 t_bool ultra5_io_has_active_cmd(void);
 void ultra5_io_quiesce(void);

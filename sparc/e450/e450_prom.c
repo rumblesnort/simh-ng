@@ -73,6 +73,7 @@
 #define OF_SRAM_M64_W       (U5_PROM_SCRATCH_OFF + 0x610u)
 #define OF_SRAM_M64_H       (U5_PROM_SCRATCH_OFF + 0x614u)
 #define OF_SRAM_BOARD_FL2   (U5_PROM_SCRATCH_OFF + 0x618u)
+#define OF_SRAM_NCPUS       (U5_PROM_SCRATCH_OFF + 0x61Cu)
 #define OF_SRAM_CHOSEN_PH   (U5_PROM_SCRATCH_OFF + 0x620u)
 #define OF_SRAM_BOOT_MODE   (U5_PROM_SCRATCH_OFF + 0x624u)
 #define OF_SRAM_BOOT_UNIT   (U5_PROM_SCRATCH_OFF + 0x628u)
@@ -114,6 +115,7 @@ static uint32  e450_vmem_ph = 0u;
 static uint32  e450_disk_ph = 0u;
 static uint32  e450_cd_ph = 0u;
 static uint32  e450_stdout_ph = 0u;
+static uint32  e450_cpu_ph[SPARC_MAX_CPUS];
 
 static void e450_sram_ih_write(uint32 idx, t_bool used, uint32 phandle, int unit,
                                t_bool is_ramdisk, t_uint64 seek_pos, t_uint64 part_offset)
@@ -240,10 +242,10 @@ void ultra5_prom_refresh_sram(void)
     if (ultra5_mser_is_enabled())    bfl2 |= 2u;
 
     ultra5_prom_patch_u64(OF_SRAM_MEM_SIZE,    sparc_mem_size);
-    ultra5_prom_patch_u32(OF_SRAM_CLOCK_KHZ,   (uint32)(SPARC_MACH_CLOCK_HZ / 1000u));
+    ultra5_prom_patch_u32(OF_SRAM_CLOCK_KHZ,   (uint32)(sparc_cpu_clock_hz / 1000u));
     ultra5_prom_patch_u32(OF_SRAM_TREE_OFF,    U5_PROM_TREE_OFF);
     ultra5_prom_patch_u32(OF_SRAM_BOARD_ID,    (uint32)SPARC_MACH_BUS);
-    ultra5_prom_patch_u64(OF_SRAM_CLOCK_HZ,    (t_uint64)SPARC_MACH_CLOCK_HZ);
+    ultra5_prom_patch_u64(OF_SRAM_CLOCK_HZ,    (t_uint64)sparc_cpu_clock_hz);
     ultra5_prom_write_bytes(OF_SRAM_NVRAM_MAC, mac, 6u);
     ultra5_prom_patch_u32(OF_SRAM_HOSTID,      ultra5_get_hostid());
     ultra5_prom_patch_u32(OF_SRAM_MEM_PH,      e450_mem_ph);
@@ -252,6 +254,7 @@ void ultra5_prom_refresh_sram(void)
     ultra5_prom_patch_u32(OF_SRAM_M64_W,       mw);
     ultra5_prom_patch_u32(OF_SRAM_M64_H,       mh);
     ultra5_prom_patch_u32(OF_SRAM_BOARD_FL2,   bfl2);
+    ultra5_prom_patch_u32(OF_SRAM_NCPUS,       sparc_ncpus);
     ultra5_prom_patch_u32(OF_SRAM_DISK_PH,     e450_disk_ph);
     ultra5_prom_patch_u32(OF_SRAM_CD_PH,       e450_cd_ph);
     ultra5_prom_patch_u32(OF_SRAM_RD_PH,       0u);
@@ -320,7 +323,7 @@ void ultra5_prom_init_tree(void)
     of_set_str(root, "banner-name", SPARC_MACH_BANNER);
     of_set_u32(root, "#address-cells", 2u);
     of_set_u32(root, "#size-cells", 2u);
-    of_set_u32(root, "clock-frequency", SPARC_MACH_CLOCK_HZ);
+    of_set_u32(root, "clock-frequency", sparc_cpu_clock_hz);
     of_set_u32(root, "upa-portid", 0u);
     {
         uint8 idp[32];
@@ -339,7 +342,10 @@ void ultra5_prom_init_tree(void)
     chosen = of_add_node(root, "chosen", "/chosen");
     of_set_str(chosen, "name", "chosen");
     of_set_str(chosen, "bootpath", "/pci@1f,4000/scsi@2/disk@0,0:a");
-    of_set_str(chosen, "bootargs", "");
+    {
+        const char *ba = getenv("SPARC_BOOTARGS");
+        of_set_str(chosen, "bootargs", ba ? ba : "");
+    }
     of_set_u32(chosen, "stdin", OF_IH_STDIN);
     of_set_u32(chosen, "stdout", OF_IH_STDOUT);
     of_set_u32(chosen, "memory", OF_IH_MEMORY);
@@ -392,25 +398,34 @@ void ultra5_prom_init_tree(void)
         of_set_prop(oprom_n, "relative-addressing", NULL, 0u);
     }
 
-    cpu_n = of_add_node(root, SPARC_MACH_CPU_NAME, "/" SPARC_MACH_CPU_NAME);
-    of_set_str(cpu_n, "name", SPARC_MACH_CPU_NAME);
-    of_set_str(cpu_n, "device_type", "cpu");
-    of_set_u32(cpu_n, "upa-portid", 0u);
-    of_set_u32(cpu_n, "clock-frequency", SPARC_MACH_CLOCK_HZ);
-    of_set_u32(cpu_n, "dcache-size", 16384u);
-    of_set_u32(cpu_n, "dcache-line-size", 32u);
-    of_set_u32(cpu_n, "dcache-associativity", 1u);
-    of_set_u32(cpu_n, "icache-size", 16384u);
-    of_set_u32(cpu_n, "icache-line-size", 32u);
-    of_set_u32(cpu_n, "icache-associativity", 2u);
-    of_set_u32(cpu_n, "ecache-size", 4u * 1024u * 1024u);
-    of_set_u32(cpu_n, "ecache-line-size", 64u);
-    of_set_u32(cpu_n, "ecache-associativity", 1u);
-    of_set_u32(cpu_n, "#itlb-entries", SPARC_TLB_ENTRIES);
-    of_set_u32(cpu_n, "#dtlb-entries", SPARC_TLB_ENTRIES);
-    of_set_u32(cpu_n, "sparc-version", 9u);
-    of_set_u32(cpu_n, "implementation#", (uint32)((SPARC_MACH_VER >> 32) & 0xFFFFu));
-    of_set_u32(cpu_n, "mask#", (uint32)((SPARC_MACH_VER >> 24) & 0xFFu));
+    memset(e450_cpu_ph, 0, sizeof(e450_cpu_ph));
+    for (i = 0u; i < sparc_ncpus && i < SPARC_MAX_CPUS; i++) {
+        char cpu_path[64];
+        if (sparc_ncpus > 1u)
+            snprintf(cpu_path, sizeof(cpu_path), "/%s@%u,0", SPARC_MACH_CPU_NAME, i);
+        else
+            snprintf(cpu_path, sizeof(cpu_path), "/%s", SPARC_MACH_CPU_NAME);
+        cpu_n = of_add_node(root, SPARC_MACH_CPU_NAME, cpu_path);
+        e450_cpu_ph[i] = e450_nodes[cpu_n].phandle;
+        of_set_str(cpu_n, "name", SPARC_MACH_CPU_NAME);
+        of_set_str(cpu_n, "device_type", "cpu");
+        of_set_u32(cpu_n, "upa-portid", i);
+        of_set_u32(cpu_n, "clock-frequency", sparc_cpu_clock_hz);
+        of_set_u32(cpu_n, "dcache-size", 16384u);
+        of_set_u32(cpu_n, "dcache-line-size", 32u);
+        of_set_u32(cpu_n, "dcache-associativity", 1u);
+        of_set_u32(cpu_n, "icache-size", 16384u);
+        of_set_u32(cpu_n, "icache-line-size", 32u);
+        of_set_u32(cpu_n, "icache-associativity", 2u);
+        of_set_u32(cpu_n, "ecache-size", sparc_cpu_ecache_bytes);
+        of_set_u32(cpu_n, "ecache-line-size", 64u);
+        of_set_u32(cpu_n, "ecache-associativity", 1u);
+        of_set_u32(cpu_n, "#itlb-entries", SPARC_TLB_ENTRIES);
+        of_set_u32(cpu_n, "#dtlb-entries", SPARC_TLB_ENTRIES);
+        of_set_u32(cpu_n, "sparc-version", 9u);
+        of_set_u32(cpu_n, "implementation#", (uint32)((SPARC_MACH_VER >> 32) & 0xFFFFu));
+        of_set_u32(cpu_n, "mask#", (uint32)((SPARC_MACH_VER >> 24) & 0xFFu));
+    }
 
     /* Psycho 0 PBM B (pci@1f,4000, 33 MHz) */
     pcib = of_add_node(root, "pci", "/pci@1f,4000");
@@ -816,7 +831,11 @@ t_stat ultra5_prom_boot_scsi(uint32 ch, uint32 tid, t_bool is_cdrom)
 {
     const char *ba;
     ultra5_prom_init_tree();
-    ultra5_prom_write_bytes(OF_SRAM_BOOT_PATH, NULL, 208u);
+    {
+        uint8 z[208];
+        memset(z, 0, sizeof(z));
+        ultra5_prom_write_bytes(OF_SRAM_BOOT_PATH, z, sizeof(z));
+    }
     ba = getenv("SPARC_BOOTARGS");
     if (ba && ba[0]) {
         size_t len = strlen(ba);
@@ -844,6 +863,23 @@ void ultra5_prom_get_ide_info(int unit, t_bool *present_out, t_bool *atapi_out,
     if (model_out && model_sz > 0u) model_out[0] = '\0';
 }
 
+static t_bool e450_resolve_cpuid(t_uint64 node_or_id, uint32 *cpuid_out)
+{
+    uint32 v = (uint32)(node_or_id & 0xFFFFFFFFULL);
+    uint32 i;
+    if (v < sparc_ncpus && v < SPARC_MAX_CPUS) {
+        *cpuid_out = v;
+        return TRUE;
+    }
+    for (i = 0u; i < sparc_ncpus && i < SPARC_MAX_CPUS; i++) {
+        if (e450_cpu_ph[i] != 0u && e450_cpu_ph[i] == v) {
+            *cpuid_out = i;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 void sparc_prom_hypercall(SPARC_CPU *cpu, uint32 imm)
 {
     switch (imm) {
@@ -860,6 +896,70 @@ void sparc_prom_hypercall(SPARC_CPU *cpu, uint32 imm)
                 (unsigned long long)(cpu->tl > 0 ? cpu->tpc[cpu->tl] : cpu->pc),
                 cpu->tl);
         sparc_halt_req = TRUE;
+        break;
+    }
+    case 10: { /* [OBP3] SUNW,start-cpu / SUNW,start-cpu-by-cpuid (%o1=nodeid/cpuid, %o2=pc, %o3=arg) */
+        uint32 cpuid = 0u;
+        t_uint64 node_or_id = sparc_get_reg(cpu, 9u);
+        t_uint64 entry_pc   = sparc_get_reg(cpu, 10u);
+        t_uint64 entry_arg  = sparc_get_reg(cpu, 11u);
+        t_bool ok = e450_resolve_cpuid(node_or_id, &cpuid);
+        if (getenv("SPARC_SMP_TRACE")) {
+            t_uint64 w0 = 0ULL, w1 = 0ULL, tpa = 0ULL;
+            t_bool hit = FALSE;
+            uint32 ti;
+            if (sparc_mem && entry_pc + 8ULL <= sparc_mem_size) {
+                sparc_phys_read(entry_pc, 4u, &w0);
+                sparc_phys_read(entry_pc + 4ULL, 4u, &w1);
+            }
+            for (ti = 0u; ti < SPARC_TLB_ENTRIES; ti++) {
+                t_uint64 td = cpu->itlb[ti].data, tg = cpu->itlb[ti].tag;
+                t_uint64 mask;
+                if (!cpu->itlb[ti].valid || !(td & (1ULL << 63))) continue;
+                mask = (((td >> 61) & 3ULL) == 3ULL) ? 0x3FFFFFULL :
+                       (((td >> 61) & 3ULL) == 2ULL) ? 0x7FFFFULL :
+                       (((td >> 61) & 3ULL) == 1ULL) ? 0xFFFFULL : 0x1FFFULL;
+                if ((tg & ~mask) == (entry_pc & ~mask)) {
+                    tpa = (td & 0x000001FFFFFFE000ULL & ~mask) | (entry_pc & mask);
+                    hit = TRUE;
+                    break;
+                }
+            }
+            fprintf(stderr, "[SMP] start-cpu node=0x%llx -> cpuid=%u (ok=%d) pc=0x%llx arg=0x%llx pa_insns=[0x%08x,0x%08x] itlb_hit=%d tpa=0x%llx lsu0=0x%llx\n",
+                    (unsigned long long)node_or_id, cpuid, (int)ok,
+                    (unsigned long long)entry_pc, (unsigned long long)entry_arg,
+                    (uint32)w0, (uint32)w1, (int)hit, (unsigned long long)tpa,
+                    (unsigned long long)cpu->lsu_ctrl);
+            if (hit && sparc_mem && tpa + 8ULL <= sparc_mem_size) {
+                t_uint64 tw0 = 0ULL, tw1 = 0ULL;
+                sparc_phys_read(tpa, 4u, &tw0);
+                sparc_phys_read(tpa + 4ULL, 4u, &tw1);
+                fprintf(stderr, "[SMP]   tpa_insns=[0x%08x,0x%08x]\n", (uint32)tw0, (uint32)tw1);
+            }
+            fflush(stderr);
+        }
+        if (ok && sparc_smp_start_cpu(cpuid, entry_pc, entry_arg) == SCPE_OK) {
+            sparc_set_reg(cpu, 9u, 0ULL);
+        } else {
+            sparc_set_reg(cpu, 9u, (t_uint64)-1LL);
+        }
+        break;
+    }
+    case 11: /* [OBP3] SUNW,stop-self */
+        sparc_smp_stop_self(cpu);
+        break;
+    case 12: /* [OBP3] SUNW,idle-self */
+        sparc_smp_idle_self(cpu);
+        break;
+    case 13: { /* [OBP3] SUNW,resume-cpu (%o1=nodeid/cpuid) */
+        uint32 cpuid = 0u;
+        t_uint64 node_or_id = sparc_get_reg(cpu, 9u);
+        if (e450_resolve_cpuid(node_or_id, &cpuid) &&
+            sparc_smp_resume_cpu(cpuid) == SCPE_OK) {
+            sparc_set_reg(cpu, 9u, 0ULL);
+        } else {
+            sparc_set_reg(cpu, 9u, (t_uint64)-1LL);
+        }
         break;
     }
     default:

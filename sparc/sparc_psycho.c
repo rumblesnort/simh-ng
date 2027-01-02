@@ -162,6 +162,14 @@ t_uint64 sparc_psycho_pbm_read(SPARC_PSYCHO *p, uint32 off, uint32 size)
     return 0ULL;
 }
 
+static uint32 psycho_imr_target_tid(const SPARC_PSYCHO *p, uint32 idx)
+{
+    uint32 tid = (uint32)((p->imr[idx] & PSYCHO_IMR_TID_MASK) >> PSYCHO_IMR_TID_SHIFT);
+    if (tid >= sparc_ncpus || !sparc_vcpu_is_online(tid))
+        return 0u;
+    return tid;
+}
+
 void sparc_psycho_pbm_write(SPARC_PSYCHO *p, uint32 off, uint32 size, t_uint64 val)
 {
     (void)size;
@@ -215,56 +223,97 @@ void sparc_psycho_pbm_write(SPARC_PSYCHO *p, uint32 off, uint32 size, t_uint64 v
     if (off >= PSYCHO_REG_PCI_IMR_BASE && off < 0x0C40u) {
         uint32 base = ((off - PSYCHO_REG_PCI_IMR_BASE) >> 3) * 4u;
         uint32 k;
+        uint32 wake_mask = 0u;
+        sparc_intr_lock();
         for (k = 0u; k < 4u && (base + k) < PSYCHO_PCI_IMR_SLOTS; k++) {
             p->imr[base + k] = val;
             if ((val & PSYCHO_IMR_VALID) && ((p->irq_level_mask >> (base + k)) & 1ULL)) {
+                uint32 tid = psycho_imr_target_tid(p, base + k);
                 p->irq_pending[base + k] = TRUE;
-                sparc_irq_dirty = 1u;
+                __atomic_store_n(&sparc_cpus[tid].irq_dirty, 1u, __ATOMIC_RELEASE);
+                wake_mask |= (1u << tid);
             }
+        }
+        sparc_intr_unlock();
+        for (k = 0u; k < SPARC_MAX_CPUS; k++) {
+            if (wake_mask & (1u << k))
+                sparc_vcpu_wake(&sparc_cpus[k]);
         }
         return;
     }
     if (off >= 0x0C40u && off < PSYCHO_REG_PCI_IMR_END) {
         uint32 idx = (off - PSYCHO_REG_PCI_IMR_BASE) >> 3;
         if (idx < PSYCHO_PCI_IMR_SLOTS) {
+            t_bool do_wake = FALSE;
+            uint32 tid = 0u;
+            sparc_intr_lock();
             p->imr[idx] = val;
             if ((val & PSYCHO_IMR_VALID) && ((p->irq_level_mask >> idx) & 1ULL)) {
+                tid = psycho_imr_target_tid(p, idx);
                 p->irq_pending[idx] = TRUE;
-                sparc_irq_dirty = 1u;
+                __atomic_store_n(&sparc_cpus[tid].irq_dirty, 1u, __ATOMIC_RELEASE);
+                do_wake = TRUE;
             }
+            sparc_intr_unlock();
+            if (do_wake)
+                sparc_vcpu_wake(&sparc_cpus[tid]);
         }
         return;
     }
     if (off >= PSYCHO_REG_OBIO_IMR_BASE && off < PSYCHO_REG_OBIO_IMR_END) {
         uint32 idx = PSYCHO_PCI_IMR_SLOTS + ((off - PSYCHO_REG_OBIO_IMR_BASE) >> 3);
+        t_bool do_wake = FALSE;
+        uint32 tid = 0u;
+        sparc_intr_lock();
         p->imr[idx] = val;
         if ((val & PSYCHO_IMR_VALID) && ((p->irq_level_mask >> idx) & 1ULL)) {
+            tid = psycho_imr_target_tid(p, idx);
             p->irq_pending[idx] = TRUE;
-            sparc_irq_dirty = 1u;
+            __atomic_store_n(&sparc_cpus[tid].irq_dirty, 1u, __ATOMIC_RELEASE);
+            do_wake = TRUE;
         }
+        sparc_intr_unlock();
+        if (do_wake)
+            sparc_vcpu_wake(&sparc_cpus[tid]);
         return;
     }
     if (off >= PSYCHO_REG_PCI_ICR_BASE && off < PSYCHO_REG_PCI_ICR_END) {
         uint32 idx = (off - PSYCHO_REG_PCI_ICR_BASE) >> 3;
         if (idx < PSYCHO_PCI_IMR_SLOTS && (val & 3ULL) == 0ULL) {
+            t_bool do_wake = FALSE;
+            uint32 tid = 0u;
+            sparc_intr_lock();
             p->icr[idx] = PSYCHO_ICR_IDLE;
             p->irq_pending[idx] = FALSE;
             if ((p->imr[idx] & PSYCHO_IMR_VALID) && ((p->irq_level_mask >> idx) & 1ULL)) {
+                tid = psycho_imr_target_tid(p, idx);
                 p->irq_pending[idx] = TRUE;
-                sparc_irq_dirty = 1u;
+                __atomic_store_n(&sparc_cpus[tid].irq_dirty, 1u, __ATOMIC_RELEASE);
+                do_wake = TRUE;
             }
+            sparc_intr_unlock();
+            if (do_wake)
+                sparc_vcpu_wake(&sparc_cpus[tid]);
         }
         return;
     }
     if (off >= PSYCHO_REG_OBIO_ICR_BASE && off < PSYCHO_REG_OBIO_ICR_END) {
         uint32 idx = PSYCHO_PCI_IMR_SLOTS + ((off - PSYCHO_REG_OBIO_ICR_BASE) >> 3);
         if ((val & 3ULL) == 0ULL) {
+            t_bool do_wake = FALSE;
+            uint32 tid = 0u;
+            sparc_intr_lock();
             p->icr[idx] = PSYCHO_ICR_IDLE;
             p->irq_pending[idx] = FALSE;
             if ((p->imr[idx] & PSYCHO_IMR_VALID) && ((p->irq_level_mask >> idx) & 1ULL)) {
+                tid = psycho_imr_target_tid(p, idx);
                 p->irq_pending[idx] = TRUE;
-                sparc_irq_dirty = 1u;
+                __atomic_store_n(&sparc_cpus[tid].irq_dirty, 1u, __ATOMIC_RELEASE);
+                do_wake = TRUE;
             }
+            sparc_intr_unlock();
+            if (do_wake)
+                sparc_vcpu_wake(&sparc_cpus[tid]);
         }
         return;
     }
@@ -282,44 +331,63 @@ uint32 sparc_psycho_route_ino(uint32 pci_bus, uint32 pci_dev, uint32 pin)
 void sparc_psycho_set_irq(SPARC_PSYCHO *p, uint32 ino, t_bool level)
 {
     uint32 idx = ino & 0x3Fu;
+    t_bool do_wake = FALSE;
+    uint32 tid = 0u;
     if (!p)
         return;
+    sparc_intr_lock();
     if (level) {
         p->irq_level_mask |= (1ULL << idx);
         if ((p->imr[idx] & PSYCHO_IMR_VALID) && p->icr[idx] == PSYCHO_ICR_IDLE) {
+            tid = psycho_imr_target_tid(p, idx);
             p->irq_pending[idx] = TRUE;
-            sparc_irq_dirty = 1u;
-            sparc_vcpu_wake(&sparc_cpu);
+            __atomic_store_n(&sparc_cpus[tid].irq_dirty, 1u, __ATOMIC_RELEASE);
+            do_wake = TRUE;
         }
     } else {
         p->irq_level_mask &= ~(1ULL << idx);
         p->irq_pending[idx] = FALSE;
     }
+    sparc_intr_unlock();
+    if (do_wake)
+        sparc_vcpu_wake(&sparc_cpus[tid]);
 }
 
 t_bool sparc_psycho_has_pending_irq(const SPARC_PSYCHO *p)
 {
     uint32 i;
+    t_bool any = FALSE;
     if (!p)
         return FALSE;
+    sparc_intr_lock();
     for (i = 0u; i < PSYCHO_IMR_SLOTS; i++) {
-        if (p->irq_pending[i] && (p->imr[i] & PSYCHO_IMR_VALID) && p->icr[i] == PSYCHO_ICR_IDLE)
-            return TRUE;
+        if (p->irq_pending[i] && (p->imr[i] & PSYCHO_IMR_VALID) && p->icr[i] == PSYCHO_ICR_IDLE) {
+            any = TRUE;
+            break;
+        }
     }
-    return FALSE;
+    sparc_intr_unlock();
+    return any;
 }
 
 t_bool sparc_psycho_deliver_pending(SPARC_PSYCHO *p, SPARC_CPU *cpu)
 {
     uint32 i;
+    t_bool delivered = FALSE;
     if (!p || !cpu)
         return FALSE;
-    if (cpu->intr_rx_reg & (1ULL << 5)) /* [US12] BUSY: wait for guest to ack */
+    sparc_intr_lock();
+    if (cpu->intr_rx_reg & (1ULL << 5)) { /* [US12] BUSY: wait for guest to ack */
+        sparc_intr_unlock();
         return FALSE;
+    }
     for (i = 0u; i < PSYCHO_IMR_SLOTS; i++) {
         if (!p->irq_pending[i])
             continue;
         if (!(p->imr[i] & PSYCHO_IMR_VALID) || p->icr[i] != PSYCHO_ICR_IDLE)
+            continue;
+        /* [PSYCHO] Route mondo strictly to target IMR TID (fallback CPU 0 if offline). */
+        if (psycho_imr_target_tid(p, i) != cpu->upa_mid)
             continue;
         p->irq_pending[i] = FALSE;
         p->icr[i] = PSYCHO_ICR_PENDING;
@@ -327,9 +395,11 @@ t_bool sparc_psycho_deliver_pending(SPARC_PSYCHO *p, SPARC_CPU *cpu)
         cpu->intr_data[1] = 0ULL;
         cpu->intr_data[2] = 0ULL;
         cpu->intr_rx_reg |= (1ULL << 5); /* [US12] BUSY */
-        return TRUE;
+        delivered = TRUE;
+        break;
     }
-    return FALSE;
+    sparc_intr_unlock();
+    return delivered;
 }
 
 t_bool sparc_psycho_iommu_translate(SPARC_PSYCHO *p, t_uint64 dma_addr, t_uint64 *pa_out)

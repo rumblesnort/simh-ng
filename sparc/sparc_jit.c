@@ -444,7 +444,9 @@ void sparc_jit_init(SPARC_CPU *cpu)
     cpu->smc_head = 0u;
     cpu->smc_tail = 0u;
     cpu->smc_overflow = 0u;
-    jit_clear_bitmap_all();
+    /* Only clear shared SMC bitmap on CPU 0 reset when SMP is inactive. */
+    if (cpu == &sparc_cpus[0] && !__atomic_load_n(&sparc_smp_active, __ATOMIC_RELAXED))
+        jit_clear_bitmap_all();
 }
 
 void sparc_jit_invalidate_all(SPARC_CPU *cpu)
@@ -460,7 +462,9 @@ void sparc_jit_invalidate_all(SPARC_CPU *cpu)
         st->gen = 1u;
     memset(st->cache, 0, sizeof(st->cache));
     jit_reset_page_index(st);
-    jit_clear_bitmap_all();
+    /* Never clear shared bitmap while other vCPUs may hold live compiled blocks. */
+    if (sparc_ncpus <= 1u)
+        jit_clear_bitmap_all();
 }
 
 void sparc_jit_invalidate_gen(SPARC_CPU *cpu)
@@ -526,7 +530,7 @@ static void jit_apply_inval_range(SPARC_CPU *cpu, t_uint64 pa, t_uint64 len)
             }
             idx = next_idx;
         }
-        if (page_changed) {
+        if (page_changed && sparc_ncpus <= 1u) {
             JIT_BITMAP_LOCK();
             __atomic_store_n(&jit_subpage_bitmap[p], live_mask, __ATOMIC_RELEASE);
             if (live_mask == 0ULL)
@@ -595,19 +599,27 @@ void sparc_jit_invalidate_phys(t_uint64 pa, t_uint64 len)
     }
     if (!hit)
         return;
-    /* Enqueue on per-vCPU smc_ring under jit_bitmap_lock (multi-producer safe). */
+    /* Broadcast invalidation to every configured vCPU's smc_ring (multi-producer safe). */
     JIT_BITMAP_LOCK();
-    head = __atomic_load_n(&sparc_cpu.smc_head, __ATOMIC_RELAXED);
-    tail = __atomic_load_n(&sparc_cpu.smc_tail, __ATOMIC_ACQUIRE);
-    if ((uint32)(head - tail) >= SPARC_SMC_RING_SIZE) {
-        __atomic_store_n(&sparc_cpu.smc_overflow, 1u, __ATOMIC_RELEASE);
-    } else {
-        sparc_cpu.smc_ring[head & SPARC_SMC_RING_MASK].pa = pa;
-        sparc_cpu.smc_ring[head & SPARC_SMC_RING_MASK].len = len;
-        __atomic_store_n(&sparc_cpu.smc_head, head + 1u, __ATOMIC_RELEASE);
+    {
+        uint32 ci;
+        uint32 n = (sparc_ncpus > SPARC_MAX_CPUS) ? SPARC_MAX_CPUS : sparc_ncpus;
+        if (n == 0u) n = 1u;
+        for (ci = 0u; ci < n; ci++) {
+            SPARC_CPU *tc = &sparc_cpus[ci];
+            head = __atomic_load_n(&tc->smc_head, __ATOMIC_RELAXED);
+            tail = __atomic_load_n(&tc->smc_tail, __ATOMIC_ACQUIRE);
+            if ((uint32)(head - tail) >= SPARC_SMC_RING_SIZE) {
+                __atomic_store_n(&tc->smc_overflow, 1u, __ATOMIC_RELEASE);
+            } else {
+                tc->smc_ring[head & SPARC_SMC_RING_MASK].pa = pa;
+                tc->smc_ring[head & SPARC_SMC_RING_MASK].len = len;
+                __atomic_store_n(&tc->smc_head, head + 1u, __ATOMIC_RELEASE);
+            }
+            __atomic_store_n(&tc->irq_dirty, 1u, __ATOMIC_RELEASE);
+        }
     }
     JIT_BITMAP_UNLOCK();
-    __atomic_store_n(&sparc_irq_dirty, 1u, __ATOMIC_RELEASE);
 }
 
 void sparc_jit_stats(const SPARC_CPU *cpu, t_uint64 *blocks_compiled, t_uint64 *blocks_exec,
@@ -645,6 +657,7 @@ typedef struct {
     t_bool   priv_mode;
     t_bool   bypass_mode;
     t_bool   pef_mode;
+    t_bool   smp_mode;
     uint32   code_base_off;      /* byte offset of this block in st->arena */
     uint32   slice_exit_off;     /* byte offset of shared slice_exit stub */
     uint32   trampoline_off;     /* byte offset of shared trampoline stub */
@@ -1310,6 +1323,41 @@ static t_bool is_fp_mem_insn(uint32 insn, t_bool pef_mode, t_bool *is_store, t_b
     }
 }
 
+static void emit_membar_barrier(JIT_CTX *j, uint32 insn)
+{
+    if (!j->smp_mode)
+        return;
+    /* [SPARCV9 A.31] Enforce ARM64 inner-shareable barriers when SMP is active. */
+    if (SPARC_I(insn)) {
+        uint32 mm = insn & 0x7Fu;
+        if ((mm & 0x72u) != 0u)      /* #StoreLoad | #Lookaside | #MemIssue | #Sync */
+            emit32(j, 0xD5033BBFu);  /* dmb ish */
+        else if ((mm & 0x08u) != 0u) /* #StoreStore */
+            emit32(j, 0xD5033ABFu);  /* dmb ishst */
+        else if ((mm & 0x05u) != 0u) /* #LoadLoad | #LoadStore */
+            emit32(j, 0xD50339BFu);  /* dmb ishld */
+    } else {
+        emit32(j, 0xD5033ABFu);      /* STBAR -> dmb ishst */
+    }
+}
+
+static t_bool is_swap_or_ldstub_insn(uint32 insn, t_bool priv_mode, t_bool *is_ldstub, uint32 *asi_kind)
+{
+    uint32 op3 = SPARC_OP3(insn);
+    if (SPARC_OP(insn) != 3u)
+        return FALSE;
+    *asi_kind = JIT_ASI_DEFAULT;
+    if (op3 == 0x0Du) { *is_ldstub = TRUE;  return TRUE; }
+    if (op3 == 0x0Fu) { *is_ldstub = FALSE; return TRUE; }
+    if (op3 == 0x1Du || op3 == 0x1Fu) {
+        if (!decode_imm_asi_kind(insn, priv_mode, asi_kind))
+            return FALSE;
+        *is_ldstub = (op3 == 0x1Du);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static t_bool is_cas_insn(uint32 insn, t_bool priv_mode, t_bool *is_64, uint32 *asi_kind)
 {
     uint32 op3 = SPARC_OP3(insn);
@@ -1344,6 +1392,8 @@ static t_bool is_supported_straight(uint32 insn, t_bool priv_mode, t_bool pef_mo
     if (is_ldd_std_insn(insn, &is_store))
         return TRUE;
     if (is_fp_mem_insn(insn, pef_mode, &is_store, &is_dbl))
+        return TRUE;
+    if (is_swap_or_ldstub_insn(insn, priv_mode, &is_dbl, &asi_kind))
         return TRUE;
     return is_cas_insn(insn, priv_mode, &is_64, &asi_kind);
 }
@@ -1526,8 +1576,10 @@ static void emit_alu_or_sethi(JIT_CTX *j, uint32 insn, t_bool write_ccr)
         uint32 rs1 = SPARC_RS1(insn);
         uint32 xa, xb, xd;
 
-        if (op3 == 0x28u && rs1 == 15u) /* MEMBAR / STBAR: no-op in single-vCPU JIT */
+        if (op3 == 0x28u && rs1 == 15u) { /* MEMBAR / STBAR */
+            emit_membar_barrier(j, insn);
             return;
+        }
 
         xa = guest_read(j, rs1, A64_X9);
         xd = guest_write_reg(j, rd, A64_X11);
@@ -1813,9 +1865,31 @@ static void emit_rd_asr_op(JIT_CTX *j, uint32 insn, t_uint64 pc, uint32 executed
     uint32 rd = SPARC_RD(insn);
     uint32 xd;
 
-    if (rs1 == 15u) /* MEMBAR / STBAR */
+    if (rs1 == 15u) { /* MEMBAR / STBAR */
+        emit_membar_barrier(j, insn);
         return;
+    }
     if (rs1 == 4u) { /* RD %tick [SPARCV9 A.43] */
+        if (j->smp_mode) {
+            emit_ldr64_off(j, A64_X12, A64_X19, (uint32)offsetof(SPARC_CPU, gtick_ptr));
+            emit32(j, 0xF940018Cu); /* ldr x12, [x12] */
+            emit_ldr64_off(j, A64_X13, A64_X19, (uint32)offsetof(SPARC_CPU, tick_offset));
+            emit32(j, 0x8B0D018Cu); /* add x12, x12, x13 */
+            emit32(j, 0x9240F98Cu); /* and x12, x12, #0x7FFFFFFFFFFFFFFF */
+            emit_ldr64_off(j, A64_X13, A64_X19, (uint32)offsetof(SPARC_CPU, tick_npt));
+            emit32(j, 0xAA0D018Cu); /* orr x12, x12, x13 */
+            if (!j->priv_mode) {
+                emit32(j, 0xF100019Fu); /* cmp x12, #0 (bit 63 = TICK.NPT) */
+                emit_bail_bcond(j, A64_COND_LT, pc, executed);
+            }
+            if (rd != 0u) {
+                xd = guest_write_reg(j, rd, A64_X11);
+                if (xd != A64_X12)
+                    emit32(j, 0xAA0C03E0u | xd);
+                guest_commit(j, rd, xd);
+            }
+            return;
+        }
         emit_ldr64_off(j, A64_X12, A64_X19, (uint32)offsetof(SPARC_CPU, tick));
         if (!j->priv_mode) {
             emit32(j, 0xF100019Fu); /* cmp x12, #0 (bit 63 = TICK.NPT) */
@@ -2049,46 +2123,94 @@ static void emit_mem_op(JIT_CTX *j, uint16 ctx_key, uint32 insn, t_uint64 pc,
 
     if (!is_store) {
         uint32 xd = guest_write_reg(j, rd, A64_X15);
-        switch (width) {
-        case 1:
-            emit32(j, (is_signed ? 0x39800120u : 0x39400120u) | xd); /* ldrsb/ldrb */
-            break;
-        case 2:
-            emit32(j, 0x79400120u | xd); /* ldrh wd, [x9] */
-            emit32(j, 0x5AC00400u | (xd << 5) | xd); /* rev16 wd, wd */
-            if (is_signed)
-                emit32(j, 0x93403C00u | (xd << 5) | xd); /* sxth xd, wd */
-            break;
-        case 4:
-            emit32(j, 0xB9400120u | xd); /* ldr wd, [x9] */
-            emit32(j, 0x5AC00800u | (xd << 5) | xd); /* rev32 wd, wd */
-            if (is_signed)
-                emit32(j, 0x93407C00u | (xd << 5) | xd); /* sxtw xd, wd */
-            break;
-        case 8:
-            emit32(j, 0xF9400120u | xd); /* ldr xd, [x9] */
-            emit32(j, 0xDAC00C00u | (xd << 5) | xd); /* rev xd, xd */
-            break;
+        if (j->smp_mode) {
+            /* [SPARCV9] TSO load-acquire ordering on weakly-ordered AArch64 hosts. */
+            switch (width) {
+            case 1:
+                emit32(j, 0x08DFFD20u | xd); /* ldarb wd, [x9] */
+                if (is_signed)
+                    emit32(j, 0x93401C00u | (xd << 5) | xd); /* sxtb xd, wd */
+                break;
+            case 2:
+                emit32(j, 0x48DFFD20u | xd); /* ldarh wd, [x9] */
+                emit32(j, 0x5AC00400u | (xd << 5) | xd); /* rev16 wd, wd */
+                if (is_signed)
+                    emit32(j, 0x93403C00u | (xd << 5) | xd); /* sxth xd, wd */
+                break;
+            case 4:
+                emit32(j, 0x88DFFD20u | xd); /* ldar wd, [x9] */
+                emit32(j, 0x5AC00800u | (xd << 5) | xd); /* rev32 wd, wd */
+                if (is_signed)
+                    emit32(j, 0x93407C00u | (xd << 5) | xd); /* sxtw xd, wd */
+                break;
+            case 8:
+                emit32(j, 0xC8DFFD20u | xd); /* ldar xd, [x9] */
+                emit32(j, 0xDAC00C00u | (xd << 5) | xd); /* rev xd, xd */
+                break;
+            }
+        } else {
+            switch (width) {
+            case 1:
+                emit32(j, (is_signed ? 0x39800120u : 0x39400120u) | xd); /* ldrsb/ldrb */
+                break;
+            case 2:
+                emit32(j, 0x79400120u | xd); /* ldrh wd, [x9] */
+                emit32(j, 0x5AC00400u | (xd << 5) | xd); /* rev16 wd, wd */
+                if (is_signed)
+                    emit32(j, 0x93403C00u | (xd << 5) | xd); /* sxth xd, wd */
+                break;
+            case 4:
+                emit32(j, 0xB9400120u | xd); /* ldr wd, [x9] */
+                emit32(j, 0x5AC00800u | (xd << 5) | xd); /* rev32 wd, wd */
+                if (is_signed)
+                    emit32(j, 0x93407C00u | (xd << 5) | xd); /* sxtw xd, wd */
+                break;
+            case 8:
+                emit32(j, 0xF9400120u | xd); /* ldr xd, [x9] */
+                emit32(j, 0xDAC00C00u | (xd << 5) | xd); /* rev xd, xd */
+                break;
+            }
         }
         guest_commit(j, rd, xd);
     } else {
         uint32 xs = guest_read(j, rd, A64_X15);
-        switch (width) {
-        case 1:
-            emit32(j, 0x39000120u | xs); /* strb ws, [x9] */
-            break;
-        case 2:
-            emit32(j, 0x5AC0040Fu | (xs << 5)); /* rev16 w15, ws */
-            emit32(j, 0x7900012Fu);             /* strh w15, [x9] */
-            break;
-        case 4:
-            emit32(j, 0x5AC0080Fu | (xs << 5)); /* rev32 w15, ws */
-            emit32(j, 0xB900012Fu);             /* str w15, [x9] */
-            break;
-        case 8:
-            emit32(j, 0xDAC00C0Fu | (xs << 5)); /* rev x15, xs */
-            emit32(j, 0xF900012Fu);             /* str x15, [x9] */
-            break;
+        if (j->smp_mode) {
+            /* [SPARCV9] TSO store-release ordering (STLR + LDAR preserves Store->Load too). */
+            switch (width) {
+            case 1:
+                emit32(j, 0x089FFD20u | xs); /* stlrb ws, [x9] */
+                break;
+            case 2:
+                emit32(j, 0x5AC0040Fu | (xs << 5)); /* rev16 w15, ws */
+                emit32(j, 0x489FFD2Fu);             /* stlrh w15, [x9] */
+                break;
+            case 4:
+                emit32(j, 0x5AC0080Fu | (xs << 5)); /* rev32 w15, ws */
+                emit32(j, 0x889FFD2Fu);             /* stlr w15, [x9] */
+                break;
+            case 8:
+                emit32(j, 0xDAC00C0Fu | (xs << 5)); /* rev x15, xs */
+                emit32(j, 0xC89FFD2Fu);             /* stlr x15, [x9] */
+                break;
+            }
+        } else {
+            switch (width) {
+            case 1:
+                emit32(j, 0x39000120u | xs); /* strb ws, [x9] */
+                break;
+            case 2:
+                emit32(j, 0x5AC0040Fu | (xs << 5)); /* rev16 w15, ws */
+                emit32(j, 0x7900012Fu);             /* strh w15, [x9] */
+                break;
+            case 4:
+                emit32(j, 0x5AC0080Fu | (xs << 5)); /* rev32 w15, ws */
+                emit32(j, 0xB900012Fu);             /* str w15, [x9] */
+                break;
+            case 8:
+                emit32(j, 0xDAC00C0Fu | (xs << 5)); /* rev x15, xs */
+                emit32(j, 0xF900012Fu);             /* str x15, [x9] */
+                break;
+            }
         }
     }
 }
@@ -2103,7 +2225,7 @@ static void emit_ldd_std_op(JIT_CTX *j, uint32 insn, t_uint64 pc, t_uint64 bail_
     emit_utlb_probe(j, pc, bail_npc, executed, is_store, 8u, JIT_ASI_DEFAULT, keep_npc);
 
     if (!is_store) {
-        emit32(j, 0xF940012Fu); /* ldr x15, [x9] */
+        emit32(j, j->smp_mode ? 0xC8DFFD2Fu : 0xF940012Fu); /* ldar/ldr x15, [x9] */
         emit32(j, 0xDAC00DEFu); /* rev x15, x15 */
         if (rd_hi != 0u) {
             uint32 xh = guest_write_reg(j, rd_hi, A64_X12);
@@ -2121,7 +2243,7 @@ static void emit_ldd_std_op(JIT_CTX *j, uint32 insn, t_uint64 pc, t_uint64 bail_
         emit32(j, 0x2A0003ECu | (xl << 16)); /* mov w12, wl */
         emit32(j, 0xAA00818Fu | (xh << 16)); /* orr x15, x12, xh, lsl #32 */
         emit32(j, 0xDAC00DEFu);              /* rev x15, x15 */
-        emit32(j, 0xF900012Fu);              /* str x15, [x9] */
+        emit32(j, j->smp_mode ? 0xC89FFD2Fu : 0xF900012Fu); /* stlr/str x15, [x9] */
     }
 }
 
@@ -2139,13 +2261,13 @@ static void emit_fp_mem_op(JIT_CTX *j, uint32 insn, t_uint64 pc, t_uint64 bail_n
     if (!is_store) {
         if (!is_double) {
             uint32 idx = rd & 0x1Fu;
-            emit32(j, 0xB940012Cu); /* ldr w12, [x9] */
+            emit32(j, j->smp_mode ? 0x88DFFD2Cu : 0xB940012Cu); /* ldar/ldr w12, [x9] */
             emit32(j, 0x5AC0098Cu); /* rev32 w12, w12 */
             emit_str32_off(j, A64_X12, A64_X19, fbase + idx * 4u);
             emit_fp_mark_dirty(j, idx);
         } else {
             uint32 idx = SPARC_DFREG(rd);
-            emit32(j, 0xF940012Cu); /* ldr x12, [x9] */
+            emit32(j, j->smp_mode ? 0xC8DFFD2Cu : 0xF940012Cu); /* ldar/ldr x12, [x9] */
             emit32(j, 0xDAC00D8Cu); /* rev x12, x12 */
             emit32(j, 0xD360FD8Du); /* lsr x13, x12, #32 */
             emit_str32_off(j, A64_X13, A64_X19, fbase + idx * 4u);
@@ -2157,15 +2279,49 @@ static void emit_fp_mem_op(JIT_CTX *j, uint32 insn, t_uint64 pc, t_uint64 bail_n
             uint32 idx = rd & 0x1Fu;
             emit_ldr32_off(j, A64_X12, A64_X19, fbase + idx * 4u);
             emit32(j, 0x5AC0098Cu); /* rev32 w12, w12 */
-            emit32(j, 0xB900012Cu); /* str w12, [x9] */
+            emit32(j, j->smp_mode ? 0x889FFD2Cu : 0xB900012Cu); /* stlr/str w12, [x9] */
         } else {
             uint32 idx = SPARC_DFREG(rd);
             emit_ldr32_off(j, A64_X13, A64_X19, fbase + idx * 4u);
             emit_ldr32_off(j, A64_X12, A64_X19, fbase + (idx + 1u) * 4u);
             emit32(j, 0xAA0D818Fu); /* orr x15, x12, x13, lsl #32 */
             emit32(j, 0xDAC00DEFu); /* rev x15, x15 */
-            emit32(j, 0xF900012Fu); /* str x15, [x9] */
+            emit32(j, j->smp_mode ? 0xC89FFD2Fu : 0xF900012Fu); /* stlr/str x15, [x9] */
         }
+    }
+}
+
+static void emit_swap_or_ldstub_op(JIT_CTX *j, uint32 insn, t_uint64 pc, uint32 executed,
+                                   t_bool is_ldstub, uint32 asi_kind)
+{
+    uint32 rd = SPARC_RD(insn);
+    uint32 x_swp;
+
+    emit_compute_ea_to_x10(j, insn);
+    emit_utlb_probe(j, pc, pc + 4ULL, executed, TRUE, is_ldstub ? 1u : 4u, asi_kind, FALSE);
+
+    if (is_ldstub) {
+        /* [SPARCV9 A.29] Host-atomic LDSTUB/LDSTUBA via ldaxrb/stlxrb + dmb ish. */
+        emit32(j, 0x52801FEEu); /* mov w14, #0xFF */
+        emit32(j, 0x085FFD2Fu); /* retry: ldaxrb w15, [x9] */
+        emit32(j, 0x080CFD2Eu); /* stlxrb w12, w14, [x9] */
+        emit32(j, 0x35FFFFCCu); /* cbnz w12, -8 (retry) */
+        emit32(j, 0xD5033BBFu); /* dmb ish */
+    } else {
+        /* [SPARCV9 A.53] Host-atomic SWAP/SWAPA via ldaxr/stlxr + dmb ish. */
+        x_swp = guest_read(j, rd, A64_X14);
+        emit32(j, 0x5AC0080Eu | (x_swp << 5)); /* rev32 w14, w_swp */
+        emit32(j, 0x885FFD2Fu); /* retry: ldaxr w15, [x9] */
+        emit32(j, 0x880CFD2Eu); /* stlxr w12, w14, [x9] */
+        emit32(j, 0x35FFFFCCu); /* cbnz w12, -8 (retry) */
+        emit32(j, 0xD5033BBFu); /* dmb ish */
+        emit32(j, 0x5AC009EFu); /* rev32 w15, w15 */
+    }
+    if (rd != 0u) {
+        uint32 xd = guest_write_reg(j, rd, A64_X15);
+        if (xd != A64_X15)
+            emit32(j, 0xAA0F03E0u | xd);
+        guest_commit(j, rd, xd);
     }
 }
 
@@ -2183,22 +2339,31 @@ static void emit_casa_op(JIT_CTX *j, uint32 insn, t_uint64 pc, uint32 executed,
     /* Probe utlb_write: guarantees RW permissions, big-endian, and non-code page. */
     emit_utlb_probe(j, pc, pc + 4ULL, executed, TRUE, is_64 ? 8u : 4u, asi_kind, FALSE);
 
+    /* Host-atomic big-endian CAS via ARM64 ldaxr/stlxr + clrex + dmb ish (__ATOMIC_SEQ_CST). */
     x_cmp = guest_read(j, rs2, A64_X13);
     x_swp = guest_read(j, rd,  A64_X14);
     if (!is_64) {
-        emit32(j, 0xB940012Fu);                  /* ldr w15, [x9] */
-        emit32(j, 0x5AC009EFu);                  /* rev32 w15, w15 */
-        emit32(j, 0x6B0001FFu | (x_cmp << 16));  /* cmp w15, w_cmp */
-        emit32(j, 0x54000061u);                  /* b.ne +12 (skip rev32 + str) */
-        emit32(j, 0x5AC0080Cu | (x_swp << 5));   /* rev32 w12, w_swp */
-        emit32(j, 0xB900012Cu);                  /* str w12, [x9] */
+        emit32(j, 0x5AC0080Du | (x_cmp << 5)); /* rev32 w13, w_cmp */
+        emit32(j, 0x5AC0080Eu | (x_swp << 5)); /* rev32 w14, w_swp */
+        emit32(j, 0x885FFD2Fu);                /* retry: ldaxr w15, [x9] */
+        emit32(j, 0x6B0D01FFu);                /* cmp w15, w13 */
+        emit32(j, 0x54000061u);                /* b.ne +12 (clrex) */
+        emit32(j, 0x880CFD2Eu);                /* stlxr w12, w14, [x9] */
+        emit32(j, 0x35FFFF8Cu);                /* cbnz w12, -16 (retry) */
+        emit32(j, 0xD5033F5Fu);                /* clrex */
+        emit32(j, 0xD5033BBFu);                /* dmb ish */
+        emit32(j, 0x5AC009EFu);                /* rev32 w15, w15 */
     } else {
-        emit32(j, 0xF940012Fu);                  /* ldr x15, [x9] */
-        emit32(j, 0xDAC00DEFu);                  /* rev x15, x15 */
-        emit32(j, 0xEB0001FFu | (x_cmp << 16));  /* cmp x15, x_cmp */
-        emit32(j, 0x54000061u);                  /* b.ne +12 (skip rev + str) */
-        emit32(j, 0xDAC00C0Cu | (x_swp << 5));   /* rev x12, x_swp */
-        emit32(j, 0xF900012Cu);                  /* str x12, [x9] */
+        emit32(j, 0xDAC00C0Du | (x_cmp << 5)); /* rev x13, x_cmp */
+        emit32(j, 0xDAC00C0Eu | (x_swp << 5)); /* rev x14, x_swp */
+        emit32(j, 0xC85FFD2Fu);                /* retry: ldaxr x15, [x9] */
+        emit32(j, 0xEB0D01FFu);                /* cmp x15, x13 */
+        emit32(j, 0x54000061u);                /* b.ne +12 (clrex) */
+        emit32(j, 0xC80CFD2Eu);                /* stlxr w12, x14, [x9] */
+        emit32(j, 0x35FFFF8Cu);                /* cbnz w12, -16 (retry) */
+        emit32(j, 0xD5033F5Fu);                /* clrex */
+        emit32(j, 0xD5033BBFu);                /* dmb ish */
+        emit32(j, 0xDAC00DEFu);                /* rev x15, x15 */
     }
     if (rd != 0u) {
         uint32 xd = guest_write_reg(j, rd, A64_X15);
@@ -2773,6 +2938,7 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
             if ((is_mem_insn_ex(insn, priv_mode, &st_flag, &w_dummy, &sg_flag, &asi_dummy) && st_flag) ||
                 (is_ldd_std_insn(insn, &st_flag) && st_flag) ||
                 (is_fp_mem_insn(insn, pef_mode, &st_flag, &dbl_flag) && st_flag) ||
+                is_swap_or_ldstub_insn(insn, priv_mode, &dbl_flag, &asi_dummy) ||
                 is_cas_insn(insn, priv_mode, &is64_flag, &asi_dummy))
                 has_store = TRUE;
         }
@@ -2816,6 +2982,7 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
     j.priv_mode = priv_mode;
     j.bypass_mode = bypass_mode;
     j.pef_mode = pef_mode;
+    j.smp_mode = ((win_key & 16u) != 0u);
     j.code_base_off = st->arena_used;
     j.slice_exit_off = st->slice_exit_off;
     j.trampoline_off = st->trampoline_off;
@@ -2925,6 +3092,8 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
             emit_ldd_std_op(&j, insn, cur_pc, cur_pc + 4ULL, i, is_store, FALSE);
         } else if (is_fp_mem_insn(insn, pef_mode, &is_store, &is_dbl)) {
             emit_fp_mem_op(&j, insn, cur_pc, cur_pc + 4ULL, i, is_store, is_dbl, FALSE);
+        } else if (is_swap_or_ldstub_insn(insn, priv_mode, &is_dbl, &asi_kind)) {
+            emit_swap_or_ldstub_op(&j, insn, cur_pc, i, is_dbl, asi_kind);
         } else if (is_cas_insn(insn, priv_mode, &is_64, &asi_kind)) {
             emit_casa_op(&j, insn, cur_pc, i, is_64, asi_kind);
         } else if (is_save_or_restore(insn)) {
@@ -3042,8 +3211,17 @@ static sparc_jit_fn compile_block(SPARC_CPU *cpu, t_uint64 start_pc, t_uint64 vp
             /* Publish sub-page bits before coarse page bit & utlb_write eviction. */
             __atomic_fetch_or(&jit_subpage_bitmap[p], smask, __ATOMIC_ACQ_REL);
             prev = __atomic_fetch_or(&jit_code_bitmap[p >> 6], bit, __ATOMIC_ACQ_REL);
-            if ((prev & bit) == 0ULL)
+            if ((prev & bit) == 0ULL) {
                 sparc_utlb_evict_write_phys(cpu, ppage);
+                if (sparc_ncpus > 1u) {
+                    /* Evict stale utlb_write entries on sibling vCPUs atomically. */
+                    uint32 ci;
+                    for (ci = 0u; ci < sparc_ncpus && ci < SPARC_MAX_CPUS; ci++) {
+                        if (ci != cpu->upa_mid)
+                            __atomic_fetch_add(&sparc_cpus[ci].utlb_dgen, 1u, __ATOMIC_RELEASE);
+                    }
+                }
+            }
         }
     }
     *chain_entry_out = (void *)(uintptr_t)(st->arena + chain_entry_off);
@@ -3095,9 +3273,10 @@ uint32 sparc_jit_exec(SPARC_CPU *cpu, int32 max_budget)
     gbank = (uint8)((entry_pstate & PSTATE_IG) ? 3u :
                     (entry_pstate & PSTATE_MG) ? 2u :
                     (entry_pstate & PSTATE_AG) ? 1u : 0u);
-    /* CWP-independent; pack PSTATE_AM (bit 2) and PSTATE_PEF (bit 3) alongside gbank (bits [1:0]). */
+    /* CWP-independent; pack PSTATE_AM (bit 2), PSTATE_PEF (bit 3), and smp_active (bit 4). */
     win_key = (uint8)(gbank | ((entry_pstate & PSTATE_AM) ? 4u : 0u) |
-                      ((entry_pstate & PSTATE_PEF) ? 8u : 0u));
+                      ((entry_pstate & PSTATE_PEF) ? 8u : 0u) |
+                      (__atomic_load_n(&sparc_smp_active, __ATOMIC_ACQUIRE) ? 16u : 0u));
     ctx_win_key = (uint32)ctx_key | ((uint32)win_key << 16);
 
     if (cpu->ifetch_page.valid &&

@@ -37,7 +37,11 @@ HARNESS_C = r"""
 static uint8_t ram[4u * 1024u * 1024u];
 uint8 *sparc_mem = ram;
 t_uint64 sparc_mem_size = sizeof(ram);
-SPARC_CPU sparc_cpu;
+SPARC_CPU sparc_cpus[SPARC_MAX_CPUS];
+uint32 sparc_ncpus = 1u;
+void sparc_intr_lock(void) {}
+void sparc_intr_unlock(void) {}
+t_bool sparc_vcpu_is_online(uint32 mid) { return mid == 0u; }
 void sparc_vcpu_wake(SPARC_CPU *cpu)
 {
     (void)cpu;

@@ -146,7 +146,7 @@ static t_bool e450_rtc_write_mode = FALSE;
 
 static time_t e450_rtc_current_time(void)
 {
-    return e450_rtc_boot_epoch + (time_t)(sparc_cpu.tick / (t_uint64)SPARC_MACH_CLOCK_HZ);
+    return e450_rtc_boot_epoch + (time_t)(sparc_cpu.tick / (t_uint64)sparc_cpu_clock_hz);
 }
 
 static void e450_nvram_init(void)
@@ -263,7 +263,7 @@ static void e450_rtc_write_byte(uint32 off, uint8 val)
                 hour >= 0 && hour <= 23 && min >= 0 && min <= 59 &&
                 sec >= 0 && sec <= 59) {
                 time_t new_ep = e450_rtc_utc_epoch(1968 + yr, mon, mday, hour, min, sec);
-                e450_rtc_boot_epoch = new_ep - (time_t)(sparc_cpu.tick / (t_uint64)SPARC_MACH_CLOCK_HZ);
+                e450_rtc_boot_epoch = new_ep - (time_t)(sparc_cpu.tick / (t_uint64)sparc_cpu_clock_hz);
                 e450_rtc_latched_time = new_ep;
                 e450_rtc_cached_now = (time_t)-1;
             }
@@ -877,23 +877,10 @@ static t_bool e450_ebus_mem_write(uint32 off, uint32 size, t_uint64 val)
     return TRUE;
 }
 
-t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
+static t_bool e450_mmio_read(t_uint64 pa, uint32 size, t_uint64 *val)
 {
     uint32 i;
     t_uint64 v = 0ULL;
-
-    if (!val)
-        return FALSE;
-
-    /* Guest RAM */
-    if (sparc_mem && pa < sparc_mem_size) {
-        if (size > sparc_mem_size - pa)
-            return FALSE;
-        for (i = 0u; i < size; i++)
-            v = (v << 8) | (t_uint64)sparc_mem[pa + i];
-        *val = v;
-        return TRUE;
-    }
 
     /* Clean-room PROM / OFWT / Scratch SRAM */
     if (pa >= U5_PHYS_PROM && pa <= U5_PHYS_PROM_END) {
@@ -965,19 +952,37 @@ t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
     return TRUE;
 }
 
-t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
+t_bool sparc_phys_read(t_uint64 pa, uint32 size, t_uint64 *val)
 {
     uint32 i;
+    t_uint64 v = 0ULL;
+    t_bool rc;
 
-    /* Guest RAM */
+    if (!val)
+        return FALSE;
+
+    /* Guest RAM stays lock-free in both 1-CPU and SMP modes. */
     if (sparc_mem && pa < sparc_mem_size) {
         if (size > sparc_mem_size - pa)
             return FALSE;
         for (i = 0u; i < size; i++)
-            sparc_mem[pa + i] = (uint8)((val >> ((size - 1u - i) * 8u)) & 0xFFu);
-        sparc_jit_invalidate_phys(pa, size);
+            v = (v << 8) | (t_uint64)sparc_mem[pa + i];
+        *val = v;
         return TRUE;
     }
+
+    if (__atomic_load_n(&sparc_smp_active, __ATOMIC_RELAXED)) {
+        sparc_io_lock();
+        rc = e450_mmio_read(pa, size, val);
+        sparc_io_unlock();
+        return rc;
+    }
+    return e450_mmio_read(pa, size, val);
+}
+
+static t_bool e450_mmio_write(t_uint64 pa, uint32 size, t_uint64 val)
+{
+    uint32 i;
 
     /* PROM scratch SRAM (top 64 KB writable to OFW ASM) */
     if (pa >= U5_PHYS_PROM + U5_PROM_SCRATCH_OFF && pa <= U5_PHYS_PROM_END) {
@@ -1042,6 +1047,30 @@ t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
     }
 
     return TRUE;
+}
+
+t_bool sparc_phys_write(t_uint64 pa, uint32 size, t_uint64 val)
+{
+    uint32 i;
+    t_bool rc;
+
+    /* Guest RAM stays lock-free in both 1-CPU and SMP modes. */
+    if (sparc_mem && pa < sparc_mem_size) {
+        if (size > sparc_mem_size - pa)
+            return FALSE;
+        for (i = 0u; i < size; i++)
+            sparc_mem[pa + i] = (uint8)((val >> ((size - 1u - i) * 8u)) & 0xFFu);
+        sparc_jit_invalidate_phys(pa, size);
+        return TRUE;
+    }
+
+    if (__atomic_load_n(&sparc_smp_active, __ATOMIC_RELAXED)) {
+        sparc_io_lock();
+        rc = e450_mmio_write(pa, size, val);
+        sparc_io_unlock();
+        return rc;
+    }
+    return e450_mmio_write(pa, size, val);
 }
 
 const uint8 *sparc_phys_host_ptr(t_uint64 pa_page)

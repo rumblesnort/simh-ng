@@ -670,13 +670,18 @@ t_bool sparc_asi_load(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_ui
         *val = cpu->lsu_ctrl;
         return TRUE;
     case ASI_INTR_DISPATCH_STATUS:
+        if (sparc_smp_active) sparc_intr_lock();
         *val = cpu->intr_dispatch_status;
+        if (sparc_smp_active) sparc_intr_unlock();
         return TRUE;
     case ASI_INTR_RECEIVE:
+        if (sparc_smp_active) sparc_intr_lock();
         *val = cpu->intr_rx_reg;
+        if (sparc_smp_active) sparc_intr_unlock();
         return TRUE;
     case ASI_UPA_CONFIG_REG:
-        *val = cpu->upa_config;
+        /* [US12] Return calling CPU's UPA_MID in bits [21:17]. */
+        *val = (cpu->upa_config & ~0x003E0000ULL) | ((t_uint64)(cpu->upa_mid & 0x1Fu) << 17);
         return TRUE;
     case ASI_ESTATE_ERR_EN:
         *val = cpu->estate_err_en;
@@ -688,10 +693,12 @@ t_bool sparc_asi_load(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_ui
         *val = cpu->afar;
         return TRUE;
     case ASI_INTR_R:
+        if (sparc_smp_active) sparc_intr_lock();
         if (va == 0x40) *val = cpu->intr_data[0];
         else if (va == 0x50) *val = cpu->intr_data[1];
         else if (va == 0x60) *val = cpu->intr_data[2];
         else *val = 0;
+        if (sparc_smp_active) sparc_intr_unlock();
         return TRUE;
     case ASI_IMMU:
         *val = mmu_reg_read(&cpu->immu, va);
@@ -766,9 +773,24 @@ t_bool sparc_asi_load(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_ui
         uint32 off = (uint32)(va & SPARC_PAGE_MASK);
         uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_D_MASK);
         const SPARC_UTLB_ENTRY *u = &cpu->utlb_read[uidx];
-        if (u->gen == cpu->utlb_dgen && u->ctx_key == key && u->vpn_tag == vpage &&
+        uint32 dgen = sparc_smp_active ? __atomic_load_n(&cpu->utlb_dgen, __ATOMIC_ACQUIRE) : cpu->utlb_dgen;
+        if (u->gen == dgen && u->ctx_key == key && u->vpn_tag == vpage &&
             u->host_page != NULL && off + size <= SPARC_PAGE_SIZE) {
-            t_uint64 v = sparc_ram_load_be(u->host_page + off, size);
+            t_uint64 v;
+            if (sparc_smp_active) {
+                switch (size) {
+                case 1: v = __atomic_load_n((const uint8 *)(u->host_page + off), __ATOMIC_ACQUIRE); break;
+                case 2: { uint16 t = __atomic_load_n((const uint16 *)(u->host_page + off), __ATOMIC_ACQUIRE);
+                          v = SPARC_HOST_LITTLE_ENDIAN ? __builtin_bswap16(t) : t; break; }
+                case 4: { uint32 t = __atomic_load_n((const uint32 *)(u->host_page + off), __ATOMIC_ACQUIRE);
+                          v = SPARC_HOST_LITTLE_ENDIAN ? __builtin_bswap32(t) : t; break; }
+                case 8: { t_uint64 t = __atomic_load_n((const t_uint64 *)(u->host_page + off), __ATOMIC_ACQUIRE);
+                          v = SPARC_HOST_LITTLE_ENDIAN ? __builtin_bswap64(t) : t; break; }
+                default: v = 0; break;
+                }
+            } else {
+                v = sparc_ram_load_be(u->host_page + off, size);
+            }
             if ((u->flags & 1u) && size > 1)
                 v = bswap_val(v, size);
             *val = v;
@@ -831,11 +853,13 @@ t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_u
         sparc_utlb_invalidate(cpu);
         return TRUE;
     case ASI_INTR_RECEIVE:
+        if (sparc_smp_active) sparc_intr_lock();
         cpu->intr_rx_reg = val;
-        sparc_irq_dirty = 1u;
+        __atomic_store_n(&cpu->irq_dirty, 1u, __ATOMIC_RELEASE);
+        if (sparc_smp_active) sparc_intr_unlock();
         return TRUE;
     case ASI_INTR_W: {
-        /* [US2I] Ch. 7: Mondo data regs at 0x40/0x50/0x60; dispatch at 0x70. */
+        /* [US12] §7.3.1: Mondo data regs at 0x40/0x50/0x60; dispatch at 0x70. */
         t_uint64 off = va & 0xFFULL;
         if (off == 0x40ULL) {
             cpu->xcall_buf[0] = val;
@@ -845,15 +869,37 @@ t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_u
             cpu->xcall_buf[2] = val;
         } else if (off == 0x70ULL) {
             uint32 mid = (uint32)((va >> 14) & 0x1Fu);
-            cpu->intr_dispatch_status = 0ULL;
-            if (mid == 0u)
-                sparc_xcall_send(&sparc_cpu, cpu->xcall_buf[0],
-                                 cpu->xcall_buf[1], cpu->xcall_buf[2]);
+            t_bool do_wake = FALSE;
+            sparc_intr_lock();
+            if (mid < sparc_ncpus && sparc_vcpu_is_online(mid)) {
+                SPARC_CPU *target = &sparc_cpus[mid];
+                if (target->intr_rx_reg & (1ULL << 5)) {
+                    /* Target mailbox BUSY: return NACK (bit 1) so sender retries. */
+                    cpu->intr_dispatch_status = (1ULL << 1);
+                } else {
+                    target->intr_data[0] = cpu->xcall_buf[0];
+                    target->intr_data[1] = cpu->xcall_buf[1];
+                    target->intr_data[2] = cpu->xcall_buf[2];
+                    target->intr_rx_reg |= (1ULL << 5);
+                    __atomic_store_n(&target->irq_dirty, 1u, __ATOMIC_RELEASE);
+                    cpu->intr_dispatch_status = 0ULL;
+                    do_wake = TRUE;
+                }
+            } else if (sparc_ncpus > 1u) {
+                /* Target offline/invalid: return NACK (bit 1). */
+                cpu->intr_dispatch_status = (1ULL << 1);
+            } else {
+                cpu->intr_dispatch_status = 0ULL;
+            }
+            sparc_intr_unlock();
+            if (do_wake)
+                sparc_vcpu_wake(&sparc_cpus[mid]);
         }
         return TRUE;
     }
     case ASI_UPA_CONFIG_REG:
-        cpu->upa_config = val;
+        /* [US12] Preserve read-only UPA_MID bits [21:17]. */
+        cpu->upa_config = (val & ~0x003E0000ULL) | ((t_uint64)(cpu->upa_mid & 0x1Fu) << 17);
         return TRUE;
     case ASI_ESTATE_ERR_EN:
         cpu->estate_err_en = val;
@@ -970,11 +1016,28 @@ t_bool sparc_asi_store(SPARC_CPU *cpu, t_uint64 va, uint32 asi, uint32 size, t_u
         uint32 off = (uint32)(va & SPARC_PAGE_MASK);
         uint32 uidx = (uint32)((va >> SPARC_PAGE_SHIFT) & SPARC_UTLB_D_MASK);
         const SPARC_UTLB_ENTRY *u = &cpu->utlb_write[uidx];
+        uint32 dgen = sparc_smp_active ? __atomic_load_n(&cpu->utlb_dgen, __ATOMIC_ACQUIRE) : cpu->utlb_dgen;
         /* Code pages are excluded from utlb_write (alias-safe SMC exclusion). */
-        if (u->gen == cpu->utlb_dgen && u->ctx_key == key && u->vpn_tag == vpage &&
+        if (u->gen == dgen && u->ctx_key == key && u->vpn_tag == vpage &&
             u->host_page != NULL && off + size <= SPARC_PAGE_SIZE) {
             t_uint64 wv = ((u->flags & 1u) && size > 1) ? bswap_val(val, size) : val;
-            sparc_ram_store_be(u->host_page + off, size, wv);
+            if (sparc_smp_active) {
+                switch (size) {
+                case 1: __atomic_store_n((uint8 *)(u->host_page + off), (uint8)wv, __ATOMIC_RELEASE); break;
+                case 2: __atomic_store_n((uint16 *)(u->host_page + off),
+                                         SPARC_HOST_LITTLE_ENDIAN ? __builtin_bswap16((uint16)wv) : (uint16)wv,
+                                         __ATOMIC_RELEASE); break;
+                case 4: __atomic_store_n((uint32 *)(u->host_page + off),
+                                         SPARC_HOST_LITTLE_ENDIAN ? __builtin_bswap32((uint32)wv) : (uint32)wv,
+                                         __ATOMIC_RELEASE); break;
+                case 8: __atomic_store_n((t_uint64 *)(u->host_page + off),
+                                         SPARC_HOST_LITTLE_ENDIAN ? __builtin_bswap64(wv) : wv,
+                                         __ATOMIC_RELEASE); break;
+                default: break;
+                }
+            } else {
+                sparc_ram_store_be(u->host_page + off, size, wv);
+            }
             return TRUE;
         }
     }

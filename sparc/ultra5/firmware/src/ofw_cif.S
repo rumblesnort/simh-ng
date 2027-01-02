@@ -4572,6 +4572,50 @@ cif_do_halt:
     retl
     clr     %o0
 
+! ==================== [OBP3] Multi-CPU SMP CIF Services ====================
+! SUNW,start-cpu(nodeid_or_cpuid, pc, arg) / SUNW,start-cpu-by-cpuid(cpuid, pc, arg)
+cif_do_start_cpu:
+    ldx     [%o0 + 24], %o1          ! a[0] = nodeid or upa_mid
+    ldx     [%o0 + 32], %o2          ! a[1] = entry pc
+    ldx     [%o0 + 40], %o3          ! a[2] = arg (%o0 for secondary)
+    hcall   10                       ! writes status (0 / -1) to %o1
+    ldx     [%o0 + 16], %o5          ! nrets
+    cmp     %o5, 1
+    bl      %xcc, 1f
+    nop
+    ldx     [%o0 + 8], %o2           ! nargs
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    stx     %o1, [%o0 + %o2]         ! ret[0] = status
+1:
+    retl
+    clr     %o0
+
+cif_do_stop_self:
+    hcall   11
+    retl
+    clr     %o0
+
+cif_do_idle_self:
+    hcall   12
+    retl
+    clr     %o0
+
+cif_do_resume_cpu:
+    ldx     [%o0 + 24], %o1          ! a[0] = nodeid or upa_mid
+    hcall   13                       ! writes status (0 / -1) to %o1
+    ldx     [%o0 + 16], %o5          ! nrets
+    cmp     %o5, 1
+    bl      %xcc, 1f
+    nop
+    ldx     [%o0 + 8], %o2           ! nargs
+    sllx    %o2, 3, %o2
+    add     %o2, 24, %o2
+    stx     %o1, [%o0 + %o2]         ! ret[0] = status
+1:
+    retl
+    clr     %o0
+
 ! ==================== Pure-ASM CIF boot / reset-all ====================
 ! Parses optional guest bspec ("host:..." vs "cdrom"/"ide2" vs disk + bootargs),
 ! writes SRAM boot descriptor, clears dynamic properties & sector cache, switches
@@ -4836,6 +4880,11 @@ cif_svc_table:
     .word s_svc_write - cif_pc_ref,       cif_do_write - cif_pc_ref,        3, 0
     .word s_svc_seek - cif_pc_ref,        cif_do_seek - cif_pc_ref,         3, 1
     .word s_svc_poweroff - cif_pc_ref,    cif_do_halt - cif_pc_ref,         0, 0
+    .word s_svc_start_cpu - cif_pc_ref,   cif_do_start_cpu - cif_pc_ref,    3, 0
+    .word s_svc_start_cpu_id - cif_pc_ref, cif_do_start_cpu - cif_pc_ref,   3, 0
+    .word s_svc_stop_self - cif_pc_ref,   cif_do_stop_self - cif_pc_ref,    0, 0
+    .word s_svc_idle_self - cif_pc_ref,   cif_do_idle_self - cif_pc_ref,    0, 0
+    .word s_svc_resume_cpu - cif_pc_ref,  cif_do_resume_cpu - cif_pc_ref,   1, 0
     .word s_svc_exit - cif_pc_ref,        cif_do_halt - cif_pc_ref,         0, 0
     .word s_svc_enter - cif_pc_ref,       cif_do_halt - cif_pc_ref,         0, 0
     .word s_svc_boot - cif_pc_ref,        cif_do_boot - cif_pc_ref,         0, 0
@@ -4905,6 +4954,11 @@ s_svc_read:        .asciz "read"
 s_svc_write:       .asciz "write"
 s_svc_seek:        .asciz "seek"
 s_svc_poweroff:    .asciz "SUNW,power-off"
+s_svc_start_cpu:   .asciz "SUNW,start-cpu"
+s_svc_start_cpu_id:.asciz "SUNW,start-cpu-by-cpuid"
+s_svc_stop_self:   .asciz "SUNW,stop-self"
+s_svc_idle_self:   .asciz "SUNW,idle-self"
+s_svc_resume_cpu:  .asciz "SUNW,resume-cpu"
 s_svc_exit:        .asciz "exit"
 s_svc_enter:       .asciz "enter"
 s_svc_boot:        .asciz "boot"

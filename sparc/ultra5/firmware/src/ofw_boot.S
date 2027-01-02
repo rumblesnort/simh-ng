@@ -439,10 +439,23 @@ boot_pc_ref:
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
 
-    ! Line 2: "Clean-Room Open Firmware 3.x (OBP-compatible)  --  <MHz> MHz, <MEM> MB memory installed.\n"
+    ! Line 2: "Clean-Room Open Firmware 3.x (OBP-compatible)  --  [<N>x ]<MHz> MHz, <MEM> MB memory installed.\n"
     set     s_por_line2_a - boot_pc_ref, %o1
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
+    setx    BOOT_SRAM_PA, %g1, %o5
+    mov     0x61C, %g1                      ! OF_SRAM_NCPUS
+    lduwa   [%o5 + %g1] 0x14, %o1
+    cmp     %o1, 1
+    bleu    %xcc, 19f
+    nop
+    call    ban_put_dec
+    nop
+    call    ofw_uart_putc
+    mov     0x78, %o1                       ! 'x'
+    call    ofw_uart_putc
+    mov     0x20, %o1                       ! ' '
+19:
     setx    BOOT_SRAM_PA, %g1, %o5
     mov     0x34, %g1
     lduwa   [%o5 + %g1] 0x14, %o1           ! clock_khz
