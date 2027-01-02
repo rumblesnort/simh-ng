@@ -176,8 +176,8 @@
 #define MIPS_MACH_IS_R10K       TRUE
 #define MIPS_MACH_IS_MIPS4      TRUE
 #define MIPS_MACH_RAM_BASE      0ULL
-#define MIPS_MACH_INITMEM       (512u * 1024u * 1024u)
-#define MIPS_MACH_MAXMEM        (512u * 1024u * 1024u) /* Stage 1-3 default; Stage 5 scales to 4 GB */
+#define MIPS_MACH_INITMEM       (256u * 1024u * 1024u)
+#define MIPS_MACH_MAXMEM        (508u * 1024u * 1024u) /* Clamp below 0x1FC00000 PROM window */
 
 #elif defined(MIPS_MACH_MAGNUM)
 /* MIPS Magnum R4000 (R4030 / Jazz, Little-Endian ARC) */

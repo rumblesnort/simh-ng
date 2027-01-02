@@ -113,12 +113,30 @@ static void bridge_eval_irq(void)
 {
     uint32 active = br.int_status & br.int_enable;
     uint32 i;
+    /* P2-3: OR all PCI sources sharing the same Hub vector before set/clr */
+    uint64_t assert_lo = 0ULL, assert_hi = 0ULL;
+    uint64_t seen_lo = 0ULL, seen_hi = 0ULL;
     for (i = 0; i < 8u; i++) {
         uint32 hub_bit = br.int_host[i] & 0x7Fu;
-        if (active & (1u << i))
-            ip27_hub_irq_set(hub_bit);
-        else
-            ip27_hub_irq_clr(hub_bit);
+        if (hub_bit < 64u) {
+            seen_lo |= (1ULL << hub_bit);
+            if (active & (1u << i))
+                assert_lo |= (1ULL << hub_bit);
+        } else {
+            seen_hi |= (1ULL << (hub_bit - 64u));
+            if (active & (1u << i))
+                assert_hi |= (1ULL << (hub_bit - 64u));
+        }
+    }
+    for (i = 0; i < 64u; i++) {
+        if (seen_lo & (1ULL << i)) {
+            if (assert_lo & (1ULL << i)) ip27_hub_irq_set(i);
+            else                         ip27_hub_irq_clr(i);
+        }
+        if (seen_hi & (1ULL << i)) {
+            if (assert_hi & (1ULL << i)) ip27_hub_irq_set(64u + i);
+            else                         ip27_hub_irq_clr(64u + i);
+        }
     }
 }
 
@@ -175,6 +193,10 @@ t_bool ip27_bridge_dma_wr(uint32 pci_addr, const uint8 *buf, uint32 len)
 
 uint32 ip27_bridge_read(uint32 off, uint32 width)
 {
+    uint32 isp0_base = ip27_isp_mmio_base(0u);
+    uint32 isp1_base = ip27_isp_mmio_base(1u);
+    uint32 ioc3_base = ip27_ioc3_mmio_base();
+
     if (off >= BRIDGE_PCI_CFG_BASE && off < BRIDGE_PCI_CFG_END) {
         uint32 rel = off - BRIDGE_PCI_CFG_BASE;
         uint32 dev = (rel >> 12) & 7u;
@@ -186,17 +208,23 @@ uint32 ip27_bridge_read(uint32 off, uint32 width)
         return w;
     }
 
-    if (off >= IP27_ISP0_MMIO_OFF && off < IP27_ISP0_MMIO_OFF + IP27_ISP0_MMIO_SIZE)
-        return ip27_isp_read(0u, off - IP27_ISP0_MMIO_OFF, width);
-    if (off >= IP27_ISP1_MMIO_OFF && off < IP27_ISP1_MMIO_OFF + IP27_ISP1_MMIO_SIZE)
-        return ip27_isp_read(1u, off - IP27_ISP1_MMIO_OFF, width);
-    if (off >= IP27_IOC3_MMIO_OFF && off < IP27_IOC3_MMIO_OFF + IP27_IOC3_MMIO_SIZE)
-        return ip27_ioc3_read(off - IP27_IOC3_MMIO_OFF, width);
+    if (isp0_base != 0u && off >= isp0_base && off < isp0_base + IP27_ISP0_MMIO_SIZE)
+        return ip27_isp_read(0u, bridge_swizzle_addr(off - isp0_base, width), width);
+    if (isp1_base != 0u && off >= isp1_base && off < isp1_base + IP27_ISP1_MMIO_SIZE)
+        return ip27_isp_read(1u, bridge_swizzle_addr(off - isp1_base, width), width);
+    if (ioc3_base != 0u && off >= ioc3_base && off < ioc3_base + IP27_IOC3_MMIO_SIZE)
+        return ip27_ioc3_read(bridge_swizzle_addr(off - ioc3_base, width), width);
 
     if (off >= BRIDGE_ATE_RAM_BASE && off < BRIDGE_ATE_RAM_BASE + (BRIDGE_ATE_RAM_COUNT * 8u)) {
         uint32 idx = (off - BRIDGE_ATE_RAM_BASE) / 8u;
         uint64_t ate = br.ate[idx];
         return (off & 4u) ? (uint32)(ate & 0xFFFFFFFFULL) : (uint32)(ate >> 32);
+    }
+
+    /* P1-1: Bridge registers are 64-bit BE doublewords with 32-bit payload at +4 */
+    if (width == 8u) {
+        off |= 4u;
+        width = 4u;
     }
 
     switch (off & ~3u) {
@@ -220,6 +248,10 @@ uint32 ip27_bridge_read(uint32 off, uint32 width)
 
 void ip27_bridge_write(uint32 off, uint32 width, uint32 val)
 {
+    uint32 isp0_base = ip27_isp_mmio_base(0u);
+    uint32 isp1_base = ip27_isp_mmio_base(1u);
+    uint32 ioc3_base = ip27_ioc3_mmio_base();
+
     if (off >= BRIDGE_PCI_CFG_BASE && off < BRIDGE_PCI_CFG_END) {
         uint32 rel = off - BRIDGE_PCI_CFG_BASE;
         uint32 dev = (rel >> 12) & 7u;
@@ -236,16 +268,16 @@ void ip27_bridge_write(uint32 off, uint32 width, uint32 val)
         return;
     }
 
-    if (off >= IP27_ISP0_MMIO_OFF && off < IP27_ISP0_MMIO_OFF + IP27_ISP0_MMIO_SIZE) {
-        ip27_isp_write(0u, off - IP27_ISP0_MMIO_OFF, width, val);
+    if (isp0_base != 0u && off >= isp0_base && off < isp0_base + IP27_ISP0_MMIO_SIZE) {
+        ip27_isp_write(0u, bridge_swizzle_addr(off - isp0_base, width), width, val);
         return;
     }
-    if (off >= IP27_ISP1_MMIO_OFF && off < IP27_ISP1_MMIO_OFF + IP27_ISP1_MMIO_SIZE) {
-        ip27_isp_write(1u, off - IP27_ISP1_MMIO_OFF, width, val);
+    if (isp1_base != 0u && off >= isp1_base && off < isp1_base + IP27_ISP1_MMIO_SIZE) {
+        ip27_isp_write(1u, bridge_swizzle_addr(off - isp1_base, width), width, val);
         return;
     }
-    if (off >= IP27_IOC3_MMIO_OFF && off < IP27_IOC3_MMIO_OFF + IP27_IOC3_MMIO_SIZE) {
-        ip27_ioc3_write(off - IP27_IOC3_MMIO_OFF, width, val);
+    if (ioc3_base != 0u && off >= ioc3_base && off < ioc3_base + IP27_IOC3_MMIO_SIZE) {
+        ip27_ioc3_write(bridge_swizzle_addr(off - ioc3_base, width), width, val);
         return;
     }
 
@@ -256,6 +288,11 @@ void ip27_bridge_write(uint32 off, uint32 width, uint32 val)
         else
             br.ate[idx] = (br.ate[idx] & 0x00000000FFFFFFFFULL) | ((uint64_t)val << 32);
         return;
+    }
+
+    if (width == 8u) {
+        off |= 4u;
+        width = 4u;
     }
 
     switch (off & ~3u) {

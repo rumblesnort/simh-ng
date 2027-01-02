@@ -54,9 +54,13 @@
 #define IP27_PROM_SIZE          (1024u * 1024u)
 #define IP27_HSPEC_SIZE         (1024u * 1024u)
 
-/* Hub Local Register Space (inside IP27_PA_IO_BIT, offset 0x000000..0x7FFFFF) */
+/* Hub Local Register Space (inside IP27_PA_IO_BIT):
+   Direct window:     0x00000000..0x007FFFFF
+   LOCAL_HUB alias:   0x01000000..0x017FFFFF ([SGI-SN0]) */
 #define IP27_HUB_BASE           0x00000000ULL
 #define IP27_HUB_END            0x00800000ULL
+#define IP27_HUB_ALIAS_BASE     0x01000000ULL
+#define IP27_HUB_ALIAS_END      0x01800000ULL
 
 /* Hub PI registers ([SGI-SN0]) */
 #define HUB_PI_CPU_NUM          0x000020u
@@ -85,6 +89,11 @@
 #define HUB_II_WCR              0x400020u
 #define HUB_II_IBLS0            0x410000u
 #define HUB_II_WID_ID_VAL       0xC1020013u  /* Hub XIO Widget ID */
+
+/* Hub NI registers ([SGI-SN0]) */
+#define HUB_NI_STATUS_REV_ID    0x600000u
+/* IP27 SN0 Hub rev 2.3 (bits [11:8]=3 rev, bits [15:12]=0 chipid=Hub) */
+#define HUB_NI_STATUS_REV_VAL   0x0000000000000300ULL
 
 /* Bridge XIO-to-PCI ASIC (Widget 0xF, [SGI-SN0]) */
 #define IP27_BRIDGE_BASE        0x0F000000ULL
@@ -182,6 +191,7 @@ t_bool  ip27_bridge_dma_wr(uint32 pci_addr, const uint8 *buf, uint32 len);
 
 /* IOC3 interface */
 void    ip27_ioc3_reset(void);
+uint32  ip27_ioc3_mmio_base(void);
 uint32  ip27_ioc3_read(uint32 off, uint32 width);
 void    ip27_ioc3_write(uint32 off, uint32 width, uint32 val);
 uint32  ip27_ioc3_pci_cfg_read(uint32 reg);
@@ -189,6 +199,8 @@ void    ip27_ioc3_pci_cfg_write(uint32 reg, uint32 val);
 
 /* ISP1040B interface (ctrl = 0 or 1) */
 void    ip27_isp_reset(uint32 ctrl);
+void    ip27_isp_reset_chip(uint32 ctrl);
+uint32  ip27_isp_mmio_base(uint32 ctrl);
 uint32  ip27_isp_read(uint32 ctrl, uint32 off, uint32 width);
 void    ip27_isp_write(uint32 ctrl, uint32 off, uint32 width, uint32 val);
 uint32  ip27_isp_pci_cfg_read(uint32 ctrl, uint32 reg);

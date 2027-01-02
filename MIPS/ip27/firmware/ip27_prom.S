@@ -27,21 +27,22 @@
 .equ IOC3_OFF,           0x0F220000
 .equ UART_A_OFF,         0x0F240178
 
-.equ UART_RBR,           0
-.equ UART_THR,           0
-.equ UART_LSR,           5
+# Unified Bridge BE sub-word swizzle ([SGI-SN0]): byte off^3, halfword off^2
+.equ UART_RBR,           3           # 0 ^ 3
+.equ UART_THR,           3           # 0 ^ 3
+.equ UART_LSR,           6           # 5 ^ 3
 
-# ISP1040B registers ([ISP1040])
-.equ ISP_ICR,            0x06
-.equ ISP_ISR,            0x08
-.equ ISP_SEMA,           0x0A
-.equ ISP_MBOX0,          0x70
-.equ ISP_MBOX1,          0x72
-.equ ISP_MBOX2,          0x74
-.equ ISP_MBOX3,          0x76
-.equ ISP_MBOX4,          0x78
-.equ ISP_MBOX5,          0x7A
-.equ ISP_HCCR,           0xC0
+# ISP1040B registers ([ISP1040]), Bridge halfword swizzled (off^2)
+.equ ISP_ICR,            0x04        # 0x06 ^ 2
+.equ ISP_ISR,            0x0A        # 0x08 ^ 2
+.equ ISP_SEMA,           0x08        # 0x0A ^ 2
+.equ ISP_MBOX0,          0x72        # 0x70 ^ 2
+.equ ISP_MBOX1,          0x70        # 0x72 ^ 2
+.equ ISP_MBOX2,          0x76        # 0x74 ^ 2
+.equ ISP_MBOX3,          0x74        # 0x76 ^ 2
+.equ ISP_MBOX4,          0x7A        # 0x78 ^ 2
+.equ ISP_MBOX5,          0x78        # 0x7A ^ 2
+.equ ISP_HCCR,           0xC2        # 0xC0 ^ 2
 
 .equ DMA_WIN_BASE,       0x80000000
 
@@ -52,6 +53,7 @@
 .equ KLDIR_MAGIC_LO,     0x505F5357  # "P_SW"
 .equ ARCS_VEC_OFF,       0x00003000
 .equ ARCS_PRIV_VEC_OFF,  0x00003800  # 64 x 8B PrivateVector table ([ARCS64])
+.equ KLCONFIG_OFF,       0x00004000  # NASID-0 KLCONFIG lboard_t/klinfo_t area ([SGI-SN0])
 .equ REQ_Q_PA,           0x01800000
 .equ RSP_Q_PA,           0x01801000
 .equ DMA_BUF_PA,         0x01802000
@@ -75,12 +77,16 @@
 .equ AS_DISK_POS,        0x000       # u64 current byte offset for fd=2
 .equ AS_FD_TYPE,         0x008       # u32 unused/pad
 .equ AS_PART_OFF,        0x010       # u64 byte offset of opened SGI VolHdr partition
-.equ AS_MEMDESC0,        0x040       # 32B descriptor 0 (FirmwareTemporary: 0..2MB)
-.equ AS_MEMDESC1,        0x060       # 32B descriptor 1 (FreeMemory: 2MB..RAM_MB)
-.equ AS_SYSID,           0x080       # 20B VendorId[8] + ProductId[8]
-.equ AS_COMP_ROOT,       0x0A0       # 64B root COMPONENT
-.equ AS_ARGV,            0x100       # 4 x u64 argv pointers
-.equ AS_ENVP,            0x120       # 4 x u64 envp pointers
+.equ AS_MEMDESC0,        0x040       # 32B desc 0 (FirmwarePermanent: 0..2MB)
+.equ AS_MEMDESC1,        0x060       # 32B desc 1 (FreeMemory: 2MB..24MB)
+.equ AS_MEMDESC2,        0x080       # 32B desc 2 (FirmwarePermanent: 24MB..25MB)
+.equ AS_MEMDESC3,        0x0A0       # 32B desc 3 (FreeMemory: 25MB..RAM_MB)
+.equ AS_SYSID,           0x0C0       # 20B VendorId[8] + ProductId[8]
+.equ AS_COMP_ROOT,       0x0E0       # 64B root COMPONENT
+.equ AS_ARGV,            0x120       # 4 x u64 argv pointers
+.equ AS_ENVP,            0x140       # 4 x u64 envp pointers
+.equ AS_TIME,            0x160       # 32B TIMEINFO buffer
+.equ AS_REL_TIME,        0x178       # u32 monotonic counter for GetRelativeTime
 .equ AS_TEMP_STR,        0x180       # scratch for boot line / env
 
 # ----------------------------------------------------------------------------
@@ -791,22 +797,16 @@ diag_fail:
 # Initialize KLCONFIG, GDA, SPB & ARCS64 Vector Table
 # ----------------------------------------------------------------------------
 init_sn0_tables:
-    # KLCONFIG header at HSPEC 0x96000000_00000000 ([SGI-SN0])
-    li      $t0, 0x4B4C4346     # "KLCF"
-    sw      $t0, 0($s5)
-    li      $t0, 1              # version
-    sw      $t0, 4($s5)
-    li      $t0, 64             # header size
-    sw      $t0, 8($s5)
-    sw      $s1, 12($s5)        # RAM MB
-
-    # GDA at HSPEC 0x96000000_00000400 ([SGI-SN0])
-    daddiu  $t0, $s5, GDA_OFF
-    li      $t1, 0x58464552     # GDA_MAGIC
+    # P0-2: Do NOT write a fake "KLCF" header at offset 0 (now aliases node RAM PA 0..0xF).
+    # GDA at node-0 physical 0x400 ([SGI-SN0]): magic, version, masterid, nasidtable[0]=0
+    daddiu  $t0, $s6, GDA_OFF
+    li      $t1, 0x58464552     # GDA_MAGIC ("XFER")
     sw      $t1, 0($t0)
     li      $t1, 1              # version
     sw      $t1, 4($t0)
-    sw      $zero, 8($t0)       # masterid = 0
+    sw      $zero, 8($t0)       # promop = 0
+    sw      $zero, 12($t0)      # masterid = 0
+    sh      $zero, 0x20($t0)    # g_nasidtable[0] = 0 (NASID 0)
 
     # Zero ARCS_STATE_PA + ARCS_RESTART_PA
     li      $t0, ARCS_RESTART_PA
@@ -829,23 +829,38 @@ init_sn0_tables:
     bnez    $t1, 1b
     nop
 
-    # Build ARCS64 memory descriptors ([ARCS64])
-    # Descriptor 0: FirmwareTemporary, base=0 pages, count=512 pages (2 MB)
+    # Build ARCS64 memory descriptors ([ARCS64], SGI enum):
+    #   3 = FreeMemory, 6 = FirmwareTemporary, 7 = FirmwarePermanent
     li      $t0, ARCS_STATE_PA
     daddu   $t0, $s6, $t0
-    li      $t1, 2              # MemoryFirmwareTemporary
+    # Desc 0: FirmwarePermanent(7), [0 MB, 2 MB) -> SPB/KLDIR/KLCONFIG/ARCS_VEC
+    li      $t1, 7
     sw      $t1, AS_MEMDESC0+0($t0)
     sd      $zero, AS_MEMDESC0+8($t0)
     li      $t1, 512            # 512 x 4KB = 2 MB
     sd      $t1, AS_MEMDESC0+16($t0)
-    # Descriptor 1: FreeMemory, base=512 pages, count=(RAM_MB*256 - 512)
-    li      $t1, 3              # MemoryFree
+    # Desc 1: FreeMemory(3), [2 MB, 24 MB)
+    li      $t1, 3
     sw      $t1, AS_MEMDESC1+0($t0)
     li      $t1, 512
     sd      $t1, AS_MEMDESC1+8($t0)
+    li      $t1, 5632           # (24 - 2) * 256 = 5632 pages
+    sd      $t1, AS_MEMDESC1+16($t0)
+    # Desc 2: FirmwarePermanent(7), [24 MB, 25 MB) -> firmware workspace & stack
+    li      $t1, 7
+    sw      $t1, AS_MEMDESC2+0($t0)
+    li      $t1, 6144           # 24 * 256
+    sd      $t1, AS_MEMDESC2+8($t0)
+    li      $t1, 256            # 1 MB
+    sd      $t1, AS_MEMDESC2+16($t0)
+    # Desc 3: FreeMemory(3), [25 MB, RAM_MB)
+    li      $t1, 3
+    sw      $t1, AS_MEMDESC3+0($t0)
+    li      $t1, 6400           # 25 * 256
+    sd      $t1, AS_MEMDESC3+8($t0)
     sll     $t2, $s1, 8         # RAM_MB * 256 (4KB pages)
-    daddiu  $t2, $t2, -512
-    sd      $t2, AS_MEMDESC1+16($t0)
+    daddiu  $t2, $t2, -6400
+    sd      $t2, AS_MEMDESC3+16($t0)
 
     # Populate SystemId ("SGI-IP27" generic tag)
     li      $t1, 0x5347492D     # "SGI-"
@@ -853,25 +868,117 @@ init_sn0_tables:
     li      $t1, 0x49503237     # "IP27"
     sw      $t1, AS_SYSID+4($t0)
 
-    # KLDIR at node-0 physical 0x2000.  Like real IP27 firmware we expose NO
-    # ARCS component tree (GetChild(NULL) == NULL); OpenBSD boot64 and IRIX
-    # sash64 then identify the machine through KLDIR/KLCONFIG instead.
-    # boot64 checks for the 64-bit magic "CM_SP_SW" at KLDIR+0x40.  [SGI-SN0]
-    # boot64 probes HSPEC node-0 KLDIR (0x96000000_00002000+0x40).
+    # KLDIR at node-0 physical 0x2000 ([SGI-SN0], 64B entries).
+    # Entry 0 (0x2000): GDA entry
+    # Entry 1 (0x2040): LAUNCH / boot64 magic ("CM_SP_SW") + KLCONFIG pointer
     li      $t1, KLDIR_OFF
-    daddu   $t1, $s5, $t1
+    daddu   $t1, $s6, $t1
+    li      $t2, 0x100
+0:
+    sd      $zero, 0($t1)
+    daddiu  $t1, $t1, 8
+    daddiu  $t2, $t2, -1
+    bnez    $t2, 0b
+    nop
+
+    li      $t1, KLDIR_OFF
+    daddu   $t1, $s6, $t1
+    # KLDIR[0] -> GDA @ 0x400
+    li      $t2, GDA_OFF
+    sd      $t2, 0x08($t1)      # offset
+    daddu   $t3, $s6, $t2
+    sd      $t3, 0x10($t1)      # pointer
+    li      $t2, 0x400
+    sd      $t2, 0x18($t1)      # size
+    li      $t2, 1
+    sd      $t2, 0x20($t1)      # count
+
+    # KLDIR[1] (+0x40) -> magic "CM_SP_SW" + KLCONFIG @ 0x4000
     li      $t2, KLDIR_MAGIC_HI
     dsll32  $t2, $t2, 0
     li      $t3, KLDIR_MAGIC_LO
     dsll32  $t3, $t3, 0
     dsrl32  $t3, $t3, 0
     or      $t2, $t2, $t3
-    sd      $t2, 0x40($t1)
+    sd      $t2, 0x40($t1)      # magic
+    li      $t2, KLCONFIG_OFF
+    sd      $t2, 0x48($t1)      # offset
+    daddu   $t3, $s6, $t2
+    sd      $t3, 0x50($t1)      # pointer
+    li      $t2, 0x4000
+    sd      $t2, 0x58($t1)      # size
+    li      $t2, 1
+    sd      $t2, 0x60($t1)      # count
 
-    # Zero ARCS_VEC table (64 entries x 8B) and prefill with arcs_stub_ret
+    # Clean-room NASID-0 KLCONFIG (lboard_t linked list at KLCONFIG_OFF, [SGI-SN0])
+    # Zero 2 KB area
+    li      $t1, KLCONFIG_OFF
+    daddu   $t1, $s6, $t1
+    li      $t2, 256
+1:
+    sd      $zero, 0($t1)
+    daddiu  $t1, $t1, 8
+    daddiu  $t2, $t2, -1
+    bnez    $t2, 1b
+    nop
+
+    li      $t1, KLCONFIG_OFF
+    daddu   $t1, $s6, $t1
+    # lboard 0 (0x4000): IP27 Node board (KLTYPE_IP27 = 0x11)
+    li      $t2, 0x4B4C4244     # "KLBD" magic
+    sw      $t2, 0x00($t1)
+    li      $t2, 0x11           # brd_type = IP27
+    sh      $t2, 0x08($t1)
+    li      $t2, 0x00           # brd_nasid = 0
+    sh      $t2, 0x0A($t1)
+    li      $t2, 0x01           # brd_slot = 1
+    sb      $t2, 0x0C($t1)
+    li      $t2, 0x03           # brd_numcompts = 3 (hub, cpu, membnk)
+    sh      $t2, 0x10($t1)
+    li      $t2, 0x0100         # brd_next -> BASEIO @ +0x100
+    sw      $t2, 0x14($t1)
+    # klinfo 0 @ +0x20: klhub (type 1)
+    li      $t2, 1
+    sb      $t2, 0x20($t1)
+    sw      $s0, 0x24($t1)      # hub/rev tag
+    # klinfo 1 @ +0x40: klcpu (type 2, R10K/R12K PRId)
+    li      $t2, 2
+    sb      $t2, 0x40($t1)
+    sw      $s0, 0x44($t1)      # CPU PRId
+    # klinfo 2 @ +0x60: klmembnk (type 3, RAM MB)
+    li      $t2, 3
+    sb      $t2, 0x60($t1)
+    sw      $s1, 0x64($t1)      # RAM MB
+
+    # lboard 1 (0x4100): BASEIO board (Bridge 0xC002, IOC3, ISP0/1)
+    daddiu  $t1, $t1, 0x100
+    li      $t2, 0x4B4C4244     # "KLBD" magic
+    sw      $t2, 0x00($t1)
+    li      $t2, 0x21           # brd_type = BASEIO
+    sh      $t2, 0x08($t1)
+    li      $t2, 0x03           # brd_numcompts = 3 (bridge, ioc3, scsi)
+    sh      $t2, 0x10($t1)
+    sw      $zero, 0x14($t1)    # brd_next = 0 (end of list)
+    # klinfo 0 @ +0x20: Bridge (type 4)
+    li      $t2, 4
+    sb      $t2, 0x20($t1)
+    li      $t2, 0xC0020013
+    sw      $t2, 0x24($t1)
+    # klinfo 1 @ +0x40: IOC3 (type 5)
+    li      $t2, 5
+    sb      $t2, 0x40($t1)
+    li      $t2, 0x000310A9
+    sw      $t2, 0x44($t1)
+    # klinfo 2 @ +0x60: ISP1040B SCSI (type 6)
+    li      $t2, 6
+    sb      $t2, 0x60($t1)
+    li      $t2, 0x10201077
+    sw      $t2, 0x64($t1)
+
+    # Zero ARCS_VEC table (64 entries x 8B) and prefill with arcs_unimpl_stub
     li      $t1, ARCS_VEC_OFF
     daddu   $t1, $s6, $t1
-    la      $t2, arcs_stub_ret
+    la      $t2, arcs_unimpl_stub
     li      $t3, 64
 2:
     sd      $t2, 0($t1)
@@ -885,6 +992,12 @@ init_sn0_tables:
     daddu   $t1, $s6, $t1
     la      $t2, arcs_halt
     sd      $t2, 0x018($t1)     # idx  3: Halt
+    la      $t2, arcs_halt
+    sd      $t2, 0x020($t1)     # idx  4: PowerDown
+    la      $t2, arcs_restart
+    sd      $t2, 0x028($t1)     # idx  5: Restart
+    la      $t2, arcs_restart
+    sd      $t2, 0x030($t1)     # idx  6: Reboot
     la      $t2, arcs_enter_interactive
     sd      $t2, 0x038($t1)     # idx  7: EnterInteractiveMode
     la      $t2, arcs_get_peer
@@ -895,6 +1008,12 @@ init_sn0_tables:
     sd      $t2, 0x088($t1)     # idx 17: GetSystemId
     la      $t2, arcs_get_mem_desc
     sd      $t2, 0x090($t1)     # idx 18: GetMemoryDescriptor
+    la      $t2, arcs_get_time
+    sd      $t2, 0x0A0($t1)     # idx 20: GetTime
+    la      $t2, arcs_get_rel_time
+    sd      $t2, 0x0A8($t1)     # idx 21: GetRelativeTime
+    la      $t2, arcs_get_dir_entry
+    sd      $t2, 0x0B0($t1)     # idx 22: GetDirectoryEntry
     la      $t2, arcs_open
     sd      $t2, 0x0B8($t1)     # idx 23: Open
     la      $t2, arcs_close
@@ -909,6 +1028,8 @@ init_sn0_tables:
     sd      $t2, 0x0F0($t1)     # idx 30: GetEnvironmentVariable
     la      $t2, arcs_set_env
     sd      $t2, 0x0F8($t1)     # idx 31: SetEnvironmentVariable
+    la      $t2, arcs_get_file_info
+    sd      $t2, 0x100($t1)     # idx 32: GetFileInformation
 
     # Zero ARCS_PRIV_VEC table (64 entries x 8B) and prefill with arcs_stub_ret
     li      $t1, ARCS_PRIV_VEC_OFF
@@ -959,6 +1080,85 @@ init_sn0_tables:
 # ARCS64 Firmware Vector Callbacks ([ARCS64])
 # ----------------------------------------------------------------------------
 arcs_stub_ret:
+    li      $v0, 0
+    jr      $ra
+    nop
+
+# Step 0 observability: print RA once per unimplemented ARCS64 vector call
+arcs_unimpl_stub:
+    daddiu  $sp, $sp, -32
+    sd      $ra, 0($sp)
+    sd      $a0, 8($sp)
+    sd      $s7, 16($sp)
+    lui     $s7, 0x9200
+    dsll32  $s7, $s7, 0
+    la      $a0, str_arcs_unimpl
+    jal     uart_puts
+    nop
+    ld      $a0, 0($sp)
+    jal     uart_puthex64
+    nop
+    la      $a0, str_crlf
+    jal     uart_puts
+    nop
+    ld      $s7, 16($sp)
+    ld      $a0, 8($sp)
+    ld      $ra, 0($sp)
+    daddiu  $sp, $sp, 32
+    li      $v0, 0
+    jr      $ra
+    nop
+
+arcs_restart:
+    b       reset_vec
+    nop
+
+arcs_get_time:
+    # Return pointer to zeroed static TIMEINFO (year=1999, mon=1, day=1)
+    lui     $t1, 0xA800
+    dsll32  $t1, $t1, 0
+    li      $t0, ARCS_STATE_PA
+    daddu   $v0, $t1, $t0
+    daddiu  $v0, $v0, AS_TIME
+    li      $t2, 1999
+    sh      $t2, 0($v0)
+    li      $t2, 1
+    sh      $t2, 2($v0)
+    sh      $t2, 4($v0)
+    jr      $ra
+    nop
+
+arcs_get_rel_time:
+    # Monotonic incrementing counter so spin-waits terminate cleanly
+    lui     $t1, 0xA800
+    dsll32  $t1, $t1, 0
+    li      $t0, ARCS_STATE_PA
+    daddu   $t0, $t1, $t0
+    lwu     $v0, AS_REL_TIME($t0)
+    daddiu  $t2, $v0, 1
+    sw      $t2, AS_REL_TIME($t0)
+    jr      $ra
+    nop
+
+arcs_get_dir_entry:
+    # Return ENOENT (2) when no directory entries remain
+    beqz    $a3, 1f
+    nop
+    sd      $zero, 0($a3)
+1:
+    li      $v0, 2
+    jr      $ra
+    nop
+
+arcs_get_file_info:
+    # Fill zeroed FILEINFORMATION stub (ESUCCESS)
+    beqz    $a1, 1f
+    nop
+    sd      $zero, 0($a1)
+    sd      $zero, 8($a1)
+    sd      $zero, 16($a1)
+    sd      $zero, 24($a1)
+1:
     li      $v0, 0
     jr      $ra
     nop
@@ -1019,25 +1219,39 @@ arcs_get_system_id:
     nop
 
 arcs_get_mem_desc:
-    # a0 = prev MEMORYDESCRIPTOR* (NULL -> desc0, desc0 -> desc1, else NULL)
+    # a0 = prev MEMORYDESCRIPTOR* (NULL -> 0 -> 1 -> 2 -> 3 -> NULL)
     lui     $t2, 0xA800
     dsll32  $t2, $t2, 0
     li      $t0, ARCS_STATE_PA
     daddu   $t0, $t2, $t0
-    daddiu  $t1, $t0, AS_MEMDESC0
-    beqz    $a0, 1f
+    beqz    $a0, 0f
     nop
+    daddiu  $t1, $t0, AS_MEMDESC0
+    beq     $a0, $t1, 1f
+    nop
+    daddiu  $t1, $t0, AS_MEMDESC1
     beq     $a0, $t1, 2f
+    nop
+    daddiu  $t1, $t0, AS_MEMDESC2
+    beq     $a0, $t1, 3f
     nop
     li      $v0, 0
     jr      $ra
     nop
+0:
+    daddiu  $v0, $t0, AS_MEMDESC0
+    jr      $ra
+    nop
 1:
-    move    $v0, $t1
+    daddiu  $v0, $t0, AS_MEMDESC1
     jr      $ra
     nop
 2:
-    daddiu  $v0, $t0, AS_MEMDESC1
+    daddiu  $v0, $t0, AS_MEMDESC2
+    jr      $ra
+    nop
+3:
+    daddiu  $v0, $t0, AS_MEMDESC3
     jr      $ra
     nop
 
@@ -1354,8 +1568,7 @@ arcs_seek:
     nop
 
 arcs_get_env:
-    # Minimal lookup: returns pointer to value string for known keys, or NULL.
-    # Saves $ra on the caller's stack because it calls streq_leaf.  [ARCS64]
+    # Lookup pointer to value string for known keys, or NULL.  [ARCS64]
     daddiu  $sp, $sp, -16
     sd      $ra, 0($sp)
     la      $a1, key_syspart
@@ -1366,7 +1579,7 @@ arcs_get_env:
     la      $a1, key_osloadpart
     jal     streq_leaf
     nop
-    bnez    $v0, 1f
+    bnez    $v0, 5f
     nop
     la      $a1, key_osloadfile
     jal     streq_leaf
@@ -1377,6 +1590,26 @@ arcs_get_env:
     jal     streq_leaf
     nop
     bnez    $v0, 3f
+    nop
+    la      $a1, key_eaddr
+    jal     streq_leaf
+    nop
+    bnez    $v0, 6f
+    nop
+    la      $a1, key_dbaud
+    jal     streq_leaf
+    nop
+    bnez    $v0, 7f
+    nop
+    la      $a1, key_autoload
+    jal     streq_leaf
+    nop
+    bnez    $v0, 8f
+    nop
+    la      $a1, key_cpufreq
+    jal     streq_leaf
+    nop
+    bnez    $v0, 9f
     nop
     li      $v0, 0
     b       4f
@@ -1391,6 +1624,26 @@ arcs_get_env:
     nop
 3:
     la      $v0, val_console
+    b       4f
+    nop
+5:
+    la      $v0, val_osloadpart
+    b       4f
+    nop
+6:
+    la      $v0, val_eaddr
+    b       4f
+    nop
+7:
+    la      $v0, val_dbaud
+    b       4f
+    nop
+8:
+    la      $v0, val_autoload
+    b       4f
+    nop
+9:
+    la      $v0, val_cpufreq
 4:
     ld      $ra, 0($sp)
     daddiu  $sp, $sp, 16
@@ -2610,6 +2863,7 @@ cmd_reset:       .asciiz "reset"
 
 str_arcs_halt:   .asciiz "\r\nSystem halted by ARCS64 Halt().\r\n"
 str_arcs_eim:    .asciiz "\r\n[ARCS64: EnterInteractiveMode]\r\n"
+str_arcs_unimpl: .asciiz "\r\n[ARCS64 unimpl ra="
 str_bev_exc:     .asciiz "\r\n[BEV=1 EXC] CAUSE="
 str_bev_epc:     .asciiz " EPC="
 str_bev_badv:    .asciiz " BADV="
@@ -2620,9 +2874,18 @@ key_syspart:     .asciiz "SystemPartition"
 key_osloadpart:  .asciiz "OSLoadPartition"
 key_osloadfile:  .asciiz "OSLoadFilename"
 key_console:     .asciiz "console"
+key_eaddr:       .asciiz "eaddr"
+key_dbaud:       .asciiz "dbaud"
+key_autoload:    .asciiz "AutoLoad"
+key_cpufreq:     .asciiz "cpufreq"
 val_syspart:     .asciiz "dksc(0,0,0)"
+val_osloadpart:  .asciiz "scsi(0)disk(0)rdisk(0)partition(0)"
 val_osloadfile:  .asciiz "/bsd"
 val_console:     .asciiz "d"
+val_eaddr:       .asciiz "08:00:69:00:27:00"
+val_dbaud:       .asciiz "9600"
+val_autoload:    .asciiz "No"
+val_cpufreq:     .asciiz "195"
 val_boot_arg0:      .asciiz "scsi(0)disk(0)rdisk(0)partition(8)boot64"
 val_env_syspart:    .asciiz "SystemPartition=scsi(0)disk(0)rdisk(0)partition(8)"
 val_env_osloadpart: .asciiz "OSLoadPartition=scsi(0)disk(0)rdisk(0)partition(0)"

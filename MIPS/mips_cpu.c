@@ -2726,6 +2726,11 @@ fetch_done:;
                     c->ifetch_page.valid = FALSE;
                 }
             } else if (cache_sel == 3u) {
+                if (c->is_r10k) {
+                    /* [R10KUM] §4.3: R10000 secondary cache encodings differ from
+                       R4400 SD; RAM is coherent so tag/index ops are safe no-ops. */
+                    break;
+                }
                 /* [R4400UM] §4.5: Secondary cache (1 MB, line size 16..128B via Config.SB) */
                 uint32 sb_shift = 4u + (uint32)((c->cp0[CP0_CONFIG] >> 22) & 3u);
                 uint32 scache_lines = (1u << 20) >> sb_shift;

@@ -68,6 +68,7 @@ typedef struct {
     uint32 eier;
     IP27_UART uart[2];
     uint8 nvram[IOC3_NVRAM_SIZE];
+    t_bool rtc_user_written;
     uint32 active_ticks;
 } IP27_IOC3_STATE;
 
@@ -80,8 +81,12 @@ static uint8 to_bcd(int v)
 
 static void ioc3_sync_rtc(void)
 {
-    time_t now = time(NULL);
-    struct tm *tm = gmtime(&now);
+    time_t now;
+    struct tm *tm;
+    if (ioc3.rtc_user_written)
+        return; /* P2-5: Preserve guest date updates written to M48T35 */
+    now = time(NULL);
+    tm = gmtime(&now);
     if (tm == NULL)
         return;
     /* M48T35 registers at end of 4 KB NVRAM (0xFF8..0xFFF) */
@@ -126,6 +131,11 @@ void ip27_ioc3_reset(void)
     ioc3.uart[1].msr = 0xB0u;
     ioc3_sync_rtc();
     ioc3_eval_irq();
+}
+
+uint32 ip27_ioc3_mmio_base(void)
+{
+    return ioc3.pci_cfg[0x10 / 4] & ~0xFFFFu;
 }
 
 uint32 ip27_ioc3_pci_cfg_read(uint32 reg)
@@ -198,7 +208,6 @@ static void uart_write(uint32 idx, uint32 reg, uint32 val)
             u->thr = b;
             if (idx == 0u) {
                 sim_putchar(b);
-                fflush(stdout);
                 ioc3.active_ticks = 20u;
             }
             u->tx_irq = TRUE;
@@ -255,6 +264,8 @@ void ip27_ioc3_write(uint32 off, uint32 width, uint32 val)
         return;
     }
     if (off >= IOC3_NVRAM_OFF && off < IOC3_NVRAM_OFF + IOC3_NVRAM_SIZE) {
+        if (off >= IOC3_NVRAM_OFF + 0xFF9u)
+            ioc3.rtc_user_written = TRUE;
         ioc3.nvram[off - IOC3_NVRAM_OFF] = (uint8)(val & 0xFFu);
         return;
     }

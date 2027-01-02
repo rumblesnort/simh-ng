@@ -86,6 +86,7 @@ typedef struct {
 } IP27_ISP_CTX;
 
 static IP27_ISP_CTX isp_ctx[2];
+static uint8 isp_scratch[256u * 4096u]; /* 1 MB reusable chunk buffer (Perf #4) */
 
 static UNIT isp0_units[ISP_MAX_TARGETS];
 static UNIT isp1_units[ISP_MAX_TARGETS];
@@ -217,7 +218,6 @@ static void isp_exec_iocb(uint32 ctrl, uint32 pci_addr)
     uint32 handle, tid, lun;
     const uint8 *cdb;
     UNIT *u;
-    uint32 req_len;
 
     if (!ip27_bridge_dma_rd(pci_addr, iocb, 64u))
         return;
@@ -229,8 +229,6 @@ static void isp_exec_iocb(uint32 ctrl, uint32 pci_addr)
     lun = iocb[8];
     tid = iocb[9];
     cdb = &iocb[20];
-    req_len = (uint32)iocb[2] | ((uint32)iocb[3] << 8); /* fallback unused */
-    (void)req_len;
 
     u = isp_unit_ptr(ctrl, tid);
     if (u == NULL || !(u->flags & UNIT_ATT)) {
@@ -319,8 +317,10 @@ static void isp_exec_iocb(uint32 ctrl, uint32 pci_addr)
         const MIPS_STORAGE_PRESET *p = mips_storage_get_unit_preset(u);
         uint32 blk_sz = (p && p->block_size) ? p->block_size : 512u;
         uint64_t lba;
-        uint32 nblk, nbytes, got = 0u;
-        uint8 *buf;
+        uint32 nblk, nbytes, total_got = 0u, rem;
+        uint64_t offset;
+        uint32 max_chunk = (uint32)sizeof(isp_scratch);
+        t_bool io_err = FALSE;
         if (cdb[0] == 0x08u) {
             lba = ((uint64_t)(cdb[1] & 0x1Fu) << 16) | ((uint64_t)cdb[2] << 8) | cdb[3];
             nblk = cdb[4] ? cdb[4] : 256u;
@@ -333,23 +333,39 @@ static void isp_exec_iocb(uint32 ctrl, uint32 pci_addr)
             isp_push_rsp(ctx, handle, 0x00u, 0x0000u, 0x0F00u, 0u);
             break;
         }
-        if (nblk > 256u) nblk = 256u;
         nbytes = nblk * blk_sz;
-        buf = (uint8 *)calloc(1, nbytes);
-        if (buf == NULL) {
-            isp_set_sense(ctx, 0x04u, 0x00u);
-            isp_push_rsp(ctx, handle, 0x02u, 0x0000u, 0x0000u, nbytes);
-            break;
+        offset = lba * blk_sz;
+        rem = nbytes;
+        /* P1-5: Handle arbitrary transfer sizes cleanly in chunks (zero truncation). */
+        if (rem <= max_chunk) {
+            uint32 got = 0u;
+            if (mips_storage_read_bytes(u, offset, isp_scratch, rem, &got) != SCPE_OK) {
+                io_err = TRUE;
+            } else {
+                (void)isp_dma_xfer(ctx, iocb, isp_scratch, got, TRUE);
+                total_got = got;
+            }
+        } else {
+            uint8 *big = (uint8 *)calloc(1, rem);
+            if (big == NULL) {
+                isp_set_sense(ctx, 0x04u, 0x00u);
+                isp_push_rsp(ctx, handle, 0x02u, 0x0000u, 0x0000u, nbytes);
+                break;
+            }
+            if (mips_storage_read_bytes(u, offset, big, rem, &total_got) != SCPE_OK) {
+                io_err = TRUE;
+            } else {
+                (void)isp_dma_xfer(ctx, iocb, big, total_got, TRUE);
+            }
+            free(big);
         }
-        if (mips_storage_read_bytes(u, lba * blk_sz, buf, nbytes, &got) != SCPE_OK) {
-            free(buf);
+        if (io_err) {
             isp_set_sense(ctx, 0x03u, 0x11u);
             isp_push_rsp(ctx, handle, 0x02u, 0x0000u, 0x0000u, nbytes);
             break;
         }
-        (void)isp_dma_xfer(ctx, iocb, buf, got, TRUE);
-        free(buf);
-        isp_push_rsp(ctx, handle, 0x00u, 0x0000u, 0x0F00u, (nbytes > got) ? (nbytes - got) : 0u);
+        isp_push_rsp(ctx, handle, 0x00u, 0x0000u, 0x0F00u,
+                     (nbytes > total_got) ? (nbytes - total_got) : 0u);
         break;
     }
 
@@ -360,6 +376,7 @@ static void isp_exec_iocb(uint32 ctrl, uint32 pci_addr)
         uint64_t lba;
         uint32 nblk, nbytes, put = 0u;
         uint8 *buf;
+        t_bool is_heap = FALSE;
         if (cdb[0] == 0x0Au) {
             lba = ((uint64_t)(cdb[1] & 0x1Fu) << 16) | ((uint64_t)cdb[2] << 8) | cdb[3];
             nblk = cdb[4] ? cdb[4] : 256u;
@@ -372,23 +389,28 @@ static void isp_exec_iocb(uint32 ctrl, uint32 pci_addr)
             isp_push_rsp(ctx, handle, 0x00u, 0x0000u, 0x0F00u, 0u);
             break;
         }
-        if (nblk > 256u) nblk = 256u;
         nbytes = nblk * blk_sz;
-        buf = (uint8 *)calloc(1, nbytes);
-        if (buf == NULL) {
-            isp_set_sense(ctx, 0x04u, 0x00u);
-            isp_push_rsp(ctx, handle, 0x02u, 0x0000u, 0x0000u, nbytes);
-            break;
+        if (nbytes <= (uint32)sizeof(isp_scratch)) {
+            buf = isp_scratch;
+        } else {
+            buf = (uint8 *)calloc(1, nbytes);
+            if (buf == NULL) {
+                isp_set_sense(ctx, 0x04u, 0x00u);
+                isp_push_rsp(ctx, handle, 0x02u, 0x0000u, 0x0000u, nbytes);
+                break;
+            }
+            is_heap = TRUE;
         }
         (void)isp_dma_xfer(ctx, iocb, buf, nbytes, FALSE);
         if (mips_storage_write_bytes(u, lba * blk_sz, buf, nbytes, &put) != SCPE_OK) {
-            free(buf);
+            if (is_heap) free(buf);
             isp_set_sense(ctx, 0x07u, 0x27u); /* DATA PROTECT */
             isp_push_rsp(ctx, handle, 0x02u, 0x0000u, 0x0000u, nbytes);
             break;
         }
-        free(buf);
-        isp_push_rsp(ctx, handle, 0x00u, 0x0000u, 0x0F00u, 0u);
+        if (is_heap) free(buf);
+        isp_push_rsp(ctx, handle, 0x00u, 0x0000u, 0x0F00u,
+                     (nbytes > put) ? (nbytes - put) : 0u);
         break;
     }
 
@@ -479,6 +501,35 @@ static void isp_exec_mbox(uint32 ctrl)
     isp_eval_irq(ctx);
 }
 
+void ip27_isp_reset_chip(uint32 ctrl)
+{
+    IP27_ISP_CTX *ctx;
+    if (ctrl >= 2u)
+        return;
+    ctx = &isp_ctx[ctrl];
+    /* P1-5: Soft chip reset preserves PCI config space (BARs, INTLINE, command). */
+    ctx->icr = 0u;
+    ctx->isr = 0u;
+    ctx->sema = 0u;
+    ctx->hccr = 0x0020u;
+    memset(ctx->mbox, 0, sizeof(ctx->mbox));
+    memset(ctx->risc_ram, 0, sizeof(ctx->risc_ram));
+    ctx->req_addr = 0u;
+    ctx->rsp_addr = 0u;
+    ctx->req_len = 0u;
+    ctx->rsp_len = 0u;
+    ctx->req_in = ctx->req_out = 0u;
+    ctx->rsp_in = ctx->rsp_out = 0u;
+    memset(ctx->sense, 0, sizeof(ctx->sense));
+    ctx->fw_running = FALSE;
+    ctx->mbox[1] = 0x4953u; /* 'IS' */
+    ctx->mbox[2] = 0x5020u; /* 'P ' */
+    ctx->mbox[3] = 0x2020u;
+    ctx->mbox[4] = 0x0001u;
+    ctx->risc_ram[0x1003] = 0x0020u;
+    isp_eval_irq(ctx);
+}
+
 void ip27_isp_reset(uint32 ctrl)
 {
     IP27_ISP_CTX *ctx;
@@ -494,13 +545,14 @@ void ip27_isp_reset(uint32 ctrl)
     ctx->pci_cfg[0x10 / 4] = 0x00000001u; /* BAR0 I/O */
     ctx->pci_cfg[0x14 / 4] = (ctrl == 0u) ? IP27_ISP0_MMIO_OFF : IP27_ISP1_MMIO_OFF; /* BAR1 Mem */
     ctx->pci_cfg[0x3C / 4] = 0x00000100u | ctx->pci_dev;
-    ctx->hccr = 0x0020u;
-    ctx->mbox[1] = 0x4953u; /* 'IS' */
-    ctx->mbox[2] = 0x5020u; /* 'P ' */
-    ctx->mbox[3] = 0x2020u;
-    ctx->mbox[4] = 0x0001u;
-    ctx->risc_ram[0x1003] = 0x0020u;
-    isp_eval_irq(ctx);
+    ip27_isp_reset_chip(ctrl);
+}
+
+uint32 ip27_isp_mmio_base(uint32 ctrl)
+{
+    if (ctrl >= 2u)
+        return 0u;
+    return isp_ctx[ctrl].pci_cfg[0x14 / 4] & ~0xFFFu;
 }
 
 uint32 ip27_isp_pci_cfg_read(uint32 ctrl, uint32 reg)
@@ -585,7 +637,7 @@ void ip27_isp_write(uint32 ctrl, uint32 off, uint32 width, uint32 val)
     switch (off) {
     case ISP_REG_ICR:
         if (v & 0x0001u)
-            ip27_isp_reset(ctrl);
+            ip27_isp_reset_chip(ctrl);
         else
             ctx->icr = v;
         isp_eval_irq(ctx);
@@ -595,7 +647,7 @@ void ip27_isp_write(uint32 ctrl, uint32 off, uint32 width, uint32 val)
         break;
     case ISP_REG_HCCR: {
         uint16 cmd = (uint16)(v & 0xF000u);
-        if (cmd == 0x1000u)      ip27_isp_reset(ctrl);
+        if (cmd == 0x1000u)      ip27_isp_reset_chip(ctrl);
         else if (cmd == 0x2000u) ctx->hccr |= 0x0020u;
         else if (cmd == 0x3000u) ctx->hccr &= ~0x0020u;
         else if (cmd == 0x5000u) isp_exec_mbox(ctrl);

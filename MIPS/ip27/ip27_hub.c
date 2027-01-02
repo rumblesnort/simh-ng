@@ -37,7 +37,22 @@ extern UNIT cpu_unit;
 
 static uint8 *ip27_ram = NULL;
 static t_addr ip27_ram_size = 0;
-static uint8  ip27_hspec[IP27_HSPEC_SIZE];
+
+/* Rate-limited debug counter for unmodelled Hub/IO/MSPEC and DBE misses */
+#define IP27_DBG_MISS_LIMIT     256u
+static uint32 ip27_dbg_miss_count = 0u;
+
+static void ip27_log_miss(const char *kind, t_uint64 pa, uint32 width)
+{
+    if (ip27_dbg_miss_count < IP27_DBG_MISS_LIMIT) {
+        ip27_dbg_miss_count++;
+        sim_debug(IP27_DBG_HUB, &ip27_dev,
+                  "[IP27 %s] pa=%016llx w=%u pc=%016llx (#%u)\n",
+                  kind, (unsigned long long)pa, width,
+                  (unsigned long long)mips_cpu[mips_current_cpu_id()].pc,
+                  ip27_dbg_miss_count);
+    }
+}
 
 typedef struct {
     uint64_t rt_compare_a;
@@ -54,46 +69,98 @@ typedef struct {
     uint64_t ii_wstat;
     uint64_t ii_wcr;
     uint64_t ii_ibls0;
-    uint64_t rt_base_ns;
+    double   rt_base_gtime;
+    t_bool   rt_irq_a;
+    t_bool   rt_irq_b;
 } IP27_HUB_STATE;
 
 static IP27_HUB_STATE hub;
 
-static uint64_t ip27_now_ns(void)
-{
-#if defined(_WIN32)
-    return (uint64_t)sim_os_msec() * 1000000ULL;
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-#endif
-}
-
 static uint64_t ip27_rt_count_now(void)
 {
-    /* [SGI-SN0] PI_RT_COUNT ticks at 1.25 MHz (800 ns per tick). */
-    uint64_t dt = ip27_now_ns();
-    if (dt < hub.rt_base_ns)
+    /* [SGI-SN0] PI_RT_COUNT ticks at 1.25 MHz derived from deterministic sim_gtime(). */
+    double dt = sim_gtime() - hub.rt_base_gtime;
+    if (dt < 0.0)
         return 0ULL;
-    return (dt - hub.rt_base_ns) / 800ULL;
+    return (uint64_t)(dt / 80.0); /* ~1.25 MHz @ 100 MHz effective sim_gtime rate */
 }
 
 static void ip27_eval_cpu_irq(void)
 {
-    t_bool a_hit = ((hub.int_pend0 & hub.int_mask0_a) != 0ULL) ||
-                   ((hub.int_pend1 & hub.int_mask1_a) != 0ULL);
-    t_bool b_hit = ((hub.int_pend0 & hub.int_mask0_b) != 0ULL) ||
-                   ((hub.int_pend1 & hub.int_mask1_b) != 0ULL);
-    if (a_hit)
-        mips_irq_set(0u, CAUSE_IP2);
-    else
-        mips_irq_clr(0u, CAUSE_IP2);
+    /* [SGI-SN0] Split Hub IRQ pins:
+       IP2 = PI_INT_PEND0, IP3 = PI_INT_PEND1, IP4 = RT_COMPARE, IP5 = CC_PEND */
+    if (hub.int_pend0 & hub.int_mask0_a) mips_irq_set(0u, CAUSE_IP2);
+    else                                 mips_irq_clr(0u, CAUSE_IP2);
+    if (hub.int_pend1 & hub.int_mask1_a) mips_irq_set(0u, CAUSE_IP3);
+    else                                 mips_irq_clr(0u, CAUSE_IP3);
+    if (hub.rt_irq_a)                    mips_irq_set(0u, CAUSE_IP4);
+    else                                 mips_irq_clr(0u, CAUSE_IP4);
+    if (hub.cc_pend_a)                   mips_irq_set(0u, CAUSE_IP5);
+    else                                 mips_irq_clr(0u, CAUSE_IP5);
+
     if (mips_ncpus > 1u) {
-        if (b_hit)
-            mips_irq_set(1u, CAUSE_IP2);
-        else
-            mips_irq_clr(1u, CAUSE_IP2);
+        if (hub.int_pend0 & hub.int_mask0_b) mips_irq_set(1u, CAUSE_IP2);
+        else                                 mips_irq_clr(1u, CAUSE_IP2);
+        if (hub.int_pend1 & hub.int_mask1_b) mips_irq_set(1u, CAUSE_IP3);
+        else                                 mips_irq_clr(1u, CAUSE_IP3);
+        if (hub.rt_irq_b)                    mips_irq_set(1u, CAUSE_IP4);
+        else                                 mips_irq_clr(1u, CAUSE_IP4);
+        if (hub.cc_pend_b)                   mips_irq_set(1u, CAUSE_IP5);
+        else                                 mips_irq_clr(1u, CAUSE_IP5);
+    }
+}
+
+static t_stat ip27_rt_svc(UNIT *uptr)
+{
+    uint64_t now = ip27_rt_count_now();
+    uint64_t next_delta = 0ULL;
+
+    if (hub.rt_compare_a != 0ULL) {
+        if (now >= hub.rt_compare_a) {
+            hub.rt_irq_a = TRUE;
+        } else {
+            uint64_t d = hub.rt_compare_a - now;
+            if (next_delta == 0ULL || d < next_delta)
+                next_delta = d;
+        }
+    }
+    if (hub.rt_compare_b != 0ULL) {
+        if (now >= hub.rt_compare_b) {
+            hub.rt_irq_b = TRUE;
+        } else {
+            uint64_t d = hub.rt_compare_b - now;
+            if (next_delta == 0ULL || d < next_delta)
+                next_delta = d;
+        }
+    }
+    ip27_eval_cpu_irq();
+    if (next_delta != 0ULL) {
+        int32 wait = (next_delta > 0x00FFFFFFULL) ? 1000000 : (int32)(next_delta * 80ULL);
+        if (wait < 100) wait = 100;
+        sim_activate(uptr, wait);
+    }
+    return SCPE_OK;
+}
+
+static UNIT ip27_unit = { UDATA(&ip27_rt_svc, 0, 0) };
+
+static void ip27_schedule_rt(void)
+{
+    uint64_t now = ip27_rt_count_now();
+    uint64_t next_delta = 0ULL;
+    if (hub.rt_compare_a != 0ULL && hub.rt_compare_a > now) {
+        next_delta = hub.rt_compare_a - now;
+    }
+    if (hub.rt_compare_b != 0ULL && hub.rt_compare_b > now) {
+        uint64_t d = hub.rt_compare_b - now;
+        if (next_delta == 0ULL || d < next_delta)
+            next_delta = d;
+    }
+    sim_cancel(&ip27_unit);
+    if (next_delta != 0ULL) {
+        int32 wait = (next_delta > 0x00FFFFFFULL) ? 1000000 : (int32)(next_delta * 80ULL);
+        if (wait < 100) wait = 100;
+        sim_activate(&ip27_unit, wait);
     }
 }
 
@@ -117,11 +184,12 @@ void ip27_hub_irq_clr(uint32 bit)
 
 void ip27_hub_reset(void)
 {
+    sim_cancel(&ip27_unit);
     memset(&hub, 0, sizeof(hub));
-    hub.rt_base_ns = ip27_now_ns();
+    hub.rt_base_gtime = sim_gtime();
     hub.calias_size = 1ULL; /* 8 KB default */
     hub.ii_wstat = 0ULL;
-    memset(ip27_hspec, 0, sizeof(ip27_hspec));
+    ip27_dbg_miss_count = 0u;
     ip27_eval_cpu_irq();
 }
 
@@ -132,6 +200,28 @@ static uint64_t ip27_md_memcfg(void)
        plus valid bit 0x10000 for clean-room IP27 firmware discovery). */
     uint64_t mb = (uint64_t)(ip27_ram_size >> 20);
     return (mb & 0xFFFFULL) | (1ULL << 16);
+}
+
+static uint64_t ip27_extract_be(uint64_t v, uint32 off, uint32 width)
+{
+    uint32 shift;
+    uint64_t mask;
+    if (width >= 8u)
+        return v;
+    shift = (8u - (off & 7u) - width) * 8u;
+    mask = (width == 4u) ? 0xFFFFFFFFULL : ((width == 2u) ? 0xFFFFULL : 0xFFULL);
+    return (v >> shift) & mask;
+}
+
+static uint64_t ip27_merge_be(uint64_t oldv, uint32 off, uint32 width, uint64_t val)
+{
+    uint32 shift;
+    uint64_t mask;
+    if (width >= 8u)
+        return val;
+    shift = (8u - (off & 7u) - width) * 8u;
+    mask = ((width == 4u) ? 0xFFFFFFFFULL : ((width == 2u) ? 0xFFFFULL : 0xFFULL)) << shift;
+    return (oldv & ~mask) | ((val << shift) & mask);
 }
 
 uint64_t ip27_hub_read(uint32 off, uint32 width)
@@ -193,85 +283,98 @@ uint64_t ip27_hub_read(uint32 off, uint32 width)
     case HUB_II_IBLS0:
         v = hub.ii_ibls0;
         break;
+    case HUB_NI_STATUS_REV_ID:
+        v = HUB_NI_STATUS_REV_VAL;
+        break;
     default:
+        ip27_log_miss("HUB_RD", IP27_PA_IO_BIT | (t_uint64)off, width);
         v = 0ULL;
         break;
     }
-    if (width == 4u) {
-        if (off & 4u)
-            return v & 0xFFFFFFFFULL;
-        return (v >> 32) & 0xFFFFFFFFULL;
-    }
-    return v;
+    return ip27_extract_be(v, off, width);
 }
 
 void ip27_hub_write(uint32 off, uint32 width, uint64_t val)
 {
     uint32 reg = off & ~7u;
-    (void)width;
     switch (reg) {
     case HUB_PI_CALIAS_SIZE:
-        hub.calias_size = val & 0xFFULL;
+        hub.calias_size = ip27_merge_be(hub.calias_size, off, width, val) & 0xFFULL;
         break;
     case HUB_PI_RT_COMPARE_A:
-        hub.rt_compare_a = val;
+        hub.rt_compare_a = ip27_merge_be(hub.rt_compare_a, off, width, val);
+        hub.rt_irq_a = FALSE;
+        ip27_eval_cpu_irq();
+        ip27_schedule_rt();
         break;
     case HUB_PI_RT_COMPARE_B:
-        hub.rt_compare_b = val;
+        hub.rt_compare_b = ip27_merge_be(hub.rt_compare_b, off, width, val);
+        hub.rt_irq_b = FALSE;
+        ip27_eval_cpu_irq();
+        ip27_schedule_rt();
         break;
-    case HUB_PI_INT_PEND_MOD:
-        if (val & (1ULL << 8))
-            hub.int_pend0 |= (1ULL << (val & 63ULL));
+    case HUB_PI_INT_PEND_MOD: {
+        uint64_t mval = ip27_merge_be(0ULL, off, width, val);
+        if (mval & (1ULL << 8))
+            hub.int_pend0 |= (1ULL << (mval & 63ULL));
         else
-            hub.int_pend0 &= ~(1ULL << (val & 63ULL));
+            hub.int_pend0 &= ~(1ULL << (mval & 63ULL));
         ip27_eval_cpu_irq();
         break;
+    }
     case HUB_PI_INT_MASK0_A:
-        hub.int_mask0_a = val;
+        hub.int_mask0_a = ip27_merge_be(hub.int_mask0_a, off, width, val);
         ip27_eval_cpu_irq();
         break;
     case HUB_PI_INT_MASK1_A:
-        hub.int_mask1_a = val;
+        hub.int_mask1_a = ip27_merge_be(hub.int_mask1_a, off, width, val);
         ip27_eval_cpu_irq();
         break;
     case HUB_PI_INT_MASK0_B:
-        hub.int_mask0_b = val;
+        hub.int_mask0_b = ip27_merge_be(hub.int_mask0_b, off, width, val);
         ip27_eval_cpu_irq();
         break;
     case HUB_PI_INT_MASK1_B:
-        hub.int_mask1_b = val;
+        hub.int_mask1_b = ip27_merge_be(hub.int_mask1_b, off, width, val);
         ip27_eval_cpu_irq();
         break;
     case HUB_PI_CC_PEND_SET_A:
-        hub.cc_pend_a |= val;
+        hub.cc_pend_a |= ip27_merge_be(0ULL, off, width, val);
+        ip27_eval_cpu_irq();
         break;
     case HUB_PI_CC_PEND_SET_B:
-        hub.cc_pend_b |= val;
+        hub.cc_pend_b |= ip27_merge_be(0ULL, off, width, val);
+        ip27_eval_cpu_irq();
         break;
     case HUB_PI_CC_PEND_CLR_A:
-        hub.cc_pend_a &= ~val;
+        hub.cc_pend_a &= ~ip27_merge_be(0ULL, off, width, val);
+        ip27_eval_cpu_irq();
         break;
     case HUB_PI_CC_PEND_CLR_B:
-        hub.cc_pend_b &= ~val;
+        hub.cc_pend_b &= ~ip27_merge_be(0ULL, off, width, val);
+        ip27_eval_cpu_irq();
         break;
     case HUB_II_WCR:
-        hub.ii_wcr = val;
+        hub.ii_wcr = ip27_merge_be(hub.ii_wcr, off, width, val);
         break;
     case HUB_II_IBLS0:
-        hub.ii_ibls0 = val;
+        hub.ii_ibls0 = ip27_merge_be(hub.ii_ibls0, off, width, val);
         break;
     default:
+        ip27_log_miss("HUB_WR", IP27_PA_IO_BIT | (t_uint64)off, width);
         break;
     }
 }
 
 void ip27_cpu_config_init(MIPS_CPU *c)
 {
-    /* [R10KUM] §4.1: R10000/R12000 big-endian Config + 64-entry TLB + MIPS IV */
+    /* [R10KUM] §4.1: R10000/R12000 big-endian Config + 64-entry TLB + MIPS IV
+       IC = 3 (32 KB), DC = 3 (32 KB), SS = 4 (4 MB L2), BE=1, K0=3 */
     c->is_r3000 = FALSE;
     c->is_r10k = TRUE;
     c->is_mips4 = TRUE;
-    c->cp0[CP0_CONFIG] = 0x00008003ULL | (1ULL << 15); /* BE=1, K0=3 (cacheable) */
+    c->cp0[CP0_CONFIG] = (3ULL << 29) | (3ULL << 26) | (4ULL << 16) |
+                         (1ULL << 15) | 0x00000003ULL;
     c->cp0[CP0_RANDOM] = MIPS_R10K_TLB_ENTRIES - 1;
     c->count_hz = 100000000u; /* 200 MHz PClock / 2 */
 }
@@ -281,6 +384,8 @@ uint8 *mips_ram_ptr(t_addr *ram_size)
     t_addr want = cpu_unit.capac;
     if (want < (16u * 1024u * 1024u))
         want = MIPS_MACH_INITMEM;
+    if (want > IP27_PROM_BASE)
+        want = IP27_PROM_BASE; /* Clamp below 0x1FC00000 PROM window (508 MB) */
     if (ip27_ram == NULL || ip27_ram_size != want) {
         uint8 *p = (uint8 *)realloc(ip27_ram, (size_t)want);
         if (p == NULL)
@@ -290,10 +395,6 @@ uint8 *mips_ram_ptr(t_addr *ram_size)
         memset(ip27_ram, 0, (size_t)ip27_ram_size);
     }
     if (ram_size != NULL) {
-        /* Cap the direct RAM fast-path below the 0x1FC00000 PROM window so
-           MIPS core ifetch/loads at KSEG1 0xBFC00000 always route through
-           ip27_bus_read() -> ip27_prom_read(). MD_MEMORY_CONFIG & DMA still
-           report and access the full configured ip27_ram_size (e.g. 512 MB). */
         *ram_size = (ip27_ram_size > IP27_PROM_BASE) ? IP27_PROM_BASE : ip27_ram_size;
     }
     return ip27_ram;
@@ -333,14 +434,22 @@ static t_bool ip27_bus_read(t_uint64 pa, uint32 width, t_uint64 *val)
     *val = 0;
 
     if (sub == IP27_PA_HSPEC_BIT) {
-        if (addr <= (t_uint64)IP27_HSPEC_SIZE && width <= (t_uint64)IP27_HSPEC_SIZE - addr) {
-            *val = be_read_mem(ip27_hspec + addr, width);
+        /* [SGI-SN0] HSPEC accesses node RAM with directory bypass (same bytes). */
+        if (ip27_ram != NULL && addr < (t_uint64)IP27_HSPEC_SIZE &&
+            addr < (t_uint64)ip27_ram_size &&
+            (t_uint64)width <= (t_uint64)ip27_ram_size - addr) {
+            *val = be_read_mem(ip27_ram + addr, width);
             return TRUE;
         }
+        ip27_log_miss("HSPEC_RD", pa, width);
         return TRUE;
     }
 
     if (sub == IP27_PA_IO_BIT) {
+        if (addr >= IP27_HUB_ALIAS_BASE && addr < IP27_HUB_ALIAS_END) {
+            *val = ip27_hub_read((uint32)(addr - IP27_HUB_ALIAS_BASE), width);
+            return TRUE;
+        }
         if (addr >= IP27_HUB_BASE && addr < IP27_HUB_END) {
             *val = ip27_hub_read((uint32)(addr - IP27_HUB_BASE), width);
             return TRUE;
@@ -353,11 +462,14 @@ static t_bool ip27_bus_read(t_uint64 pa, uint32 width, t_uint64 *val)
             *val = (t_uint64)ip27_bridge_read((uint32)(addr - IP27_BRIDGE_ALIAS_BASE), width);
             return TRUE;
         }
+        ip27_log_miss("IO_RD", pa, width);
         return TRUE;
     }
 
-    if (sub == IP27_PA_MSPEC_BIT)
+    if (sub == IP27_PA_MSPEC_BIT) {
+        ip27_log_miss("MSPEC_RD", pa, width);
         return TRUE;
+    }
 
     /* Normal RAM or PROM / CALIAS */
     if (addr >= IP27_PROM_BASE && addr < IP27_PROM_BASE + IP27_PROM_SIZE)
@@ -369,6 +481,7 @@ static t_bool ip27_bus_read(t_uint64 pa, uint32 width, t_uint64 *val)
         return TRUE;
     }
 
+    ip27_log_miss("DBE_RD", pa, width);
     return FALSE;
 }
 
@@ -378,14 +491,22 @@ static t_bool ip27_bus_write(t_uint64 pa, uint32 width, t_uint64 val)
     t_uint64 addr = pa & IP27_PA_ADDR_MASK;
 
     if (sub == IP27_PA_HSPEC_BIT) {
-        if (addr <= (t_uint64)IP27_HSPEC_SIZE && width <= (t_uint64)IP27_HSPEC_SIZE - addr) {
-            be_write_mem(ip27_hspec + addr, width, val);
+        /* [SGI-SN0] HSPEC accesses node RAM with directory bypass (same bytes). */
+        if (ip27_ram != NULL && addr < (t_uint64)IP27_HSPEC_SIZE &&
+            addr < (t_uint64)ip27_ram_size &&
+            (t_uint64)width <= (t_uint64)ip27_ram_size - addr) {
+            be_write_mem(ip27_ram + addr, width, val);
             return TRUE;
         }
+        ip27_log_miss("HSPEC_WR", pa, width);
         return TRUE;
     }
 
     if (sub == IP27_PA_IO_BIT) {
+        if (addr >= IP27_HUB_ALIAS_BASE && addr < IP27_HUB_ALIAS_END) {
+            ip27_hub_write((uint32)(addr - IP27_HUB_ALIAS_BASE), width, val);
+            return TRUE;
+        }
         if (addr >= IP27_HUB_BASE && addr < IP27_HUB_END) {
             ip27_hub_write((uint32)(addr - IP27_HUB_BASE), width, val);
             return TRUE;
@@ -398,11 +519,14 @@ static t_bool ip27_bus_write(t_uint64 pa, uint32 width, t_uint64 val)
             ip27_bridge_write((uint32)(addr - IP27_BRIDGE_ALIAS_BASE), width, (uint32)val);
             return TRUE;
         }
+        ip27_log_miss("IO_WR", pa, width);
         return TRUE;
     }
 
-    if (sub == IP27_PA_MSPEC_BIT)
+    if (sub == IP27_PA_MSPEC_BIT) {
+        ip27_log_miss("MSPEC_WR", pa, width);
         return TRUE;
+    }
 
     if (addr >= IP27_PROM_BASE && addr < IP27_PROM_BASE + IP27_PROM_SIZE)
         return TRUE; /* ROM writes ignored */
@@ -413,6 +537,7 @@ static t_bool ip27_bus_write(t_uint64 pa, uint32 width, t_uint64 val)
         return TRUE;
     }
 
+    ip27_log_miss("DBE_WR", pa, width);
     return FALSE;
 }
 
@@ -437,7 +562,6 @@ void mips_phys_write_debug(t_uint64 pa, uint32 width, t_uint64 val)
 }
 
 /* IP27 board device */
-static UNIT ip27_unit = { UDATA(NULL, 0, 0) };
 
 static t_stat ip27_reset(DEVICE *dptr)
 {
