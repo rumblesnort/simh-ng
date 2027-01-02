@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# test_ip27_stage3.py: Stage 3 verification for SGI Origin 200 (IP27)
+# test_ip27_stage3.py: Stage 3/3b verification for SGI Origin 200 (IP27)
 #
 # Copyright (c) 2026, rumblesnort (github.com/rumblesnort/simh-ng)
 # SPDX-License-Identifier: BSD-3-Clause
@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import struct
 import subprocess
 import sys
@@ -25,8 +24,6 @@ def build_elf64_payload() -> bytes:
     """Assemble a tiny big-endian ELF64 payload that tests MIPS IV + TLB[63] + ARCS64 SPB."""
     src = """
     # $a0 = ARCS64 SPB pointer (0xA8000000_00001000)
-    # $s7 = SN0 IO base (0x92000000_00000000)
-    # Verify SPB magic == "ARCS" (0x53435241)
     lw      $t0, 0($a0)
     li      $t1, 0x53435241
     bne     $t0, $t1, fail
@@ -102,7 +99,6 @@ msg_fail: .asciiz "IP27_STAGE3_BOOT_FAIL\\r\\n"
         with open(b_path, "rb") as f:
             code = f.read()
 
-    # Wrap in minimal big-endian ELF64 (entry = 0xFFFFFFFF80300000 -> RAM PA 0x00300000)
     entry = 0xFFFFFFFF80300000
     ehdr_sz = 64
     phdr_sz = 56
@@ -158,16 +154,17 @@ def make_simh_zblk_disk(raw: bytes) -> bytes:
     return bytes(hdr) + bytes(l1) + pad + bytes(payload)
 
 
-def run_ip27_commands(cmds: str, timeout: int = 30) -> str:
+def run_simh_expect(lines: list[str], timeout: int = 30) -> str:
+    """Cross-platform SIMH runner using built-in EXPECT/SEND (Windows, Linux, macOS)."""
+    script = "\n".join(lines) + "\nGO\nQUIT\n"
     r = subprocess.run(
         [SIM_BIN],
-        input=cmds,
+        input=script.encode("ascii"),
         capture_output=True,
-        text=True,
         timeout=timeout,
         cwd=REPO_ROOT,
     )
-    return r.stdout + r.stderr
+    return (r.stdout + r.stderr).decode("latin1", "replace")
 
 
 class TestIP27Stage3(unittest.TestCase):
@@ -175,137 +172,72 @@ class TestIP27Stage3(unittest.TestCase):
         self.assertTrue(os.path.exists(SIM_BIN), f"missing {SIM_BIN}")
         self.assertTrue(os.path.exists(PROM_BIN), f"missing {PROM_BIN}")
 
-    def _run_pty(self, setup_cmds: list[bytes], user_cmd: bytes | None = None,
-                 cmd_wait: float = 0.8) -> str:
-        if os.name == "nt":
-            # Windows fallback using piped stdin
-            p = subprocess.Popen(
-                [SIM_BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, cwd=REPO_ROOT,
-            )
-            assert p.stdin is not None and p.stdout is not None
-            try:
-                for cmd in setup_cmds:
-                    p.stdin.write(cmd + b"\n")
-                p.stdin.flush()
-                import time
-                time.sleep(0.8)
-                if user_cmd is not None:
-                    p.stdin.write(user_cmd + b"\r")
-                    p.stdin.flush()
-                    time.sleep(cmd_wait)
-                p.stdin.write(b"QUIT\n")
-                p.stdin.flush()
-                out = p.communicate(timeout=20)[0]
-            finally:
-                if p.poll() is None:
-                    p.kill()
-            return out.decode("latin1", "replace")
-
-        import pty
-        import select
-        import time
-        master, slave = pty.openpty()
-        p = subprocess.Popen(
-            [SIM_BIN], stdin=slave, stdout=slave, stderr=slave,
-            cwd=REPO_ROOT, start_new_session=True,
-        )
-        os.close(slave)
-
-        def read_for(secs: float) -> bytes:
-            buf = b""
-            end = time.time() + secs
-            while time.time() < end:
-                r, _, _ = select.select([master], [], [], 0.05)
-                if r:
-                    try:
-                        d = os.read(master, 4096)
-                        if not d:
-                            break
-                        buf += d
-                    except OSError:
-                        break
-            return buf
-
-        def wait_until(pat: bytes, secs: float = 4.0) -> bytes:
-            buf = b""
-            end = time.time() + secs
-            while time.time() < end:
-                r, _, _ = select.select([master], [], [], 0.05)
-                if r:
-                    try:
-                        d = os.read(master, 4096)
-                        if not d:
-                            break
-                        buf += d
-                        if pat in buf:
-                            return buf
-                    except OSError:
-                        break
-            return buf
-
-        try:
-            out = wait_until(b"sim> ")
-            for cmd in setup_cmds:
-                os.write(master, cmd + b"\r")
-                if cmd == b"GO":
-                    out += wait_until(b">> ", 5.0)
-                else:
-                    out += wait_until(b"sim> ", 4.0)
-            if user_cmd is not None:
-                for ch in user_cmd + b"\r":
-                    os.write(master, bytes([ch]))
-                    out += read_for(0.08)
-                out += read_for(cmd_wait)
-            if b"sim>" not in out[-64:]:
-                os.write(master, b"\x05")
-                out += wait_until(b"sim> ", 2.0)
-            os.write(master, b"QUIT\r")
-            out += read_for(0.5)
-        finally:
-            os.close(master)
-            if p.poll() is None:
-                p.kill()
-                p.wait(timeout=5)
-        return out.decode("latin1", "replace")
-
-    def test_01_r10k_banner_hinv_and_r12k(self) -> None:
+    def test_01_discovery_menu_hinv_and_r12k(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             dsk = os.path.join(td, "dummy.dsk")
             with open(dsk, "wb") as f:
                 f.write(b"\x00" * 65536)
-            setup = [
-                f"ATTACH ROM {PROM_BIN}".encode("ascii"),
-                b"SET CPU R10000",
-                b"SET CPU 512M",
-                b"SET CPU NOJIT",
-                b"SET ISP00 MODEL=ip27_9g",
-                f"ATTACH ISP00 {dsk}".encode("ascii"),
-                b"GO",
-            ]
-            out = self._run_pty(setup, user_cmd=b"hinv", cmd_wait=0.6)
-            self.assertIn("SGI Origin 200 (IP27)", out)
+            out = run_simh_expect([
+                f"ATTACH ROM {PROM_BIN}",
+                "SET CPU R10000",
+                "SET CPU 512M",
+                "SET CPU NOJIT",
+                "SET ISP00 MODEL=ip27_9g",
+                f"ATTACH ISP00 {dsk}",
+                'EXPECT "Option? " SEND "5\\r"; CONTINUE',
+                'EXPECT ">> " SEND "hinv\\r"; CONTINUE',
+                'EXPECT "ef0" SEND "exit\\r"; CONTINUE',
+                'EXPECT "Option? " STOP',
+            ])
+            self.assertIn("SGI Origin 200 / 2000 (IP27)", out)
+            self.assertIn("Testing/Initializing memory", out)
+            self.assertIn("DIAG RESULTS: ALL DIAGS PASSED.", out)
+            self.assertIn("System Maintenance Menu", out)
+            self.assertIn("1) Start System", out)
+            self.assertIn("5) Enter Command Monitor", out)
             self.assertIn("MIPS R10000", out)
-            self.assertIn("512 MB", out)
-            self.assertIn("ISP1040B", out)
-            self.assertIn("IOC3", out)
+            self.assertIn("Main memory size: 512 Mbytes", out)
+            self.assertIn("Integral SCSI controller 0: Version QL1040B", out)
             self.assertIn("SEAGATE ST39102LC", out)
-            self.assertIn("CPU: 1 x MIPS R10000", out)
-            self.assertIn(">> ", out)
+            self.assertIn("Integral Fast Ethernet: ef0", out)
 
-            # R12000 check
-            setup_r12k = [
-                f"ATTACH ROM {PROM_BIN}".encode("ascii"),
-                b"SET CPU R12000",
-                b"SET CPU 512M",
-                b"SET CPU NOJIT",
-                b"GO",
-            ]
-            out12 = self._run_pty(setup_r12k, user_cmd=b"hinv", cmd_wait=0.6)
+            # R12000 identity check
+            out12 = run_simh_expect([
+                f"ATTACH ROM {PROM_BIN}",
+                "SET CPU R12000",
+                "SET CPU 512M",
+                "SET CPU NOJIT",
+                'EXPECT "Option? " SEND "5\\r"; CONTINUE',
+                'EXPECT ">> " SEND "hinv\\r"; CONTINUE',
+                'EXPECT "QL1040B" STOP',
+            ])
             self.assertIn("MIPS R12000", out12)
             self.assertIn("PRId 0x0E23", out12)
 
-    def test_02_boot_elf64_mips4_tlb63_nojit_and_jit(self) -> None:
+    def test_02_pod_mode_commands(self) -> None:
+        out = run_simh_expect([
+            f"ATTACH ROM {PROM_BIN}",
+            "SET CPU R10000",
+            "SET CPU 512M",
+            "SET CPU NOJIT",
+            'EXPECT "Option? " SEND "5\\r"; CONTINUE',
+            'EXPECT ">> " SEND "pod\\r"; CONTINUE',
+            'EXPECT "POD 1/0/0/0> " SEND "help\\r"; CONTINUE',
+            'EXPECT "Display CPU register set" SEND "regs\\r"; CONTINUE',
+            'EXPECT "BADV:" SEND "md\\r"; CONTINUE',
+            'EXPECT "53435241" SEND "ct\\r"; CONTINUE',
+            'EXPECT "ct: PASS" SEND "exit\\r"; CONTINUE',
+            'EXPECT ">> " STOP',
+        ])
+        self.assertIn("Entering POD mode", out)
+        self.assertIn("POD 1/0/0/0>", out)
+        self.assertIn("r0/zero:", out)
+        self.assertIn("r22/s6:  a800000000000000", out)
+        self.assertIn("r23/s7: 9200000000000000", out)
+        self.assertIn("53435241", out)
+        self.assertIn("ct: PASS", out)
+
+    def test_03_boot_elf64_mips4_tlb63_nojit_and_jit(self) -> None:
         elf = build_elf64_payload()
         raw = make_sgi_vh_disk(elf)
         with tempfile.TemporaryDirectory() as td:
@@ -314,16 +246,18 @@ class TestIP27Stage3(unittest.TestCase):
                 f.write(raw)
             for mode in ("NOJIT", "JIT"):
                 with self.subTest(mode=mode):
-                    setup = [
-                        f"ATTACH ROM {PROM_BIN}".encode("ascii"),
-                        b"SET CPU R10000",
-                        b"SET CPU 512M",
-                        f"SET CPU {mode}".encode("ascii"),
-                        b"SET ISP00 MODEL=ip27_9g",
-                        f"ATTACH ISP00 {dsk}".encode("ascii"),
-                        b"GO",
-                    ]
-                    out = self._run_pty(setup, user_cmd=b"boot", cmd_wait=0.8)
+                    out = run_simh_expect([
+                        f"ATTACH ROM {PROM_BIN}",
+                        "SET CPU R10000",
+                        "SET CPU 512M",
+                        f"SET CPU {mode}",
+                        "SET ISP00 MODEL=ip27_9g",
+                        f"ATTACH ISP00 {dsk}",
+                        'EXPECT "Option? " SEND "5\\r"; CONTINUE',
+                        'EXPECT ">> " SEND "boot\\r"; CONTINUE',
+                        'EXPECT "IP27_STAGE3_BOOT_OK" STOP',
+                    ])
+                    self.assertIn("+0+0 entry: 0xffffffff80300000", out, f"{mode} output:\n{out}")
                     self.assertIn("IP27_STAGE3_BOOT_OK", out, f"{mode} output:\n{out}")
 
 
