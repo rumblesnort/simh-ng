@@ -800,40 +800,45 @@ def main() -> int:
         else:
             print("SKIP [2/4]: BIN/ultra5 not present")
 
-        # 3. Verify dynamic OFW device tree & banner for 4CPU 480MHZ and 2CPU 250MHZ
-        ini_tree = os.path.join(scratch, "tree.ini")
-        with open(ini_tree, "w") as f:
-            f.write(
-                f"set cpu 64m\n"
-                f"set cpu 4cpu\n"
-                f"set cpu 480mhz\n"
-                f"attach -r rom {args.prom_bin}\n"
-                f"go\n"
-            )
-        tree_out = _run_e450_pty(args.simh, ini_tree, ["show-devs", "power-off"])
-        for needle in [
-            "4x 480 MHz",
-            "/SUNW,UltraSPARC-II@0,0",
-            "/SUNW,UltraSPARC-II@1,0",
-            "/SUNW,UltraSPARC-II@2,0",
-            "/SUNW,UltraSPARC-II@3,0",
-        ]:
-            assert needle in tree_out, f"Missing OFW tree/banner '{needle}' in:\n{tree_out}"
-        print("PASS [3/4]: Dynamic OFW 4-CPU tree & 4x 480 MHz banner")
+        # 3. Verify dynamic OFW device tree & banner for 4CPU 480MHZ (PTY hosts)
+        if os.name == "nt":
+            print("SKIP [3/4]: Windows non-PTY host (interactive OFW prompt covered on Linux/macOS)")
+        else:
+            ini_tree = os.path.join(scratch, "tree.ini")
+            with open(ini_tree, "w") as f:
+                f.write(
+                    f"set cpu 64m\n"
+                    f"set cpu 4cpu\n"
+                    f"set cpu 480mhz\n"
+                    f"attach -r rom {args.prom_bin}\n"
+                    f"go\n"
+                )
+            tree_out = _run_e450_pty(args.simh, ini_tree, ["show-devs", "power-off"])
+            for needle in [
+                "4x 480 MHz",
+                "/SUNW,UltraSPARC-II@0,0",
+                "/SUNW,UltraSPARC-II@1,0",
+                "/SUNW,UltraSPARC-II@2,0",
+                "/SUNW,UltraSPARC-II@3,0",
+            ]:
+                assert needle in tree_out, f"Missing OFW tree/banner '{needle}' in:\n{tree_out}"
+            print("PASS [3/4]: Dynamic OFW 4-CPU tree & 4x 480 MHz banner")
 
         # 4. Run 4-CPU SMP atomic torture test via real OFW in BOTH NOJIT and JIT
         host_dir = os.path.join(scratch, "host")
         os.makedirs(host_dir, exist_ok=True)
         with open(os.path.join(host_dir, "smp_torture.elf"), "wb") as f:
             f.write(elf)
+        prom_ini = args.prom_bin.replace("\\", "/")
+        host_ini = host_dir.replace("\\", "/")
         ini_smp = os.path.join(scratch, "smp.ini")
         with open(ini_smp, "w") as f:
             f.write(
                 f"set cpu 64m\n"
                 f"set cpu 4cpu\n"
                 f"set cpu 400mhz\n"
-                f"attach -r rom {args.prom_bin}\n"
-                f"attach -r hostfs {host_dir}\n"
+                f"attach -r rom {prom_ini}\n"
+                f"attach -r hostfs {host_ini}\n"
                 f"set hostfs bootfile=smp_torture.elf\n"
                 f"boot hostfs\n"
                 f"quit\n"
@@ -845,11 +850,11 @@ def main() -> int:
             env.update(env_extra)
             proc = subprocess.Popen(
                 [args.simh, ini_smp],
-                stdin=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 env=env,
-                start_new_session=True,
+                start_new_session=(os.name != "nt"),
             )
             try:
                 raw, _ = proc.communicate(timeout=45.0)
