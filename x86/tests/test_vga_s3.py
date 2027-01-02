@@ -405,13 +405,20 @@ def main():
     with open(BIOS_ASM, "r", encoding="utf-8") as f:
         bios_src = f.read()
 
+    optrom_asm = os.path.join(os.path.dirname(BIOS_ASM), "drivers", "optrom.asm")
+    with open(optrom_asm, "r", encoding="utf-8") as f:
+        optrom_src = f.read()
+
     for name, pat in [
-        ("bios.asm scan_roms 2KB stride (0x0080)", r"scan_roms:[\s\S]*?mov\s+ax,\s*0x0080"),
+        ("bios.asm calls optrom_scan (2KB stride 0x0080)", r"call\s+optrom_scan"),
         ("bios.asm 6-line ASCII S-Diamond", r"/###/\\###\\"),
         ("bios.asm dynamic CMOS 0x5F CPU count", r"mov\s+al,\s*0x5F[\s\S]*?out\s+0x70,\s*al"),
         ("bios.asm dynamic OpenVBIOS VRAM query", r"mov\s+dx,\s*0x01CE[\s\S]*?mov\s+ax,\s*0x000A"),
     ]:
-        if not re.search(pat, bios_src):
+        ok = bool(re.search(pat, bios_src))
+        if "optrom_scan" in name:
+            ok = ok and bool(re.search(r"0x0080", optrom_src))
+        if not ok:
             print(f"FAIL: {name}", file=sys.stderr)
             failed += 1
         else:

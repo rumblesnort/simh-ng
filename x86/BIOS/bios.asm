@@ -242,25 +242,11 @@ erase_ints2:
 	;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 
-	; Check if we have additional BIOS chips
+	; Scan 2 KB-aligned Option ROMs (0xC0000..0xEFFFF) with checksum validation
 %if (USE_ADDON_ROMS == 1)
-	mov ax, 0x40
-	mov ds, ax
-	mov word [bios_temp + 2], 0xC000
-	mov word [bios_temp], 3
-scan_roms:
-	mov ax, [bios_temp + 2]
-	mov es, ax
-	cmp word [es:0], 0xAA55
-	jnz no_rom
-	call far [bios_temp]
-no_rom:
-	mov ax, 0x40
-	mov ds, ax
-	mov ax, 0x0080			; 2 KB stride (0x80 paragraphs) per PCI Firmware Spec
-	add [bios_temp + 2], ax
-	cmp word [bios_temp + 2], 0xF000
-	jnz scan_roms
+%if (BOARD_HAS_OPTROM_SCAN == 1)
+	call optrom_scan
+%endif
 %endif
 
 	; Send '4' to debug port to notify that we are going to use
@@ -382,11 +368,83 @@ begin_memory_test:
 	mov byte [0], 0
 	pop ds
 
-	; Attempt boot: floppy (DL=0x00), then HDD (DL=0x80), then El Torito CD (DL=0xE0)
+	; Attempt boot in CMOS Setup Boot Order (0=HDD>CD>FD, 1=CD>HDD>FD, 2=FD>HDD>CD)
+	; When NOFASTBOOT is active, present <DEL> Setup entry window before boot.
+%if (BOARD_HAS_CMOS_SETUP == 1)
+	call cmos_is_fastboot
+	jnz .skip_setup_wait
+	; NOFASTBOOT: brief counting RAM display (skippable via ESC) + <DEL> window
+	mov si, msg_press_del
+	call putsv
+	sti
+	push ds
+	mov ax, 0x0040
+	mov ds, ax
+	mov bx, [0x6C]			; BDA ticks_low start
+.del_wait:
+	mov ah, 0x01
+	int 0x16
+	jz .del_chk_tick
+	xor ah, ah
+	int 0x16
+	cmp ah, 0x53			; <DEL> scancode?
+	je .enter_setup
+	cmp al, 0x1B			; <ESC> skips wait immediately
+	je .del_skip
+	jmp .del_chk_tick
+.enter_setup:
+	pop ds
+	call bios_setup_entry
+	jmp .skip_setup_wait
+.del_chk_tick:
+	mov ax, [0x6C]
+	sub ax, bx
+	cmp ax, 28			; ~1.5s window at 18.2 Hz
+	jb .del_wait
+.del_skip:
+	pop ds
+.skip_setup_wait:
+%endif
+
 	mov si, msg_bootsector
 	call putsv
 
-	; Load boot sector: try floppy (DL=0x00), then HDD (DL=0x80), then El Torito CD (DL=0xE0)
+	; Read configured boot order (0=HDD>CD>FD, 1=CD>HDD>FD, 2=FD>HDD>CD)
+%if (BOARD_HAS_CMOS_SETUP == 1)
+	call cmos_get_boot_order
+%else
+	mov al, 2
+%endif
+	cmp al, 0
+	je .order_hdd
+	cmp al, 1
+	je .order_cd
+	; Default order 2: FD -> HDD -> CD
+	call .try_fd
+	jnc .boot_loaded
+	call .try_hdd
+	jnc .boot_loaded
+	call .try_cd
+	jnc .boot_loaded
+	jmp .no_boot_device
+.order_hdd:
+	call .try_hdd
+	jnc .boot_loaded
+	call .try_cd
+	jnc .boot_loaded
+	call .try_fd
+	jnc .boot_loaded
+	jmp .no_boot_device
+.order_cd:
+	call .try_cd
+	jnc .boot_loaded
+	call .try_hdd
+	jnc .boot_loaded
+	call .try_fd
+	jnc .boot_loaded
+	jmp .no_boot_device
+
+.try_fd:
 	xor ax, ax
 	mov es, ax
 	mov bx, 0x7C00
@@ -394,11 +452,13 @@ begin_memory_test:
 	mov dx, 0x0000
 	mov cx, 1
 	int 0x13
-	jc .try_hdd
+	jc .try_fail
 	cmp word [es:0x7DFE], 0xAA55
-	jne .try_hdd
+	jne .try_fail
 	cmp word [es:0x7C00], 0x0000	; Skip data-only boot sector with no boot code
-	jne .boot_loaded
+	je .try_fail
+	clc
+	ret
 .try_hdd:
 	xor ax, ax
 	mov es, ax
@@ -407,11 +467,16 @@ begin_memory_test:
 	mov dx, 0x0080
 	mov cx, 1
 	int 0x13
-	jc .try_cd
+	jc .try_fail
 	cmp word [es:0x7DFE], 0xAA55
-	jne .try_cd
+	jne .try_fail
 	cmp word [es:0x7C00], 0x0000	; Skip data-only boot sector with no boot code
-	jne .boot_loaded
+	je .try_fail
+	clc
+	ret
+.try_fail:
+	stc
+	ret
 .try_cd:
 	; El Torito CD-ROM boot (DL=0xE0) using scratch segment 0x0800 [ELTORITO]
 	mov ax, 0x0800
@@ -420,20 +485,20 @@ begin_memory_test:
 	xor dx, dx
 	mov ax, 17			; Primary/Boot Volume Descriptor at LBA 17
 	call atapi_read_sector
-	jc .no_boot_device
+	jc .try_fail
 	cmp word [es:0x01], 0x4443	; 'CD'
-	jne .no_boot_device
+	jne .try_fail
 	cmp word [es:0x03], 0x3030	; '00'
-	jne .no_boot_device
+	jne .try_fail
 	cmp word [es:0x07], 0x4C45	; 'EL'
-	jne .no_boot_device
+	jne .try_fail
 	mov ax, [es:0x47]		; Boot Catalog LBA low16
 	mov dx, [es:0x49]		; Boot Catalog LBA high16
 	xor bx, bx
 	call atapi_read_sector
-	jc .no_boot_device
+	jc .try_fail
 	cmp byte [es:0x20], 0x88	; Bootable entry?
-	jne .no_boot_device
+	jne .try_fail
 	; [ELTORITO] Check boot media type (0=no emulation, 1=1.2M, 2=1.44M, 3=2.88M)
 	mov bl, [es:0x21]
 	and bl, 0x0F
@@ -490,14 +555,16 @@ begin_memory_test:
 	pop es
 	pop ds
 	mov dx, 0x0000			; Boot emulated floppy as DL=0x00
-	jmp .boot_loaded
+	clc
+	ret
 .cd_emul_fail:
 	push ds
 	mov cx, ELTORITO_STATE_SEG
 	mov ds, cx
 	mov byte [0], 0
 	pop ds
-	jmp .no_boot_device
+	stc
+	ret
 .cd_no_emul:
 	mov cx, [es:0x26]		; 512-byte sector count
 	add cx, 3
@@ -516,7 +583,7 @@ begin_memory_test:
 	pop cx
 .cd_load_loop:
 	call atapi_read_sector
-	jc .no_boot_device
+	jc .try_fail
 	add ax, 1
 	adc dx, 0
 	push ax
@@ -526,7 +593,8 @@ begin_memory_test:
 	pop ax
 	loop .cd_load_loop
 	mov dx, 0x00E0
-	jmp .boot_loaded
+	clc
+	ret
 
 .no_boot_device:
 	; [IBM-PCAT] Never jump to stale 0000:7C00 when all boot media fail.
@@ -762,6 +830,8 @@ int76_hdd:
 %include "isr/int1a_rtc.asm"
 
 %include "drivers/i8042.asm"
+%include "drivers/optrom.asm"
+%include "drivers/setup.asm"
 
 ; Clean-room POST banner: dynamic OpenVBIOS VRAM (KB) + 6-line S-Diamond + live CPU count
 print_post_banner:
@@ -804,6 +874,10 @@ print_post_banner:
 .cpu_print:
 	call putsv
 
+%if (BOARD_HAS_CMOS_SETUP == 1)
+	call print_hw_summary
+%endif
+
 	pop si
 	pop dx
 	pop cx
@@ -820,7 +894,7 @@ msg_vbios_2:
 	db " KB DRAM Installed", 13, 10, 13, 10, 0
 
 msg_reset:
-	db "     ______     simh-ng Clean-Room BIOS V1.0 (440FX / PIIX3)", 13, 10
+	db "     ______     simh-ng Clean-Room BIOS V1.0 (", BOARD_ID_NAME, ")", 13, 10
 	db "   /###/\###\   (C) 2026 rumblesnort (github.com/rumblesnort/simh-ng)", 13, 10
 	db "  |###|\_ \##|  Licensed under the BSD 3-Clause License", 13, 10
 	db "  |###\ _\/##|  SPDX-License-Identifier: BSD-3-Clause", 13, 10
@@ -828,10 +902,10 @@ msg_reset:
 	db "     ------     CPU: ", 0
 
 msg_cpu_dual:
-	db "Dual Pentium Pro 200 (P6)", 13, 10, 0
+	db BOARD_CPU_DUAL_STR, 13, 10, 0
 
 msg_cpu_single:
-	db "Pentium Pro 200 (P6)", 13, 10, 0
+	db BOARD_CPU_SINGLE_STR, 13, 10, 0
 
 msg_ok:
 	db "OK", 13, 10, 0

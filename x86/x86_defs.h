@@ -246,6 +246,7 @@ typedef struct x86_cpu_ctx {
 typedef struct x86_sys_state {
     uint32 ncpus;
     t_bool a20_enabled;
+    t_bool nofastboot;      /* FALSE = FASTBOOT enabled (default), TRUE = NOFASTBOOT */
     uint32 mem_size;
     uint8 *mem;
     uint32 rom_base;        /* physical start of BIOS ROM (e.g. 0xFE000 or 0xF0000) */
@@ -262,6 +263,8 @@ extern t_stat x86_cpu_reset (DEVICE *dptr);
 extern t_stat x86_cpu_boot (int32 unitno, DEVICE *dptr);
 extern void   x86_intr (X86_CPU_CTX *ctx, uint8 vec);
 extern void   x86_register_periph (const X86_PERIPH_OPS *ops);
+extern void   x86_cmos_set_fastboot (t_bool enable);
+extern t_stat x86_optrom_load (uint32 base_addr, const char *path);
 
 /* Chipset / memory / I/O functions (x86_chipset.c) */
 extern t_stat x86_chipset_init (void);

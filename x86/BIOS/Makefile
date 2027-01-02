@@ -6,12 +6,20 @@
 
 NASM   ?= nasm
 PYTHON ?= python3
+BOARD  ?= 440fx_ppro
+ifeq ($(BOARD),440fx_ppro)
 OUT    ?= build/bios_simh.bin
+BOARD_FLAGS := -DBOARD_INC='"boards/440fx_ppro.inc"'
+else
+OUT    ?= build/bios_$(BOARD).bin
+BOARD_FLAGS := -DBOARD_INC='"boards/$(BOARD).inc"'
+endif
 
 SRCS := \
 	bios.asm \
 	config.inc \
 	ioports.inc \
+	boards/$(BOARD).inc \
 	console.asm \
 	data/biosdata.asm \
 	data/cgafont.asm \
@@ -20,7 +28,9 @@ SRCS := \
 	drivers/fdc.asm \
 	drivers/i8042.asm \
 	drivers/ide.asm \
+	drivers/optrom.asm \
 	drivers/pic.asm \
+	drivers/setup.asm \
 	isr/traps.asm \
 	isr/int08_timer.asm \
 	isr/int09_keyboard.asm \
@@ -45,7 +55,7 @@ all: $(OUT)
 
 $(OUT): $(SRCS)
 	@mkdir -p $(dir $(OUT))
-	$(NASM) -f bin -Werror bios.asm -o $(OUT)
+	$(NASM) -f bin -Werror $(BOARD_FLAGS) bios.asm -o $(OUT)
 	@$(PYTHON) -c 'import os, sys; sz = os.path.getsize(sys.argv[1]); assert sz == 65536, f"Expected 65536 bytes, got {sz}"; print(f"Built {sys.argv[1]} ({sz} bytes)")' $(OUT)
 
 clean:

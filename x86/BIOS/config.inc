@@ -1,5 +1,11 @@
 
 ; Modified for simh-ng (Copyright (c) 2026 rumblesnort (github.com/rumblesnort/simh-ng)); upstream b-dmitry1/BIOS (MIT).
+; Modular board profile (override with -DBOARD_INC='"boards/k8_opteron.inc"')
+%ifndef BOARD_INC
+%define BOARD_INC		"boards/440fx_ppro.inc"
+%endif
+%include BOARD_INC
+
 ; CPU types
 %define CPU_X86			0
 %define CPU_386EX		1

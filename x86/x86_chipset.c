@@ -620,6 +620,15 @@ static void cmos_commit_guest_time (void)
 
 static void cmos_reset (void)
 {
+    /* Preserve valid FB-017 Setup NVRAM block (0x3C..0x3F) across warm resets
+     * so Boot Order and Fast Boot edits saved with F10 survive reboot. */
+    uint8 saved_sig  = cmos_ram[0x3Cu];
+    uint8 saved_boot = cmos_ram[0x3Du];
+    uint8 saved_flg  = cmos_ram[0x3Eu];
+    uint8 saved_sum  = cmos_ram[0x3Fu];
+    t_bool setup_ok  = (saved_sig == 0xA5u) && (saved_boot < 3u) &&
+                       (((uint8)(saved_sig + saved_boot + saved_flg)) == saved_sum);
+
     memset (cmos_ram, 0, sizeof (cmos_ram));
     cmos_guest_offset = 0;
     cmos_last_sec = 0;
@@ -673,7 +682,29 @@ static void cmos_reset (void)
     }
     /* CMOS 0x5F: live extra-CPU count (NCPUS - 1) for dynamic BIOS POST readout. */
     cmos_ram[0x5F] = (uint8)((x86_sys.ncpus > 0u) ? (x86_sys.ncpus - 1u) : 0u);
+    /* FB-017 Setup NVRAM block (0x3C..0x3F): preserve across warm reset if valid,
+     * otherwise initialize default Boot Order (FD->HDD->CD) + FASTBOOT state. */
+    if (setup_ok) {
+        cmos_ram[0x3Cu] = saved_sig;
+        cmos_ram[0x3Du] = saved_boot;
+        cmos_ram[0x3Eu] = saved_flg;
+        cmos_ram[0x3Fu] = saved_sum;
+    } else {
+        cmos_ram[0x3Cu] = 0xA5u;
+        cmos_ram[0x3Du] = 2u;   /* Default: Floppy -> HDD -> CD-ROM */
+        cmos_ram[0x3Eu] = x86_sys.nofastboot ? 0x00u : 0x01u;
+        cmos_ram[0x3Fu] = (uint8)(cmos_ram[0x3Cu] + cmos_ram[0x3Du] + cmos_ram[0x3Eu]);
+    }
     cmos_refresh_time ();
+}
+
+void x86_cmos_set_fastboot (t_bool enable)
+{
+    uint8 boot = (cmos_ram[0x3Cu] == 0xA5u && cmos_ram[0x3Du] < 3u) ? cmos_ram[0x3Du] : 2u;
+    cmos_ram[0x3Cu] = 0xA5u;
+    cmos_ram[0x3Du] = boot;
+    cmos_ram[0x3Eu] = enable ? 0x01u : 0x00u;
+    cmos_ram[0x3Fu] = (uint8)(cmos_ram[0x3Cu] + cmos_ram[0x3Du] + cmos_ram[0x3Eu]);
 }
 
 /* =========================================================================
@@ -2674,6 +2705,112 @@ static t_stat rom_detach (UNIT *uptr)
     return detach_unit (uptr);
 }
 
+/* ==================== Option ROM Window (0xC8000..0xEFFFF) ==================== */
+#define X86_OPTROM_MIN   0xC8000u
+#define X86_OPTROM_MAX   0xF0000u
+#define X86_OPTROM_SPACE (X86_OPTROM_MAX - X86_OPTROM_MIN)
+
+static uint8  g_optrom_img[X86_OPTROM_SPACE];
+static t_bool g_optrom_present[X86_OPTROM_SPACE / 512u];
+static char   g_optrom_desc[128];
+
+static t_bool optrom_mmio_rd (uint32 paddr, uint32 size, uint32 *val)
+{
+    if (paddr < X86_OPTROM_MIN || paddr >= X86_OPTROM_MAX)
+        return FALSE;
+    uint32 off = paddr - X86_OPTROM_MIN;
+    if (!g_optrom_present[off / 512u] || paddr + size > X86_OPTROM_MAX)
+        return FALSE;
+    uint32 v = 0u;
+    for (uint32 i = 0u; i < size; i++)
+        v |= ((uint32)g_optrom_img[off + i]) << (i * 8u);
+    *val = v;
+    return TRUE;
+}
+
+static t_bool optrom_mmio_wr (uint32 paddr, uint32 val, uint32 size)
+{
+    (void)val;
+    (void)size;
+    if (paddr < X86_OPTROM_MIN || paddr >= X86_OPTROM_MAX)
+        return FALSE;
+    return g_optrom_present[(paddr - X86_OPTROM_MIN) / 512u];
+}
+
+static const X86_PERIPH_OPS optrom_ops = {
+    "OPTROM",
+    NULL,
+    NULL,
+    optrom_mmio_rd,
+    optrom_mmio_wr,
+    NULL
+};
+
+static void x86_optrom_register (void)
+{
+    x86_register_periph (&optrom_ops);
+}
+
+t_stat x86_optrom_load (uint32 base_addr, const char *path)
+{
+    if (!path || base_addr < X86_OPTROM_MIN || base_addr >= X86_OPTROM_MAX ||
+        (base_addr & 0x7FFu) != 0u)
+        return sim_messagef (SCPE_ARG, "OPTROM address must be 2 KB-aligned in C8000-EE000\n");
+    FILE *fp = fopen (path, "rb");
+    if (!fp)
+        return SCPE_OPENERR;
+    fseek (fp, 0, SEEK_END);
+    long sz = ftell (fp);
+    fseek (fp, 0, SEEK_SET);
+    if (sz <= 0 || (uint64_t)base_addr + (uint64_t)sz > X86_OPTROM_MAX) {
+        fclose (fp);
+        return SCPE_ARG;
+    }
+    uint32 off = base_addr - X86_OPTROM_MIN;
+    size_t got = fread (&g_optrom_img[off], 1, (size_t)sz, fp);
+    fclose (fp);
+    if (got != (size_t)sz)
+        return SCPE_IOERR;
+    uint32 nblk = ((uint32)sz + 511u) / 512u;
+    for (uint32 i = 0u; i < nblk; i++)
+        g_optrom_present[(off / 512u) + i] = TRUE;
+    snprintf (g_optrom_desc, sizeof (g_optrom_desc), "0x%05X (%ld B)", base_addr, sz);
+    return SCPE_OK;
+}
+
+static t_stat rom_set_optrom (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr; (void)val; (void)desc;
+    if (!cptr || *cptr == '\0')
+        return SCPE_ARG;
+    if (strcasecmp (cptr, "OFF") == 0 || strcasecmp (cptr, "CLEAR") == 0) {
+        memset (g_optrom_present, 0, sizeof (g_optrom_present));
+        g_optrom_desc[0] = '\0';
+        return SCPE_OK;
+    }
+    const char *colon = strchr (cptr, ':');
+    if (!colon)
+        return SCPE_ARG;
+    char *endp = NULL;
+    uint32 addr = (uint32)strtoul (cptr, &endp, 16);
+    if (endp != colon)
+        return SCPE_ARG;
+    return x86_optrom_load (addr, colon + 1);
+}
+
+static t_stat rom_show_optrom (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr; (void)val; (void)desc;
+    fprintf (st, "%s", g_optrom_desc[0] ? g_optrom_desc : "none");
+    return SCPE_OK;
+}
+
+static MTAB rom_mod[] = {
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, "OPTROM", "OPTROM=<hexaddr>:<path>|OFF",
+      &rom_set_optrom, &rom_show_optrom, NULL, "Map read-only Option ROM in C8000-EE000" },
+    { 0 }
+};
+
 static const char *rom_desc (DEVICE *dptr)
 {
     (void)dptr;
@@ -2681,7 +2818,7 @@ static const char *rom_desc (DEVICE *dptr)
 }
 
 DEVICE rom_dev = {
-    "ROM", &rom_unit, NULL, NULL,
+    "ROM", &rom_unit, NULL, rom_mod,
     1, 16, 20, 1, 16, 8,
     NULL, NULL, NULL,
     NULL, &rom_attach, &rom_detach,
@@ -4368,6 +4505,7 @@ t_stat x86_chipset_init (void)
         x86_sym_register ();
         x86_sb16_register ();
         x86_hostfs_register ();
+        x86_optrom_register ();
     }
     return SCPE_OK;
 }

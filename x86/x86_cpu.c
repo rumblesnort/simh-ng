@@ -5499,13 +5499,31 @@ static t_stat x86_cpu_set_size (UNIT *uptr, int32 val, CONST char *cptr, void *d
     return SCPE_OK;
 }
 
+static t_stat x86_fastboot_set (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr; (void)cptr; (void)desc;
+    t_bool enable = (val != 0);
+    x86_sys.nofastboot = enable ? FALSE : TRUE;
+    x86_cmos_set_fastboot (enable);
+    return SCPE_OK;
+}
+
+static t_stat x86_fastboot_show (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr; (void)val; (void)desc;
+    fprintf (st, "%s", x86_sys.nofastboot ? "NOFASTBOOT" : "FASTBOOT");
+    return SCPE_OK;
+}
+
 static MTAB cpu_mod[] = {
-    { MTAB_XTD | MTAB_VDV, 1,   "JIT",  "JIT",  &x86_jit_set,      &x86_jit_show, NULL, "Enable ARM64 basic-block JIT" },
-    { MTAB_XTD | MTAB_VDV, 0,   NULL,   "NOJIT",&x86_jit_set,      NULL,          NULL, "Disable ARM64 basic-block JIT" },
-    { MTAB_XTD | MTAB_VDV, 64,  NULL,   "64M",  &x86_cpu_set_size, NULL,          NULL, "Set physical RAM to 64 MB" },
-    { MTAB_XTD | MTAB_VDV, 128, NULL,   "128M", &x86_cpu_set_size, NULL,          NULL, "Set physical RAM to 128 MB" },
-    { MTAB_XTD | MTAB_VDV, 256, NULL,   "256M", &x86_cpu_set_size, NULL,          NULL, "Set physical RAM to 256 MB" },
-    { MTAB_XTD | MTAB_VDV, 512, NULL,   "512M", &x86_cpu_set_size, NULL,          NULL, "Set physical RAM to 512 MB" },
+    { MTAB_XTD | MTAB_VDV, 1,   "JIT",      "JIT",       &x86_jit_set,      &x86_jit_show,      NULL, "Enable ARM64 basic-block JIT" },
+    { MTAB_XTD | MTAB_VDV, 0,   NULL,       "NOJIT",     &x86_jit_set,      NULL,               NULL, "Disable ARM64 basic-block JIT" },
+    { MTAB_XTD | MTAB_VDV, 1,   "FASTBOOT", "FASTBOOT",  &x86_fastboot_set, &x86_fastboot_show, NULL, "Skip POST RAM delay and <DEL> Setup prompt (default)" },
+    { MTAB_XTD | MTAB_VDV, 0,   NULL,       "NOFASTBOOT",&x86_fastboot_set, NULL,               NULL, "Show POST RAM check and <DEL> Setup window" },
+    { MTAB_XTD | MTAB_VDV, 64,  NULL,       "64M",       &x86_cpu_set_size, NULL,               NULL, "Set physical RAM to 64 MB" },
+    { MTAB_XTD | MTAB_VDV, 128, NULL,       "128M",      &x86_cpu_set_size, NULL,               NULL, "Set physical RAM to 128 MB" },
+    { MTAB_XTD | MTAB_VDV, 256, NULL,       "256M",      &x86_cpu_set_size, NULL,               NULL, "Set physical RAM to 256 MB" },
+    { MTAB_XTD | MTAB_VDV, 512, NULL,       "512M",      &x86_cpu_set_size, NULL,               NULL, "Set physical RAM to 512 MB" },
     { 0 }
 };
 
