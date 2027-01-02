@@ -84,6 +84,8 @@ def main() -> int:
         ("test_e450_smp", "test_e450_smp.py",
          ["--simh", os.path.join(REPO_ROOT, "BIN", f"e450{EXE}"),
           "--ultra5", args.simh, "--prom-bin", args.prom_bin], 120.0),
+        ("test_netrat1_stage3", os.path.join(REPO_ROOT, "sparc", "tests", "test_netrat1_stage3.py"),
+         ["--simh", os.path.join(REPO_ROOT, "BIN", f"netrat1{EXE}"), "--prom-bin", args.prom_bin], 90.0),
     ]
 
     suite_start = time.monotonic()

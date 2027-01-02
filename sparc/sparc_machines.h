@@ -53,6 +53,7 @@
 #define SPARC_MACH_ID_BLADE100  4u
 #define SPARC_MACH_ID_BLADE150  5u
 #define SPARC_MACH_ID_E450      6u
+#define SPARC_MACH_ID_NETRAT1   7u
 
 /* UltraSPARC VER register values: Mfg=0x17 (Sun), MaxTL=5, MaxWin=7 */
 #define US1_VER_VAL     ((0x0017ULL << 48) | (0x0010ULL << 32) | (0x22ULL << 24) | (5ULL << 8) | 7ULL)
@@ -203,6 +204,30 @@
 #define SPARC_MACH_SER_DESC     "Siemens SAB 82532 Dual ESCC (se@14,400000, ttya/ttyb console)"
 #define SPARC_MACH_STOR_DESC    "Dual Onboard Symbios SYM53C875 (1000:000f) UltraSCSI (scsi@2 glm0, scsi@3 glm1)"
 #define SPARC_MACH_NET_DESC     "Sun PCIO Happy Meal Ethernet STP2003QFP (108e:1001, SUNW,hme, pci@1f,4000/network@1,1)"
+
+#elif defined(SPARC_MACH_NETRAT1)
+#define SPARC_MACH_ID           SPARC_MACH_ID_NETRAT1
+#define SPARC_MACH_SIM_NAME     "NETRAT1"
+#define SPARC_MACH_BANNER       "Sun Netra t1 100/105 (sun4u)"
+#define SPARC_MACH_OFW_NAME     "SUNW,UltraSPARC-IIi-cEngine"
+#define SPARC_MACH_OFW_MODEL    "SUNW,375-0092"
+#define SPARC_MACH_CPU_NAME     "SUNW,UltraSPARC-IIi"
+#define SPARC_MACH_BOARD_PN     "375-0092"
+#define SPARC_MACH_SERIAL       "S/N 012NT100"
+#define SPARC_MACH_VER          US2I_VER_VAL
+#define SPARC_MACH_CLOCK_HZ     440000000u
+#define SPARC_MACH_BUS          SPARC_BUS_SABRE
+#define SPARC_MACH_HAS_FAS      0
+#define SPARC_MACH_HAS_HME      1
+#define SPARC_MACH_HAS_ERI      0
+#define SPARC_MACH_IDPROM_MAC5  0x71u
+#define SPARC_MACH_CPU_DESC     "Sun Netra t1 100/105 (Flapjack, P/N 375-0092, S/N 012NT100) UltraSPARC-IIi @ 440 MHz, 2 MB L2, 64-bit SPARC v9"
+#define SPARC_MACH_BUS_DESC     "Sun Sabre SME1040 (108e:a000) + Dual Simba SME2411BGA-66 (108e:5000) PCI Bridges"
+#define SPARC_MACH_EBUS_DESC    "Sun PCIO EBus2 STP2003QFP (108e:1000, PCI 1:1.0) + LOMlite (SUNW,lom)"
+#define SPARC_MACH_RTC_DESC     "ST M48T59 P/N 525-1430 Timekeeper SRAM & IDPROM (MAC 08:00:20:AA:55:71, HostID 80AA5571)"
+#define SPARC_MACH_SER_DESC     "Siemens SAB 82532 Dual ESCC (se@14,400000, LOM A/ttya, ttyb console)"
+#define SPARC_MACH_STOR_DESC    "Dual Onboard Symbios SYM53C875 (1000:000f) UltraSCSI (scsi@2 glm0, scsi@3 glm1)"
+#define SPARC_MACH_NET_DESC     "Dual Sun PCIO Happy Meal Ethernet STP2003QFP (108e:1001, SUNW,hme, hme0/hme1)"
 
 #else /* SPARC_MACH_ULTRA5 (default) */
 #define SPARC_MACH_ID           SPARC_MACH_ID_ULTRA5

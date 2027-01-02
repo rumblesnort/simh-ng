@@ -75,9 +75,15 @@ typedef struct GLM_CH_STATE {
     t_bool        inited;
 } GLM_CH_STATE;
 
+#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO || defined(SPARC_MACH_NETRAT1)
+#define GLM_ONBOARD_DUAL 1
+#else
+#define GLM_ONBOARD_DUAL 0
+#endif
+
 static GLM_CH_STATE g_glm[GLM_NUM_CHANNELS];
-#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
-/* [E450SM] Onboard dual SYM53C875 UltraSCSI (scsi@2 glm0, scsi@3 glm1) on PBM B. */
+#if GLM_ONBOARD_DUAL
+/* [E450SM]/[NETRAT1UG] Onboard dual SYM53C875 UltraSCSI (scsi@2 glm0, scsi@3 glm1). */
 static t_bool g_glm_enabled = TRUE;
 static uint32 g_glm_bus = 1u;
 static uint32 g_glm_dev = 2u;
@@ -181,7 +187,7 @@ static void glm_ensure_init(void)
             bus.targets[t] = &g_glm[c].devs[t];
         (void)simh_53c8xx_init(&g_glm[c].hba, &bus, (int)c);
         simh_53c8xx_set_trace(&g_glm[c].hba, trace_on);
-#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+#if GLM_ONBOARD_DUAL
         g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev + c, 1u);
 #else
         g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev, c + 1u);
@@ -232,7 +238,7 @@ uint32 ultra5_glm_get_ino(uint32 fn)
 {
     if (fn >= GLM_NUM_CHANNELS)
         return 0u;
-#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+#if GLM_ONBOARD_DUAL
     return ultra5_pci_route_ino(g_glm_bus, g_glm_dev + fn, 1u);
 #else
     return ultra5_pci_route_ino(g_glm_bus, g_glm_dev, fn + 1u);
@@ -543,7 +549,7 @@ static t_stat glm_reset(DEVICE *dptr)
     glm_ensure_init();
     ultra5_glm_quiesce();
     for (c = 0u; c < GLM_NUM_CHANNELS; c++) {
-#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+#if GLM_ONBOARD_DUAL
         g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev + c, 1u);
 #else
         g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev, c + 1u);
@@ -591,7 +597,7 @@ static t_stat glm_set_enable(UNIT *uptr, int32 val, CONST char *cptr, void *desc
         glm_dev.flags |= DEV_DIS;
     glm_ensure_init();
     for (c = 0u; c < GLM_NUM_CHANNELS; c++)
-#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+#if GLM_ONBOARD_DUAL
         g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev + c, 1u);
 #else
         g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev, c + 1u);
@@ -616,7 +622,7 @@ static t_stat glm_set_slot(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
     g_glm_dev = (uint32)dev;
     glm_ensure_init();
     for (c = 0u; c < GLM_NUM_CHANNELS; c++)
-#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+#if GLM_ONBOARD_DUAL
         g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev + c, 1u);
 #else
         g_glm[c].ino = ultra5_pci_route_ino(g_glm_bus, g_glm_dev, c + 1u);
@@ -829,7 +835,7 @@ static t_stat glm_boot_ch(uint32 ch, int32 unitno)
                    (ch == 0u) ? "GLM" : "GLMB", tid);
         return SCPE_NOATT;
     }
-#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+#if GLM_ONBOARD_DUAL
     /* Backwards compatibility: if BOOT GLM6 is run with GLMB6 attached instead of GLM6, use Ch B tid 6. */
     if (ch == 0u && tid == 6u && !(glm_dev.units[6].flags & UNIT_ATT) &&
         (glmb_dev.units[6].flags & UNIT_ATT)) {
@@ -861,7 +867,7 @@ DEVICE glm_dev = {
     GLM_NUM_TARGETS, 16, 32, 4, 16, 32,
     NULL, NULL, &glm_reset,
     &glm_boot, &glm_attach, &glm_detach,
-#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO || defined(SPARC_MACH_NETRAT1)
     NULL, DEV_DISABLE, 0, NULL,
 #else
     NULL, DEV_DISABLE | DEV_DIS, 0, NULL,

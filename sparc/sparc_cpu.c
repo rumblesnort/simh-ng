@@ -68,7 +68,14 @@ static t_bool    sparc_atexit_reg = FALSE;
 SPARC_CPU sparc_cpus[SPARC_MAX_CPUS];
 uint32 sparc_ncpus = 1u;
 uint32 sparc_cpu_clock_hz = SPARC_MACH_CLOCK_HZ;
+#if defined(SPARC_MACH_NETRAT1)
+uint32 sparc_cpu_ecache_bytes = 2u * 1024u * 1024u;
+#else
 uint32 sparc_cpu_ecache_bytes = 4u * 1024u * 1024u;
+#endif
+#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+uint32 sparc_e450_mfg_options = 49u; /* [E450SM] 49=Enterprise 450 server, 0=Ultra 450 workstation */
+#endif
 volatile uint32 sparc_started_cpus = 1u;
 volatile uint32 sparc_smp_active = 0u;
 volatile t_uint64 sparc_global_tick = 0ULL;
@@ -84,6 +91,10 @@ static t_stat cpu_set_size(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 static t_stat cpu_set_ncpus(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 #if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
 static t_stat cpu_set_speed(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+extern void ultra5_prom_init_tree(void);
+extern void ultra5_prom_refresh_sram(void);
+#elif defined(SPARC_MACH_NETRAT1)
+static t_stat cpu_set_netra_speed(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 extern void ultra5_prom_init_tree(void);
 extern void ultra5_prom_refresh_sram(void);
 #endif
@@ -324,6 +335,29 @@ static t_stat cpu_set_speed(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
     ultra5_prom_init_tree();
     return SCPE_OK;
 }
+
+static t_stat cpu_set_mfg_options(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr; (void)cptr; (void)desc;
+    if (val != 0 && val != 49)
+        return SCPE_ARG;
+    sparc_e450_mfg_options = (uint32)val;
+    ultra5_prom_init_tree();
+    return SCPE_OK;
+}
+#elif defined(SPARC_MACH_NETRAT1)
+static t_stat cpu_set_netra_speed(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr; (void)cptr; (void)desc;
+    /* [NETRAT1UG] UltraSPARC-IIi 360 MHz (256 KB L2) or 440 MHz (2 MB L2) */
+    switch (val) {
+    case 360: sparc_cpu_clock_hz = 360000000u; sparc_cpu_ecache_bytes = 256u * 1024u; break;
+    case 440: sparc_cpu_clock_hz = 440000000u; sparc_cpu_ecache_bytes = 2u * 1024u * 1024u; break;
+    default: return SCPE_ARG;
+    }
+    ultra5_prom_init_tree();
+    return SCPE_OK;
+}
 #endif
 
 static t_stat cpu_show_cfg(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
@@ -336,6 +370,11 @@ static t_stat cpu_show_cfg(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
             sparc_cpu_ecache_bytes / 1024u,
             (unsigned long long)(sparc_mem_size >> 20),
             __atomic_load_n(&sparc_smp_active, __ATOMIC_RELAXED) ? "on" : "off");
+#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+    fprintf(st, " mfg-options=%u (%s)",
+            sparc_e450_mfg_options,
+            (sparc_e450_mfg_options == 0u) ? "Sun Ultra 450" : "Sun Enterprise 450");
+#endif
     return SCPE_OK;
 }
 
@@ -352,6 +391,11 @@ MTAB cpu_mod[] = {
     { MTAB_XTD | MTAB_VDV, 300, NULL, "300MHZ", &cpu_set_speed, NULL, NULL, "UltraSPARC-II 300 MHz (2 MB E-cache)" },
     { MTAB_XTD | MTAB_VDV, 400, NULL, "400MHZ", &cpu_set_speed, NULL, NULL, "UltraSPARC-II 400 MHz (4 MB E-cache)" },
     { MTAB_XTD | MTAB_VDV, 480, NULL, "480MHZ", &cpu_set_speed, NULL, NULL, "UltraSPARC-II 480 MHz (4 MB E-cache)" },
+    { MTAB_XTD | MTAB_VDV, 49,  NULL, "SERVER", &cpu_set_mfg_options, NULL, NULL, "Sun Enterprise 450 mode (mfg-options=49)" },
+    { MTAB_XTD | MTAB_VDV, 0,   NULL, "WORKSTATION", &cpu_set_mfg_options, NULL, NULL, "Sun Ultra 450 mode (mfg-options=0)" },
+#elif defined(SPARC_MACH_NETRAT1)
+    { MTAB_XTD | MTAB_VDV, 360, NULL, "360MHZ", &cpu_set_netra_speed, NULL, NULL, "UltraSPARC-IIi 360 MHz (256 KB L2)" },
+    { MTAB_XTD | MTAB_VDV, 440, NULL, "440MHZ", &cpu_set_netra_speed, NULL, NULL, "UltraSPARC-IIi 440 MHz (2 MB L2)" },
 #endif
     { MTAB_XTD | MTAB_VDV, 1, NULL, "IDLE",   &cpu_set_idle, NULL, NULL, "Enable host CPU idle yielding" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOIDLE", &cpu_set_idle, NULL, NULL, "Disable host CPU idle yielding" },

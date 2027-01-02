@@ -120,6 +120,15 @@ All source files, definitions, Open Firmware PROM, assembler tooling, and tests 
 33. **`[PCF8584]` — _Philips PCF8584 I2C-Bus Controller Data Sheet_**
     - Philips Semiconductors — Register interface (`S0`/`S1`/`S2`/`S3`) used for the clean-room `env_dev` stub in `sparc/e450/e450_io.c`.
 
+34. **`[NETRAT1UG]` — _Sun Netra t1 Model 100/105 Server User's Guide_**
+    - Sun Microsystems, Inc. (Part No. `806-1305`) — Hardware specifications, UltraSPARC-IIi `360`/`440 MHz`, Model 100 (`-48V DC`) vs Model 105 (`AC`), dual `HME`, dual front SCA UltraSCSI bays, 1 PCI expansion slot.
+
+35. **`[LOMLITE]` — _Sun Netra t1 Lights Out Management (LOMlite) Administration Guide_**
+    - Sun Microsystems, Inc. — `lom>` CLI commands, `#.` escape sequence, `lomstat`/`lomctl` telemetry (PSUs, fans, thermal sensor, fault/alarm LEDs, watchdog timer).
+
+36. **`[OPENBSD-LOM]` — OpenBSD `sparc64` `lom(4)` (ISC / BSD)**
+    - Factual verification of EBus `lom` `idx`/`data` port protocol and indirect register layout only; no code copied.
+
 ## Clean-Room SPARC v9 Assembler Firmware (`sparc/ultra5/firmware/`)
 
 - **`src/ultra5_prom.S`**, **`src/ofw_cif.S`**, **`src/ofw_tree.S`**, **`src/ofw_hostfs.S`**, **`src/ofw_blk.S`**, **`src/ofw_fs.S`**, **`src/ofw_boot.S`**, **`src/ofw_devboot.S`**, **`src/ofw_inflate.S`**, **`src/ofw_bootfs.S`**, assembled by **`tools/sparc_asm.py`** into **`build/ultra5_prom.bin`**:

@@ -45,12 +45,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential gcc make libsdl2-dev libpng-dev zlib1g-dev \
             libpcap-dev libedit-dev libpcre2-dev python3
-      - name: Build SPARC ultra5, e450 and clean-room OFW (-Werror)
+      - name: Build SPARC ultra5, e450, netrat1 and clean-room OFW (-Werror)
         run: |
           mkdir -p BIN
           make sparc CFLAGS_G="-Werror"
           make -C sparc/ultra5/firmware all
-      - name: Run SPARC regression (12/12) & HostFS (4/4) suites
+      - name: Run SPARC regression (16/16) & HostFS (4/4) suites
         run: |
           timeout 600 python3 sparc/ultra5/firmware/tests/run_regress.py --per-test-timeout 180 --total-timeout 600
           timeout 180 python3 sparc/ultra5/firmware/tests/test_hostfs.py --simh BIN/ultra5
@@ -69,12 +69,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential gcc make libsdl2-dev libpng-dev zlib1g-dev \
             libpcap-dev libedit-dev libpcre2-dev python3
-      - name: Build SPARC ultra5, e450 and clean-room OFW (-fPIC -Werror)
+      - name: Build SPARC ultra5, e450, netrat1 and clean-room OFW (-fPIC -Werror)
         run: |
           mkdir -p BIN
           make sparc CFLAGS_G="-fPIC -Werror"
           make -C sparc/ultra5/firmware all
-      - name: Run SPARC regression (12/12) & HostFS (4/4) suites (ARM64 JIT)
+      - name: Run SPARC regression (16/16) & HostFS (4/4) suites (ARM64 JIT)
         run: |
           timeout 600 python3 sparc/ultra5/firmware/tests/run_regress.py --per-test-timeout 180 --total-timeout 600
           timeout 180 python3 sparc/ultra5/firmware/tests/test_hostfs.py --simh BIN/ultra5
@@ -106,15 +106,15 @@ jobs:
             mingw-w64-ucrt-x86_64-zlib
             mingw-w64-ucrt-x86_64-python
             zip
-      - name: Build SPARC ultra5.exe & e450.exe standalone static targets (-Werror)
+      - name: Build SPARC ultra5.exe, e450.exe & netrat1.exe standalone static targets (-Werror)
         run: |
           mkdir -p BIN
           mingw32-make sparc WIN32=1 SIMH_WIN32_STATIC=1 CFLAGS_G="-Werror"
           mingw32-make -C sparc/ultra5/firmware all PYTHON=python3
-          ls -la BIN/ultra5.exe BIN/e450.exe sparc/ultra5/firmware/build/ultra5_prom.bin
+          ls -la BIN/ultra5.exe BIN/e450.exe BIN/netrat1.exe sparc/ultra5/firmware/build/ultra5_prom.bin
       - name: Verify zero non-inbox DLL imports
         run: |
-          for bin in BIN/ultra5.exe BIN/e450.exe; do
+          for bin in BIN/ultra5.exe BIN/e450.exe BIN/netrat1.exe; do
             echo "=== DLL imports: $bin ==="
             dlls=$(objdump -p "$bin" | grep "DLL Name:" | awk '{print $3}' | sort -u)
             echo "$dlls"
@@ -123,7 +123,7 @@ jobs:
               exit 1
             fi
           done
-      - name: Run Windows amd64 CLI smoke & 12/12 regression suites
+      - name: Run Windows amd64 CLI smoke & 16/16 regression suites
         run: |
           echo "=== SHOW VERSION: ultra5 ==="
           printf "SHOW VERSION\nQUIT\n" | ./BIN/ultra5.exe | head -n 20
@@ -173,16 +173,16 @@ jobs:
             mingw-w64-clang-aarch64-zlib
             mingw-w64-clang-aarch64-python
             zip
-      - name: Build SPARC ultra5.exe & e450.exe standalone static targets (CLANGARM64, -Werror)
+      - name: Build SPARC ultra5.exe, e450.exe & netrat1.exe standalone static targets (CLANGARM64, -Werror)
         run: |
           mkdir -p BIN
           mingw32-make sparc GCC=clang WIN32=1 SIMH_WIN32_STATIC=1 CFLAGS_G="-DSPARC_JIT_ENABLE=0 -Werror"
           mingw32-make -C sparc/ultra5/firmware all PYTHON=python3
-          ls -la BIN/ultra5.exe BIN/e450.exe sparc/ultra5/firmware/build/ultra5_prom.bin
+          ls -la BIN/ultra5.exe BIN/e450.exe BIN/netrat1.exe sparc/ultra5/firmware/build/ultra5_prom.bin
       - name: Verify zero non-inbox DLL imports
         run: |
           OBJDUMP=$(command -v llvm-objdump || command -v objdump)
-          for bin in BIN/ultra5.exe BIN/e450.exe; do
+          for bin in BIN/ultra5.exe BIN/e450.exe BIN/netrat1.exe; do
             echo "=== DLL imports: $bin ==="
             dlls=$("$OBJDUMP" -p "$bin" | grep "DLL Name:" | awk '{print $3}' | sort -u)
             echo "$dlls"
@@ -191,7 +191,7 @@ jobs:
               exit 1
             fi
           done
-      - name: Run Windows ARM64 CLI smoke & 12/12 regression suites
+      - name: Run Windows ARM64 CLI smoke & 16/16 regression suites
         run: |
           echo "=== SHOW VERSION: ultra5 ==="
           printf "SHOW VERSION\nQUIT\n" | ./BIN/ultra5.exe | head -n 20

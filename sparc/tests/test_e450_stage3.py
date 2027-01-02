@@ -180,7 +180,7 @@ def main() -> int:
         # 1. SHOW DEV: verify zero IDE and required E450 devices
         p_show = subprocess.run(
             [args.simh],
-            input="SHOW DEV\nSHOW CPU\nQUIT\n",
+            input="SHOW DEV\nSHOW CPU\nSHOW CPU CFG\nSET CPU WORKSTATION\nSHOW CPU CFG\nSET CPU SERVER\nSHOW CPU CFG\nQUIT\n",
             text=True,
             capture_output=True,
             timeout=15.0,
@@ -191,7 +191,9 @@ def main() -> int:
             _check(dev in show_out, f"Missing device {dev} in SHOW DEV")
         _check("\nIDE " not in show_out and "\nIDE\t" not in show_out, "IDE device must NOT exist on E450")
         _check("Sun Enterprise 450" in show_out, "Missing Sun Enterprise 450 banner in SHOW CPU")
-        print("[PASS] 1/5 SHOW DEV (pure UltraSCSI, zero IDE, PSYCHO/GLM/ENV present)")
+        _check("mfg-options=49 (Sun Enterprise 450)" in show_out, "Missing mfg-options=49 server mode")
+        _check("mfg-options=0 (Sun Ultra 450)" in show_out, "Missing mfg-options=0 workstation mode")
+        print("[PASS] 1/5 SHOW DEV (pure UltraSCSI, zero IDE, PSYCHO/GLM/ENV, mfg-options 49/0)")
 
         # Create synthetic disk (GLM0) and CD-ROM (GLM6) images
         disk_path = os.path.join(work, "e450_glm0.dsk")
@@ -237,11 +239,20 @@ def main() -> int:
         _check("E450_STAGE3_OK" in out_jit, "read-disk failed to read E450_STAGE3_OK via ASM 53C875 READ(10)")
         _check("E450_CD_OK" in out_jit, "read-cd failed to read E450_CD_OK via ASM 53C875 READ(10)")
 
-        # 5. NOJIT parity check
+        # 5. NOJIT parity check + Ultra 450 workstation mode (mfg-options=0)
         out_nojit = _run_e450_commands(args.simh, ini_path, ["read-disk", "power-off"],
                                        env_extra={"SPARC_NO_JIT": "1"}, timeout_s=30.0)
         _check("E450_STAGE3_OK" in out_nojit, "NOJIT read-disk failed to read E450_STAGE3_OK")
-        print("[PASS] 5/5 ASM SYM53C875 READ(10) on GLM0 & GLM6 (JIT == NOJIT parity)")
+        ini_ws = os.path.join(work, "e450_ws.ini")
+        with open(ini_ws, "w") as f:
+            f.write(
+                f"ATTACH -R ROM {args.prom_bin}\n"
+                f"SET CPU WORKSTATION\n"
+                f"GO\n"
+            )
+        out_ws = _run_e450_commands(args.simh, ini_ws, ["power-off"], timeout_s=20.0)
+        _check("Sun Ultra 450 (sun4u)" in out_ws, "Missing Sun Ultra 450 banner in workstation mode")
+        print("[PASS] 5/5 ASM SYM53C875 READ(10) on GLM0 & GLM6 (JIT == NOJIT) + Ultra 450 banner")
         return 0
     finally:
         shutil.rmtree(work, ignore_errors=True)

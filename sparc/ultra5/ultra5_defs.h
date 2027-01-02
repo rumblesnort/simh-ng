@@ -112,6 +112,7 @@ extern DEVICE rtc_dev;
 extern DEVICE se_dev;
 extern DEVICE ide_dev;
 extern DEVICE hme_dev;
+extern DEVICE hme1_dev;
 extern DEVICE m64_dev;
 extern DEVICE mser_dev;
 extern DEVICE glm_dev;
@@ -148,6 +149,10 @@ t_bool ultra5_dma_copy_to_guest(uint32 dma_addr, const uint8 *src, uint32 len);
 t_bool ultra5_dma_copy_from_guest(uint32 dma_addr, uint8 *dst, uint32 len);
 t_uint64 ultra5_hme_read(uint32 off, uint32 size);
 void ultra5_hme_write(uint32 off, uint32 size, t_uint64 val);
+t_uint64 ultra5_hme_read_inst(uint32 idx, uint32 off, uint32 size);
+void ultra5_hme_write_inst(uint32 idx, uint32 off, uint32 size, t_uint64 val);
+void ultra5_hme_set_ino(uint32 idx, uint32 ino);
+void ultra5_hme_get_mac(uint32 idx, uint8 mac_out[6]);
 #if SPARC_MACH_BUS == SPARC_BUS_SBUS && !SPARC_MACH_HAS_HME
 void ultra5_net_tx_frame(const uint8 *pkt, uint32 len);
 void ultra5_net_set_filter(const uint8 mac[6], t_bool promisc, t_bool all_multi);

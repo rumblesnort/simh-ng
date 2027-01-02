@@ -326,7 +326,7 @@ def test_source_contracts() -> None:
     with open(os.path.join(ULTRA5_DIR, "ultra5_hme.c"), "r", encoding="utf-8") as f:
         hme = f.read()
     assert "UDATA(&hme_svc, UNIT_IDLE | UNIT_ATTABLE, 0)" in hme
-    assert "pthread_cond_wait(&hme_cond, &hme_lock)" in hme
+    assert "pthread_cond_wait(&h->cond, &h->lock)" in hme
     assert "20000000L" in hme and "1000000L" in hme
 
     with open(os.path.join(ULTRA5_DIR, "ultra5_io.c"), "r", encoding="utf-8") as f:

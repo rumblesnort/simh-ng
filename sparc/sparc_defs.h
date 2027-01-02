@@ -455,6 +455,9 @@ extern SPARC_CPU sparc_cpus[SPARC_MAX_CPUS];
 extern uint32 sparc_ncpus;
 extern uint32 sparc_cpu_clock_hz;
 extern uint32 sparc_cpu_ecache_bytes;
+#if SPARC_MACH_BUS == SPARC_BUS_PSYCHO
+extern uint32 sparc_e450_mfg_options;
+#endif
 extern volatile uint32 sparc_started_cpus;
 extern volatile uint32 sparc_smp_active;
 extern volatile t_uint64 sparc_global_tick;

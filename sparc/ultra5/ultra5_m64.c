@@ -1209,7 +1209,9 @@ void ultra5_m64_handle_close(void)
 #define M64_WIN_TITLE   "simh-ng: Sun Blade 150 (Open Firmware / m64B)"
 #define M64_PNG_DEFAULT "blade150-screenshot.png"
 #elif SPARC_MACH_ID == SPARC_MACH_ID_E450
-#define M64_WIN_TITLE   "simh-ng: Sun Enterprise 450 (PGX24 / Open Firmware)"
+#define M64_WIN_TITLE   ((sparc_e450_mfg_options == 0u) ? \
+                         "simh-ng: Sun Ultra 450 (PGX24 / Open Firmware)" : \
+                         "simh-ng: Sun Enterprise 450 (PGX24 / Open Firmware)")
 #define M64_PNG_DEFAULT "e450-screenshot.png"
 #else
 #define M64_WIN_TITLE   "simh-ng: Sun Ultra 5 (Open Firmware / m64B)"

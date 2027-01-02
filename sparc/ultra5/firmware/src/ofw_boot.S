@@ -424,15 +424,31 @@ boot_pc_ref:
     mov     0x600, %g1
     lduwa   [%o5 + %g1] 0x14, %o2
     and     %o2, 7, %o2
-    cmp     %o2, 7
-    blu     %xcc, 1f
+    set     0x618, %g1
+    lduwa   [%o5 + %g1] 0x14, %o3           ! bfl2 (bit 2 = alt model: Ultra 450 / Netra t1 105)
+    cmp     %o2, 6
+    bne     %xcc, 11f
     nop
-    mov     3, %o2                          ! default: Sun Ultra 5
+    andcc   %o3, 4, %g0
+    be      %xcc, 1f
+    nop
+    set     s_ban_u450 - boot_pc_ref, %o1
+    ba,a    12f
+11:
+    cmp     %o2, 7
+    bne     %xcc, 1f
+    nop
+    andcc   %o3, 4, %g0
+    be      %xcc, 1f
+    nop
+    set     s_ban_netrat1_105 - boot_pc_ref, %o1
+    ba,a    12f
 1:
     set     boot_banner_tbl - boot_pc_ref, %o3
     add     %o4, %o3, %o3
     sllx    %o2, 2, %o2
     lduw    [%o3 + %o2], %o1
+12:
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
     set     s_por_line1_end - boot_pc_ref, %o1
@@ -920,8 +936,16 @@ ban_after_probe:
     call    ofw_uart_puts_va
     add     %o4, %o1, %o1
 
-    ! On Enterprise 450 (SPARC_BUS_PSYCHO == 4), enter clean-room interactive ok prompt
+    ! On Enterprise 450 (SPARC_BUS_PSYCHO == 4) or Netra t1 (mach_id == 7),
+    ! enter clean-room interactive ok prompt.
     cmp     %g5, 4
+    be      %xcc, e450_ok_loop
+    nop
+    setx    BOOT_SRAM_PA, %g1, %o5
+    mov     0x600, %g1
+    lduwa   [%o5 + %g1] 0x14, %g1
+    and     %g1, 7, %g1
+    cmp     %g1, 7
     be      %xcc, e450_ok_loop
     nop
 
@@ -2108,6 +2132,7 @@ boot_banner_tbl:
     .word   s_ban_b100 - boot_pc_ref
     .word   s_ban_b150 - boot_pc_ref
     .word   s_ban_e450 - boot_pc_ref
+    .word   s_ban_netrat1_100 - boot_pc_ref
 
 s_por_prefix:   .asciz "\nsimh-ng "
 s_por_line1_end:.asciz " Clean-Room Open Firmware\n"
@@ -2188,7 +2213,10 @@ s_ban_u2:       .asciz "Sun Ultra 2 (sun4u)"
 s_ban_u5:       .asciz "Sun Ultra 5 (sun4u)"
 s_ban_b100:     .asciz "Sun Blade 100 (sun4u)"
 s_ban_b150:     .asciz "Sun Blade 150 (sun4u)"
-s_ban_e450:     .asciz "Sun Enterprise 450 (sun4u)"
+s_ban_e450:        .asciz "Sun Enterprise 450 (sun4u)"
+s_ban_u450:        .asciz "Sun Ultra 450 (sun4u)"
+s_ban_netrat1_100: .asciz "Sun Netra t1 100 (-48V DC) (sun4u)"
+s_ban_netrat1_105: .asciz "Sun Netra t1 105 (AC) (sun4u)"
 s_e450_ok:      .asciz "ok "
 s_e450_unk:     .asciz "?\n"
 s_e450_rd_err:  .asciz "SCSI READ(10) failed\n"

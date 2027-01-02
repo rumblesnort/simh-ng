@@ -240,6 +240,7 @@ void ultra5_prom_refresh_sram(void)
     ultra5_m64_get_res(&mw, &mh);
     if (ultra5_m64_screen_console()) bfl2 |= 1u;
     if (ultra5_mser_is_enabled())    bfl2 |= 2u;
+    if (sparc_e450_mfg_options == 0u) bfl2 |= 4u; /* Ultra 450 workstation mode */
 
     ultra5_prom_patch_u64(OF_SRAM_MEM_SIZE,    sparc_mem_size);
     ultra5_prom_patch_u32(OF_SRAM_CLOCK_KHZ,   (uint32)(sparc_cpu_clock_hz / 1000u));
@@ -314,13 +315,19 @@ void ultra5_prom_init_tree(void)
     uint32 naliases = 0u;
     uint32 i, nodes_off, nodes_bytes, aliases_off, prop_cur, pool_cur;
 
+    const char *banner_name = (sparc_e450_mfg_options == 0u)
+                              ? "Sun Ultra 450 (sun4u)"
+                              : "Sun Enterprise 450 (sun4u)";
+    char mfg_str[16];
+    snprintf(mfg_str, sizeof(mfg_str), "%u", sparc_e450_mfg_options);
+
     e450_nnodes = 0u;
     root = of_add_node(0u, SPARC_MACH_OFW_NAME, "/");
     of_set_str(root, "name", SPARC_MACH_OFW_NAME);
     of_set_str(root, "compatible", SPARC_MACH_OFW_NAME);
     of_set_str(root, "model", SPARC_MACH_OFW_MODEL);
     of_set_str(root, "device_type", "upa");
-    of_set_str(root, "banner-name", SPARC_MACH_BANNER);
+    of_set_str(root, "banner-name", banner_name);
     of_set_u32(root, "#address-cells", 2u);
     of_set_u32(root, "#size-cells", 2u);
     of_set_u32(root, "clock-frequency", sparc_cpu_clock_hz);
@@ -358,6 +365,7 @@ void ultra5_prom_init_tree(void)
         of_set_str(opts_n, "boot-device", "disk");
         of_set_str(opts_n, "input-device", "ttya");
         of_set_str(opts_n, "output-device", "ttya");
+        of_set_str(opts_n, "mfg-options", mfg_str);
     }
 
     aliases = of_add_node(root, "aliases", "/aliases");
