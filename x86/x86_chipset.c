@@ -12,6 +12,7 @@
  */
 
 #include "x86_defs.h"
+#include "x86_acpi.h"
 #include "simh_zblk.h"
 #if defined(USE_SIM_VIDEO) && defined(HAVE_LIBSDL)
 #include "sim_video.h"
@@ -3872,6 +3873,8 @@ static uint32 pci_cfg_rd32 (uint32 addr);
 static uint8 x86_io_rd8_impl (uint16 port)
 {
     uint32 pv = 0;
+    if (x86_acpi_io_rd (port, 1u, &pv))
+        return (uint8)pv;
     if (x86_io_periph_rd (port, 1u, &pv, x86_io_rd8_tab))
         return (uint8)pv;
     if (port <= 0x0Fu)
@@ -3997,6 +4000,10 @@ uint16 x86_io_rd16 (uint16 port)
         goto done;
     }
     uint32 pv = 0;
+    if (x86_acpi_io_rd (port, 2u, &pv)) {
+        res = (uint16)pv;
+        goto done;
+    }
     if (x86_io_periph_rd (port, 2u, &pv, x86_io_rd16_tab)) {
         res = (uint16)pv;
         goto done;
@@ -4052,8 +4059,11 @@ t_bool x86_pci_slot_in_use (uint32 dev, const char *self_name)
 
 void x86_mp_rebuild (void)
 {
-    if (x86_sys.mem != NULL)
+    if (x86_sys.mem != NULL) {
         x86_mp_build_tables ();
+        if (x86_sys.machine == X86_MACH_K8)
+            x86_acpi_build_tables ();
+    }
 }
 
 static uint32 pci_cfg_rd32 (uint32 addr)
@@ -4066,6 +4076,44 @@ static uint32 pci_cfg_rd32 (uint32 addr)
     uint32 reg = addr & 0xFCu;
     if (bus != 0)
         return 0xFFFFFFFFu;
+
+    /* AMD Opteron K8 Northbridge + AMD-8131 PCI-X Tunnel + AMD-8111 I/O Hub [AMD-K8-BKDG] */
+    if (x86_sys.machine == X86_MACH_K8) {
+        if (dev == 0 && fn == 0) {      /* AMD-8131 PCI-X Bridge/Tunnel */
+            if (reg == 0x00) return 0x74501022u;
+            if (reg == 0x08) return 0x06040012u;
+            return 0x00000000u;
+        }
+        if (dev == 1 && fn == 0) {      /* AMD-8111 LPC/ISA Bridge */
+            if (reg == 0x00) return 0x74681022u;
+            if (reg == 0x08) return 0x06010005u;
+            if (reg == 0x0C) return 0x00800000u; /* multi-function */
+            if (reg == 0x3C) return (uint32)pci_int_line[0];
+            if (reg == 0x60) return pci_piix3_pirqrc;
+            return 0x00000000u;
+        }
+        if (dev == 1 && fn == 1) {      /* AMD-8111 Ultra-ATA/133 IDE */
+            if (reg == 0x00) return 0x74691022u;
+            if (reg == 0x04) return (uint32)pci_ide_cmd;
+            if (reg == 0x08) return 0x01018A03u;
+            if (reg == 0x20) return pci_ide_bar4_probe ? 0xFFFFFFF1u : pci_ide_bar4;
+            if (reg == 0x3C) return (uint32)pci_int_line[1];
+            if (reg == 0x40) return 0x80008000u;
+            return 0x00000000u;
+        }
+        if (dev == 1 && fn == 3) {      /* AMD-8111 ACPI Controller */
+            if (reg == 0x00) return 0x746B1022u;
+            if (reg == 0x08) return 0x06800005u;
+            if (reg == 0x58) return X86_ACPI_PM_BASE | 1u;
+            return 0x00000000u;
+        }
+        if (dev == 0x18 && fn <= 3) {   /* K8 Integrated Northbridge (1022:1100..1103) */
+            if (reg == 0x00) return (0x11001022u | (fn << 16));
+            if (reg == 0x08) return 0x06000000u;
+            if (reg == 0x0C) return (fn == 0) ? 0x00800000u : 0x00000000u;
+            return 0x00000000u;
+        }
+    }
 
     if (dev == 0 && fn == 0) {          /* 440FX Host Bridge */
         if (reg == 0x00) return 0x12378086u;
@@ -4174,6 +4222,11 @@ static uint32 x86_io_rd32_impl (uint16 port)
         return pci_cfg_addr;
     if (port >= 0xCFCu && port <= 0xCFFu)
         return pci_cfg_rd32 (pci_cfg_addr);
+    {
+        uint32 av = 0;
+        if (x86_acpi_io_rd (port, 4u, &av))
+            return av;
+    }
     for (int i = 0; i < x86_periph_count; i++) {
         uint32 v = 0;
         if (x86_periphs[i]->io_rd && x86_periphs[i]->io_rd (port, 4, &v))
@@ -4201,6 +4254,8 @@ static void x86_io_wr32_impl (uint16 port, uint32 val)
         pci_cfg_wr32 (pci_cfg_addr, val);
         return;
     }
+    if (x86_acpi_io_wr (port, val, 4u))
+        return;
     for (int i = 0; i < x86_periph_count; i++) {
         if (x86_periphs[i]->io_wr && x86_periphs[i]->io_wr (port, val, 4))
             return;
@@ -4235,6 +4290,8 @@ void x86_io_wr8 (uint16 port, uint8 val)
 
 static void x86_io_wr8_impl (uint16 port, uint8 val)
 {
+    if (x86_acpi_io_wr (port, val, 1u))
+        return;
     if (x86_io_periph_wr (port, val, 1u, x86_io_wr8_tab))
         return;
     if (port <= 0x0Fu) {
@@ -4396,6 +4453,10 @@ void x86_io_wr16 (uint16 port, uint16 val)
     }
     if (port == 0x170) {
         ide_data_wr16 (1, val);
+        x86_io_lock_release ();
+        return;
+    }
+    if (x86_acpi_io_wr (port, val, 2u)) {
         x86_io_lock_release ();
         return;
     }
@@ -4591,6 +4652,10 @@ void x86_chipset_reset (void)
         ioapic_redir[i * 2u + 1u] = 0u;
     }
     x86_mp_build_tables ();
+    if (x86_sys.machine == X86_MACH_K8) {
+        x86_acpi_reset ();
+        x86_acpi_build_tables ();
+    }
     kbd_port61 = 0;
     vga_crtc_idx = 0;
     vga_status = 0;

@@ -20,6 +20,7 @@
  */
 
 #include "x86_defs.h"
+#include "x86_acpi.h"
 #include "simh_blkio.h"
 #include <pthread.h>
 #include <setjmp.h>
@@ -1101,6 +1102,7 @@ static void desc_parse (X86_CPU_CTX *ctx, uint32 lo, uint32 hi, X86_SEG_CACHE *c
     c->access = (uint8)((hi >> 8) & 0xFFu);
     c->db32   = (hi & (1u << 22)) != 0;
     c->gran   = gran;
+    c->l      = (hi & (1u << 21)) != 0;
 }
 
 static void seg_load_raw (X86_CPU_CTX *ctx, int idx, uint16 sel)
@@ -1309,6 +1311,8 @@ static void x86_jmp_far (X86_CPU_CTX *ctx, uint16 sel, uint32 off)
         uint8 cpl = x86_cpl (ctx);
         seg_load_raw (ctx, SEG_CS, (uint16)((sel & ~3u) | cpl));
         ctx->eip = off;
+        if ((ctx->efer & EFER_LMA) && ctx->segc[SEG_CS].l)
+            x86_lm_sync_from_32 (ctx);
         return;
     }
     seg_load_raw (ctx, SEG_CS, sel);
@@ -1365,6 +1369,18 @@ static t_bool lin_to_phys (X86_CPU_CTX *ctx, uint32 lin, t_bool is_write, uint32
 {
     if (!(ctx->cr0 & CR0_PG)) {
         *out_pa = lin;
+        return TRUE;
+    }
+    if (ctx->efer & EFER_LMA) {
+        t_uint64 pa64 = 0;
+        t_bool is_user = !ctx->sup_access && (x86_cpl (ctx) == 3u);
+        ctx->lm_faulted = FALSE;
+        if (!x86_lm_translate (ctx, (t_uint64)lin, is_write, FALSE, is_user, &pa64)) {
+            ctx->cr2 = (uint32)ctx->cr2_64;
+            x86_exception (ctx, ctx->lm_fault_vec, ctx->lm_fault_err, TRUE);
+            return FALSE;
+        }
+        *out_pa = (uint32)pa64;
         return TRUE;
     }
     uint8  cpl = ctx->sup_access ? 0u : x86_cpl (ctx);
@@ -2672,6 +2688,62 @@ static void x86_exception (X86_CPU_CTX *ctx, uint8 vec, uint32 err_code, t_bool 
 static void exec_cpuid (X86_CPU_CTX *ctx)
 {
     uint32 leaf = ctx->er[REG_AX];
+    if (x86_sys.machine == X86_MACH_K8) {
+        switch (leaf) {
+        case 0:
+            ctx->er[REG_AX] = 1u;
+            ctx->er[REG_BX] = 0x68747541u; /* "Auth" */
+            ctx->er[REG_DX] = 0x69746E65u; /* "enti" */
+            ctx->er[REG_CX] = 0x444D4163u; /* "cAMD" */
+            return;
+        case 1:
+            ctx->er[REG_AX] = 0x00000F58u; /* AMD Opteron K8 */
+            ctx->er[REG_BX] = (ctx->apic_id << 24) | 0x00000800u;
+            ctx->er[REG_CX] = 0u;
+            ctx->er[REG_DX] = PPRO_CPUID_EDX | PPRO_FEAT_PAE |
+                              (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26);
+            return;
+        case 0x80000000u:
+            ctx->er[REG_AX] = 0x80000008u;
+            ctx->er[REG_BX] = 0x68747541u;
+            ctx->er[REG_DX] = 0x69746E65u;
+            ctx->er[REG_CX] = 0x444D4163u;
+            return;
+        case 0x80000001u:
+            ctx->er[REG_AX] = 0x00000F58u;
+            ctx->er[REG_BX] = 0u;
+            ctx->er[REG_CX] = 1u; /* LAHF/SAHF */
+            ctx->er[REG_DX] = (1u << 11) | (1u << 20) | (1u << 23) | (1u << 24) | (1u << 29);
+            return;
+        case 0x80000002u:
+            memcpy (&ctx->er[REG_AX], "AMD ", 4);
+            memcpy (&ctx->er[REG_BX], "Opte", 4);
+            memcpy (&ctx->er[REG_CX], "ron(", 4);
+            memcpy (&ctx->er[REG_DX], "tm) ", 4);
+            return;
+        case 0x80000003u:
+            memcpy (&ctx->er[REG_AX], "Proc", 4);
+            memcpy (&ctx->er[REG_BX], "esso", 4);
+            memcpy (&ctx->er[REG_CX], "r 24", 4);
+            memcpy (&ctx->er[REG_DX], "6   ", 4);
+            return;
+        case 0x80000004u:
+            memcpy (&ctx->er[REG_AX], "    ", 4);
+            memcpy (&ctx->er[REG_BX], "    ", 4);
+            memcpy (&ctx->er[REG_CX], "    ", 4);
+            memcpy (&ctx->er[REG_DX], "    ", 4);
+            return;
+        case 0x80000008u:
+            ctx->er[REG_AX] = 0x00003028u; /* 48-bit VA, 40-bit PA */
+            ctx->er[REG_BX] = 0u;
+            ctx->er[REG_CX] = 0u;
+            ctx->er[REG_DX] = 0u;
+            return;
+        default:
+            ctx->er[REG_AX] = ctx->er[REG_BX] = ctx->er[REG_CX] = ctx->er[REG_DX] = 0u;
+            return;
+        }
+    }
     switch (leaf) {
     case 0:
         ctx->er[REG_AX] = PPRO_CPUID_MAX_LEAF;
@@ -2984,16 +3056,27 @@ static t_stat x86_exec_0f (X86_CPU_CTX *ctx)
         int reg = modrm & 7;
         int cr  = (modrm >> 3) & 7;
         switch (cr) {
-        case 0: ctx->cr0 = ctx->er[reg]; x86_tlb_flush_all (ctx); break;
-        case 2: ctx->cr2 = ctx->er[reg]; break;
+        case 0:
+            ctx->cr0 = ctx->er[reg];
+            if (x86_sys.machine == X86_MACH_K8)
+                x86_lm_update_lma (ctx);
+            x86_tlb_flush_all (ctx);
+            break;
+        case 2: ctx->cr2 = ctx->er[reg]; ctx->cr2_64 = ctx->er[reg]; break;
         case 3:
             ctx->cr3 = ctx->er[reg];
+            ctx->cr3_64 = (t_uint64)ctx->er[reg];
             if (ctx->cr4 & CR4_PGE)
                 x86_tlb_flush_nonglobal (ctx);
             else
                 x86_tlb_flush_all (ctx);
             break;
-        case 4: ctx->cr4 = ctx->er[reg]; x86_tlb_flush_all (ctx); break;
+        case 4:
+            ctx->cr4 = ctx->er[reg];
+            if (x86_sys.machine == X86_MACH_K8)
+                x86_lm_update_lma (ctx);
+            x86_tlb_flush_all (ctx);
+            break;
         default: break;
         }
         return SCPE_OK;
@@ -3026,6 +3109,20 @@ static t_stat x86_exec_0f (X86_CPU_CTX *ctx)
         case MSR_IA32_TSC:       ctx->tsc = val - (x86_monotonic_ns () / 5ull); break;
         case MSR_IA32_APIC_BASE: ctx->msr_apic_base = val; break;
         case MSR_IA32_MTRR_DEF:  ctx->msr_mtrr_def = val; break;
+        case MSR_IA32_PAT:       if (x86_sys.machine == X86_MACH_K8) ctx->msr_pat = val; break;
+        case MSR_IA32_EFER:
+            if (x86_sys.machine == X86_MACH_K8) {
+                ctx->efer = (ctx->efer & EFER_LMA) | (val & (EFER_SCE | EFER_LME | EFER_NXE));
+                x86_lm_update_lma (ctx);
+            }
+            break;
+        case MSR_IA32_STAR:      if (x86_sys.machine == X86_MACH_K8) ctx->msr_star = val; break;
+        case MSR_IA32_LSTAR:     if (x86_sys.machine == X86_MACH_K8) ctx->msr_lstar = val; break;
+        case MSR_IA32_CSTAR:     if (x86_sys.machine == X86_MACH_K8) ctx->msr_cstar = val; break;
+        case MSR_IA32_SFMASK:    if (x86_sys.machine == X86_MACH_K8) ctx->msr_sfmask = val; break;
+        case MSR_IA32_FS_BASE:   if (x86_sys.machine == X86_MACH_K8) ctx->msr_fs_base = val; break;
+        case MSR_IA32_GS_BASE:   if (x86_sys.machine == X86_MACH_K8) ctx->msr_gs_base = val; break;
+        case MSR_IA32_KGS_BASE:  if (x86_sys.machine == X86_MACH_K8) ctx->msr_kgs_base = val; break;
         default: break;
         }
         return SCPE_OK;
@@ -3045,6 +3142,15 @@ static t_stat x86_exec_0f (X86_CPU_CTX *ctx)
         case MSR_IA32_APIC_BASE: val = ctx->msr_apic_base; break;
         case MSR_IA32_MTRRCAP:   val = 0x00000508u; break; /* 8 var MTRRs + fixed + WC */
         case MSR_IA32_MTRR_DEF:  val = ctx->msr_mtrr_def; break;
+        case MSR_IA32_PAT:       val = (x86_sys.machine == X86_MACH_K8) ? ctx->msr_pat : 0ULL; break;
+        case MSR_IA32_EFER:      val = (x86_sys.machine == X86_MACH_K8) ? ctx->efer : 0ULL; break;
+        case MSR_IA32_STAR:      val = (x86_sys.machine == X86_MACH_K8) ? ctx->msr_star : 0ULL; break;
+        case MSR_IA32_LSTAR:     val = (x86_sys.machine == X86_MACH_K8) ? ctx->msr_lstar : 0ULL; break;
+        case MSR_IA32_CSTAR:     val = (x86_sys.machine == X86_MACH_K8) ? ctx->msr_cstar : 0ULL; break;
+        case MSR_IA32_SFMASK:    val = (x86_sys.machine == X86_MACH_K8) ? ctx->msr_sfmask : 0ULL; break;
+        case MSR_IA32_FS_BASE:   val = (x86_sys.machine == X86_MACH_K8) ? ctx->msr_fs_base : 0ULL; break;
+        case MSR_IA32_GS_BASE:   val = (x86_sys.machine == X86_MACH_K8) ? ctx->msr_gs_base : 0ULL; break;
+        case MSR_IA32_KGS_BASE:  val = (x86_sys.machine == X86_MACH_K8) ? ctx->msr_kgs_base : 0ULL; break;
         default: val = 0; break;
         }
         ctx->er[REG_AX] = (uint32)(val & 0xFFFFFFFFu);
@@ -5323,7 +5429,7 @@ t_stat sim_instr (void)
             continue;
         }
 
-        if (!sim_brk_summ && x86_jit_enabled && !had_shadow) {
+        if (!sim_brk_summ && x86_jit_enabled && !had_shadow && !(ctx->efer & EFER_LMA)) {
             ctx->step_eflags_valid = FALSE;
             ctx->in_step = TRUE;
             uint32 jn = x86_jit_try_exec (ctx);
@@ -5337,9 +5443,20 @@ t_stat sim_instr (void)
         }
 
         ctx->in_step = TRUE;
-        t_stat st = x86_step (ctx);
+        t_stat st;
+        if ((ctx->efer & EFER_LMA) && ctx->segc[SEG_CS].l) {
+            if (ctx->rip == 0ULL && ctx->eip != 0u)
+                x86_lm_sync_from_32 (ctx);
+            st = x86_lm_step (ctx);
+        } else {
+            st = x86_step (ctx);
+        }
         ctx->in_step = FALSE;
         ctx->insn_count++;
+        if (x86_acpi_poweroff_requested ()) {
+            reason = STOP_POWEROFF;
+            break;
+        }
         if (st == STOP_INVOP && (cpu_dev.dctrl & DBG_CPU_EXC)) {
             uint32 lin = seg_addr (ctx, SEG_CS, ctx->step_eip);
             uint8 b[8] = {0};
@@ -5395,8 +5512,10 @@ t_stat x86_cpu_reset (DEVICE *dptr)
         ctx->seg[SEG_CS] = 0xFFFFu;
         ctx->eip = 0x0000u;
         ctx->eflags = 0x00000002u | FL_ID; /* CPUID supported */
-        ctx->er[REG_DX] = PPRO_CPUID_SIG;  /* Reset EDX = 0x00000619 (P6 06/01/09) */
+        ctx->er[REG_DX] = (x86_sys.machine == X86_MACH_K8) ? 0x00000F58u : PPRO_CPUID_SIG;
         ctx->cr0 = 0x60000010u;            /* ET=1, NW=1, CD=1 (Intel P6 reset) */
+        ctx->mxcsr = 0x1F80u;              /* SSE default MXCSR (all masked) */
+        ctx->msr_pat = 0x0007040600070406ULL;
         ctx->dr[6] = 0xFFFF0FF0u;
         ctx->dr[7] = 0x00000400u;
         ctx->idtr.limit = 0x03FFu;
@@ -5508,6 +5627,31 @@ static t_stat x86_fastboot_set (UNIT *uptr, int32 val, CONST char *cptr, void *d
     return SCPE_OK;
 }
 
+static t_stat x86_machine_set (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    (void)uptr; (void)val; (void)desc;
+    if (!cptr || !*cptr)
+        return SCPE_ARG;
+    if (MATCH_CMD (cptr, "PR440FX") == 0) {
+        x86_sys.machine = X86_MACH_PR440FX;
+        x86_chipset_reset ();
+        return SCPE_OK;
+    }
+    if (MATCH_CMD (cptr, "K8") == 0) {
+        x86_sys.machine = X86_MACH_K8;
+        x86_chipset_reset ();
+        return SCPE_OK;
+    }
+    return SCPE_ARG;
+}
+
+static t_stat x86_machine_show (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    (void)uptr; (void)val; (void)desc;
+    fprintf (st, "MACHINE=%s", (x86_sys.machine == X86_MACH_K8) ? "K8" : "PR440FX");
+    return SCPE_OK;
+}
+
 static t_stat x86_fastboot_show (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
     (void)uptr; (void)val; (void)desc;
@@ -5516,6 +5660,7 @@ static t_stat x86_fastboot_show (FILE *st, UNIT *uptr, int32 val, CONST void *de
 }
 
 static MTAB cpu_mod[] = {
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, "MACHINE", "MACHINE", &x86_machine_set, &x86_machine_show, NULL, "Select machine profile: PR440FX (default) or K8" },
     { MTAB_XTD | MTAB_VDV, 1,   "JIT",      "JIT",       &x86_jit_set,      &x86_jit_show,      NULL, "Enable ARM64 basic-block JIT" },
     { MTAB_XTD | MTAB_VDV, 0,   NULL,       "NOJIT",     &x86_jit_set,      NULL,               NULL, "Disable ARM64 basic-block JIT" },
     { MTAB_XTD | MTAB_VDV, 1,   "FASTBOOT", "FASTBOOT",  &x86_fastboot_set, &x86_fastboot_show, NULL, "Skip POST RAM delay and <DEL> Setup prompt (default)" },

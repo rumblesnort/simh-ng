@@ -35,7 +35,8 @@ const char *sim_stop_messages[SCPE_BASE] = {
     "HLT instruction",
     "Breakpoint",
     "Unimplemented/invalid opcode",
-    "Memory error"
+    "Memory error",
+    "ACPI S5 soft power-off"
 };
 
 t_stat sim_load (FILE *fileref, CONST char *cptr, CONST char *fnam, int flag)

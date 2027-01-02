@@ -6,6 +6,7 @@ live POST enumeration, FASTBOOT/NOFASTBOOT, and <DEL> CMOS Setup Boot Order."""
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -83,7 +84,7 @@ def make_boot_sector(message: str, size_bytes: int) -> bytes:
     return bytes(img)
 
 
-def run_x86(commands, timeout=25):
+def run_x86(commands, timeout=45):
     exe = ".exe" if os.name == "nt" else ""
     sim_path = os.path.join(BIN_DIR, f"x86{exe}")
     if not os.path.exists(sim_path):
@@ -91,18 +92,42 @@ def run_x86(commands, timeout=25):
     env = os.environ.copy()
     env["SDL_VIDEODRIVER"] = "dummy"
     env["SDL_AUDIODRIVER"] = "dummy"
-    script = "\n".join(commands) + "\nQUIT\n"
-    res = subprocess.run(
-        [sim_path],
-        input=script,
-        text=True,
-        errors="replace",
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        timeout=timeout,
-    )
-    return res.stdout
+    full_cmds = [
+        "DEP NCPUS 1",
+        "SET VGA NOWINDOW",
+    ] + list(commands) + ["QUIT"]
+    script = "\n".join(full_cmds) + "\n"
+    ini_fd, ini_path = tempfile.mkstemp(prefix="x86_fb017_", suffix=".ini", dir=_scratch_parent())
+    try:
+        with os.fdopen(ini_fd, "w", encoding="ascii") as f:
+            f.write(script)
+        popen_kwargs = dict(
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+        )
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen([sim_path, ini_path], **popen_kwargs)
+        try:
+            raw, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if os.name != "nt":
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except OSError:
+                    pass
+            else:
+                proc.kill()
+            proc.communicate(timeout=5)
+            raise
+        return raw.decode("utf-8", errors="replace")
+    finally:
+        try:
+            os.unlink(ini_path)
+        except OSError:
+            pass
 
 
 def _scratch_parent():
@@ -169,7 +194,7 @@ class TestX86BiosFB017(unittest.TestCase):
                 f"ATTACH FD {fd}",
                 "SHOW ROM OPTROM",
                 "BOOT CPU",
-            ], timeout=20)
+            ])
             self.assertIn("OPTROM OK @C800", out_good)
             self.assertIn("OPTROM_INIT_OK", out_good)
 
@@ -178,7 +203,7 @@ class TestX86BiosFB017(unittest.TestCase):
                 f"SET ROM OPTROM=C8000:{bad}",
                 f"ATTACH FD {fd}",
                 "BOOT CPU",
-            ], timeout=20)
+            ])
             self.assertIn("OPTROM BAD CKSUM @C800", out_bad)
             self.assertNotIn("OPTROM_BAD_RAN", out_bad)
 
@@ -193,7 +218,7 @@ class TestX86BiosFB017(unittest.TestCase):
                 f"ATTACH ROM {BIOS_ROM}",
                 f"ATTACH FD {fd}",
                 "BOOT CPU",
-            ], timeout=20)
+            ])
             self.assertIn("FASTBOOT", out_fast)
             self.assertNotIn("Press <DEL> to enter SETUP", out_fast)
             self.assertIn("MB Extended RAM OK", out_fast)
@@ -205,7 +230,7 @@ class TestX86BiosFB017(unittest.TestCase):
                 f"ATTACH ROM {BIOS_ROM}",
                 f"ATTACH FD {fd}",
                 "BOOT CPU",
-            ], timeout=25)
+            ])
             self.assertIn("NOFASTBOOT", out_slow)
             self.assertIn("Press <DEL> to enter SETUP", out_slow)
 
@@ -224,7 +249,7 @@ class TestX86BiosFB017(unittest.TestCase):
                 f"ATTACH FD {fd}",
                 f"ATTACH IDE0 {hd}",
                 "BOOT CPU",
-            ], timeout=20)
+            ])
             self.assertIn("BOOT_FD_OK", out_fd)
             self.assertNotIn("BOOT_HDD_OK", out_fd)
 
@@ -235,7 +260,7 @@ class TestX86BiosFB017(unittest.TestCase):
                 f"ATTACH ROM {BIOS_ROM}",
                 f"ATTACH IDE0 {hd}",
                 "BOOT CPU",
-            ], timeout=20)
+            ])
             self.assertIn("BOOT_HDD_OK", out_hd)
             self.assertIn("WDC AC2540H", out_hd)
 

@@ -74,17 +74,37 @@
                              PPRO_FEAT_MCA | PPRO_FEAT_CMOV)
                              /* PAE omitted until PAE 3-level paging is implemented. */
 
-/* Key P6 MSRs */
+/* Key P6 & AMD64 K8 MSRs [AMD64-APM] Vol. 2 §3.1.7 */
 #define MSR_IA32_TSC        0x00000010u
 #define MSR_IA32_APIC_BASE  0x0000001Bu
 #define MSR_IA32_MTRRCAP    0x000000FEu
+#define MSR_IA32_PAT        0x00000277u
 #define MSR_IA32_MTRR_DEF   0x000002FFu
+#define MSR_IA32_EFER       0xC0000080u
+#define MSR_IA32_STAR       0xC0000081u
+#define MSR_IA32_LSTAR      0xC0000082u
+#define MSR_IA32_CSTAR      0xC0000083u
+#define MSR_IA32_SFMASK     0xC0000084u
+#define MSR_IA32_FS_BASE    0xC0000100u
+#define MSR_IA32_GS_BASE    0xC0000101u
+#define MSR_IA32_KGS_BASE   0xC0000102u
+
+/* IA32_EFER bits */
+#define EFER_SCE            (1ULL << 0)
+#define EFER_LME            (1ULL << 8)
+#define EFER_LMA            (1ULL << 10)
+#define EFER_NXE            (1ULL << 11)
+
+/* Machine / Board profiles */
+#define X86_MACH_PR440FX    0u
+#define X86_MACH_K8         1u
 
 /* Stop codes */
 #define STOP_HALT           1
 #define STOP_IBKPT          2
 #define STOP_INVOP          3
 #define STOP_MEM            4
+#define STOP_POWEROFF       5
 
 /* General-purpose register indices (Intel encoding order) */
 #define REG_AX              0
@@ -161,6 +181,7 @@ typedef struct x86_seg_cache {
     uint8  access;
     t_bool db32;            /* D/B bit: TRUE = 32-bit default operand/stack size */
     t_bool gran;            /* G bit: TRUE = 4 KB limit granularity */
+    t_bool l;               /* L bit (bit 53): TRUE = 64-bit code segment (Long Mode) */
 } X86_SEG_CACHE;
 
 /* x87 FPU state (P6 integrated IEEE-754 FPU) */
@@ -185,6 +206,8 @@ typedef struct x86_fpu_state {
 #define CR4_PSE             (1u << 4)
 #define CR4_PAE             (1u << 5)
 #define CR4_PGE             (1u << 7)
+#define CR4_OSFXSR          (1u << 9)
+#define CR4_OSXMMEXCPT      (1u << 10)
 
 /* Software TLB for fast linear->host-RAM translation (interpreter & ARM64 JIT) */
 #define X86_TLB_BITS        12u
@@ -240,18 +263,43 @@ typedef struct x86_cpu_ctx {
     pthread_mutex_t wake_mu;
     pthread_cond_t  wake_cv;
     _Atomic uint32  wake_seq;
+    /* AMD64 K8 Long Mode & MMX/SSE/SSE2 state (active when machine == K8 / EFER.LMA) */
+    t_uint64 r64[16];       /* RAX..R15 */
+    t_uint64 rip;           /* 64-bit instruction pointer */
+    t_uint64 rflags;        /* 64-bit RFLAGS */
+    t_uint64 cr2_64;        /* 64-bit CR2 fault linear address */
+    t_uint64 cr3_64;        /* 64-bit CR3 PML4 physical address */
+    uint8    cr8;           /* 64-bit CR8 Task Priority Register (bits 3:0) */
+    t_uint64 efer;          /* IA32_EFER (0xC0000080) */
+    t_uint64 msr_star;      /* 0xC0000081 */
+    t_uint64 msr_lstar;     /* 0xC0000082 */
+    t_uint64 msr_cstar;     /* 0xC0000083 */
+    t_uint64 msr_sfmask;    /* 0xC0000084 */
+    t_uint64 msr_fs_base;   /* 0xC0000100 */
+    t_uint64 msr_gs_base;   /* 0xC0000101 */
+    t_uint64 msr_kgs_base;  /* 0xC0000102 (KernelGSBase) */
+    t_uint64 msr_pat;       /* 0x00000277 */
+    t_uint64 mm[8];         /* MMX registers MM0..MM7 */
+    t_uint64 xmm[16][2];    /* SSE/SSE2 registers XMM0..XMM15 ([0]=lo64, [1]=hi64) */
+    uint32   mxcsr;         /* SSE MXCSR control/status (reset 0x1F80) */
+    uint8    lm_rex;        /* Current 64-bit REX prefix (0 or 0x40..0x4F) */
+    t_bool   lm_faulted;    /* Internal fault flag inside x86_lm_step */
+    uint32   lm_fault_vec;  /* Pending exception vector in Long Mode */
+    uint32   lm_fault_err;  /* Pending exception error code in Long Mode */
 } X86_CPU_CTX;
 
 /* Shared system state */
 typedef struct x86_sys_state {
-    uint32 ncpus;
-    t_bool a20_enabled;
-    t_bool nofastboot;      /* FALSE = FASTBOOT enabled (default), TRUE = NOFASTBOOT */
-    uint32 mem_size;
-    uint8 *mem;
-    uint32 rom_base;        /* physical start of BIOS ROM (e.g. 0xFE000 or 0xF0000) */
-    uint32 rom_size;
-    uint8  rom[X86_ROM_MAX];
+    uint32   ncpus;
+    uint32   machine;       /* X86_MACH_PR440FX (default) or X86_MACH_K8 */
+    t_bool   a20_enabled;
+    t_bool   nofastboot;    /* FALSE = FASTBOOT enabled (default), TRUE = NOFASTBOOT */
+    uint32   mem_size;      /* Low-4GB addressable RAM bytes */
+    t_uint64 mem_size64;    /* Total configured RAM bytes (supports >4 GB on K8) */
+    uint8   *mem;
+    uint32   rom_base;      /* physical start of BIOS ROM (e.g. 0xFE000 or 0xF0000) */
+    uint32   rom_size;
+    uint8    rom[X86_ROM_MAX];
 } X86_SYS;
 
 extern X86_SYS x86_sys;
@@ -265,6 +313,21 @@ extern void   x86_intr (X86_CPU_CTX *ctx, uint8 vec);
 extern void   x86_register_periph (const X86_PERIPH_OPS *ops);
 extern void   x86_cmos_set_fastboot (t_bool enable);
 extern t_stat x86_optrom_load (uint32 base_addr, const char *path);
+
+/* AMD64 K8 Long Mode & MMX/SSE/SSE2 engine (x86_longmode.c / x86_sse.c) */
+extern t_stat x86_lm_step (X86_CPU_CTX *ctx);
+extern void   x86_lm_sync_from_32 (X86_CPU_CTX *ctx);
+extern void   x86_lm_sync_to_32 (X86_CPU_CTX *ctx);
+extern void   x86_lm_update_lma (X86_CPU_CTX *ctx);
+extern t_bool x86_lm_translate (X86_CPU_CTX *ctx, t_uint64 va, t_bool is_write,
+                                t_bool is_exec, t_bool is_user, t_uint64 *out_pa);
+extern t_bool x86_lm_rd_mem (X86_CPU_CTX *ctx, t_uint64 va, void *dst, uint32 len, t_bool is_exec);
+extern t_bool x86_lm_wr_mem (X86_CPU_CTX *ctx, t_uint64 va, const void *src, uint32 len);
+extern void   x86_lm_raise_fault (X86_CPU_CTX *ctx, uint32 vec, uint32 err);
+extern t_bool x86_sse_exec_0f (X86_CPU_CTX *ctx, uint8 pfx, uint8 op, uint8 rex,
+                               t_bool is_64, t_uint64 (*read_ea_addr)(X86_CPU_CTX *ctx, uint8 modrm, uint8 rex));
+extern void   x86_sse_fxsave (X86_CPU_CTX *ctx, t_uint64 va);
+extern void   x86_sse_fxrstor (X86_CPU_CTX *ctx, t_uint64 va);
 
 /* Chipset / memory / I/O functions (x86_chipset.c) */
 extern t_stat x86_chipset_init (void);

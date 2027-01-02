@@ -122,3 +122,11 @@ All simulator C/header sources under `x86/` (`x86_defs.h`, `x86_caps.h`, `x86_ji
 
 - **IBM PC-DOS 2000** (boot, `FOO.EXE`, real-mode & ARM64 JIT verification)
 - **Microsoft Windows 95 OSR 2.5 (`win95c_osr25.iso`, Version 4.00.1111)** (end-to-end Phase 1 + Phase 2 clean install, 800×600 Super VGA desktop, PS/2 mouse, NE2000 SLiRP `nat:` TCP/IP `ping`, clean reboot & shutdown)
+
+## AMD Opteron K8 (`FB-018`) & ACPI 2.0c References
+
+- **`[AMD64-APM]`** — *AMD64 Architecture Programmer's Manual, Volumes 1–5* (`24592`, `24593`, `24594`, `26568`, `26569`): Long Mode (`EFER.LME`/`LMA`/`NXE`/`SCE`), 4-level PML4/PDPT/PD/PT paging (4 KB / 2 MB / 1 GB), `REX` prefix, `R8–R15`, `RIP`-relative addressing, `SYSCALL`/`SYSRET`, `SWAPGS`, `FS.base`/`GS.base` MSRs, `FXSAVE`/`FXRSTOR`, `MXCSR`, MMX/SSE/SSE2.
+- **`[AMD-K8-BKDG]`** — *BIOS and Kernel Developer's Guide for AMD Athlon 64 and AMD Opteron Processors* (`26094`): K8 Integrated Northbridge PCI functions `0..3` (`00:18.0..3`, `1022:1100..1103`).
+- **`[AMD-8111]`** — *AMD-8111 HyperTransport I/O Hub Data Sheet* (`24674`): LPC/ISA bridge (`1022:7468`), Ultra-ATA/133 IDE (`1022:7469`), ACPI controller (`1022:746B`), `PM1a_STS`/`PM1a_EN`/`PM1a_CNT` (`\_S5` soft power-off), 24-bit `PM_TMR` (`3.579545 MHz`).
+- **`[AMD-8131]`** — *AMD-8131 HyperTransport PCI-X Tunnel Data Sheet* (`24637`): PCI-X tunnel (`1022:7450`).
+- **`[ACPI20]`** — *Advanced Configuration and Power Interface Specification, Revision 2.0c*: `RSDP` v2 (`0xE0000`), `RSDT`, `XSDT`, `FACP`/`FADT` rev 3, `APIC`/`MADT`, `SRAT`, and clean-room AML `DSDT` (`\_S5`, `\_SB.PCI0._PRT`).
